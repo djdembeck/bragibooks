@@ -1846,9 +1846,29 @@
 
 	// ── Batch save ─────────────────────────────────────────────
 
-	async function saveMatches() {
+	async function saveMatches(scope?: MatchCandidate[]) {
 		if (removingMany || saving) return;
-		const ready = candidates.filter(isSavable);
+		// Unscoped (the Save button) saves every currently savable source.
+		// Scoped (a save-failure Retry) saves ONLY the sources approved for
+		// that attempt: recomputing isSavable would queue a source that
+		// became savable AFTER the failed save, silently changing the batch.
+		const ready = scope ?? candidates.filter(isSavable);
+		if (scope) {
+			for (const c of scope) {
+				if (!candidates.includes(c) || !isSavable(c)) {
+					// The batch changed since the failed save (a source was
+					// removed or is no longer savable): do not silently save
+					// a different set.
+					pageError = {
+						message: 'The batch changed since the failed save; review and save again.',
+						rateLimited: false,
+						raw: 'batch changed since failed save'
+					};
+					pageRetry = null;
+					return;
+				}
+			}
+		}
 		if (ready.length === 0) return;
 		saving = true;
 		pageError = null;
@@ -1915,8 +1935,10 @@
 					message: 'The selection changed while preparing the save; review and save again.'
 				};
 				// Re-saving is safe (the selection is now settled); a full
-				// reload would discard the operator's manual choices.
-				pageRetry = () => void saveMatches();
+				// reload would discard the operator's manual choices. Scope
+				// to THIS attempt's set so a retry cannot queue a source
+				// that became savable after the failure.
+				pageRetry = () => void saveMatches(ready);
 			} else {
 				const failed = candidates.find(
 					(c) => ready.includes(c) && !c.details.detailLoaded && c.details.book
@@ -1927,8 +1949,10 @@
 						message: `Could not verify the catalog ASIN for ${failed.title}; retry the save.`
 					};
 					// The detail 500s: retry the save (which re-preflights).
-					// A full reload would discard the manual selections.
-					pageRetry = () => void saveMatches();
+					// A full reload would discard the manual selections, and
+					// an unscoped retry could queue a source that became
+					// savable after the failure — so scope to this attempt.
+					pageRetry = () => void saveMatches(ready);
 				} else {
 					pageError = cleaned;
 					// A genuine failure (PUT rejected, etc.): the alert's
@@ -2186,7 +2210,7 @@
 							class="match__save"
 							loading={saving}
 							disabled={includedReadyCount === 0 || removingMany}
-							onclick={saveMatches}
+							onclick={() => void saveMatches()}
 						>
 							{#if saving}
 								Saving…

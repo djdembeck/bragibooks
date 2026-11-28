@@ -129,7 +129,8 @@ function wireApi(
 	byAsinOverrides: Record<string, unknown> = {},
 	evidenceOverrides: Record<string, unknown> = {},
 	searchData?: Record<string, unknown>,
-	delayedDetail = false
+	delayedDetail = false,
+	extraBooks: Record<string, unknown>[] = []
 ) {
 	const book = { ...BOOK, ...bookOverrides };
 	const release = { ...RELEASE, ...releaseOverrides };
@@ -162,9 +163,10 @@ function wireApi(
 						created_at: '',
 						updated_at: '',
 						...pendingOverrides
-					}
+					},
+					...extraBooks
 				],
-				total: 1,
+				total: 1 + extraBooks.length,
 				page: 0,
 				limit: 100
 			};
@@ -815,36 +817,91 @@ describe('match ASIN fast path', () => {
 		}
 	});
 
-	it('retries the save (not a reload) from the ASIN-verification page error', async () => {
-		// The ASIN-verification failure (detail 500s) sets pageRetry to a
-		// re-save: the operator's manual selections are kept, and a full
-		// reload (loadPending) is NOT triggered. Clicking the alert's Retry
-		// must re-run the save (a fresh preflight detail fetch) while the
-		// pending-list (/books?) count stays at the single initial load.
+	it('retries the save (not a reload), scoped to the approved sources', async () => {
+		// The ASIN-verification failure (book 7's detail 500s) sets pageRetry
+		// to a re-save. The retry must be SCOPED to the sources approved for
+		// that save: book 8 is un-included when the save fails, then included
+		// before the retry. An unscoped retry would recompute isSavable and
+		// queue book 8 (now savable); a scoped retry saves book 7 only.
+		// Book 7's detail 500s on the autoMatch + first-save fetches, then
+		// SUCCEEDS on the retry — so the scoped retry actually PUTs book 7,
+		// and the scoping difference (book 8's PUT) is observable.
+		const b8 = {
+			...BOOK,
+			id: 'b8',
+			title: 'Second Source',
+			releases: [{ id: 'r1', title: 'Second (2022)' }]
+		};
 		wireApi(
 			{},
 			{},
-			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } }
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } },
+			(asin: string) =>
+				asin === 'B0SECONDBOOK'
+					? { ...b8, external: [] } // book 8's by-asin hit
+					: { ...BOOK, external: [] }, // book 7's by-asin hit
+			{},
+			{},
+			undefined,
+			false,
+			[
+				{
+					id: 8,
+					title: 'Second Source',
+					asin: '',
+					audiobookdb_book_id: '',
+					audiobookdb_release_id: '',
+					description: '',
+					release_date: '',
+					series: '',
+					publisher: '',
+					language: '',
+					runtime_length_minutes: 45,
+					format_type: '',
+					src_path: '/in/second.mp3',
+					dest_path: '',
+					status: 'pending',
+					status_message: '',
+					cover_image_url: '',
+					created_at: '',
+					updated_at: '',
+					source_asin: { status: 'present', value: 'B0SECONDBOOK' }
+				}
+			]
 		);
 		const base = getMock.getMockImplementation()!;
-		let detailCalls = 0;
+		let b1Calls = 0;
 		getMock.mockImplementation(async (path: string) => {
-			if (path.startsWith('/search/books/')) {
-				detailCalls += 1;
-				throw new Error('API 500: internal server error');
+			if (path.startsWith('/search/books/b1')) {
+				b1Calls += 1;
+				// Book 7's detail 500s on the first two fetches (autoMatch
+				// + first save's preflight), then succeeds on the retry.
+				if (b1Calls <= 2) throw new Error('API 500: internal server error');
+				return base(path);
 			}
+			if (path.startsWith('/search/books/b8')) return b8;
 			return base(path);
 		});
 		await mountAndSettle();
-		// autoMatch's detail fetch 500ed once: the candidate is unverified.
-		expect(detailCalls).toBe(1);
+		// Book 7's detail 500ed (unverified); book 8 resolved (savable).
+		// Stay in batch mode: every row's include checkbox renders there, so
+		// book 8 can be un-included/re-included (the focused editor shows
+		// only the active candidate).
+		expect(b1Calls).toBe(1);
+		const include8 = mountTarget?.querySelector<HTMLInputElement>(
+			'input[aria-label="Include second.mp3 in this save"]'
+		);
+		expect(include8).not.toBeNull();
+		// Un-include book 8 so the failed save's approved set is book 7 only.
+		include8!.click();
+		flushSync();
 		const onUnhandled = () => {};
 		process.on('unhandledRejection', onUnhandled);
 		try {
 			const save = mountTarget?.querySelector<HTMLButtonElement>('button.match__save');
 			expect(save).not.toBeNull();
 			save!.click();
-			// The first save's preflight re-fetches (and 500s): the page
+			// The first save's preflight re-fetches book 7 (500s): the page
 			// error surfaces with a Retry button.
 			let retryBtn: HTMLButtonElement | null = null;
 			await vi.waitUntil(
@@ -856,25 +913,32 @@ describe('match ASIN fast path', () => {
 			);
 			expect(retryBtn).not.toBeNull();
 			expect(putMock.mock.calls).toHaveLength(0);
-			const detailAfterFirstSave = detailCalls;
-			// Clicking Retry re-runs the save: a SECOND preflight detail
-			// fetch happens, and the batch is NOT reloaded.
+			// Now include book 8: it is savable, but NOT in the failed
+			// save's approved set.
+			include8!.click();
+			flushSync();
+			// Clicking Retry re-runs the save SCOPED to book 7: book 7's
+			// detail fetch succeeds this time, so book 7 is PUT — and book 8
+			// is NOT (an unscoped retry would PUT it too).
 			retryBtn!.click();
 			await vi.waitUntil(
-				() => detailCalls > detailAfterFirstSave,
+				() => putMock.mock.calls.length > 0,
 				{ timeout: 4000, interval: 5 }
 			);
-			// The retry re-ran the save (a fresh detail fetch), not a reload:
-			// the pending-list GET ran exactly once (the initial load).
+			// The retry re-ran the save, not a reload: the pending-list GET
+			// ran exactly once (the initial load).
 			const pendingGets = getMock.mock.calls.filter(
 				(c) => (c[0] as string).startsWith('/books?')
 			).length;
 			expect(pendingGets).toBe(1);
-			// And nothing was saved (the detail 500s on the retry too).
-			expect(putMock.mock.calls).toHaveLength(0);
+			// Exactly one PUT, for book 7 — the scoped, approved source.
+			expect(putMock.mock.calls).toHaveLength(1);
+			expect(putMock.mock.calls[0][0]).toBe('/books/7');
+			// Book 8 (now savable) was NOT queued by the scoped retry.
+			expect(putMock.mock.calls.some((c) => (c[0] as string).includes('/books/8'))).toBe(false);
 		} finally {
-			// The retry's save re-throws after setting pageError; let that
-			// rejection be handled before the handler is removed.
+			// Let any in-flight fire-and-forget work settle before the handler
+			// is removed, so a rejection does not surface as unhandled.
 			await drain();
 			process.off('unhandledRejection', onUnhandled);
 		}
