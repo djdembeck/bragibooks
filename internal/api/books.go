@@ -334,10 +334,12 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// A missing book is a 400/404, not a later 500: the UPDATE below would
-	// match zero rows silently, and the snapshot capture would then fail
-	// with a not-found that the caller cannot distinguish from a real DB
-	// error.
+	// A cheap existence probe runs BEFORE the per-book lock so that a PUT
+	// for an unknown id returns 404 without inserting a permanent
+	// bookCoversMu entry (lockBookCoverDirect uses LoadOrStore and never
+	// deletes). The probe is NOT authoritative: a book deleted between the
+	// probe and the lock is caught by the selection read below (which
+	// still returns 404). The probe only bounds the lock map.
 	var exists int64
 	if err := h.svc.DB.QueryRow("SELECT 1 FROM books WHERE id = ?", bookID).Scan(&exists); err == sql.ErrNoRows {
 		writeError(w, http.StatusNotFound, "book not found")
@@ -347,6 +349,75 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The per-book lock spans the current-selection read AND the
+	// book+people writes AND the capture below: without it, an enqueue
+	// landing in any of those windows freezes the PRE-update snapshot.
+	// The read is load-bearing — it decides what the write clears
+	// (selectionChanged drives the ASIN clear) — so it must run under the
+	// same lock as the UPDATE it informs, not before it. The lock is
+	// released explicitly BEFORE the response build (getBook,
+	// getPeopleByBookID, RecordBookAction, writeJSON) — reads that do not
+	// touch the snapshot must not hold the enqueue lock; the early-return
+	// paths release it via the defer.
+	var bookUnlock func()
+	if h.svc.ProcessingSvc != nil {
+		u := h.svc.ProcessingSvc.lockBookCover(bookID)
+		bookUnlock = func() {
+			if bookUnlock == nil {
+				return
+			}
+			bookUnlock = nil
+			u()
+		}
+		defer bookUnlock()
+	}
+
+	// This ONE read (under the per-book lock) carries the current catalog
+	// selection: the effective book/release ids (request value when
+	// present, else the stored value) decide both the selectionChanged
+	// flag and the ASIN capture semantics below (a selection change that
+	// omits the ASIN must clear it, not let the previous one survive).
+	// books.asin is deliberately NOT read here: the snapshot ASIN the
+	// capture stores comes from the request (explicit), a selection-change
+	// clear (""), or the existing snapshot row (preserve) — never
+	// books.asin (explicit-capture rule, v22).
+	var (
+		currentADBBook, currentADBRelease sql.NullString
+	)
+	if err := h.svc.DB.QueryRow(
+		"SELECT audiobookdb_book_id, audiobookdb_release_id FROM books WHERE id = ?", bookID,
+	).Scan(&currentADBBook, &currentADBRelease); err == sql.ErrNoRows {
+		// The book vanished between the probe and the lock.
+		writeError(w, http.StatusNotFound, "book not found")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "book lookup: "+err.Error())
+		return
+	}
+	effectiveADBBook := currentADBBook.String
+	if req.AudiobookdbBookID != nil {
+		effectiveADBBook = *req.AudiobookdbBookID
+	}
+	effectiveADBRelease := currentADBRelease.String
+	if req.AudiobookdbReleaseID != nil {
+		effectiveADBRelease = *req.AudiobookdbReleaseID
+	}
+	selectionChanged := effectiveADBBook != currentADBBook.String || effectiveADBRelease != currentADBRelease.String
+	// snapshotASIN is the authoritative ASIN the capture below stores:
+	// an explicit request value always wins (even "" clears); a selection
+	// change without one CLEARS it (the old selection's ASIN must not
+	// name the new output); anything else (an unrelated update) preserves
+	// the existing snapshot's captured ASIN (nil). books.asin is never
+	// read as a fallback here (explicit-capture rule, migration v22).
+	var snapshotASIN *string
+	if req.ASIN != nil {
+		v := *req.ASIN
+		snapshotASIN = &v
+	} else if selectionChanged {
+		empty := ""
+		snapshotASIN = &empty
+	}
+
 	setters := []string{}
 	args := []interface{}{}
 
@@ -354,17 +425,29 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 		setters = append(setters, "title = ?")
 		args = append(args, *req.Title)
 	}
+	// The books.asin column mirrors the snapshot ASIN: the request value
+	// when named (even "" clears), else a clear on a selection change so
+	// the row never carries the previous selection's ASIN. An unrelated
+	// update sets nothing.
 	if req.ASIN != nil {
 		setters = append(setters, "asin = ?")
 		args = append(args, *req.ASIN)
+	} else if selectionChanged {
+		setters = append(setters, "asin = ''")
 	}
 	if req.AudiobookdbBookID != nil {
 		setters = append(setters, "audiobookdb_book_id = ?")
 		args = append(args, *req.AudiobookdbBookID)
 	}
+	// The release id belongs to the selected book: when the book id
+	// changes and the request names no release, the old release is
+	// cleared with it (a release id from the previous book would be
+	// meaningless); an explicit release value always wins.
 	if req.AudiobookdbReleaseID != nil {
 		setters = append(setters, "audiobookdb_release_id = ?")
 		args = append(args, *req.AudiobookdbReleaseID)
+	} else if req.AudiobookdbBookID != nil && *req.AudiobookdbBookID != currentADBBook.String {
+		setters = append(setters, "audiobookdb_release_id = ''")
 	}
 	if req.Description != nil {
 		setters = append(setters, "description = ?")
@@ -424,27 +507,6 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The per-book lock spans the book+people writes AND the capture
-	// below: without it, an enqueue landing between the committed write
-	// and the capture freezes the PRE-update snapshot, and a capture
-	// failure does not revoke the already-queued copy (invalidation is
-	// not revoking). The lock is released explicitly BEFORE the
-	// response build (getBook, getPeopleByBookID, RecordBookAction,
-	// writeJSON) — reads that do not touch the snapshot must not hold
-	// the enqueue lock; the early-return paths release it via the defer.
-	var bookUnlock func()
-	if h.svc.ProcessingSvc != nil {
-		u := h.svc.ProcessingSvc.lockBookCover(bookID)
-		bookUnlock = func() {
-			if bookUnlock == nil {
-				return
-			}
-			bookUnlock = nil
-			u()
-		}
-		defer bookUnlock()
-	}
-
 	if len(setters) > 0 {
 		args = append(args, bookID)
 		settersStr := strings.Join(setters, ", ")
@@ -496,7 +558,7 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 	// On catalog unavailability the capture degrades: the row is refreshed
 	// with the new local fields while retaining the previously captured
 	// catalog content (genres/chapters/cover), and the save succeeds.
-	if _, cerr := h.captureSnapshotUnlocked(r.Context(), bookID, snapshotRelevantChanged(&req)); cerr != nil {
+	if _, cerr := h.captureSnapshotUnlocked(r.Context(), bookID, snapshotRelevantChanged(&req), snapshotASIN); cerr != nil {
 		// Fail closed: the stale row MUST be invalidated so the book can never
 		// later run on it. If the invalidation itself fails, do NOT report a
 		// clean 503 — the book's state is now unknown (a row that may be

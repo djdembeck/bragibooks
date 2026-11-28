@@ -405,6 +405,22 @@ ALTER TABLE processing_jobs ADD COLUMN batch_closed INTEGER NOT NULL DEFAULT 0;
 UPDATE processing_jobs SET batch_closed = 1 WHERE batch_id IS NOT NULL;
 `,
 	},
+	{
+		// v22: the authoritative snapshot gains the book's Audible ASIN,
+		// captured EXPLICITLY at Match save (the selection's external ASIN)
+		// or by a metadata update that names an ASIN — and cleared when the
+		// catalog selection changes without an ASIN. It is never backfilled
+		// from books.asin for historical rows: a row captured before this
+		// column (or on a book whose ASIN was edited without a Match save)
+		// stays '' until a Match save or an explicit ASIN update rewrites
+		// it, so a stale books.asin can never name output the operator
+		// never selected. Feeds the {asin} naming token (restored in
+		// m4b-merge 2.3.0, resolver_version 2).
+		version: 22,
+		sql: `
+ALTER TABLE book_snapshots ADD COLUMN asin TEXT NOT NULL DEFAULT '';
+`,
+	},
 }
 
 // RunMigrations applies all pending schema migrations in order.

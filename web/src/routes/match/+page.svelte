@@ -44,6 +44,11 @@
 	interface CandidateDetails {
 		book: AudiobookDBBook | null;
 		release: AudiobookDBRelease | null;
+		/** True only when the canonical book detail (the `external` include)
+		 *  loaded successfully for the selected book. The by-ASIN hit lacks
+		 *  `external`, so a save that clears an ASIN from it must first be
+		 *  verified against the canonical detail (saveMatches preflight). */
+		detailLoaded: boolean;
 	}
 
 	interface MatchCandidate {
@@ -83,6 +88,11 @@
 		release: AudiobookDBRelease | null;
 		loading: boolean;
 		error: CleanedAdbError | null;
+		/** True only when the cached book came from a canonical detail fetch
+		 *  (the `external` include). The by-ASIN fallback hit is cached here
+		 *  too (chooseRelease / sameLoaded), and it lacks `external` — so a
+		 *  pick served from this cache must not assume the book is verified. */
+		detailLoaded: boolean;
 	}
 
 	/** Real metadata for the releases listed in the edition picker. Only the
@@ -98,6 +108,14 @@
 	const dl: DelayedLoadState = delayedLoad({ delay: 200 });
 	let saving = $state(false);
 	let pageError = $state<CleanedAdbError | null>(null);
+	// The page-error alert's retry target. The ASIN-verification failure
+	// re-runs the save (keeping the operator's manual selections/exclusions);
+	// every other page error falls back to loadPending (a full reload).
+	let pageRetry = $state<(() => void) | null>(null);
+	// When the batch changed since a failed save (the scoped retry rejected
+	// it), a reload would discard the operator's unsaved selections and a
+	// re-save is meaningless until they re-review: hide the Retry button.
+	let pageRetryHidden = $state(false);
 	// Prevents the empty state from flashing before the first request starts.
 	let initialLoadComplete = $state(false);
 
@@ -248,7 +266,12 @@
 		initialLoadComplete = false;
 		resetRemovalState();
 		await dl.run(async () => {
+			// A reload rebuilds the candidates from scratch: a leftover
+			// save-retry closure would re-run a save against a fresh batch,
+			// so clear it (and the hidden flag) alongside the error.
 			pageError = null;
+			pageRetry = null;
+			pageRetryHidden = false;
 			try {
 				// Naming preview needs the root + scheme.
 				try {
@@ -282,7 +305,7 @@
 					searchResults: [],
 					selectedBookId: null,
 					selectedReleaseId: null,
-					details: { book: null, release: null },
+					details: { book: null, release: null, detailLoaded: false },
 					loading: true,
 					error: null,
 					releaseLoading: false,
@@ -304,6 +327,8 @@
 				}
 			} catch (e) {
 				pageError = toCleanedError(e);
+				pageRetry = null;
+				pageRetryHidden = false;
 			}
 		});
 		initialLoadComplete = true;
@@ -324,15 +349,21 @@
 				if (seq !== candidate.seq) return;
 				if (hit) {
 					candidate.selectedBookId = hit.id;
-					candidate.details = { book: null, release: null };
+					candidate.details = { book: null, release: null, detailLoaded: false };
 					// The by-asin payload lacks `external` and `series`, which
 					// the save derives the asin and series from. Fetch the
 					// canonical detail (the title path's include set) so the
 					// save carries both; a detail-fetch failure keeps the
-					// already-resolved by-asin book.
+					// already-resolved by-asin book. detailLoaded marks
+					// whether the canonical detail (not the by-asin hit) is
+					// what the save will read: an unverified hit must not
+					// clear a previously captured ASIN (saveMatches retries
+					// the detail before saving).
 					let book = hit;
+					let detailLoaded = false;
 					try {
 						book = await getBookDetail(hit.id);
+						detailLoaded = true;
 					} catch {
 						book = hit;
 					}
@@ -341,7 +372,7 @@
 					const releaseId = book.releases?.[0]?.id;
 					const release = releaseId ? await getReleaseDetail(releaseId) : null;
 					if (seq !== candidate.seq) return;
-					candidate.details = { book, release };
+					candidate.details = { book, release, detailLoaded };
 					candidate.selectedReleaseId = release?.id ?? null;
 					candidate.manualPick = false;
 					candidate.asinPick = true;
@@ -360,13 +391,16 @@
 			const best = bestContainedHit(candidate.title, hits);
 			if (best) {
 				candidate.selectedBookId = best.id;
-				candidate.details = { book: null, release: null };
+				candidate.details = { book: null, release: null, detailLoaded: false };
 				const book = await getBookDetail(best.id);
 				if (seq !== candidate.seq) return;
 				const releaseId = book.releases?.[0]?.id;
 				const release = releaseId ? await getReleaseDetail(releaseId) : null;
 				if (seq !== candidate.seq) return;
-				candidate.details = { book, release };
+				// The title path's book is ALWAYS the canonical detail (a
+				// fetch failure throws out of autoMatch, so it is not
+				// savable): detailLoaded is true.
+				candidate.details = { book, release, detailLoaded: true };
 				candidate.selectedReleaseId = release?.id ?? null;
 				candidate.manualPick = false;
 				void loadEvidence(candidate);
@@ -474,23 +508,26 @@
 		const existing = hydration[bookId];
 		if (existing?.loading) return;
 		if (existing && !(allowRetry && existing.error)) return;
-		hydration[bookId] = { book: null, release: null, loading: true, error: null };
+		hydration[bookId] = { book: null, release: null, loading: true, error: null, detailLoaded: false };
 		void (async () => {
 			try {
+				// The book comes from getBookDetail (the `external` include),
+				// so a successful hydration is canonical: detailLoaded true.
 				const book = await getBookDetail(bookId);
 				const releaseId = book.releases?.[0]?.id;
 				const release = releaseId ? await getReleaseDetail(releaseId) : null;
 				// A selection or edition change may have published newer,
 				// authoritative metadata while this request was in flight.
 				if (!hydration[bookId]?.loading) return;
-				hydration[bookId] = { book, release, loading: false, error: null };
+				hydration[bookId] = { book, release, loading: false, error: null, detailLoaded: true };
 			} catch (e) {
 				if (!hydration[bookId]?.loading) return;
 				hydration[bookId] = {
 					book: null,
 					release: null,
 					loading: false,
-					error: toCleanedError(e)
+					error: toCleanedError(e),
+					detailLoaded: false
 				};
 			}
 		})();
@@ -547,6 +584,10 @@
 		bookId: string,
 		manual: boolean
 	) {
+		// A save in flight preflights and builds payloads from the current
+		// selection; swapping the selection mid-save would let the preflight
+		// restore a stale book onto the new release. Block re-selection.
+		if (saving || removingMany) return;
 		// Re-picking the already-loaded record keeps its edition: resetting to
 		// the default release would silently discard a deliberate choice.
 		// Errors still fall through to a real retry below.
@@ -560,7 +601,16 @@
 			if (book) {
 				const release = candidate.details.release;
 				candidate.manualPick = manual || candidate.manualPick;
-				hydration[bookId] = { book, release, loading: false, error: null };
+				// The cached book may be the by-ASIN fallback hit (lacking
+				// `external`), not a canonical detail: carry the candidate's
+				// own detailLoaded, never assume true.
+				hydration[bookId] = {
+					book,
+					release,
+					loading: false,
+					error: null,
+					detailLoaded: candidate.details.detailLoaded
+				};
 			}
 			closePicker();
 			return;
@@ -577,12 +627,19 @@
 		candidate.releaseLoading = false;
 		candidate.selectedBookId = bookId;
 		candidate.selectedReleaseId = null;
-		candidate.details = { book: null, release: null };
+		candidate.details = { book: null, release: null, detailLoaded: false };
 		candidate.manualPick = manual;
 		closePicker();
 		try {
+			// A freshly fetched book is always the canonical detail (the
+			// `external` include). A book served from the `hydration` cache
+			// is NOT necessarily canonical: the by-ASIN fallback hit (and
+			// chooseRelease's release swap) cache the non-`external` book
+			// there, so its detailLoaded must be carried, not assumed.
 			const hydrated = hydration[bookId];
+			const fromCache = hydrated?.book != null;
 			const book = hydrated?.book ?? (await getBookDetail(bookId));
+			const detailLoaded = fromCache ? hydrated!.detailLoaded : true;
 			if (seq !== candidate.seq) return;
 			let releaseId = book.releases?.[0]?.id ?? null;
 			if (keepReleaseId && book.releases?.some((option) => option.id === keepReleaseId)) {
@@ -594,16 +651,18 @@
 					: await getReleaseDetail(releaseId)
 				: null;
 			if (seq !== candidate.seq) return;
-			candidate.details = { book, release };
+			candidate.details = { book, release, detailLoaded };
 			candidate.selectedReleaseId = release?.id ?? null;
 			// Publish the record actually selected so picker metadata and the
 			// inspector cannot disagree after a recovered or alternate choice.
-			hydration[bookId] = { book, release, loading: false, error: null };
+			// Carry the SAME detailLoaded the candidate keeps (a cached
+			// by-ASIN hit stays unverified here).
+			hydration[bookId] = { book, release, loading: false, error: null, detailLoaded };
 			void loadEvidence(candidate);
 		} catch (e) {
 			if (seq === candidate.seq) {
 				candidate.error = toCleanedError(e);
-				candidate.details = { book: null, release: null };
+				candidate.details = { book: null, release: null, detailLoaded: false };
 			}
 		} finally {
 			if (seq === candidate.seq) candidate.loading = false;
@@ -611,6 +670,9 @@
 	}
 
 	async function chooseRelease(candidate: MatchCandidate, releaseId: string | null) {
+		// A save in flight preflights and builds payloads from the current
+		// selection; swapping the edition mid-save would desync the release.
+		if (saving || removingMany) return;
 		if (!releaseId) return;
 		if (
 			candidate.selectedReleaseId === releaseId &&
@@ -626,12 +688,18 @@
 		try {
 			const release = await getReleaseDetail(releaseId);
 			if (seq !== candidate.seq) return;
+			// Re-picking an edition only swaps the release; the book (and
+			// its detailLoaded state) is unchanged.
 			const book = candidate.details.book;
-			candidate.details = { book, release };
+			const detailLoaded = candidate.details.detailLoaded;
+			candidate.details = { book, release, detailLoaded };
 			editionDetails[releaseId] = { release, loading: false, error: null };
 			// The selected book's option metadata follows the chosen edition.
+			// Carry the book's OWN detailLoaded: the book may be the by-ASIN
+			// fallback hit (unverified), which this write would otherwise
+			// mark canonical.
 			if (book) {
-				hydration[book.id] = { book, release, loading: false, error: null };
+				hydration[book.id] = { book, release, loading: false, error: null, detailLoaded };
 			}
 			void loadEvidence(candidate);
 		} catch (e) {
@@ -697,6 +765,9 @@
 
 	function pickSearchResult(book: AudiobookDBBook) {
 		if (!active) return;
+		// A save in flight preflights from the current selection; a pick
+		// mid-save would desync the book/release the batch writes.
+		if (saving || removingMany) return;
 		void selectResult(active, book.id, true);
 	}
 
@@ -760,6 +831,8 @@
 			}
 		} catch (e) {
 			pageError = toCleanedError(e);
+			pageRetry = null;
+			pageRetryHidden = false;
 			candidate.removing = false;
 			candidate.removingConfirming = false;
 			candidate._removeSnapshot = undefined;
@@ -1366,6 +1439,14 @@
 			.find((v) => v !== '');
 		if (subtitle) meta.subtitle = subtitle;
 		if (book.id) meta.book_id = book.id;
+		// The identifiers the save captures: the selection's external ASIN
+		// (the same extractAsin buildUpdate sends) and the selected release
+		// id. Included only when non-empty so the preview payload matches
+		// the snapshot (absent = no segment), and a {asin}/{release_id}
+		// scheme renders the same path here as the queued job will.
+		const asin = extractAsin(book.external) ?? '';
+		if (asin) meta.asin = asin;
+		if (release?.id) meta.release_id = release.id;
 		const year = Number(yearOf(releaseDate));
 		if (Number.isFinite(year) && year > 0) meta.year = year;
 		// Same series normalization the save captures: the stored books.series
@@ -1772,25 +1853,140 @@
 
 	// ── Batch save ─────────────────────────────────────────────
 
-	async function saveMatches() {
+	async function saveMatches(scope?: MatchCandidate[]) {
 		if (removingMany || saving) return;
-		const ready = candidates.filter(isSavable);
+		// Unscoped (the Save button) saves every currently savable source.
+		// Scoped (a save-failure Retry) saves ONLY the sources approved for
+		// that attempt: recomputing isSavable would queue a source that
+		// became savable AFTER the failed save, silently changing the batch.
+		const ready = scope ?? candidates.filter(isSavable);
+		if (scope) {
+			for (const c of scope) {
+				if (!candidates.includes(c) || !isSavable(c)) {
+					// The batch changed since the failed save (a source was
+					// removed or is no longer savable): do not silently save
+					// a different set.
+					pageError = {
+						message: 'The batch changed since the failed save; review and save again.',
+						rateLimited: false,
+						raw: 'batch changed since failed save'
+					};
+					// A reload would discard the operator's unsaved selections
+					// and a re-save is meaningless until they re-review: hide
+					// the Retry button for this error.
+					pageRetry = null;
+					pageRetryHidden = true;
+					return;
+				}
+			}
+		}
 		if (ready.length === 0) return;
 		saving = true;
 		pageError = null;
+		pageRetry = null;
+		pageRetryHidden = false;
+		// Capture each candidate's identity at the moment the save starts.
+		// A selection change (selectResult / chooseRelease) bumps seq and
+		// swaps the book/release; if one lands mid-preflight, the preflight
+		// would restore a stale book onto the new release. The guards on the
+		// selection entry points block most of these, but a pick issued
+		// before the save started can still resolve during the await — so
+		// re-verify after every await and abort if the selection moved.
+		const captured = new Map(
+			ready.map((c) => [c, { seq: c.seq, bookId: c.selectedBookId }])
+		);
+		const selectionStale = (c: MatchCandidate) => {
+			const cap = captured.get(c);
+			return !cap || cap.seq !== c.seq || cap.bookId !== c.selectedBookId;
+		};
 		try {
+			// Preflight BEFORE any PUT: a by-ASIN pick whose canonical
+			// detail fetch failed keeps the by-asin hit, which lacks
+			// `external`. buildUpdate would then send asin: '', silently
+			// clearing a previously captured ASIN from an unverified book.
+			// Retry the canonical detail for every such candidate first;
+			// only a CONFIRMED canonical detail may clear an ASIN. On a
+			// persistent failure abort the whole batch (save nothing) so a
+			// partial save cannot clear some ASINs while others remain.
+			for (const candidate of ready) {
+				if (candidate.details.detailLoaded) continue;
+				const book = candidate.details.book;
+				if (!book) continue;
+				const detail = await getBookDetail(book.id);
+				// A pick issued before the save can still resolve during this
+				// await: it moves selectedBookId to the new book, and the
+				// preflight would then restore the OLD book onto the new
+				// release (a mixed book/release payload). Abort before any
+				// PUT. (A pick issued DURING the save is blocked by the
+				// saving guard, so this catches the pre-save pick only.)
+				if (candidate.selectedBookId !== book.id || selectionStale(candidate)) {
+					throw selectionChangedDuringSave();
+				}
+				candidate.details = { book: detail, release: candidate.details.release, detailLoaded: true };
+			}
+			if (ready.some(selectionStale)) throw selectionChangedDuringSave();
+			// Build every payload SYNCHRONOUSLY (no await between the
+			// build and the PUT): a payload is a snapshot of the selection
+			// at save time, so it must not be recomputed after an await
+			// where the selection could have moved.
+			const payloads = ready.map((candidate) => ({
+				bookId: candidate.bookId,
+				body: buildUpdate(candidate)
+			}));
 			await Promise.all(
-				ready.map(async (candidate) => {
-					await put<BookWithPeople>(`/books/${candidate.bookId}`, buildUpdate(candidate));
+				payloads.map(async (p) => {
+					await put<BookWithPeople>(`/books/${p.bookId}`, p.body);
 				})
 			);
 			await goto('/process');
 		} catch (e) {
-			pageError = toCleanedError(e);
+			const cleaned = toCleanedError(e);
+			if (e instanceof SelectionChangedDuringSave) {
+				pageError = {
+					...cleaned,
+					message: 'The selection changed while preparing the save; review and save again.'
+				};
+				// Re-saving is safe (the selection is now settled); a full
+				// reload would discard the operator's manual choices. Scope
+				// to THIS attempt's set so a retry cannot queue a source
+				// that became savable after the failure.
+				pageRetry = () => void saveMatches(ready);
+				pageRetryHidden = false;
+			} else {
+				const failed = candidates.find(
+					(c) => ready.includes(c) && !c.details.detailLoaded && c.details.book
+				);
+				if (failed) {
+					pageError = {
+						...cleaned,
+						message: `Could not verify the catalog ASIN for ${failed.title}; retry the save.`
+					};
+					// The detail 500s: retry the save (which re-preflights).
+					// A full reload would discard the manual selections, and
+					// an unscoped retry could queue a source that became
+					// savable after the failure — so scope to this attempt.
+					pageRetry = () => void saveMatches(ready);
+					pageRetryHidden = false;
+				} else {
+					pageError = cleaned;
+					// A genuine failure (PUT rejected, etc.): the alert's
+					// default reload is the right recovery.
+					pageRetry = null;
+					pageRetryHidden = false;
+				}
+			}
 			throw e;
 		} finally {
 			saving = false;
 		}
+	}
+
+	// Thrown (and caught) by saveMatches when a candidate's selection moved
+	// during the preflight awaits. It is a control-flow marker, not a real
+	// API error: toCleanedError renders a neutral message for it.
+	class SelectionChangedDuringSave extends Error {}
+	function selectionChangedDuringSave(): SelectionChangedDuringSave {
+		return new SelectionChangedDuringSave('selection changed during save');
 	}
 
 	function buildUpdate(candidate: MatchCandidate): UpdateBookRequest {
@@ -1813,9 +2009,14 @@
 			.join(', ');
 		return {
 			title: release?.title || book?.title || candidate.title,
-			asin: extractAsin(book?.external) || undefined,
+			// ALWAYS send both identifiers (never undefined): omission/null
+			// is treated as UNCHANGED by the Go patch handler, so the empty
+			// string is what clears a stale value when this selection has
+			// no ASIN (or no release) — the snapshot's ASIN follows the
+			// selection, and the release id must match the book saved.
+			asin: extractAsin(book?.external) ?? '',
 			audiobookdb_book_id: book?.id,
-			audiobookdb_release_id: release?.id,
+			audiobookdb_release_id: release?.id ?? '',
 			description: book?.description || undefined,
 			release_date: releaseDate,
 			series: series || undefined,
@@ -2024,7 +2225,7 @@
 							class="match__save"
 							loading={saving}
 							disabled={includedReadyCount === 0 || removingMany}
-							onclick={saveMatches}
+							onclick={() => void saveMatches()}
 						>
 							{#if saving}
 								Saving…
@@ -2071,7 +2272,12 @@
 
 	{#if pageError}
 		<div class="match__alert">
-			<Alert variant="error" onretry={loadPending}>
+			<!-- The ASIN-verification and selection-changed failures set
+				pageRetry (re-run the save, keeping manual selections); every
+				other page error falls back to a full reload (loadPending).
+				The stale-scope rejection hides Retry (a reload would discard
+				unsaved selections and a re-save needs a re-review). -->
+			<Alert variant="error" onretry={pageRetryHidden ? undefined : (pageRetry ?? loadPending)}>
 				{pageError.message}
 				<ErrorDetail raw={pageError.raw} needsSettings={pageError.needsSettings} />
 			</Alert>
@@ -2757,6 +2963,7 @@
 												class:match__hit--selected={
 													c.details.book?.id === result.id || c.selectedBookId === result.id
 												}
+												disabled={saving || removingMany}
 												onclick={() => pickSearchResult(result)}
 											>
 												{#if rCover}

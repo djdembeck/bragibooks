@@ -44,6 +44,7 @@ function snap(over: Partial<BookMetadataResponse['snapshot']> = {}): NonNullable
 		book_id: 1,
 		audiobookdb_book_id: '',
 		audiobookdb_release_id: '',
+		asin: '',
 		title: 'Book A',
 		subtitle: '',
 		authors: ['Auth A'],
@@ -745,6 +746,47 @@ describe('MetadataEditor naming preview payload', () => {
 
 		unmount(comp);
 		target.remove();
+	});
+
+	it('carries the snapshot asin and release_id in the preview payload (absent when empty)', async () => {
+		const withIds = {
+			...BASE,
+			snapshot: snap({ book_id: 1, title: 'Book A', asin: 'B08XYZ1234', audiobookdb_release_id: 'rel123abc456' })
+		} satisfies BookMetadataResponse;
+		getImpl = (url) =>
+			url === '/books/1/metadata' ? Promise.resolve(withIds) : Promise.reject(new Error(`unexpected GET ${url}`));
+		postImpl = (url) =>
+			url === '/engine/preview' ? Promise.resolve({ relative_path: 'A/B.m4a' }) : Promise.reject(new Error(`POST ${url}`));
+		const target = document.createElement('div');
+		document.body.appendChild(target);
+		const comp = mountEditor(target, 1, '{title}/{asin}/{release_id}');
+		flushSync();
+		await settle();
+		await vi.advanceTimersByTimeAsync(250);
+		flushSync();
+		const bodies = previewBodies();
+		expect(bodies[0], 'no preview posted').toBeDefined();
+		expect(bodies[0].asin).toBe('B08XYZ1234');
+		expect(bodies[0].release_id).toBe('rel123abc456');
+		unmount(comp);
+		target.remove();
+
+		// Empty snapshot ids: the keys must be ABSENT (toSupplied omits
+		// blanks; the preview must match the queued job's payload).
+		getImpl = (url) => (url === '/books/1/metadata' ? Promise.resolve(resA) : Promise.reject(new Error(`GET ${url}`)));
+		const target2 = document.createElement('div');
+		document.body.appendChild(target2);
+		const comp2 = mountEditor(target2, 1, '{title}');
+		flushSync();
+		await settle();
+		await vi.advanceTimersByTimeAsync(250);
+		flushSync();
+		const emptyBodies = previewBodies().slice(-1);
+		expect(emptyBodies[0], 'no preview posted').toBeDefined();
+		expect(emptyBodies[0]).not.toHaveProperty('asin');
+		expect(emptyBodies[0]).not.toHaveProperty('release_id');
+		unmount(comp2);
+		target2.remove();
 	});
 });
 
