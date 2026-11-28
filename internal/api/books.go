@@ -334,6 +334,21 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A cheap existence probe runs BEFORE the per-book lock so that a PUT
+	// for an unknown id returns 404 without inserting a permanent
+	// bookCoversMu entry (lockBookCoverDirect uses LoadOrStore and never
+	// deletes). The probe is NOT authoritative: a book deleted between the
+	// probe and the lock is caught by the selection read below (which
+	// still returns 404). The probe only bounds the lock map.
+	var exists int64
+	if err := h.svc.DB.QueryRow("SELECT 1 FROM books WHERE id = ?", bookID).Scan(&exists); err == sql.ErrNoRows {
+		writeError(w, http.StatusNotFound, "book not found")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "book lookup: "+err.Error())
+		return
+	}
+
 	// The per-book lock spans the current-selection read AND the
 	// book+people writes AND the capture below: without it, an enqueue
 	// landing in any of those windows freezes the PRE-update snapshot.
@@ -357,26 +372,22 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 		defer bookUnlock()
 	}
 
-	// A missing book is a 400/404, not a later 500: the UPDATE below would
-	// match zero rows silently, and the snapshot capture would then fail
-	// with a not-found that the caller cannot distinguish from a real DB
-	// error. This ONE read (under the per-book lock, above) also carries
-	// the current catalog selection: the effective book/release ids
-	// (request value when present, else the stored value) decide both the
-	// selectionChanged flag and the ASIN capture semantics below (a
-	// selection change that omits the ASIN must clear it, not let the
-	// previous one survive).
-	// books.asin is read in this one query for the row's complete current
-	// state, but is deliberately NOT a capture input: the snapshot ASIN the
+	// This ONE read (under the per-book lock) carries the current catalog
+	// selection: the effective book/release ids (request value when
+	// present, else the stored value) decide both the selectionChanged
+	// flag and the ASIN capture semantics below (a selection change that
+	// omits the ASIN must clear it, not let the previous one survive).
+	// books.asin is deliberately NOT read here: the snapshot ASIN the
 	// capture stores comes from the request (explicit), a selection-change
 	// clear (""), or the existing snapshot row (preserve) — never
 	// books.asin (explicit-capture rule, v22).
 	var (
-		currentADBBook, currentADBRelease, currentASIN sql.NullString
+		currentADBBook, currentADBRelease sql.NullString
 	)
 	if err := h.svc.DB.QueryRow(
-		"SELECT audiobookdb_book_id, audiobookdb_release_id, asin FROM books WHERE id = ?", bookID,
-	).Scan(&currentADBBook, &currentADBRelease, &currentASIN); err == sql.ErrNoRows {
+		"SELECT audiobookdb_book_id, audiobookdb_release_id FROM books WHERE id = ?", bookID,
+	).Scan(&currentADBBook, &currentADBRelease); err == sql.ErrNoRows {
+		// The book vanished between the probe and the lock.
 		writeError(w, http.StatusNotFound, "book not found")
 		return
 	} else if err != nil {

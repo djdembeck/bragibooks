@@ -1101,3 +1101,28 @@ func TestJobJSONContainsASINReleaseIDOnlyWhenPresent(t *testing.T) {
 		t.Errorf("blank release_id serialized into job JSON: %s (want the key absent)", b2)
 	}
 }
+
+// TestUpdateBookUnknownIDDoesNotLeakLock pins the existence probe: a PUT for
+// an unknown id returns 404 BEFORE acquiring the per-book lock, so no
+// permanent bookCoversMu entry is inserted (lockBookCoverDirect uses
+// LoadOrStore and never deletes). Without the probe, every unknown-id PUT
+// would leak a mutex into the map forever.
+func TestUpdateBookUnknownIDDoesNotLeakLock(t *testing.T) {
+	h, svc := newTestJobsHandler(t)
+
+	// No books seeded: id 999 is unknown.
+	w := doUpdateBook(t, h, 999, UpdateBookRequest{Title: ptrStr("Ghost")})
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("PUT unknown id = %d; want 404", w.Code)
+	}
+
+	// Count bookCoversMu entries: the unknown-id PUT must not have added one.
+	count := 0
+	svc.bookCoversMu.Range(func(_, _ any) bool {
+		count++
+		return true
+	})
+	if count != 0 {
+		t.Errorf("bookCoversMu entries after unknown-id PUT = %d; want 0 (no lock acquired)", count)
+	}
+}
