@@ -80,6 +80,9 @@
 		removingConfirming: boolean;
 		descriptionOpen: boolean;
 		descriptionOverflow: boolean;
+		/** A failed re-selection (Verify / alternate pick) that restored the
+		 *  PREVIOUS selection: a row message so the rollback is not silent. */
+		pickNotice: string | null;
 		_removeSnapshot?: { bookId: number; srcPath: string; title: string };
 	}
 
@@ -204,17 +207,29 @@
 	const pickerCandidate = $derived(candidates.find((c) => c.bookId === pickerCandidateId) ?? null);
 	const readyCandidates = $derived(candidates.filter(isReady));
 	const includedReadyCount = $derived(candidates.filter(isSavable).length);
-	// The save invariant: every INCLUDED (savable) row must be VERIFIED
-	// (canonical detail loaded, not a by-ASIN fallback hit) AND its preview
-	// path SETTLED. An unverified row would let buildUpdate clear a
-	// previously captured ASIN from an unverified book; an unsettled
-	// preview means the operator has not seen the name that will be saved.
-	// Removing/excluding an unverified row unblocks the batch: the
-	// predicate considers only savable rows.
+	// The save invariant: every INCLUDED, non-removing row must be VERIFIED
+	// (a selected book whose canonical detail is loaded, not a by-ASIN
+	// fallback hit) AND its preview path SETTLED, AND NOT mid-fetch or in an
+	// error state. Gating on `isSavable` alone would drop a row whose
+	// `loading` is true (a Verify / pick clears its details while the
+	// re-fetch runs), silently omitting it from the save set. Considering
+	// every included row keeps the Save button disabled while ANY included
+	// row is verifying (or errored), and lets the operator unblock the
+	// batch by removing/excluding the row.
 	const saveReady = $derived(
 		candidates
-			.filter(isSavable)
-			.every((c) => c.details.detailLoaded && (outputPreviews[c.bookId] ?? '') !== '')
+			.filter((c) => c.included && !c.removing)
+			.every(
+				(c) =>
+					!c.loading &&
+					!c.releaseLoading &&
+					!c.error &&
+					!c.releaseError &&
+					c.details.book != null &&
+					c.selectedBookId != null &&
+					c.details.detailLoaded &&
+					(outputPreviews[c.bookId] ?? '') !== ''
+			)
 	);
 	const allReadyIncluded = $derived(
 		readyCandidates.length > 0 && readyCandidates.every((c) => c.included)
@@ -330,10 +345,13 @@
 		await dl.run(async () => {
 			// A reload rebuilds the candidates from scratch: a leftover
 			// save-retry closure would re-run a save against a fresh batch,
-			// so clear it (and the hidden flag) alongside the error.
+			// so clear it (and the hidden flag) alongside the error. A stale
+			// per-book preview failure from a previous batch must not survive
+			// the reload (the ids are new).
 			pageError = null;
 			pageRetry = null;
 			pageRetryHidden = false;
+			previewErrors = {};
 			try {
 				// Naming preview needs the root + scheme (a failure leaves
 				// the previews unresolved with a retry, not a reload).
@@ -373,7 +391,8 @@
 					removing: false,
 					removingConfirming: false,
 					descriptionOpen: false,
-					descriptionOverflow: false
+					descriptionOverflow: false,
+					pickNotice: null
 				}));
 				if (activeId == null || !candidates.some((c) => c.bookId === activeId)) {
 					activeId = candidates[0]?.bookId ?? null;
@@ -694,11 +713,15 @@
 			selectedReleaseId: candidate.selectedReleaseId,
 			details: candidate.details,
 			manualPick: candidate.manualPick,
-			asinPick: candidate.asinPick
+			asinPick: candidate.asinPick,
+			// The edition error is rolled back with the selection: a failed
+			// pick must not leave the row in a half-errored state.
+			releaseError: candidate.releaseError
 		};
 		candidate.loading = true;
 		candidate.error = null;
 		candidate.releaseError = null;
+		candidate.pickNotice = null;
 		candidate.releaseLoading = false;
 		candidate.selectedBookId = bookId;
 		candidate.selectedReleaseId = null;
@@ -761,6 +784,15 @@
 					candidate.details = priorSelection.details;
 					candidate.manualPick = priorSelection.manualPick;
 					candidate.asinPick = priorSelection.asinPick;
+					candidate.releaseError = priorSelection.releaseError;
+					// A failed ALTERNATE pick (a different book than the
+					// previous selection) restores the prior selection: show
+					// a row message so the rollback is not silent. A Verify
+					// of the SAME book re-fetches and quietly restores.
+					if (bookId !== priorSelection.selectedBookId) {
+						candidate.pickNotice =
+							'Could not load the selected edition; the previous selection was kept.';
+					}
 				} else {
 					candidate.error = toCleanedError(new Error('catalog record unavailable'));
 					candidate.details = { book: null, release: null, detailLoaded: false };
@@ -1442,12 +1474,14 @@
 	}
 
 	// The "retry" action for a FAILED preview: clear the per-book failure and
-	// re-wake the effect. The effect re-wants the row (no longer skipped),
-	// plan() requeues it (the failed settle dropped its payload/preview), and
-	// it re-dispatches. On success the preview settles and the failure
-	// clears.
+	// reset its backoff (failCount) so the next plan dispatches IMMEDIATELY
+	// (not after the persistent-failure backoff delay). The effect re-wants
+	// the row, plan() requeues it (the failed settle dropped its
+	// payload/preview), and it re-dispatches. On success the preview settles
+	// and the failure clears.
 	function retryPreview(bookId: number) {
 		delete previewErrors[bookId];
+		batch.failCount.delete(bookId);
 		previewBatchVersion++;
 	}
 
@@ -1468,12 +1502,6 @@
 				// purpose (not catalog-only null), so its preview path
 				// never settles and Save stays disabled. Do NOT refetch
 				// here — only the explicit Retry re-requests it.
-				continue;
-			}
-			if (c.bookId in previewErrors) {
-				// A FAILED preview: stop re-dispatching every backoff tick
-				// (the row reads "preview failed", not "Resolving…"). Only
-				// the explicit Retry re-wants it.
 				continue;
 			}
 			if (!(c.bookId in effectiveMetaCache)) {
@@ -1514,14 +1542,27 @@
 					// requeues (a failed fetch retries, never pins a
 					// permanent pending row).
 				} finally {
+					// OWNERSHIP, captured BEFORE settle (which mutates
+					// payloadFor/genFor): only the dispatch that still owns
+					// the id's slot may write previewErrors. A superseded
+					// (stale) response must not record a failure for a newer
+					// payload's slot, nor clear one.
+					const owned =
+						batch.payloadFor.get(d.id) === d.payload &&
+						(batch.genFor.get(d.id) ?? 0) === d.gen;
 					settle(batch, d.id, d.payload, d.gen, { ok, value });
-					// Track the per-book failure so a persistently failing
-					// preview reads as "failed" (with a Retry), not as a
-					// pending "Resolving…" forever. A success clears it.
-					if (ok) {
-						delete previewErrors[d.id];
-					} else {
-						previewErrors[d.id] = true;
+					if (owned) {
+						if (ok) {
+							// An owning success clears any prior failure.
+							delete previewErrors[d.id];
+						} else if ((batch.failCount.get(d.id) ?? 0) >= 2) {
+							// A PERSISTENT failure (2+ consecutive): show the
+							// "preview failed" note (with a Retry) instead of a
+							// "Resolving…" that never settles. A single
+							// transient failure stays pending (the backoff keeps
+							// retrying) and does not surface a note.
+							previewErrors[d.id] = true;
+						}
 					}
 					// Sync the render state: settled values and pending
 					// slots both live in the module's bookkeeping now.
@@ -2060,7 +2101,13 @@
 				}
 				// The invariant must hold for the SCOPED set too: a scoped
 				// retry re-saves only the sources approved for that attempt.
-				if (!c.details.detailLoaded || (outputPreviews[c.bookId] ?? '') === '') {
+				// A row mid-fetch (Verify / pick) is not savable: abort
+				// rather than save a subset that omits it.
+				if (
+					c.loading ||
+					!c.details.detailLoaded ||
+					(outputPreviews[c.bookId] ?? '') === ''
+				) {
 					pageError = {
 						message: 'Verify the catalog details before saving.',
 						rateLimited: false,
@@ -2096,13 +2143,19 @@
 			// canonical detail fetch failed keeps the by-asin hit, which
 			// lacks `external`. buildUpdate would then send asin: '',
 			// silently clearing a previously captured ASIN from an
-			// unverified book. The Save button is disabled on exactly this
+			// unverified book. A row mid-fetch (Verify / pick) is likewise
+			// not savable. The Save button is disabled on exactly this
 			// check, so this only fires for a race (the row became
-			// unverified or preview-less between the click and now): abort
-			// the whole batch (save nothing) rather than clear some ASINs
-			// while others remain.
+			// unverified, preview-less, or loading between the click and
+			// now): abort the whole batch (save nothing) rather than clear
+			// some ASINs or omit a verifying row while saving the rest.
 			if (
-				ready.some((c) => !c.details.detailLoaded || (outputPreviews[c.bookId] ?? '') === '')
+				ready.some(
+					(c) =>
+						c.loading ||
+						!c.details.detailLoaded ||
+						(outputPreviews[c.bookId] ?? '') === ''
+				)
 			) {
 				throw new Error('verify the catalog details before saving');
 			}
@@ -2672,6 +2725,7 @@
 							{/if}
 							{#if c.error}<div class="batch__error" role="alert"><p>{c.error.message}</p><button type="button" class="match__text-action" disabled={saving || removingMany} onclick={() => retryCandidate(c)}>Retry lookup</button><ErrorDetail raw={c.error.raw} needsSettings={c.error.needsSettings} /></div>{/if}
 							{#if c.releaseError}<div class="batch__error" role="alert"><p>{c.releaseError.message}</p><button type="button" class="match__text-action" disabled={saving || removingMany || c.releaseLoading} onclick={() => chooseRelease(c, c.selectedReleaseId)}>Retry edition</button><ErrorDetail raw={c.releaseError.raw} needsSettings={c.releaseError.needsSettings} /></div>{/if}
+							{#if c.pickNotice}<p class="batch__note" role="status">{c.pickNotice}</p>{/if}
 							{@render outputPreview(c)}
 						</div>
 						<div class="batch__footer">
@@ -3012,6 +3066,7 @@
 									<ErrorDetail raw={c.releaseError.raw} needsSettings={c.releaseError.needsSettings} />
 								</div>
 							{/if}
+							{#if c.pickNotice}<p class="match__edition-note" role="status">{c.pickNotice}</p>{/if}
 						{#if c.details.book}
 							{@const book = c.details.book}
 							{#if (book.releases?.length ?? 0) > 1}
@@ -3668,6 +3723,7 @@
 	.batch__edition { font-style: italic; }
 	.batch__state { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-top: 9px; }
 	.batch__error { margin-top: 8px; font-size: 13px; color: var(--state-red); }
+	.batch__note { margin: 8px 0 0; font-size: 13px; color: var(--m-ink-2); }
 	.batch__footer { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 14px; padding: 5px 0; border-top: 1px solid var(--m-border-soft); }
 	.batch__check { display: inline-flex; align-items: center; gap: 9px; min-height: 44px; font-size: 13px; color: var(--m-ink-2); cursor: pointer; }
 	.batch__check input { width: 18px; height: 18px; accent-color: var(--focus-ring); }

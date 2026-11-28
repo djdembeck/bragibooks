@@ -1141,10 +1141,11 @@ describe('match ASIN fast path', () => {
 
 	it('keeps the row selected and savable after a failed pick', async () => {
 		// A failed Verify/alternate pick restores the row's FULL previous
-		// selection (selectedBookId/selectedReleaseId/details), not just
-		// details. Restoring details alone would leave selectedBookId at the
-		// attempted pick, so isSavable could silently drop a verified,
-		// preview-settled row from the save set.
+		// selection (selectedBookId/selectedReleaseId/details/releaseError)
+		// and shows a row notice, not just details. Restoring details alone
+		// would leave selectedBookId at the attempted pick, so isSavable
+		// could silently drop a verified, preview-settled row from the save
+		// set.
 		wireApi(
 			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
 			{},
@@ -1156,9 +1157,12 @@ describe('match ASIN fast path', () => {
 			if (path.startsWith('/search/books/')) {
 				detailCalls++;
 				// The canonical detail 500s on the autoMatch fetch (the row
-				// starts unverified) and SUCCEEDS on the pick re-fetch (so
-				// the row becomes verified).
-				if (detailCalls === 1) throw new Error('API 500: internal server error');
+				// starts unverified) and on the FAILED alternate pick below
+				// (detailCalls 3); it SUCCEEDS on the Verify re-fetch (call
+				// 2), so the row becomes verified before the pick.
+				if (detailCalls === 1 || detailCalls === 3) {
+					throw new Error('API 500: internal server error');
+				}
 			}
 			return base(path);
 		});
@@ -1170,24 +1174,41 @@ describe('match ASIN fast path', () => {
 		// and its preview settles, so Save enables.
 		await waitSaveEnabled();
 		expect(saveButton()?.disabled).toBe(false);
-		const bookId = 'b1';
-		// Now a FAILED pick: the detail 500s again (detailCalls 3). The row
-		// must restore its FULL previous selection — selected, verified,
-		// preview-settled — and stay in the save set.
+		// Now a FAILED pick of a DISTINCT, uncached book (b2, never
+		// autoMatched) so selectResult does not take the sameLoaded path:
+		// the detail 500s (detailCalls 3) and the row must restore its FULL
+		// previous selection (back on b1) and show a rollback notice.
 		getMock.mockImplementation(async (path: string) => {
-			if (path.startsWith('/search/books/')) throw new Error('API 500: internal server error');
+			if (path.startsWith('/search/books/b2')) {
+				// The b2 detail 500s (and counts as a real lookup attempt).
+				detailCalls++;
+				throw new Error('API 500: internal server error');
+			}
 			return base(path);
 		});
 		const proxy = component as unknown as {
-			getCandidates: () => Array<{ bookId: number; error: unknown }>;
+			getCandidates: () => Array<{
+				bookId: number;
+				error: unknown;
+				selectedBookId: string | null;
+				pickNotice: string | null;
+			}>;
 			selectResult: (c: unknown, bookId: string, manual: boolean) => Promise<void>;
 		};
 		const target = proxy.getCandidates()[0];
-		await proxy.selectResult(target, bookId, true);
-		// The row is restored: no candidate error, verified, and the pick's
-		// half-applied state (selectedBookId at the pick, release cleared)
-		// was undone. Save stays enabled and the row is still savable.
+		await proxy.selectResult(target, 'b2', true);
+		// The lookup RAN (a real fetch for b2, not a sameLoaded no-op).
+		expect(detailCalls).toBeGreaterThanOrEqual(3);
+		// The row is restored to b1 (not the failed pick): no candidate
+		// error, the full previous selection stands, and the rollback is
+		// not silent (a notice is shown).
 		expect(target?.error).toBeNull();
+		expect(target?.selectedBookId).toBe('b1');
+		expect(target?.pickNotice).not.toBeNull();
+		// The restored b1 payload re-resolves its preview (the failed pick
+		// briefly queued a b2 payload, clearing the settled path): wait for
+		// the preview to re-settle, then Save re-enables.
+		await waitSaveEnabled();
 		expect(saveButton()?.disabled).toBe(false);
 		// The row is included in the next save: clicking Save PUTs it.
 		saveButton()!.click();
@@ -1240,9 +1261,13 @@ describe('match ASIN fast path', () => {
 	});
 
 	it('shows a retry note (not Resolving) for a persistent preview failure', async () => {
-		// A persistently failing preview must read as FAILED (with a Retry),
-		// not as a pending "Resolving…" forever. Save stays disabled while it
-		// stands; a successful retry clears it and re-enables Save.
+		// A persistently failing preview (2+ consecutive failures, i.e. the
+		// backoff already retried) must read as FAILED (with a Retry), not as
+		// a pending "Resolving…" forever. A SINGLE transient failure stays
+		// pending (the backoff keeps retrying) and does not surface a note —
+		// so the note only appears after the SECOND failure. Save stays
+		// disabled while it stands; a successful retry clears it and
+		// re-enables Save.
 		wireApi(
 			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
 			{},
@@ -1278,5 +1303,42 @@ describe('match ASIN fast path', () => {
 		await vi.waitUntil(() => !noteWithText('Output name preview failed'), { timeout: 4000, interval: 5 });
 		await waitSaveEnabled();
 		expect(saveButton()?.disabled).toBe(false);
+	});
+
+	it('does not show a preview-failure note for a single transient failure', async () => {
+		// A SINGLE transient preview failure stays pending (the backoff
+		// re-dispatches) and must NOT surface the "preview failed" note — the
+		// note is reserved for a PERSISTENT (2+) failure. A transient failure
+		// that recovers on the next dispatch settles cleanly and enables Save.
+		wireApi(
+			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } }
+		);
+		let previewCalls = 0;
+		postMock.mockImplementation(
+			async (path: string, body: Record<string, unknown>) => {
+				if (path === '/engine/preview') {
+					previewCalls++;
+					// The FIRST dispatch fails (a transient blip); the
+					// backoff's next dispatch (the second) succeeds.
+					if (previewCalls === 1) throw new Error('API 500: internal server error');
+					return { relative_path: 'resolved-path' };
+				}
+				return {};
+			}
+		);
+		await mountAndSettle();
+		// The transient failure recovers: the backoff re-dispatches after the
+		// first failure, the preview settles (Save enables), and the
+		// "preview failed" note NEVER appears (it is for 2+ failures).
+		await vi.waitUntil(() => previewCalls >= 1, { timeout: 4000, interval: 5 });
+		await waitSaveEnabled();
+		expect(saveButton()?.disabled).toBe(false);
+		// The backoff DID re-dispatch (2 attempts), confirming the recovery
+		// came from a retry, not the first dispatch.
+		expect(previewCalls).toBeGreaterThanOrEqual(2);
+		// No persistent-failure note surfaced for the single transient blip.
+		expect(noteWithText('Output name preview failed')).toBeNull();
 	});
 });

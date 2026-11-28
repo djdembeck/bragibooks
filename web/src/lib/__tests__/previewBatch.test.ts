@@ -49,6 +49,53 @@ describe('plan', () => {
 		expect(s.previews[1]).toBe('');
 	});
 
+	it('clears a stale settled path when the payload changes under a saturated cap', () => {
+		const s = state();
+		// Dispatch ids 1, 2, 3 (cap 3); id 4 waits in the queue.
+		plan(s, wanted(1, 2, 3, 4), 3);
+		// Settle id 1 to a real path, then re-plan so id 4 takes the freed
+		// slot: the cap is now SATURATED with 2, 3, 4 in flight, and id 1 is
+		// settled (not in flight) with a visible path.
+		settle(s, 1, 'payload-1', 1, { ok: true, value: 'a.m4b' });
+		plan(s, wanted(1, 2, 3, 4), 3);
+		expect(s.inFlight).toEqual(new Set([2, 3, 4]));
+		expect(s.previews[1]).toBe('a.m4b');
+		// Now id 1's payload changes while NO request for it is in flight:
+		// the replacement is queued, but under the saturated cap it cannot
+		// dispatch.
+		const d = plan(
+			s,
+			new Map([
+				[1, 'payload-1-v2'],
+				[2, 'payload-2'],
+				[3, 'payload-3'],
+				[4, 'payload-4']
+			]),
+			3
+		);
+		// id 1 is queued, not dispatched (the cap is full of 2, 3, 4).
+		expect(d).toEqual([]);
+		// The STALE settled path must be cleared, not left visible: a
+		// nonempty previews[1] would let Save see a settled name that does
+		// not belong to the current payload.
+		expect(s.previews[1]).toBe('');
+		// Free a slot (id 2 settles): the queued replacement for id 1
+		// dispatches, and on settle the NEW path lands.
+		settle(s, 2, 'payload-2', 1, { ok: true, value: 'b.m4b' });
+		const d2 = plan(
+			s,
+			new Map([
+				[1, 'payload-1-v2'],
+				[2, 'payload-2'],
+				[3, 'payload-3'],
+				[4, 'payload-4']
+			]),
+			3
+		);
+		expect(d2.map((x) => x.payload)).toEqual(['payload-1-v2']);
+		expect(s.previews[1]).toBe('');
+	});
+
 	it('keeps the newer generation slot when an older generation settles', () => {
 		const s = state();
 		plan(s, wanted(1), 3); // gen 1 in flight for payload-1

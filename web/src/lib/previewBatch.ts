@@ -124,6 +124,19 @@ export function plan(
 		// No request outstanding. Already settled for THIS payload: the
 		// value stands.
 		if (state.payloadFor.get(id) === payload && state.previews[id] !== '') continue;
+		// The payload CHANGED while no request is in flight (and a settled
+		// value stands): the settled path is for the PREVIOUS edition. Clear
+		// it before queueing — under a saturated cap the replacement may wait
+		// for a free slot, and a nonempty stale path would let Save see a
+		// settled name that does not belong to the current payload. A brand-
+		// new id (no prior payload) has no stale value to clear.
+		if (
+			state.payloadFor.has(id) &&
+			state.payloadFor.get(id) !== payload &&
+			state.previews[id] !== ''
+		) {
+			state.previews[id] = '';
+		}
 		state.queue.add(id);
 	}
 	const dispatched: Dispatch[] = [];
