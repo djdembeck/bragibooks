@@ -334,14 +334,38 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The per-book lock spans the current-selection read AND the
+	// book+people writes AND the capture below: without it, an enqueue
+	// landing in any of those windows freezes the PRE-update snapshot.
+	// The read is load-bearing — it decides what the write clears
+	// (selectionChanged drives the ASIN clear) — so it must run under the
+	// same lock as the UPDATE it informs, not before it. The lock is
+	// released explicitly BEFORE the response build (getBook,
+	// getPeopleByBookID, RecordBookAction, writeJSON) — reads that do not
+	// touch the snapshot must not hold the enqueue lock; the early-return
+	// paths release it via the defer.
+	var bookUnlock func()
+	if h.svc.ProcessingSvc != nil {
+		u := h.svc.ProcessingSvc.lockBookCover(bookID)
+		bookUnlock = func() {
+			if bookUnlock == nil {
+				return
+			}
+			bookUnlock = nil
+			u()
+		}
+		defer bookUnlock()
+	}
+
 	// A missing book is a 400/404, not a later 500: the UPDATE below would
 	// match zero rows silently, and the snapshot capture would then fail
 	// with a not-found that the caller cannot distinguish from a real DB
-	// error. This ONE read also carries the current catalog selection:
-	// the effective book/release ids (request value when present, else
-	// the stored value) decide both the selectionChanged flag and the
-	// ASIN capture semantics below (a selection change that omits the
-	// ASIN must clear it, not let the previous one survive).
+	// error. This ONE read (under the per-book lock, above) also carries
+	// the current catalog selection: the effective book/release ids
+	// (request value when present, else the stored value) decide both the
+	// selectionChanged flag and the ASIN capture semantics below (a
+	// selection change that omits the ASIN must clear it, not let the
+	// previous one survive).
 	// books.asin is read in this one query for the row's complete current
 	// state, but is deliberately NOT a capture input: the snapshot ASIN the
 	// capture stores comes from the request (explicit), a selection-change
@@ -470,27 +494,6 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 	if len(setters) == 0 && req.Authors == nil && req.Narrators == nil {
 		writeError(w, http.StatusBadRequest, "no fields to update")
 		return
-	}
-
-	// The per-book lock spans the book+people writes AND the capture
-	// below: without it, an enqueue landing between the committed write
-	// and the capture freezes the PRE-update snapshot, and a capture
-	// failure does not revoke the already-queued copy (invalidation is
-	// not revoking). The lock is released explicitly BEFORE the
-	// response build (getBook, getPeopleByBookID, RecordBookAction,
-	// writeJSON) — reads that do not touch the snapshot must not hold
-	// the enqueue lock; the early-return paths release it via the defer.
-	var bookUnlock func()
-	if h.svc.ProcessingSvc != nil {
-		u := h.svc.ProcessingSvc.lockBookCover(bookID)
-		bookUnlock = func() {
-			if bookUnlock == nil {
-				return
-			}
-			bookUnlock = nil
-			u()
-		}
-		defer bookUnlock()
 	}
 
 	if len(setters) > 0 {

@@ -736,6 +736,124 @@ func TestUpdateBookHoldsLockAcrossWriteAndCapture(t *testing.T) {
 	}
 }
 
+// TestUpdateBookSelectionReadRunsUnderLock pins the load-bearing half of the
+// UpdateBook lock contract the write/capture test cannot see on its own: the
+// current-selection read (the book/release/asin query that computes
+// selectionChanged and decides what the ASIN write clears) must run UNDER the
+// per-book lock, not before it.
+//
+// The test distinguishes the two orders directly. It holds the per-book lock
+// from the test side FIRST, so a handler that reads-under-lock must block
+// before it can read the row, while a handler that reads-before-lock would
+// read the SEED row and only then block. While the handler is provably
+// blocked (its lock acquisition is pending), the test commits a "writer that
+// ran just before the update acquired the lock": it changes the release and
+// asin. After the lock is released:
+//   - the fixed order reads the CHANGED row (release 9 vs requested 5) →
+//     selectionChanged → clears the ASIN; the snapshot and books.asin end
+//     empty and the stored release is the requested 5.
+//   - the old order read the SEED row (release 5 == requested 5) → no
+//     selection change → the ASIN is preserved (B0STALE), so the assertion
+//     below fails.
+func TestUpdateBookSelectionReadRunsUnderLock(t *testing.T) {
+	h, svc := newTestJobsHandler(t)
+	if _, err := h.svc.DB.Exec(
+		"INSERT INTO books (id, title, status, asin, audiobookdb_book_id, audiobookdb_release_id) VALUES (1, 'Seed Book', 'matched', 'B0OLD', '42', '5')",
+	); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+	seedSnapshot(t, h.svc.DB, 1)
+	h.svc.CoversDir = t.TempDir()
+	av := &atomic.Value{}
+	av.Store(audiobookdb.NewClient("k", "http://127.0.0.1:1")) // catalog down
+	h.svc.AudiobookDB = av
+
+	// Hold the per-book lock from the test side so the handler's
+	// lockBookCover blocks. bookCoverLockFn signals the moment the handler
+	// REACHES the lock — BEFORE the mutex call blocks — so the test can
+	// commit the row change while the handler is guaranteed to be parked at
+	// the lock (not before it has even gotten there). The handler's read
+	// only runs after the test releases its lock, i.e. strictly after the
+	// change.
+	var atLock atomic.Bool
+	svc.bookCoverLockFn = func(bookID int64) func() {
+		atLock.Store(true) // the handler is about to block on the mutex
+		unlock := svc.lockBookCoverDirect(bookID)
+		return unlock
+	}
+	t.Cleanup(func() { svc.bookCoverLockFn = nil })
+
+	// The test owns the lock first; release it exactly once (the deferred
+	// guard makes a t.Fatal on the way down a no-op second unlock).
+	rawTestUnlock := svc.lockBookCoverDirect(1)
+	var testReleased atomic.Bool
+	testUnlock := func() {
+		if testReleased.CompareAndSwap(false, true) {
+			rawTestUnlock()
+		}
+	}
+	defer testUnlock()
+
+	// Request release "5" (the SEED value) with no ASIN. A read-before-lock
+	// handler sees release 5 == requested 5 → no selection change → preserves
+	// the asin. A read-under-lock handler sees the row the test writes below.
+	updDone := make(chan struct{})
+	var updCode int
+	go func() {
+		defer close(updDone)
+		updCode = doUpdateBook(t, h, 1, UpdateBookRequest{AudiobookdbReleaseID: ptrStr("5")}).Code
+	}()
+	// Wait until the handler is provably at the lock (not a fixed sleep:
+	// the hook fires the instant the handler enters lock acquisition, before
+	// the mutex call blocks).
+	deadline := time.Now().Add(2 * time.Second)
+	for !atLock.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("UpdateBook did not reach the per-book lock within 2s")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// A committed writer that ran just before the update acquired the lock:
+	// change the release and asin while the handler is blocked.
+	if _, err := h.svc.DB.Exec(
+		"UPDATE books SET audiobookdb_release_id = '9', asin = 'B0STALE' WHERE id = 1",
+	); err != nil {
+		t.Fatalf("writer update: %v", err)
+	}
+
+	// Release the test's lock; the handler proceeds and (fixed order) reads
+	// the changed row.
+	testUnlock()
+	<-updDone
+	if updCode != http.StatusOK {
+		t.Fatalf("UpdateBook = %d; want 200", updCode)
+	}
+
+	// The fixed read saw release 9 vs requested 5 → selectionChanged → it
+	// cleared the ASIN and wrote release 5. The old read (release 5 == 5)
+	// would have preserved B0STALE.
+	var asin, release string
+	if err := h.svc.DB.QueryRow(
+		"SELECT asin, audiobookdb_release_id FROM books WHERE id = 1",
+	).Scan(&asin, &release); err != nil {
+		t.Fatalf("read book: %v", err)
+	}
+	if asin != "" {
+		t.Errorf("books.asin = %q; want '' (the read under the lock saw the selection change and cleared it)", asin)
+	}
+	if release != "5" {
+		t.Errorf("books.audiobookdb_release_id = %q; want 5 (the requested value)", release)
+	}
+	s, err := h.loadSnapshot(1)
+	if err != nil {
+		t.Fatalf("load snapshot: %v", err)
+	}
+	if s.ASIN != "" {
+		t.Errorf("snapshot asin = %q; want '' (the read under the lock saw the selection change and cleared it)", s.ASIN)
+	}
+}
+
 // TestSnapshotASINExplicitStore pins the explicit-capture rule: a Match
 // save (or update) that names an ASIN stores it in the snapshot, and the
 // books.asin column is never a backfill source.

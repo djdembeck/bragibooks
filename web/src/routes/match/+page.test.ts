@@ -437,6 +437,82 @@ describe('match ASIN fast path', () => {
 		expect(badge?.textContent).toContain('Selected by source ASIN');
 	});
 
+	it('retries the canonical detail on save and sends the verified ASIN (not a clear)', async () => {
+		// The by-asin hit lacks `external`; the initial detail fetch 500s,
+		// so the candidate keeps the hit with detailLoaded=false. Saving
+		// must RE-fetch the canonical detail before any PUT: the save then
+		// carries the verified ASIN, never a clearing '' derived from the
+		// unverified hit.
+		wireApi(
+			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } }
+		);
+		const base = getMock.getMockImplementation()!;
+		let detailCalls = 0;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search/books/')) {
+				detailCalls += 1;
+				if (detailCalls === 1) throw new Error('API 500: internal server error');
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		// The detail fetch ran once (and failed) during autoMatch: the
+		// candidate is still savable on the by-asin hit.
+		expect(callsWith('/search/books/')).toHaveLength(1);
+		const save = mountTarget?.querySelector<HTMLButtonElement>('button.match__save');
+		expect(save).not.toBeNull();
+		save!.click();
+		await vi.waitUntil(() => putMock.mock.calls.length > 0, { timeout: 4000, interval: 5 });
+		// The preflight re-fetch succeeded (second detail call), so the
+		// canonical detail — not the hit — supplied the ASIN.
+		expect(callsWith('/search/books/')).toHaveLength(2);
+		const body = putMock.mock.calls[0][1] as Record<string, unknown>;
+		expect(body.asin).toBe('B00B5HZGUG');
+	});
+
+	it('aborts the whole save when the canonical detail cannot be verified', async () => {
+		// The by-asin hit lacks `external` and the canonical detail 500s
+		// every time. Saving must retry the detail, find it still failing,
+		// and abort BEFORE any PUT — a partial save would clear the
+		// ASIN from an unverified book. The page names the failure.
+		wireApi(
+			{},
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } }
+		);
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search/books/')) {
+				throw new Error('API 500: internal server error');
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		// saveMatches re-throws after setting pageError (its pre-existing
+		// contract); the fire-and-forget onclick leaves that rejection
+		// unhandled, so scope a process handler to absorb it for this test.
+		const onUnhandled = () => {};
+		process.on('unhandledRejection', onUnhandled);
+		try {
+			const save = mountTarget?.querySelector<HTMLButtonElement>('button.match__save');
+			expect(save).not.toBeNull();
+			save!.click();
+			// The pageError surfaces as the alert container (the Alert slot
+			// is mocked to null, so the message text itself does not render).
+			await vi.waitUntil(
+				() => mountTarget?.querySelector('.match__alert') != null,
+				{ timeout: 4000, interval: 5 }
+			);
+			// Nothing was saved: the preflight aborted before the PUT batch.
+			expect(putMock.mock.calls).toHaveLength(0);
+			expect(gotoMock).not.toHaveBeenCalled();
+		} finally {
+			process.off('unhandledRejection', onUnhandled);
+		}
+	});
+
 	it('carries the book genre in the preview payload from the canonical detail', async () => {
 		// The by-asin payload carries no genres; the canonical detail fetch
 		// (include set, now including `genres`) is the only source. The

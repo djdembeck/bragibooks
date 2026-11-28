@@ -44,6 +44,11 @@
 	interface CandidateDetails {
 		book: AudiobookDBBook | null;
 		release: AudiobookDBRelease | null;
+		/** True only when the canonical book detail (the `external` include)
+		 *  loaded successfully for the selected book. The by-ASIN hit lacks
+		 *  `external`, so a save that clears an ASIN from it must first be
+		 *  verified against the canonical detail (saveMatches preflight). */
+		detailLoaded: boolean;
 	}
 
 	interface MatchCandidate {
@@ -282,7 +287,7 @@
 					searchResults: [],
 					selectedBookId: null,
 					selectedReleaseId: null,
-					details: { book: null, release: null },
+					details: { book: null, release: null, detailLoaded: false },
 					loading: true,
 					error: null,
 					releaseLoading: false,
@@ -324,15 +329,21 @@
 				if (seq !== candidate.seq) return;
 				if (hit) {
 					candidate.selectedBookId = hit.id;
-					candidate.details = { book: null, release: null };
+					candidate.details = { book: null, release: null, detailLoaded: false };
 					// The by-asin payload lacks `external` and `series`, which
 					// the save derives the asin and series from. Fetch the
 					// canonical detail (the title path's include set) so the
 					// save carries both; a detail-fetch failure keeps the
-					// already-resolved by-asin book.
+					// already-resolved by-asin book. detailLoaded marks
+					// whether the canonical detail (not the by-asin hit) is
+					// what the save will read: an unverified hit must not
+					// clear a previously captured ASIN (saveMatches retries
+					// the detail before saving).
 					let book = hit;
+					let detailLoaded = false;
 					try {
 						book = await getBookDetail(hit.id);
+						detailLoaded = true;
 					} catch {
 						book = hit;
 					}
@@ -341,7 +352,7 @@
 					const releaseId = book.releases?.[0]?.id;
 					const release = releaseId ? await getReleaseDetail(releaseId) : null;
 					if (seq !== candidate.seq) return;
-					candidate.details = { book, release };
+					candidate.details = { book, release, detailLoaded };
 					candidate.selectedReleaseId = release?.id ?? null;
 					candidate.manualPick = false;
 					candidate.asinPick = true;
@@ -360,13 +371,16 @@
 			const best = bestContainedHit(candidate.title, hits);
 			if (best) {
 				candidate.selectedBookId = best.id;
-				candidate.details = { book: null, release: null };
+				candidate.details = { book: null, release: null, detailLoaded: false };
 				const book = await getBookDetail(best.id);
 				if (seq !== candidate.seq) return;
 				const releaseId = book.releases?.[0]?.id;
 				const release = releaseId ? await getReleaseDetail(releaseId) : null;
 				if (seq !== candidate.seq) return;
-				candidate.details = { book, release };
+				// The title path's book is ALWAYS the canonical detail (a
+				// fetch failure throws out of autoMatch, so it is not
+				// savable): detailLoaded is true.
+				candidate.details = { book, release, detailLoaded: true };
 				candidate.selectedReleaseId = release?.id ?? null;
 				candidate.manualPick = false;
 				void loadEvidence(candidate);
@@ -577,10 +591,14 @@
 		candidate.releaseLoading = false;
 		candidate.selectedBookId = bookId;
 		candidate.selectedReleaseId = null;
-		candidate.details = { book: null, release: null };
+		candidate.details = { book: null, release: null, detailLoaded: false };
 		candidate.manualPick = manual;
 		closePicker();
 		try {
+			// The picker's option books are canonical details (the search
+			// results' include set), and any hydrated book came from the
+			// same detail fetch — so a successful pick always carries
+			// `external`: detailLoaded is true.
 			const hydrated = hydration[bookId];
 			const book = hydrated?.book ?? (await getBookDetail(bookId));
 			if (seq !== candidate.seq) return;
@@ -594,7 +612,7 @@
 					: await getReleaseDetail(releaseId)
 				: null;
 			if (seq !== candidate.seq) return;
-			candidate.details = { book, release };
+			candidate.details = { book, release, detailLoaded: true };
 			candidate.selectedReleaseId = release?.id ?? null;
 			// Publish the record actually selected so picker metadata and the
 			// inspector cannot disagree after a recovered or alternate choice.
@@ -603,7 +621,7 @@
 		} catch (e) {
 			if (seq === candidate.seq) {
 				candidate.error = toCleanedError(e);
-				candidate.details = { book: null, release: null };
+				candidate.details = { book: null, release: null, detailLoaded: false };
 			}
 		} finally {
 			if (seq === candidate.seq) candidate.loading = false;
@@ -626,8 +644,11 @@
 		try {
 			const release = await getReleaseDetail(releaseId);
 			if (seq !== candidate.seq) return;
+			// Re-picking an edition only swaps the release; the book (and
+			// its detailLoaded state) is unchanged.
 			const book = candidate.details.book;
-			candidate.details = { book, release };
+			const detailLoaded = candidate.details.detailLoaded;
+			candidate.details = { book, release, detailLoaded };
 			editionDetails[releaseId] = { release, loading: false, error: null };
 			// The selected book's option metadata follows the chosen edition.
 			if (book) {
@@ -1787,6 +1808,21 @@
 		saving = true;
 		pageError = null;
 		try {
+			// Preflight BEFORE any PUT: a by-ASIN pick whose canonical
+			// detail fetch failed keeps the by-asin hit, which lacks
+			// `external`. buildUpdate would then send asin: '', silently
+			// clearing a previously captured ASIN from an unverified book.
+			// Retry the canonical detail for every such candidate first;
+			// only a CONFIRMED canonical detail may clear an ASIN. On a
+			// persistent failure abort the whole batch (save nothing) so a
+			// partial save cannot clear some ASINs while others remain.
+			for (const candidate of ready) {
+				if (candidate.details.detailLoaded) continue;
+				const book = candidate.details.book;
+				if (!book) continue;
+				const detail = await getBookDetail(book.id);
+				candidate.details = { book: detail, release: candidate.details.release, detailLoaded: true };
+			}
 			await Promise.all(
 				ready.map(async (candidate) => {
 					await put<BookWithPeople>(`/books/${candidate.bookId}`, buildUpdate(candidate));
@@ -1794,7 +1830,18 @@
 			);
 			await goto('/process');
 		} catch (e) {
-			pageError = toCleanedError(e);
+			const cleaned = toCleanedError(e);
+			const failed = candidates.find(
+				(c) => ready.includes(c) && !c.details.detailLoaded && c.details.book
+			);
+			if (failed) {
+				pageError = {
+					...cleaned,
+					message: `Could not verify the catalog ASIN for ${failed.title}; retry the save.`
+				};
+			} else {
+				pageError = cleaned;
+			}
 			throw e;
 		} finally {
 			saving = false;
