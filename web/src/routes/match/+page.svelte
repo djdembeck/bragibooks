@@ -177,6 +177,10 @@
 	let outputDir = $state('');
 	let outputScheme = $state('');
 	let settingsLoaded = $state(false);
+	// A transient /settings failure leaves outputScheme empty (every
+	// preview is skipped) — the operator must be able to retry WITHOUT
+	// reloading the batch. Set on failure, cleared on a successful load.
+	let settingsError = $state<CleanedAdbError | null>(null);
 
 	// Hydrated catalog options — only populated for choices the operator can
 	// actually see (open picker / rendered search results). Cached per page.
@@ -274,6 +278,24 @@
 		}
 	});
 
+	// The naming preview needs the output root + scheme. A failure must NOT
+	// reload the batch: this is callable on its own (the "Retry settings"
+	// action) and leaves the loaded candidates untouched — only the preview
+	// inputs change, so the preview effect re-runs from them.
+	async function loadSettings() {
+		try {
+			const settings = await get<Settings>('/settings');
+			outputDir = settings.output_dir || '';
+			outputScheme = settings.output_scheme || '';
+			settingsLoaded = true;
+			settingsError = null;
+		} catch (e) {
+			// Previews stay visibly unresolved (the empty state offers a
+			// retry); the batch itself is unaffected.
+			settingsError = toCleanedError(e);
+		}
+	}
+
 	async function loadPending() {
 		initialLoadComplete = false;
 		resetRemovalState();
@@ -285,15 +307,9 @@
 			pageRetry = null;
 			pageRetryHidden = false;
 			try {
-				// Naming preview needs the root + scheme.
-				try {
-					const settings = await get<Settings>('/settings');
-					outputDir = settings.output_dir || '';
-					outputScheme = settings.output_scheme || '';
-					settingsLoaded = true;
-				} catch {
-					// Settings unavailable — previews stay visibly unresolved
-				}
+				// Naming preview needs the root + scheme (a failure leaves
+				// the previews unresolved with a retry, not a reload).
+				await loadSettings();
 				// Load every pending book: a single first-100 request left
 				// the rest of the queue unmatchable (early books block the
 				// rest), so page through the API until the total is reached.
@@ -1314,6 +1330,14 @@
 	// on top — the old effective snapshot carried the OLD release's base
 	// values, which leaked into a re-matched candidate.
 	const effectiveMetaCache = $state<Record<number, BookMetadataOverrides | null>>({});
+	// A FAILED saved-overrides GET per local book id. A failure must NOT
+	// cache `null` (that is the valid "no overrides" state a SUCCESSFUL
+	// empty fetch produces): caching null on failure would let the preview
+	// proceed catalog-only, and Save would approve a name the queued job
+	// (which applies the overrides) does not use. The row stays out of the
+	// cache until a retry succeeds, so its preview path never settles and
+	// Save stays disabled.
+	const effectiveMetaErrors = $state<Record<number, CleanedAdbError>>({});
 	// In-flight metadata fetches, recorded SYNCHRONOUSLY: the cache only
 	// fills after the GET settles, so every $effect re-run in that window
 	// would otherwise start a second GET for the same book. Reuse the
@@ -1335,9 +1359,16 @@
 		const p = (async () => {
 			try {
 				const resp = await get<BookMetadataResponse>(`/books/${bookId}/metadata`);
+				// A successful fetch (even one with no overrides) settles
+				// the cache: clear any stale failure for a retry.
+				delete effectiveMetaErrors[bookId];
 				effectiveMetaCache[bookId] = resp.overrides;
-			} catch {
-				effectiveMetaCache[bookId] = null;
+			} catch (e) {
+				// Do NOT cache null on failure: drop any stale entry and
+				// record the error so the preview skips the row (Save stays
+				// disabled) and the operator can retry.
+				delete effectiveMetaCache[bookId];
+				effectiveMetaErrors[bookId] = toCleanedError(e);
 			} finally {
 				pendingEffectiveMeta.delete(bookId);
 			}
@@ -1345,6 +1376,16 @@
 		pendingEffectiveMeta.set(bookId, p);
 		await p;
 		effectiveMetaVersion++;
+	}
+
+	// The "retry" action for a failed saved-overrides GET: clear the error
+	// (and any stale cache entry) and refetch. ensureEffectiveMeta bumps
+	// effectiveMetaVersion on settle, so the preview effect re-runs with the
+	// layer in hand and the path settles — enabling Save.
+	function retryEffectiveMeta(bookId: number) {
+		delete effectiveMetaErrors[bookId];
+		delete effectiveMetaCache[bookId];
+		void ensureEffectiveMeta(bookId);
 	}
 
 	$effect(() => {
@@ -1359,6 +1400,13 @@
 			// overrides are not in the cache is skipped for this run:
 			// ensureEffectiveMeta (which bumps effectiveMetaVersion on
 			// settle) re-runs the effect with the layer in hand.
+			if (c.bookId in effectiveMetaErrors) {
+				// A FAILED overrides GET: the row is out of the cache on
+				// purpose (not catalog-only null), so its preview path
+				// never settles and Save stays disabled. Do NOT refetch
+				// here — only the explicit Retry re-requests it.
+				continue;
+			}
 			if (!(c.bookId in effectiveMetaCache)) {
 				void ensureEffectiveMeta(c.bookId);
 				continue;
@@ -2194,7 +2242,25 @@
 		<span class="match__output-label">Output preview</span>
 		<div class="match__output-value">
 		{#if !outputScheme}
-			<a href="/settings">{settingsLoaded ? 'Set an output scheme' : 'Check output settings'}</a>
+			{#if settingsError}
+				<!-- A transient /settings failure left the scheme
+				     empty: every preview is skipped. Retry
+				     re-fetches the settings WITHOUT reloading
+				     the batch (the candidates are untouched). -->
+				<span class="match__output-unverified" role="note">
+					Output settings unavailable; previews are paused.
+					<button
+						type="button"
+						class="match__output-verify"
+						disabled={saving || removingMany}
+						onclick={() => void loadSettings()}
+					>
+						Retry settings
+					</button>
+				</span>
+			{:else}
+				<a href="/settings">{settingsLoaded ? 'Set an output scheme' : 'Check output settings'}</a>
+			{/if}
 		{:else if !c.details.book}
 			<span>Select a record</span>
 		{:else if proposedRelativeName(c)}
@@ -2206,7 +2272,24 @@
 			<span>Resolving…</span>
 		{/if}
 		</div>
-		{#if c.details.book && !c.details.detailLoaded}
+		{#if c.details.book && effectiveMetaErrors[c.bookId]}
+			<!-- A failed saved-overrides GET: the row is out of the
+			     cache (not catalog-only null), so its preview path
+			     never settles and Save stays disabled. Retry
+			     re-fetches the overrides; on success the preview
+			     settles with the operator's manual overrides. -->
+			<span class="match__output-unverified" role="note">
+				Could not load saved overrides; retry.
+				<button
+					type="button"
+					class="match__output-verify"
+					disabled={saving || removingMany}
+					onclick={() => retryEffectiveMeta(c.bookId)}
+				>
+					Retry
+				</button>
+			</span>
+		{:else if c.details.book && !c.details.detailLoaded}
 			<!-- A by-ASIN fallback hit (or a failed detail fetch) carries
 			     no verified catalog metadata: the save is blocked until
 			     the canonical detail is loaded, so the preview shows

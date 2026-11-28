@@ -952,4 +952,111 @@ describe('match ASIN fast path', () => {
 		// No page error.
 		expect(mountTarget?.querySelector('.match__alert')).toBeNull();
 	});
+
+	function noteWithText(text: string): HTMLSpanElement | null {
+		const needle = text.toLowerCase();
+		return (
+			[...(mountTarget?.querySelectorAll<HTMLSpanElement>('.match__output-unverified') ?? [])].find(
+				(n) => (n.textContent ?? '').toLowerCase().includes(needle)
+			) ?? null
+		);
+	}
+
+	it('clears a failed saved-overrides GET on retry and settles the preview with the override', async () => {
+		// A FAILED overrides GET must not cache null (the valid "no
+		// overrides" state): the row stays out of the cache, its preview
+		// path never settles, and Save stays disabled. Retry re-fetches;
+		// on success the preview settles WITH the operator's override.
+		wireApi(
+			{},
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } },
+			() => ({ ...BOOK, external: [{ type: 'amazon', id: 'B00B5HZGUG' }] })
+		);
+		const base = getMock.getMockImplementation()!;
+		let metaCalls = 0;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books/7/metadata')) {
+				metaCalls++;
+				// The overrides GET fails ONCE (the first preview-effect
+				// run), then succeeds on the Retry.
+				if (metaCalls === 1) throw new Error('API 500: internal server error');
+				return { overrides: { title: 'Overridden Title' } };
+			}
+			if (path.startsWith('/search/books/')) {
+				// The canonical detail 500s on the autoMatch fetch (so the
+				// row starts unverified); the Verify re-fetch succeeds.
+				if (callsWith('/search/books/').length === 0) {
+					throw new Error('API 500: internal server error');
+				}
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		// The detail 500'd on the autoMatch fetch: the row is unverified
+		// (Save disabled). Verify re-fetches the canonical detail (which
+		// now succeeds), verifying the row and running the preview effect.
+		expect(callsWith('/search/books/')).toHaveLength(1);
+		expect(saveButton()?.disabled).toBe(true);
+		verifyButton()!.click();
+		// Verified (detail loaded). The preview effect now runs and the
+		// overrides GET fails: the row is out of the cache (not
+		// catalog-only null), so its preview path never settles and Save
+		// stays disabled. The note offers a Retry.
+		const overridesNote = noteWithText('saved overrides');
+		expect(overridesNote).not.toBeNull();
+		expect(saveButton()?.disabled).toBe(true);
+		// Retry clears the error and re-fetches the overrides; on success
+		// the preview settles WITH the override, enabling Save.
+		overridesNote!.querySelector<HTMLButtonElement>('button')!.click();
+		flushSync();
+		await waitSaveEnabled();
+		saveButton()!.click();
+		await vi.waitUntil(() => putMock.mock.calls.length > 0, { timeout: 4000, interval: 5 });
+		// The settled preview used the OVERRIDE, not the catalog value.
+		const preview = postMock.mock.calls.find((c) => c[0] === '/engine/preview')![1] as {
+			metadata: Record<string, unknown>;
+		};
+		expect(preview.metadata.title).toBe('Overridden Title');
+	});
+
+	it('clears a failed /settings GET on retry without reloading the batch', async () => {
+		// A transient /settings failure leaves outputScheme empty (every
+		// preview is skipped). Retry re-fetches the settings WITHOUT
+		// reloading the batch (no extra /books? fetch); on success the
+		// previews resolve and Save enables.
+		wireApi(
+			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } }
+		);
+		const base = getMock.getMockImplementation()!;
+		let settingsCalls = 0;
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') {
+				settingsCalls++;
+				if (settingsCalls === 1) throw new Error('API 500: internal server error');
+				return base(path);
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		// The settings GET failed: the scheme is empty, the note offers a
+		// retry, and Save is disabled (no preview can settle).
+		const settingsNote = noteWithText('Output settings');
+		expect(settingsNote).not.toBeNull();
+		expect(saveButton()?.disabled).toBe(true);
+		const bookCallsBefore = callsWith('/books?').length;
+		// Retry re-fetches ONLY the settings — the candidates are
+		// untouched (no /books? refetch).
+		settingsNote!.querySelector<HTMLButtonElement>('button')!.click();
+		flushSync();
+		await vi.waitUntil(() => settingsCalls >= 2, { timeout: 4000, interval: 5 });
+		expect(callsWith('/books?').length).toBe(bookCallsBefore);
+		// The previews now resolve and Save enables.
+		await waitSaveEnabled();
+		expect(saveButton()?.disabled).toBe(false);
+		saveButton()!.click();
+		await vi.waitUntil(() => putMock.mock.calls.length > 0, { timeout: 4000, interval: 5 });
+	});
 });
