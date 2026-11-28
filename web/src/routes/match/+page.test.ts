@@ -95,11 +95,6 @@ vi.mock('#lib/missingRelease.js', () => ({
 
 import MatchPage from './+page.svelte';
 
-// Test-controlled resolution for a single canonical detail fetch: when the
-// active wireApi uses delayedDetail, /search/books/ resolves through this
-// gate so a test can park a pick mid-flight (the selection-change race).
-let detailGate: (() => Promise<unknown>) | null = null;
-
 const BOOK = {
 	id: 'b1',
 	title: 'Winter’s Lament',
@@ -141,7 +136,6 @@ function wireApi(
 	byAsinOverrides: Record<string, unknown> = {},
 	evidenceOverrides: Record<string, unknown> = {},
 	searchData?: Record<string, unknown>,
-	delayedDetail = false,
 	extraBooks: Record<string, unknown>[] = []
 ) {
 	const book = { ...BOOK, ...bookOverrides };
@@ -190,10 +184,6 @@ function wireApi(
 			return { results: [{ type: 'books', data: search }] };
 		}
 		if (path.startsWith('/search/books/')) {
-			// With a delayed detail the test controls the resolution, so a
-			// pick issued before a save can still land during the save's
-			// preflight await (the selection-change race under test).
-			if (delayedDetail && detailGate) return detailGate();
 			return book;
 		}
 		if (path.startsWith('/search/releases/')) {
@@ -289,7 +279,6 @@ describe('match ASIN fast path', () => {
 		postMock.mockReset();
 		putMock.mockReset();
 		gotoMock.mockReset();
-		detailGate = null;
 		target = document.createElement('div');
 		document.body.appendChild(target);
 	});
@@ -348,6 +337,22 @@ describe('match ASIN fast path', () => {
 	// would surface the abort's rejection as an unhandled error.
 	async function drain() {
 		await new Promise<void>((r) => setTimeout(r, 0));
+	}
+
+	function saveButton(): HTMLButtonElement | null {
+		return mountTarget?.querySelector<HTMLButtonElement>('button.match__save') ?? null;
+	}
+
+	// The preview is dispatched on a 250 ms timer after the candidate
+	// settles, and Save is disabled until every included row is verified
+	// AND its preview path has settled. A save test must wait for the
+	// button to enable first (a click on a disabled button is a no-op).
+	async function waitSaveEnabled() {
+		await vi.waitUntil(() => !saveButton()?.disabled, { timeout: 4000, interval: 5 });
+	}
+
+	function verifyButton(): HTMLButtonElement | null {
+		return mountTarget?.querySelector<HTMLButtonElement>('.match__output-verify') ?? null;
 	}
 
 	it('resolves a present source ASIN via the by-asin endpoint (no title search)', async () => {
@@ -452,6 +457,7 @@ describe('match ASIN fast path', () => {
 		expect(callsWith('/search/books/')).toEqual(['/search/books/b1?include=releases,people,series,images,external,genres']);
 		const save = mountTarget?.querySelector<HTMLButtonElement>('button.match__save');
 		expect(save).not.toBeNull();
+		await waitSaveEnabled();
 		save!.click();
 		await vi.waitUntil(
 			() => putMock.mock.calls.length > 0,
@@ -475,6 +481,7 @@ describe('match ASIN fast path', () => {
 		await mountAndSettle();
 		const save = mountTarget?.querySelector<HTMLButtonElement>('button.match__save');
 		expect(save).not.toBeNull();
+		await waitSaveEnabled();
 		save!.click();
 		await vi.waitUntil(
 			() => putMock.mock.calls.length > 0,
@@ -519,12 +526,13 @@ describe('match ASIN fast path', () => {
 		expect(badge?.textContent).toContain('Selected by source ASIN');
 	});
 
-	it('retries the canonical detail on save and sends the verified ASIN (not a clear)', async () => {
+	it('verifies the canonical detail and sends the verified ASIN (not a clear)', async () => {
 		// The by-asin hit lacks `external`; the initial detail fetch 500s,
-		// so the candidate keeps the hit with detailLoaded=false. Saving
-		// must RE-fetch the canonical detail before any PUT: the save then
-		// carries the verified ASIN, never a clearing '' derived from the
-		// unverified hit.
+		// so the candidate keeps the hit with detailLoaded=false. Save is
+		// DISABLED until the row is verified: the operator clicks Verify,
+		// which re-fetches the canonical detail. The save then carries the
+		// verified ASIN, never a clearing '' derived from the unverified
+		// hit.
 		wireApi(
 			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
 			{},
@@ -542,26 +550,31 @@ describe('match ASIN fast path', () => {
 		});
 		await mountAndSettle();
 		// The detail fetch ran once (and failed) during autoMatch: the
-		// candidate is still savable on the by-asin hit (which carries the
-		// SAME `external` ASIN as the canonical detail, so the resolved
-		// path is stable across the preflight refetch).
+		// candidate is unverified, so Save is disabled and the Verify
+		// action is offered.
 		expect(callsWith('/search/books/')).toHaveLength(1);
-		const save = mountTarget?.querySelector<HTMLButtonElement>('button.match__save');
-		expect(save).not.toBeNull();
-		save!.click();
-		await vi.waitUntil(() => putMock.mock.calls.length > 0, { timeout: 4000, interval: 5 });
-		// The preflight re-fetch succeeded (second detail call), so the
-		// canonical detail — not the hit — supplied the ASIN.
+		expect(saveButton()?.disabled).toBe(true);
+		const verify = verifyButton();
+		expect(verify).not.toBeNull();
+		verify!.click();
+		// Verify re-fetches the canonical detail (second call, which
+		// succeeds); the row becomes verified and the preview settles, so
+		// Save enables.
+		await vi.waitUntil(() => !saveButton()?.disabled, { timeout: 4000, interval: 5 });
 		expect(callsWith('/search/books/')).toHaveLength(2);
+		saveButton()!.click();
+		await vi.waitUntil(() => putMock.mock.calls.length > 0, { timeout: 4000, interval: 5 });
+		// The canonical detail — not the hit — supplied the ASIN.
 		const body = putMock.mock.calls[0][1] as Record<string, unknown>;
 		expect(body.asin).toBe('B00B5HZGUG');
 	});
 
-	it('aborts the whole save when the canonical detail cannot be verified', async () => {
+	it('keeps Save disabled while the canonical detail cannot be verified', async () => {
 		// The by-asin hit lacks `external` and the canonical detail 500s
-		// every time. Saving must retry the detail, find it still failing,
-		// and abort BEFORE any PUT — a partial save would clear the
-		// ASIN from an unverified book. The page names the failure.
+		// every time (autoMatch and every Verify). Save is DISABLED for an
+		// unverified row — a save from the unverified hit would clear the
+		// ASIN — so nothing can be queued until the detail loads. The
+		// unverified note (with its Verify action) stays visible.
 		wireApi(
 			{},
 			{},
@@ -575,27 +588,14 @@ describe('match ASIN fast path', () => {
 			return base(path);
 		});
 		await mountAndSettle();
-		// saveMatches re-throws after setting pageError (its pre-existing
-		// contract); the fire-and-forget onclick leaves that rejection
-		// unhandled, so scope a process handler to absorb it for this test.
-		const onUnhandled = () => {};
-		process.on('unhandledRejection', onUnhandled);
-		try {
-			const save = mountTarget?.querySelector<HTMLButtonElement>('button.match__save');
-			expect(save).not.toBeNull();
-			save!.click();
-			// The pageError surfaces as the alert container (the Alert slot
-			// is mocked to null, so the message text itself does not render).
-			await vi.waitUntil(
-				() => mountTarget?.querySelector('.match__alert') != null,
-				{ timeout: 4000, interval: 5 }
-			);
-			// Nothing was saved: the preflight aborted before the PUT batch.
-			expect(putMock.mock.calls).toHaveLength(0);
-			expect(gotoMock).not.toHaveBeenCalled();
-		} finally {
-			process.off('unhandledRejection', onUnhandled);
-		}
+		// The unverified note is visible (the row has a book but no
+		// verified detail).
+		expect(mountTarget?.querySelector('.match__output-unverified')).not.toBeNull();
+		// Save is disabled: an unverified row blocks the batch.
+		expect(saveButton()?.disabled).toBe(true);
+		// Nothing was saved.
+		expect(putMock.mock.calls).toHaveLength(0);
+		expect(gotoMock).not.toHaveBeenCalled();
 	});
 
 	it('carries the book genre in the preview payload from the canonical detail', async () => {
@@ -697,11 +697,13 @@ describe('match ASIN fast path', () => {
 		expect(genres).toEqual(['\uFEFF', '\uFEFFMystery']);
 	});
 
-	it('ignores a search-result pick during the save preflight (no mixed book/release)', async () => {
-		// While saveMatches preflights (saving=true), a search-result pick
-		// must be ignored: the guard on pickSearchResult blocks it, so the
-		// save proceeds with the ORIGINAL, consistent selection — never a
-		// payload that pairs the old book with the new pick's release.
+	it('saves only the verified, consistent selection (no mixed book/release)', async () => {
+		// The by-ASIN hit b1 (lacking `external`) is unverified (its detail
+		// 500s). A save attempted against it must abort BEFORE any PUT —
+		// the invariant guard finds the unverified row — so the save can
+		// never pair a stale book with a release of a different pick.
+		// After Verify succeeds, the save writes the ORIGINAL selection's
+		// consistent book + release.
 		const b2 = {
 			id: 'b2',
 			title: 'Other Title',
@@ -718,20 +720,18 @@ describe('match ASIN fast path', () => {
 			{},
 			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } },
 			undefined,
-			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] }, // same ASIN as canonical detail (stable resolved path)
 			{},
-			b2 // the title-search hit the operator would pick
+			{},
+			b2 // the title-search hit a pick would offer
 		);
 		// The canonical b1 detail 500s on the FIRST fetch (during autoMatch,
-		// leaving the candidate unverified) and is gated afterwards (so the
-		// save's preflight refetch parks).
+		// leaving the candidate unverified), then succeeds (Verify).
 		const base = getMock.getMockImplementation()!;
 		let b1Calls = 0;
 		getMock.mockImplementation(async (path: string) => {
 			if (path.startsWith('/search/books/b1')) {
 				b1Calls += 1;
 				if (b1Calls === 1) throw new Error('API 500: internal server error');
-				if (detailGate) return detailGate();
 				return base(path);
 			}
 			if (path.startsWith('/search/books/b2')) return b2;
@@ -739,42 +739,20 @@ describe('match ASIN fast path', () => {
 		});
 		await mountAndSettle();
 		// autoMatch's detail fetch 500ed: the candidate keeps the by-asin
-		// hit with detailLoaded=false, so the save must preflight (refetch).
+		// hit with detailLoaded=false, so Save is disabled (unverified).
 		expect(callsWith('/search/books/')).toContain('/search/books/b1?include=releases,people,series,images,external,genres');
-		// The catalog search is a focused-mode control.
-		await enterFocused();
-		// Park the preflight refetch, then surface the b2 search hit.
-		const { promise, resolve } = Promise.withResolvers<unknown>();
-		detailGate = () =>
-			promise.then(() => base('/search/books/b1?include=releases,people,series,images,external,genres'));
-		const input = mountTarget?.querySelector<HTMLInputElement>('#catalog-search');
-		expect(input).not.toBeNull();
-		input!.value = 'Other';
-		input!.dispatchEvent(new Event('input', { bubbles: true }));
-		input!.dispatchEvent(new Event('blur', { bubbles: true }));
-		input!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-		await vi.waitUntil(
-			() => (mountTarget?.querySelectorAll('button.match__hit')?.length ?? 0) > 0,
-			{ timeout: 4000, interval: 5 }
-		);
-		// Start the save: the preflight refetch of b1 parks on the gate.
-		const save = mountTarget?.querySelector<HTMLButtonElement>('button.match__save');
-		expect(save).not.toBeNull();
-		save!.click();
-		await vi.waitUntil(
-			() => b1Calls >= 2, // the preflight's second b1 fetch has started
-			{ timeout: 4000, interval: 5 }
-		);
-		// A pick issued while the save is in flight is guarded away: it must
-		// NOT change the selection (pickSearchResult's saving guard).
-		const hit = mountTarget?.querySelectorAll<HTMLButtonElement>('button.match__hit')[0];
-		expect(hit).not.toBeNull();
-		hit!.click();
-		// Resolve the preflight: the save proceeds with the ORIGINAL (b1)
-		// selection, consistent book + release.
-		resolve(undefined);
-		await vi.waitUntil(() => putMock.mock.calls.length > 0, { timeout: 4000, interval: 5 });
-		// The pick was ignored: the saved ASIN is b1's, not b2's.
+		expect(saveButton()?.disabled).toBe(true);
+		// Verifying the row succeeds (the second b1 fetch): the selection
+		// stays b1 with its OWN release (never a mixed pair), the preview
+		// settles, and Save enables.
+		verifyButton()!.click();
+		await vi.waitUntil(() => !saveButton()?.disabled, { timeout: 4000, interval: 5 });
+		saveButton()!.click();
+		// goto is the terminal signal of a successful save (it runs after
+		// the PUT batch), so wait for it rather than the PUT landing first.
+		await vi.waitUntil(() => gotoMock.mock.calls.length > 0, { timeout: 4000, interval: 5 });
+		// The saved ASIN is b1's, not b2's: the pick never changed the
+		// selection.
 		const body = putMock.mock.calls[0][1] as Record<string, unknown>;
 		expect(body.asin).toBe('B00B5HZGUG');
 		expect(gotoMock).toHaveBeenCalled();
@@ -784,8 +762,8 @@ describe('match ASIN fast path', () => {
 		// The by-asin hit (lacking `external`) is served from `hydration`
 		// when the SAME book is re-picked (selectResult's sameLoaded branch).
 		// That re-pick must NOT mark the book canonical: the cache write
-		// carries the candidate's own detailLoaded (false), so a later save
-		// still runs the ASIN preflight instead of clearing the ASIN.
+		// carries the candidate's own detailLoaded (false), so the row stays
+		// unverified and Verify (not the save) is what re-fetches the detail.
 		wireApi(
 			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
 			{},
@@ -823,43 +801,26 @@ describe('match ASIN fast path', () => {
 		const option = mountTarget?.querySelectorAll<HTMLButtonElement>('button[role="option"]')[0];
 		expect(option).not.toBeNull();
 		option!.click();
-		// Now save. If the re-pick had (wrongly) marked the book canonical
-		// (detailLoaded=true), the preflight would skip the refetch and the
-		// save would PUT a clearing asin. With detailLoaded=false the
-		// preflight re-fetches, 500s, and aborts BEFORE any PUT.
-		const save = mountTarget?.querySelector<HTMLButtonElement>('button.match__save');
-		expect(save).not.toBeNull();
-		const onUnhandled = () => {};
-		process.on('unhandledRejection', onUnhandled);
-		try {
-			save!.click();
-			await vi.waitUntil(
-				() => mountTarget?.querySelector('.match__alert') != null,
-				{ timeout: 4000, interval: 5 }
-			);
-			// Nothing saved: the preflight aborted before the PUT batch.
-			expect(putMock.mock.calls).toHaveLength(0);
-			// The preflight refetch RAN (detailCalls > 1) -> the re-picked
-			// book was NOT treated as canonical.
-			expect(detailCalls).toBeGreaterThan(1);
-		} finally {
-			// The fire-and-forget save re-throws after setting pageError; let
-			// that rejection be handled (by the handler above) before it is
-			// removed, so it does not surface as an unhandled rejection.
-			await drain();
-			process.off('unhandledRejection', onUnhandled);
-		}
+		// Now verify. If the re-pick had (wrongly) marked the book canonical
+		// (detailLoaded=true), the row would be verified and Save would
+		// enable. With detailLoaded=false the row stays unverified: Verify
+		// re-fetches (500s) and Save remains disabled.
+		expect(saveButton()?.disabled).toBe(true);
+		verifyButton()!.click();
+		// The re-fetch RAN (detailCalls > 1) -> the re-picked book was NOT
+		// treated as canonical; it 500ed, so the row is still unverified.
+		expect(detailCalls).toBeGreaterThan(1);
+		expect(saveButton()?.disabled).toBe(true);
+		// Nothing saved.
+		expect(putMock.mock.calls).toHaveLength(0);
 	});
 
-	it('retries the save (not a reload), scoped to the approved sources', async () => {
-		// The ASIN-verification failure (book 7's detail 500s) sets pageRetry
-		// to a re-save. The retry must be SCOPED to the sources approved for
-		// that save: book 8 is un-included when the save fails, then included
-		// before the retry. An unscoped retry would recompute isSavable and
-		// queue book 8 (now savable); a scoped retry saves book 7 only.
-		// Book 7's detail 500s on the autoMatch + first-save fetches, then
-		// SUCCEEDS on the retry — so the scoped retry actually PUTs book 7,
-		// and the scoping difference (book 8's PUT) is observable.
+	it('excluding a row unblocks the save for the remaining verified rows', async () => {
+		// The save invariant considers only INCLUDED (savable) rows: an
+		// unverified row blocks the batch, but EXCLUDING it unblocks the
+		// remaining verified rows. Here both books are verified; un-including
+		// book 7 leaves the batch as book 8, so Save stays enabled and a save
+		// PUTs book 8 only.
 		const b8 = {
 			...BOOK,
 			id: 'b8',
@@ -877,7 +838,6 @@ describe('match ASIN fast path', () => {
 			{},
 			{},
 			undefined,
-			false,
 			[
 				{
 					id: 8,
@@ -904,316 +864,92 @@ describe('match ASIN fast path', () => {
 			]
 		);
 		const base = getMock.getMockImplementation()!;
-		let b1Calls = 0;
 		getMock.mockImplementation(async (path: string) => {
-			if (path.startsWith('/search/books/b1')) {
-				b1Calls += 1;
-				// Book 7's detail 500s on the first two fetches (autoMatch
-				// + first save's preflight), then succeeds on the retry.
-				if (b1Calls <= 2) throw new Error('API 500: internal server error');
-				return base(path);
-			}
 			if (path.startsWith('/search/books/b8')) return b8;
 			return base(path);
 		});
 		await mountAndSettle();
-		// Book 7's detail 500ed (unverified); book 8 resolved (savable).
-		// Stay in batch mode: every row's include checkbox renders there, so
-		// book 8 can be un-included/re-included (the focused editor shows
-		// only the active candidate).
-		expect(b1Calls).toBe(1);
-		const include8 = mountTarget?.querySelector<HTMLInputElement>(
-			'input[aria-label="Include second.mp3 in this save"]'
-		);
-		expect(include8).not.toBeNull();
-		// Un-include book 8 so the failed save's approved set is book 7 only.
-		include8!.click();
-		flushSync();
-		const onUnhandled = () => {};
-		process.on('unhandledRejection', onUnhandled);
-		try {
-			const save = mountTarget?.querySelector<HTMLButtonElement>('button.match__save');
-			expect(save).not.toBeNull();
-			save!.click();
-			// The first save's preflight re-fetches book 7 (500s): the page
-			// error surfaces with a Retry button.
-			let retryBtn: HTMLButtonElement | null = null;
-			await vi.waitUntil(
-				() => {
-					retryBtn = mountTarget?.querySelector<HTMLButtonElement>('.match__alert-retry') ?? null;
-					return retryBtn != null;
-				},
-				{ timeout: 4000, interval: 5 }
-			);
-			expect(retryBtn).not.toBeNull();
-			expect(putMock.mock.calls).toHaveLength(0);
-			// Now include book 8: it is savable, but NOT in the failed
-			// save's approved set.
-			include8!.click();
-			flushSync();
-			// Clicking Retry re-runs the save SCOPED to book 7: book 7's
-			// detail fetch succeeds this time, so book 7 is PUT — and book 8
-			// is NOT (an unscoped retry would PUT it too).
-			retryBtn!.click();
-			await vi.waitUntil(
-				() => putMock.mock.calls.length > 0,
-				{ timeout: 4000, interval: 5 }
-			);
-			// The retry re-ran the save, not a reload: the pending-list GET
-			// ran exactly once (the initial load).
-			const pendingGets = getMock.mock.calls.filter(
-				(c) => (c[0] as string).startsWith('/books?')
-			).length;
-			expect(pendingGets).toBe(1);
-			// Exactly one PUT, for book 7 — the scoped, approved source.
-			expect(putMock.mock.calls).toHaveLength(1);
-			expect(putMock.mock.calls[0][0]).toBe('/books/7');
-			// Book 8 (now savable) was NOT queued by the scoped retry.
-			expect(putMock.mock.calls.some((c) => (c[0] as string).includes('/books/8'))).toBe(false);
-		} finally {
-			// Let any in-flight fire-and-forget work settle before the handler
-			// is removed, so a rejection does not surface as an unhandled error.
-			await drain();
-			process.off('unhandledRejection', onUnhandled);
-		}
-	});
-
-	it('hides Retry when the scoped retry finds the batch changed', async () => {
-		// The ASIN-verification failure (book 7's detail 500s) sets pageRetry
-		// to a scoped re-save. If the operator then un-includes the approved
-		// source, the scope is STALE: the re-save must reject it with a
-		// "batch changed" error and HIDE the Retry button — a reload (the
-		// alert's fallback) would discard the operator's unsaved selections,
-		// and a re-save is meaningless until they re-review.
-		wireApi(
-			{},
-			{},
-			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } },
-			() => ({ ...BOOK, external: [] }), // by-asin hit (book + release set)
-			{},
-			{},
-			undefined,
-			false
-		);
-		const base = getMock.getMockImplementation()!;
-		let b1Calls = 0;
-		getMock.mockImplementation(async (path: string) => {
-			if (path.startsWith('/search/books/b1')) {
-				b1Calls += 1;
-				// The detail 500s on every fetch (autoMatch + save preflight).
-				if (b1Calls <= 2) throw new Error('API 500: internal server error');
-				return base(path);
-			}
-			return base(path);
-		});
-		await mountAndSettle();
-		// Book 7 is savable (by-asin hit: book + release set) but unverified
-		// (detail 500s). Its include checkbox renders in batch mode.
-		expect(b1Calls).toBe(1);
+		// Both books resolved (verified) and their previews settle: Save
+		// enables with both included.
+		await waitSaveEnabled();
+		expect(saveButton()?.disabled).toBe(false);
+		// Stay in batch mode: every row's include checkbox renders there.
+		// Un-include book 7 so the batch is book 8 only.
 		const include7 = mountTarget?.querySelector<HTMLInputElement>(
 			'input[aria-label="Include Winter’s Lament.mp3 in this save"]'
 		);
 		expect(include7).not.toBeNull();
-		const onUnhandled = () => {};
-		process.on('unhandledRejection', onUnhandled);
-		try {
-			const save = mountTarget?.querySelector<HTMLButtonElement>('button.match__save');
-			expect(save).not.toBeNull();
-			save!.click();
-			// The first save's preflight re-fetches book 7 (500s): the page
-			// error surfaces WITH a Retry button (the scoped re-save).
-			let retryBtn: HTMLButtonElement | null = null;
-			await vi.waitUntil(
-				() => {
-					retryBtn = mountTarget?.querySelector<HTMLButtonElement>('.match__alert-retry') ?? null;
-					return retryBtn != null;
-				},
-				{ timeout: 4000, interval: 5 }
-			);
-			expect(retryBtn).not.toBeNull();
-			expect(putMock.mock.calls).toHaveLength(0);
-			// Now un-include the approved source: the failed save's scope
-			// (book 7) is no longer savable. Re-query the checkbox in case
-			// the DOM re-rendered after the save failed.
-			const include7Now = mountTarget?.querySelector<HTMLInputElement>(
-				'input[aria-label="Include Winter’s Lament.mp3 in this save"]'
-			);
-			expect(include7Now).not.toBeNull();
-			include7Now!.click();
-			flushSync();
-			// Clicking Retry re-runs the save SCOPED to book 7, which is no
-			// longer savable — the scope check rejects it with the "batch
-			// changed" error and hides the Retry button.
-			retryBtn!.click();
-			flushSync();
-			// The "batch changed" error renders its alert container, and the
-			// Retry button is HIDDEN (onretry is undefined; the stub exposes
-			// a live `hidden` getter, the real Alert removes the button).
-			expect(mountTarget?.querySelector('.match__alert')).not.toBeNull();
-			const retryAfter = mountTarget?.querySelector<HTMLButtonElement>('.match__alert-retry');
-			expect(retryAfter).not.toBeNull();
-			expect(retryAfter!.hidden).toBe(true);
-			// No save ran, and no reload was triggered by the rejection.
-			expect(putMock.mock.calls).toHaveLength(0);
-			const pendingGets = getMock.mock.calls.filter(
-				(c) => (c[0] as string).startsWith('/books?')
-			).length;
-			expect(pendingGets).toBe(1);
-		} finally {
-			// Let any in-flight fire-and-forget work settle before the handler
-			// is removed, so a rejection does not surface as an unhandled error.
-			await drain();
-			process.off('unhandledRejection', onUnhandled);
-		}
-	});
-
-	it('aborts the save when the canonical detail changes the resolved output path', async () => {
-		// A by-ASIN fallback hit lacks `external` (no ASIN); with a
-		// {title}/{asin} scheme the preview the operator sees has no ASIN.
-		// The save's preflight fetches the canonical detail, which
-		// DISCOVERS the ASIN — the resolved path changes. The save must
-		// abort BEFORE any PUT (the operator never approved the new name),
-		// set the "verified catalog details changed the output name" page
-		// error, hide the Retry action, and keep Save DISABLED until the
-		// preview resolves to the new path. Once it does, a second save
-		// PUTs the verified ASIN.
-		wireApi(
-			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
-			{},
-			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } },
-			// The by-asin hit is {...BOOK} — no `external` (unverified).
-			undefined,
-			{}
-		);
-		const base = getMock.getMockImplementation()!;
-		// The scheme uses {asin}, so the discovered ASIN changes the path.
-		getMock.mockImplementation(async (path: string) => {
-			if (path === '/settings') {
-				return { output_scheme: '{title}/{asin}', output_dir: '/out' };
-			}
-			return base(path);
-		});
-		let detailCalls = 0;
-		const base2 = getMock.getMockImplementation()!;
-		getMock.mockImplementation(async (path: string) => {
-			if (path.startsWith('/search/books/')) {
-				detailCalls += 1;
-				// The detail 500s on the autoMatch fetch (call 1), leaving
-				// the candidate unverified (detailLoaded=false). The
-				// preflight refetch (call 2) SUCCEEDS with the canonical
-				// detail, which carries `external` — the path change.
-				if (detailCalls === 1) throw new Error('API 500: internal server error');
-				return base2(path);
-			}
-			return base2(path);
-		});
-		await mountAndSettle();
-		// The detail 500ed on autoMatch: the candidate is unverified.
-		expect(callsWith('/search/books/')).toHaveLength(1);
-		// The unverified note is visible.
-		expect(mountTarget?.querySelector('.match__output-unverified')).not.toBeNull();
-		const onUnhandled = () => {};
-		process.on('unhandledRejection', onUnhandled);
-		try {
-			// The preview is dispatched on a timer; the operator cannot
-			// save until it settles (Save is disabled until the scheme is
-			// resolved). Wait for the approved (no-ASIN) path to render.
-			await vi.waitUntil(
-				() => (mountTarget?.querySelector('.match__output')?.textContent ?? '').includes('Winter’s Lament'),
-				{ timeout: 4000, interval: 5 }
-			);
-			const save = mountTarget?.querySelector<HTMLButtonElement>('button.match__save');
-			expect(save).not.toBeNull();
-			expect(save!.disabled).toBe(false);
-			save!.click();
-			// The preflight refetch SUCCEEDS (call 2) but the resolved
-			// path changed (the by-asin hit had no ASIN, the canonical
-			// detail does): the save aborts BEFORE any PUT.
-			await vi.waitUntil(
-				() => mountTarget?.querySelector('.match__alert') != null,
-				{ timeout: 4000, interval: 5 }
-			);
-			expect(putMock.mock.calls).toHaveLength(0);
-			// The Retry button is HIDDEN (the operator must review the
-			// updated preview and press Save again).
-			const retryBtn = mountTarget?.querySelector<HTMLButtonElement>('.match__alert-retry');
-			expect(retryBtn).not.toBeNull();
-			expect(retryBtn!.hidden).toBe(true);
-			// The candidate is now loaded (detailLoaded=true) with the
-			// canonical detail: the unverified note is gone.
-			expect(mountTarget?.querySelector('.match__output-unverified')).toBeNull();
-			// The re-approval gate: Save is DISABLED while the preview
-			// has not resolved to the new (ASIN) path yet.
-			const saveDisabled = () => {
-				const s = mountTarget?.querySelector<HTMLButtonElement>('button.match__save');
-				return s?.disabled ?? true;
-			};
-			// The preview effect re-runs from the updated details and
-			// resolves the ASIN path; once it does, the expected path
-			// matches and Save re-enables.
-			await vi.waitUntil(() => !saveDisabled(), { timeout: 4000, interval: 5 });
-			// The preview now shows the ASIN path.
-			const previewName = mountTarget?.querySelector('.match__output');
-			expect(previewName?.textContent).toContain('B00B5HZGUG');
-			// A SECOND save (re-approval satisfied) PUTs the verified ASIN.
-			const save2 = mountTarget?.querySelector<HTMLButtonElement>('button.match__save');
-			expect(save2).not.toBeNull();
-			save2!.click();
-			await vi.waitUntil(
-				() => putMock.mock.calls.length > 0,
-				{ timeout: 4000, interval: 5 }
-			);
-			const body = putMock.mock.calls[0][1] as Record<string, unknown>;
-			expect(body.asin).toBe('B00B5HZGUG');
-		} finally {
-			await drain();
-			process.off('unhandledRejection', onUnhandled);
-		}
-	});
-
-	it('saves when the resolved path is unchanged across the preflight (no-change case)', async () => {
-		// Scheme {title}: the canonical detail DISCOVERS an ASIN the by-asin
-		// hit lacked, but the configured scheme does not use {asin}, so the
-		// resolved path is identical. The save must NOT abort and PUTs on
-		// the first attempt (no re-approval gate).
-		wireApi(
-			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
-			{},
-			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } },
-			// The by-asin hit is {...BOOK} — no `external` (unverified).
-			undefined,
-			{}
-		);
-		const base = getMock.getMockImplementation()!;
-		let detailCalls = 0;
-		getMock.mockImplementation(async (path: string) => {
-			if (path.startsWith('/search/books/')) {
-				detailCalls += 1;
-				// The detail 500s on the autoMatch fetch (call 1), leaving
-				// the candidate unverified. The preflight refetch (call 2)
-				// SUCCEEDS with the canonical detail (which has the ASIN),
-				// but the {title} path is unchanged — no abort.
-				if (detailCalls === 1) throw new Error('API 500: internal server error');
-				return base(path);
-			}
-			return base(path);
-		});
-		await mountAndSettle();
-		expect(callsWith('/search/books/')).toHaveLength(1);
-		const save = mountTarget?.querySelector<HTMLButtonElement>('button.match__save');
-		expect(save).not.toBeNull();
-		save!.click();
-		// The preflight refetch succeeds with an UNCHANGED resolved path:
-		// the save proceeds and PUTs on the first attempt.
+		include7!.click();
+		flushSync();
+		// The batch is now book 8 (verified, preview settled): Save stays
+		// enabled (the excluded row does not block the batch).
+		expect(saveButton()?.disabled).toBe(false);
+		saveButton()!.click();
 		await vi.waitUntil(
 			() => putMock.mock.calls.length > 0,
 			{ timeout: 4000, interval: 5 }
 		);
+		// Exactly one PUT, for book 8 — the remaining verified row. Book 7
+		// (excluded) was NOT saved.
+		expect(putMock.mock.calls).toHaveLength(1);
+		expect(putMock.mock.calls[0][0]).toBe('/books/8');
+		expect(putMock.mock.calls.some((c) => (c[0] as string).includes('/books/7'))).toBe(false);
+	});
+
+	it('keeps Save disabled while the preview is failing', async () => {
+		// A preview failure leaves outputPreviews empty for the row (the
+		// fetch retries, never pinning a permanent pending row). An empty
+		// preview path means the operator has not seen the name that would
+		// be saved, so Save stays DISABLED even for a verified row.
+		wireApi(
+			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } }
+		);
+		// The engine preview 500s every time: the path never settles.
+		postMock.mockImplementation(
+			async (path: string) => {
+				if (path === '/engine/preview') throw new Error('API 500: internal server error');
+				return {};
+			}
+		);
+		await mountAndSettle();
+		// The row is verified (canonical detail loaded) but its preview
+		// never settles: Save stays disabled.
+		await vi.waitUntil(
+			() => postMock.mock.calls.some((c) => (c[0] as string) === '/engine/preview'),
+			{ timeout: 4000, interval: 5 }
+		);
+		await new Promise<void>((r) => setTimeout(r, 300));
+		expect(saveButton()?.disabled).toBe(true);
+		expect(putMock.mock.calls).toHaveLength(0);
+	});
+
+	it('saves a verified row with a {title} scheme even when the detail adds an unused ASIN', async () => {
+		// Scheme {title}: the canonical detail DISCOVERS an ASIN, but the
+		// configured scheme does not use {asin}, so the resolved path is
+		// identical to the one the preview settled on. The row is verified
+		// and its preview settled: Save enables and the first save PUTs.
+		wireApi(
+			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } }
+		);
+		await mountAndSettle();
+		// The row is verified (canonical detail) and the {title} preview
+		// settles: Save enables.
+		await waitSaveEnabled();
+		expect(saveButton()?.disabled).toBe(false);
+		saveButton()!.click();
+		await vi.waitUntil(
+			() => putMock.mock.calls.length > 0,
+			{ timeout: 4000, interval: 5 }
+		);
+		// The canonical detail's ASIN is carried by the save even though
+		// the scheme does not use it.
 		const body = putMock.mock.calls[0][1] as Record<string, unknown>;
 		expect(body.asin).toBe('B00B5HZGUG');
-		// No page error (the resolved path did not change).
+		// No page error.
 		expect(mountTarget?.querySelector('.match__alert')).toBeNull();
-		// No re-approval gate was set: Save stays enabled.
-		expect(save!.disabled).toBe(false);
 	});
 });

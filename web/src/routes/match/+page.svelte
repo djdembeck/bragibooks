@@ -116,16 +116,6 @@
 	// it), a reload would discard the operator's unsaved selections and a
 	// re-save is meaningless until they re-review: hide the Retry button.
 	let pageRetryHidden = $state(false);
-	// When the preflight discovers that the canonical detail changes the
-	// resolved output path, the operator must see the new preview before
-	// saving again. This map tracks the EXPECTED canonical path per book;
-	// Save is disabled until the preview effect resolves that exact path.
-	let previewReapproval = $state<Record<number, string>>({});
-	const reapprovalPending = $derived(
-		Object.entries(previewReapproval).some(
-			([bookId, expected]) => (outputPreviews[Number(bookId)] ?? '') !== expected
-		)
-	);
 	// Prevents the empty state from flashing before the first request starts.
 	let initialLoadComplete = $state(false);
 
@@ -204,6 +194,18 @@
 	const pickerCandidate = $derived(candidates.find((c) => c.bookId === pickerCandidateId) ?? null);
 	const readyCandidates = $derived(candidates.filter(isReady));
 	const includedReadyCount = $derived(candidates.filter(isSavable).length);
+	// The save invariant: every INCLUDED (savable) row must be VERIFIED
+	// (canonical detail loaded, not a by-ASIN fallback hit) AND its preview
+	// path SETTLED. An unverified row would let buildUpdate clear a
+	// previously captured ASIN from an unverified book; an unsettled
+	// preview means the operator has not seen the name that will be saved.
+	// Removing/excluding an unverified row unblocks the batch: the
+	// predicate considers only savable rows.
+	const saveReady = $derived(
+		candidates
+			.filter(isSavable)
+			.every((c) => c.details.detailLoaded && (outputPreviews[c.bookId] ?? '') !== '')
+	);
 	const allReadyIncluded = $derived(
 		readyCandidates.length > 0 && readyCandidates.every((c) => c.included)
 	);
@@ -278,13 +280,10 @@
 		await dl.run(async () => {
 			// A reload rebuilds the candidates from scratch: a leftover
 			// save-retry closure would re-run a save against a fresh batch,
-			// so clear it (and the hidden flag) alongside the error. An
-			// expected re-approval path belongs to the OLD batch; clear it
-			// so it cannot strand the Save button on the new one.
+			// so clear it (and the hidden flag) alongside the error.
 			pageError = null;
 			pageRetry = null;
 			pageRetryHidden = false;
-			previewReapproval = {};
 			try {
 				// Naming preview needs the root + scheme.
 				try {
@@ -603,10 +602,14 @@
 		if (saving || removingMany) return;
 		// Re-picking the already-loaded record keeps its edition: resetting to
 		// the default release would silently discard a deliberate choice.
-		// Errors still fall through to a real retry below.
+		// Errors still fall through to a real retry below. detailLoaded is
+		// REQUIRED: a by-ASIN fallback hit is loaded but UNVERIFIED (lacking
+		// `external`), so re-picking it must not take this fast path — that
+		// would keep the hit canonical-true and Verify could never repair it.
 		const sameLoaded =
 			candidate.details.book?.id === bookId &&
 			candidate.selectedBookId === bookId &&
+			candidate.details.detailLoaded &&
 			!candidate.error &&
 			!candidate.releaseError;
 		if (sameLoaded) {
@@ -634,6 +637,9 @@
 		// releases list still contains it.
 		const keepReleaseId =
 			candidate.details.book?.id === bookId ? candidate.selectedReleaseId : null;
+		// The row's PREVIOUS record, kept so a failed re-fetch (a Verify)
+		// can restore the unverified hit instead of erroring the row.
+		const priorDetails = candidate.details;
 		candidate.loading = true;
 		candidate.error = null;
 		candidate.releaseError = null;
@@ -642,21 +648,28 @@
 		candidate.selectedReleaseId = null;
 		candidate.details = { book: null, release: null, detailLoaded: false };
 		candidate.manualPick = manual;
-		// A new selection makes any expected re-approval path obsolete
-		// (it was computed for the previous edition): clear it so it
-		// cannot strand the Save button.
-		delete previewReapproval[candidate.bookId];
 		closePicker();
 		try {
 			// A freshly fetched book is always the canonical detail (the
 			// `external` include). A book served from the `hydration` cache
 			// is NOT necessarily canonical: the by-ASIN fallback hit (and
 			// chooseRelease's release swap) cache the non-`external` book
-			// there, so its detailLoaded must be carried, not assumed.
+			// there, so its detailLoaded must be carried, not assumed. An
+			// UNVERIFIED book (a by-ASIN hit the operator is re-selecting to
+			// repair) must force a fresh fetch: the cache holds the stale
+			// hit, and Verify is only meaningful if it re-fetches the
+			// canonical detail.
 			const hydrated = hydration[bookId];
-			const fromCache = hydrated?.book != null;
-			const book = hydrated?.book ?? (await getBookDetail(bookId));
-			const detailLoaded = fromCache ? hydrated!.detailLoaded : true;
+			const fromCache = hydrated?.book != null && hydrated.detailLoaded !== false;
+			let book: AudiobookDBBook;
+			let detailLoaded: boolean;
+			if (fromCache) {
+				book = hydrated!.book as AudiobookDBBook;
+				detailLoaded = hydrated!.detailLoaded;
+			} else {
+				book = await getBookDetail(bookId);
+				detailLoaded = true;
+			}
 			if (seq !== candidate.seq) return;
 			let releaseId = book.releases?.[0]?.id ?? null;
 			if (keepReleaseId && book.releases?.some((option) => option.id === keepReleaseId)) {
@@ -676,10 +689,20 @@
 			// by-ASIN hit stays unverified here).
 			hydration[bookId] = { book, release, loading: false, error: null, detailLoaded };
 			void loadEvidence(candidate);
-		} catch (e) {
+		} catch {
+			// A re-selection (including a Verify) that cannot fetch the
+			// record keeps the row in its PREVIOUS state: an unverified
+			// by-ASIN hit stays selected and unverified (the operator can
+			// Verify again) rather than becoming an errored, unsavable row
+			// with no record. A genuinely failed FIRST match still errors
+			// (it had no previous record to keep).
 			if (seq === candidate.seq) {
-				candidate.error = toCleanedError(e);
-				candidate.details = { book: null, release: null, detailLoaded: false };
+				if (priorDetails.book != null) {
+					candidate.details = priorDetails;
+				} else {
+					candidate.error = toCleanedError(new Error('catalog record unavailable'));
+					candidate.details = { book: null, release: null, detailLoaded: false };
+				}
 			}
 		} finally {
 			if (seq === candidate.seq) candidate.loading = false;
@@ -702,10 +725,6 @@
 		candidate.selectedReleaseId = releaseId;
 		candidate.releaseError = null;
 		candidate.releaseLoading = true;
-		// A new edition makes any expected re-approval path obsolete
-		// (it was computed for the previous release): clear it so it
-		// cannot strand the Save button.
-		delete previewReapproval[candidate.bookId];
 		try {
 			const release = await getReleaseDetail(releaseId);
 			if (seq !== candidate.seq) return;
@@ -1305,7 +1324,12 @@
 		if (bookId in effectiveMetaCache) return;
 		const inFlight = pendingEffectiveMeta.get(bookId);
 		if (inFlight) {
-			void inFlight;
+			// A caller awaiting this function must wait for the override
+			// fetch: the cache only fills after the GET settles, and a
+			// preview dispatched before the overrides load would resolve
+			// from the bare base capture (catalog-only, no manual
+			// overrides).
+			await inFlight;
 			return;
 		}
 		const p = (async () => {
@@ -1328,16 +1352,22 @@
 		void effectiveMetaVersion;
 		const wanted = new Map<number, string>();
 		for (const c of candidates) {
-			if (c.details.book && outputScheme) {
-				const eff = effectiveMetaCache[c.bookId] ?? null;
-				const meta = eff
-					? effectivePreviewMeta(eff, c.details.book, c.details.release)
-					: captureMetadata(c.details.book, c.details.release);
-				wanted.set(c.bookId, JSON.stringify({ metadata: meta, path_format: outputScheme }));
-				if (!(c.bookId in effectiveMetaCache)) {
-					void ensureEffectiveMeta(c.bookId);
-				}
+			if (!c.details.book || !outputScheme) continue;
+			// A catalog-only preview (no saved override layer) settles
+			// BEFORE the operator's manual overrides load, and that stale
+			// path would then stand as the "verified" name. A row whose
+			// overrides are not in the cache is skipped for this run:
+			// ensureEffectiveMeta (which bumps effectiveMetaVersion on
+			// settle) re-runs the effect with the layer in hand.
+			if (!(c.bookId in effectiveMetaCache)) {
+				void ensureEffectiveMeta(c.bookId);
+				continue;
 			}
+			const eff = effectiveMetaCache[c.bookId] ?? null;
+			const meta = eff
+				? effectivePreviewMeta(eff, c.details.book, c.details.release)
+				: captureMetadata(c.details.book, c.details.release);
+			wanted.set(c.bookId, JSON.stringify({ metadata: meta, path_format: outputScheme }));
 		}
 		const dispatched = plan(batch, wanted, PREVIEW_CONCURRENCY);
 		// Pick up the stale-value clears plan made for queued (undispatched)
@@ -1424,34 +1454,6 @@
 		// write policy pins the tag's removal. Deleting them here would
 		// make the preview resolve a path the queued output does not.
 		return base;
-	}
-
-	// Resolves a candidate's EFFECTIVE preview path for a given book/release
-	// (the same payload the preview effect posts): the override layer is
-	// applied on top of the base capture, then the engine resolves the
-	// configured scheme. Returns '' on any failure (the caller treats an
-	// empty path as "no approved name to compare against").
-	async function resolvePreviewPath(
-		bookId: number,
-		book: AudiobookDBBook,
-		release: AudiobookDBRelease | null
-	): Promise<string> {
-		if (!(bookId in effectiveMetaCache)) {
-			await ensureEffectiveMeta(bookId);
-		}
-		const eff = effectiveMetaCache[bookId] ?? null;
-		const meta = eff
-			? effectivePreviewMeta(eff, book, release)
-			: captureMetadata(book, release);
-		try {
-			const resp = await post<{ relative_path: string }>('/engine/preview', {
-				metadata: meta,
-				path_format: outputScheme
-			});
-			return resp.relative_path;
-		} catch {
-			return '';
-		}
 	}
 
 	// Trims the rune set Go's unicode.IsSpace covers (what
@@ -1904,10 +1906,10 @@
 
 	async function saveMatches(scope?: MatchCandidate[]) {
 		if (removingMany || saving) return;
-		// A preflight discovered that the canonical detail changes the
-		// resolved output path: the operator must see the updated preview
-		// (and re-approve) before the save can run again.
-		if (reapprovalPending) return;
+		// The save invariant (the Save button is disabled on the same
+		// check): every included row is verified and its preview has
+		// settled. A scoped retry re-checks its own set below.
+		if (!saveReady) return;
 		// Unscoped (the Save button) saves every currently savable source.
 		// Scoped (a save-failure Retry) saves ONLY the sources approved for
 		// that attempt: recomputing isSavable would queue a source that
@@ -1927,6 +1929,18 @@
 					// A reload would discard the operator's unsaved selections
 					// and a re-save is meaningless until they re-review: hide
 					// the Retry button for this error.
+					pageRetry = null;
+					pageRetryHidden = true;
+					return;
+				}
+				// The invariant must hold for the SCOPED set too: a scoped
+				// retry re-saves only the sources approved for that attempt.
+				if (!c.details.detailLoaded || (outputPreviews[c.bookId] ?? '') === '') {
+					pageError = {
+						message: 'Verify the catalog details before saving.',
+						rateLimited: false,
+						raw: 'unverified or preview-less row in save set'
+					};
 					pageRetry = null;
 					pageRetryHidden = true;
 					return;
@@ -1953,63 +1967,19 @@
 			return !cap || cap.seq !== c.seq || cap.bookId !== c.selectedBookId;
 		};
 		try {
-			// Preflight BEFORE any PUT: a by-ASIN pick whose canonical
-			// detail fetch failed keeps the by-asin hit, which lacks
-			// `external`. buildUpdate would then send asin: '', silently
-			// clearing a previously captured ASIN from an unverified book.
-			// Retry the canonical detail for every such candidate first;
-			// only a CONFIRMED canonical detail may clear an ASIN. On a
-			// persistent failure abort the whole batch (save nothing) so a
-			// partial save cannot clear some ASINs while others remain.
-			for (const candidate of ready) {
-				if (candidate.details.detailLoaded) continue;
-				const book = candidate.details.book;
-				if (!book) continue;
-				// The resolved path the operator approved (the preview the
-				// save button enabled from). A by-ASIN fallback hit lacks
-				// `external`, so a {title}/{asin} scheme previews without an
-				// ASIN; the canonical detail below may discover one,
-				// changing the output path the operator never saw. Read the
-				// settled preview when it is; the preview is dispatched on a
-				// timer, so a not-yet-settled path is resolved here directly
-				// (deterministic, independent of the render timer).
-				let approvedPath = outputPreviews[candidate.bookId] ?? '';
-				if (approvedPath === '') {
-					approvedPath = await resolvePreviewPath(
-						candidate.bookId,
-						book,
-						candidate.details.release
-					);
-				}
-				const detail = await getBookDetail(book.id);
-				// A pick issued before the save can still resolve during this
-				// await: it moves selectedBookId to the new book, and the
-				// preflight would then restore the OLD book onto the new
-				// release (a mixed book/release payload). Abort before any
-				// PUT. (A pick issued DURING the save is blocked by the
-				// saving guard, so this catches the pre-save pick only.)
-				if (candidate.selectedBookId !== book.id || selectionStale(candidate)) {
-					throw selectionChangedDuringSave();
-				}
-				candidate.details = { book: detail, release: candidate.details.release, detailLoaded: true };
-				// The canonical detail may carry metadata (an ASIN, a
-				// subtitle) the fallback hit lacked. Compare the EFFECTIVE
-				// RESOLVED PATH (the configured scheme against the
-				// override-layered metadata), not the raw metadata: a
-				// scheme that does not use the changed field must not
-				// abort. Abort BEFORE any PUT when the path changed (or
-				// the approved preview was never settled) so the operator
-				// sees the real name; Save re-enables once the preview
-				// resolves to the expected path (previewReapproval).
-				const canonicalPath = await resolvePreviewPath(
-					candidate.bookId,
-					detail,
-					candidate.details.release
-				);
-				if (approvedPath === '' || canonicalPath !== approvedPath) {
-					previewReapproval[candidate.bookId] = canonicalPath;
-					throw new PreviewChangedDuringSave(candidate.title);
-				}
+			// Synchronous guard BEFORE any PUT: a by-ASIN pick whose
+			// canonical detail fetch failed keeps the by-asin hit, which
+			// lacks `external`. buildUpdate would then send asin: '',
+			// silently clearing a previously captured ASIN from an
+			// unverified book. The Save button is disabled on exactly this
+			// check, so this only fires for a race (the row became
+			// unverified or preview-less between the click and now): abort
+			// the whole batch (save nothing) rather than clear some ASINs
+			// while others remain.
+			if (
+				ready.some((c) => !c.details.detailLoaded || (outputPreviews[c.bookId] ?? '') === '')
+			) {
+				throw new Error('verify the catalog details before saving');
 			}
 			if (ready.some(selectionStale)) throw selectionChangedDuringSave();
 			// Build every payload SYNCHRONOUSLY (no await between the
@@ -2028,19 +1998,7 @@
 			await goto('/process');
 		} catch (e) {
 			const cleaned = toCleanedError(e);
-			if (e instanceof PreviewChangedDuringSave) {
-				pageError = {
-					...cleaned,
-					message: `The verified catalog details changed the output name for ${e.message}; review the updated preview and save again.`
-				};
-				// The preview now reflects the canonical detail; a retry
-				// would re-preflight against already-loaded details and
-				// pass, but the operator must see the new name first.
-				// Hide the Retry action (a reload would discard the
-				// operator's unsaved selections).
-				pageRetry = null;
-				pageRetryHidden = true;
-			} else if (e instanceof SelectionChangedDuringSave) {
+			if (e instanceof SelectionChangedDuringSave) {
 				pageError = {
 					...cleaned,
 					message: 'The selection changed while preparing the save; review and save again.'
@@ -2052,27 +2010,11 @@
 				pageRetry = () => void saveMatches(ready);
 				pageRetryHidden = false;
 			} else {
-				const failed = candidates.find(
-					(c) => ready.includes(c) && !c.details.detailLoaded && c.details.book
-				);
-				if (failed) {
-					pageError = {
-						...cleaned,
-						message: `Could not verify the catalog ASIN for ${failed.title}; retry the save.`
-					};
-					// The detail 500s: retry the save (which re-preflights).
-					// A full reload would discard the manual selections, and
-					// an unscoped retry could queue a source that became
-					// savable after the failure — so scope to this attempt.
-					pageRetry = () => void saveMatches(ready);
-					pageRetryHidden = false;
-				} else {
-					pageError = cleaned;
-					// A genuine failure (PUT rejected, etc.): the alert's
-					// default reload is the right recovery.
-					pageRetry = null;
-					pageRetryHidden = false;
-				}
+				pageError = cleaned;
+				// A genuine failure (PUT rejected, etc.): the alert's
+				// default reload is the right recovery.
+				pageRetry = null;
+				pageRetryHidden = false;
 			}
 			throw e;
 		} finally {
@@ -2087,13 +2029,6 @@
 	function selectionChangedDuringSave(): SelectionChangedDuringSave {
 		return new SelectionChangedDuringSave('selection changed during save');
 	}
-
-	// Thrown (and caught) by saveMatches when the canonical detail fetch
-	// changes the EFFECTIVE RESOLVED OUTPUT PATH (the configured scheme
-	// against the override-layered metadata): the output path the operator
-	// approved would not be the one saved. Carries the candidate title for
-	// the page error message.
-	class PreviewChangedDuringSave extends Error {}
 
 	function buildUpdate(candidate: MatchCandidate): UpdateBookRequest {
 		const book = candidate.details.book;
@@ -2272,12 +2207,22 @@
 		{/if}
 		</div>
 		{#if c.details.book && !c.details.detailLoaded}
-			<!-- A by-ASIN fallback hit (or a failed detail fetch) carries no
-			     verified catalog metadata: the save's preflight fetches the
-			     canonical detail, which may change the output name (an
-			     ASIN, a subtitle). Flag the preview so the operator knows
-			     the saved name may differ from what is shown. -->
-			<span class="match__output-unverified" role="note">Catalog details unverified; the saved name may change.</span>
+			<!-- A by-ASIN fallback hit (or a failed detail fetch) carries
+			     no verified catalog metadata: the save is blocked until
+			     the canonical detail is loaded, so the preview shows
+			     the name that will actually be saved. Verify
+			     re-fetches the canonical detail (and release). -->
+			<span class="match__output-unverified" role="note">
+				Catalog details unverified; verify before saving.
+				<button
+					type="button"
+					class="match__output-verify"
+					disabled={saving || removingMany}
+					onclick={() => retryCandidate(c)}
+				>
+					Verify
+				</button>
+			</span>
 		{/if}
 		<details class="match__fullpath"><summary>Output path and naming details</summary><p>Preview only; the processor reports the final output path.</p><code>{fullOutputPath(c)}</code></details>
 	</div>
@@ -2338,7 +2283,7 @@
 						<Button
 							class="match__save"
 							loading={saving}
-							disabled={includedReadyCount === 0 || removingMany || reapprovalPending}
+							disabled={includedReadyCount === 0 || removingMany || !saveReady}
 							onclick={() => void saveMatches()}
 						>
 							{#if saving}
@@ -4829,6 +4774,9 @@
 	.match__output-label { font-size: 12px; font-weight: 500; color: var(--m-muted); }
 	.match__output-value { min-width: 0; }
 	.match__output-unverified { grid-column: 2; font-size: 12px; color: var(--m-amber, #b45309); }
+	.match__output-verify { padding: 1px 8px; border: 0; border-radius: 4px; background: transparent; color: var(--m-amber, #b45309); font: inherit; font-weight: 600; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+	.match__output-verify:hover { background: var(--m-surface-hover); }
+	.match__output-verify:disabled { opacity: .5; cursor: not-allowed; }
 	.match__output > .match__fullpath { grid-column: 2; margin-top: 0; }
 	.match__output code { font-size: 13px; color: var(--m-ink-2); }
 	.match__output a { color: var(--m-ink-2); text-decoration: underline; text-underline-offset: 3px; }
