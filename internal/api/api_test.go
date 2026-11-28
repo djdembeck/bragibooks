@@ -36,6 +36,7 @@ func TestMain(m *testing.M) {
 	audio.SetPathFormatTokens([]string{
 		"author", "authors", "narrator", "narrators", "title", "subtitle",
 		"series_name", "series_position", "year", "genre", "metadata_id", "book_id",
+		"asin", "release_id",
 	})
 	for _, kv := range os.Environ() {
 		name := kv[:strings.IndexByte(kv, '=')]

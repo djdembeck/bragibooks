@@ -737,7 +737,9 @@ func TestUpdateSettingsOutputSchemeValidation(t *testing.T) {
 		{name: "clean scheme accepted", scheme: `{author}/{title}`, want: http.StatusOK, wantBody: `"output_scheme":"{author}/{title}"`},
 		{name: "reserved device name rejected", scheme: `{con}`, want: http.StatusBadRequest, wantBody: "output scheme:"},
 		{name: "year scheme accepted (warnings do not gate)", scheme: `{author}/{year}`, want: http.StatusOK, wantBody: `"output_scheme":"{author}/{year}"`},
-		{name: "asin alone rejected", scheme: `{asin}`, want: http.StatusBadRequest, wantBody: "output scheme:"},
+		{name: "asin alone accepted (resolver 2)", scheme: `{asin}`, want: http.StatusOK, wantBody: `"output_scheme":"{asin}"`},
+		{name: "release_id alone accepted (resolver 2)", scheme: `{release_id}`, want: http.StatusOK, wantBody: `"output_scheme":"{release_id}"`},
+		{name: "unknown token rejected", scheme: `{isbn}`, want: http.StatusBadRequest, wantBody: "output scheme:"},
 		// Relative-path rules (matching the boot check): an absolute scheme or
 		// a ".." traversal must be refused at save time, not make the next
 		// startup fatal.

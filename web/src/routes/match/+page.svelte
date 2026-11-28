@@ -177,6 +177,10 @@
 	let outputDir = $state('');
 	let outputScheme = $state('');
 	let settingsLoaded = $state(false);
+	// A transient /settings failure leaves outputScheme empty (every
+	// preview is skipped) — the operator must be able to retry WITHOUT
+	// reloading the batch. Set on failure, cleared on a successful load.
+	let settingsError = $state<CleanedAdbError | null>(null);
 
 	// Hydrated catalog options — only populated for choices the operator can
 	// actually see (open picker / rendered search results). Cached per page.
@@ -194,6 +198,18 @@
 	const pickerCandidate = $derived(candidates.find((c) => c.bookId === pickerCandidateId) ?? null);
 	const readyCandidates = $derived(candidates.filter(isReady));
 	const includedReadyCount = $derived(candidates.filter(isSavable).length);
+	// The save invariant: every INCLUDED (savable) row must be VERIFIED
+	// (canonical detail loaded, not a by-ASIN fallback hit) AND its preview
+	// path SETTLED. An unverified row would let buildUpdate clear a
+	// previously captured ASIN from an unverified book; an unsettled
+	// preview means the operator has not seen the name that will be saved.
+	// Removing/excluding an unverified row unblocks the batch: the
+	// predicate considers only savable rows.
+	const saveReady = $derived(
+		candidates
+			.filter(isSavable)
+			.every((c) => c.details.detailLoaded && (outputPreviews[c.bookId] ?? '') !== '')
+	);
 	const allReadyIncluded = $derived(
 		readyCandidates.length > 0 && readyCandidates.every((c) => c.included)
 	);
@@ -262,6 +278,39 @@
 		}
 	});
 
+	// The naming preview needs the output root + scheme. A failure must NOT
+	// reload the batch: this is callable on its own (the "Retry settings"
+	// action) and leaves the loaded candidates untouched — only the preview
+	// inputs change, so the preview effect re-runs from them.
+	// A request SEQUENCE guards against overlapping retries: a stale
+	// response (an older failure that settles AFTER a newer success) must
+	// not overwrite the fresh values. Only the latest request applies.
+	let settingsSeq = 0;
+	let settingsLoading = $state(false);
+	// Exported (part of the component's public API, exposed on the Svelte 5
+	// mount() proxy) so the "Retry settings" action and a concurrent reload
+	// share one sequenced path.
+	export async function loadSettings() {
+		const seq = ++settingsSeq;
+		settingsLoading = true;
+		try {
+			const settings = await get<Settings>('/settings');
+			if (seq !== settingsSeq) return; // a newer request superseded it
+			outputDir = settings.output_dir || '';
+			outputScheme = settings.output_scheme || '';
+			settingsLoaded = true;
+			settingsError = null;
+		} catch (e) {
+			// Previews stay visibly unresolved (the empty state offers a
+			// retry); the batch itself is unaffected. A stale failure
+			// (superseded by a newer request) must not clear a success.
+			if (seq !== settingsSeq) return;
+			settingsError = toCleanedError(e);
+		} finally {
+			if (seq === settingsSeq) settingsLoading = false;
+		}
+	}
+
 	async function loadPending() {
 		initialLoadComplete = false;
 		resetRemovalState();
@@ -273,15 +322,9 @@
 			pageRetry = null;
 			pageRetryHidden = false;
 			try {
-				// Naming preview needs the root + scheme.
-				try {
-					const settings = await get<Settings>('/settings');
-					outputDir = settings.output_dir || '';
-					outputScheme = settings.output_scheme || '';
-					settingsLoaded = true;
-				} catch {
-					// Settings unavailable — previews stay visibly unresolved
-				}
+				// Naming preview needs the root + scheme (a failure leaves
+				// the previews unresolved with a retry, not a reload).
+				await loadSettings();
 				// Load every pending book: a single first-100 request left
 				// the rest of the queue unmatchable (early books block the
 				// rest), so page through the API until the total is reached.
@@ -590,10 +633,14 @@
 		if (saving || removingMany) return;
 		// Re-picking the already-loaded record keeps its edition: resetting to
 		// the default release would silently discard a deliberate choice.
-		// Errors still fall through to a real retry below.
+		// Errors still fall through to a real retry below. detailLoaded is
+		// REQUIRED: a by-ASIN fallback hit is loaded but UNVERIFIED (lacking
+		// `external`), so re-picking it must not take this fast path — that
+		// would keep the hit canonical-true and Verify could never repair it.
 		const sameLoaded =
 			candidate.details.book?.id === bookId &&
 			candidate.selectedBookId === bookId &&
+			candidate.details.detailLoaded &&
 			!candidate.error &&
 			!candidate.releaseError;
 		if (sameLoaded) {
@@ -621,6 +668,9 @@
 		// releases list still contains it.
 		const keepReleaseId =
 			candidate.details.book?.id === bookId ? candidate.selectedReleaseId : null;
+		// The row's PREVIOUS record, kept so a failed re-fetch (a Verify)
+		// can restore the unverified hit instead of erroring the row.
+		const priorDetails = candidate.details;
 		candidate.loading = true;
 		candidate.error = null;
 		candidate.releaseError = null;
@@ -635,11 +685,22 @@
 			// `external` include). A book served from the `hydration` cache
 			// is NOT necessarily canonical: the by-ASIN fallback hit (and
 			// chooseRelease's release swap) cache the non-`external` book
-			// there, so its detailLoaded must be carried, not assumed.
+			// there, so its detailLoaded must be carried, not assumed. An
+			// UNVERIFIED book (a by-ASIN hit the operator is re-selecting to
+			// repair) must force a fresh fetch: the cache holds the stale
+			// hit, and Verify is only meaningful if it re-fetches the
+			// canonical detail.
 			const hydrated = hydration[bookId];
-			const fromCache = hydrated?.book != null;
-			const book = hydrated?.book ?? (await getBookDetail(bookId));
-			const detailLoaded = fromCache ? hydrated!.detailLoaded : true;
+			const fromCache = hydrated?.book != null && hydrated.detailLoaded !== false;
+			let book: AudiobookDBBook;
+			let detailLoaded: boolean;
+			if (fromCache) {
+				book = hydrated!.book as AudiobookDBBook;
+				detailLoaded = hydrated!.detailLoaded;
+			} else {
+				book = await getBookDetail(bookId);
+				detailLoaded = true;
+			}
 			if (seq !== candidate.seq) return;
 			let releaseId = book.releases?.[0]?.id ?? null;
 			if (keepReleaseId && book.releases?.some((option) => option.id === keepReleaseId)) {
@@ -659,10 +720,20 @@
 			// by-ASIN hit stays unverified here).
 			hydration[bookId] = { book, release, loading: false, error: null, detailLoaded };
 			void loadEvidence(candidate);
-		} catch (e) {
+		} catch {
+			// A re-selection (including a Verify) that cannot fetch the
+			// record keeps the row in its PREVIOUS state: an unverified
+			// by-ASIN hit stays selected and unverified (the operator can
+			// Verify again) rather than becoming an errored, unsavable row
+			// with no record. A genuinely failed FIRST match still errors
+			// (it had no previous record to keep).
 			if (seq === candidate.seq) {
-				candidate.error = toCleanedError(e);
-				candidate.details = { book: null, release: null, detailLoaded: false };
+				if (priorDetails.book != null) {
+					candidate.details = priorDetails;
+				} else {
+					candidate.error = toCleanedError(new Error('catalog record unavailable'));
+					candidate.details = { book: null, release: null, detailLoaded: false };
+				}
 			}
 		} finally {
 			if (seq === candidate.seq) candidate.loading = false;
@@ -1274,6 +1345,14 @@
 	// on top — the old effective snapshot carried the OLD release's base
 	// values, which leaked into a re-matched candidate.
 	const effectiveMetaCache = $state<Record<number, BookMetadataOverrides | null>>({});
+	// A FAILED saved-overrides GET per local book id. A failure must NOT
+	// cache `null` (that is the valid "no overrides" state a SUCCESSFUL
+	// empty fetch produces): caching null on failure would let the preview
+	// proceed catalog-only, and Save would approve a name the queued job
+	// (which applies the overrides) does not use. The row stays out of the
+	// cache until a retry succeeds, so its preview path never settles and
+	// Save stays disabled.
+	const effectiveMetaErrors = $state<Record<number, CleanedAdbError>>({});
 	// In-flight metadata fetches, recorded SYNCHRONOUSLY: the cache only
 	// fills after the GET settles, so every $effect re-run in that window
 	// would otherwise start a second GET for the same book. Reuse the
@@ -1284,15 +1363,27 @@
 		if (bookId in effectiveMetaCache) return;
 		const inFlight = pendingEffectiveMeta.get(bookId);
 		if (inFlight) {
-			void inFlight;
+			// A caller awaiting this function must wait for the override
+			// fetch: the cache only fills after the GET settles, and a
+			// preview dispatched before the overrides load would resolve
+			// from the bare base capture (catalog-only, no manual
+			// overrides).
+			await inFlight;
 			return;
 		}
 		const p = (async () => {
 			try {
 				const resp = await get<BookMetadataResponse>(`/books/${bookId}/metadata`);
+				// A successful fetch (even one with no overrides) settles
+				// the cache: clear any stale failure for a retry.
+				delete effectiveMetaErrors[bookId];
 				effectiveMetaCache[bookId] = resp.overrides;
-			} catch {
-				effectiveMetaCache[bookId] = null;
+			} catch (e) {
+				// Do NOT cache null on failure: drop any stale entry and
+				// record the error so the preview skips the row (Save stays
+				// disabled) and the operator can retry.
+				delete effectiveMetaCache[bookId];
+				effectiveMetaErrors[bookId] = toCleanedError(e);
 			} finally {
 				pendingEffectiveMeta.delete(bookId);
 			}
@@ -1302,21 +1393,44 @@
 		effectiveMetaVersion++;
 	}
 
+	// The "retry" action for a failed saved-overrides GET: clear the error
+	// (and any stale cache entry) and refetch. ensureEffectiveMeta bumps
+	// effectiveMetaVersion on settle, so the preview effect re-runs with the
+	// layer in hand and the path settles — enabling Save.
+	function retryEffectiveMeta(bookId: number) {
+		delete effectiveMetaErrors[bookId];
+		delete effectiveMetaCache[bookId];
+		void ensureEffectiveMeta(bookId);
+	}
+
 	$effect(() => {
 		void previewBatchVersion;
 		void effectiveMetaVersion;
 		const wanted = new Map<number, string>();
 		for (const c of candidates) {
-			if (c.details.book && outputScheme) {
-				const eff = effectiveMetaCache[c.bookId] ?? null;
-				const meta = eff
-					? effectivePreviewMeta(eff, c.details.book, c.details.release)
-					: captureMetadata(c.details.book, c.details.release);
-				wanted.set(c.bookId, JSON.stringify({ metadata: meta, path_format: outputScheme }));
-				if (!(c.bookId in effectiveMetaCache)) {
-					void ensureEffectiveMeta(c.bookId);
-				}
+			if (!c.details.book || !outputScheme) continue;
+			// A catalog-only preview (no saved override layer) settles
+			// BEFORE the operator's manual overrides load, and that stale
+			// path would then stand as the "verified" name. A row whose
+			// overrides are not in the cache is skipped for this run:
+			// ensureEffectiveMeta (which bumps effectiveMetaVersion on
+			// settle) re-runs the effect with the layer in hand.
+			if (c.bookId in effectiveMetaErrors) {
+				// A FAILED overrides GET: the row is out of the cache on
+				// purpose (not catalog-only null), so its preview path
+				// never settles and Save stays disabled. Do NOT refetch
+				// here — only the explicit Retry re-requests it.
+				continue;
 			}
+			if (!(c.bookId in effectiveMetaCache)) {
+				void ensureEffectiveMeta(c.bookId);
+				continue;
+			}
+			const eff = effectiveMetaCache[c.bookId] ?? null;
+			const meta = eff
+				? effectivePreviewMeta(eff, c.details.book, c.details.release)
+				: captureMetadata(c.details.book, c.details.release);
+			wanted.set(c.bookId, JSON.stringify({ metadata: meta, path_format: outputScheme }));
 		}
 		const dispatched = plan(batch, wanted, PREVIEW_CONCURRENCY);
 		// Pick up the stale-value clears plan made for queued (undispatched)
@@ -1855,6 +1969,10 @@
 
 	async function saveMatches(scope?: MatchCandidate[]) {
 		if (removingMany || saving) return;
+		// The save invariant (the Save button is disabled on the same
+		// check): every included row is verified and its preview has
+		// settled. A scoped retry re-checks its own set below.
+		if (!saveReady) return;
 		// Unscoped (the Save button) saves every currently savable source.
 		// Scoped (a save-failure Retry) saves ONLY the sources approved for
 		// that attempt: recomputing isSavable would queue a source that
@@ -1874,6 +1992,18 @@
 					// A reload would discard the operator's unsaved selections
 					// and a re-save is meaningless until they re-review: hide
 					// the Retry button for this error.
+					pageRetry = null;
+					pageRetryHidden = true;
+					return;
+				}
+				// The invariant must hold for the SCOPED set too: a scoped
+				// retry re-saves only the sources approved for that attempt.
+				if (!c.details.detailLoaded || (outputPreviews[c.bookId] ?? '') === '') {
+					pageError = {
+						message: 'Verify the catalog details before saving.',
+						rateLimited: false,
+						raw: 'unverified or preview-less row in save set'
+					};
 					pageRetry = null;
 					pageRetryHidden = true;
 					return;
@@ -1900,29 +2030,19 @@
 			return !cap || cap.seq !== c.seq || cap.bookId !== c.selectedBookId;
 		};
 		try {
-			// Preflight BEFORE any PUT: a by-ASIN pick whose canonical
-			// detail fetch failed keeps the by-asin hit, which lacks
-			// `external`. buildUpdate would then send asin: '', silently
-			// clearing a previously captured ASIN from an unverified book.
-			// Retry the canonical detail for every such candidate first;
-			// only a CONFIRMED canonical detail may clear an ASIN. On a
-			// persistent failure abort the whole batch (save nothing) so a
-			// partial save cannot clear some ASINs while others remain.
-			for (const candidate of ready) {
-				if (candidate.details.detailLoaded) continue;
-				const book = candidate.details.book;
-				if (!book) continue;
-				const detail = await getBookDetail(book.id);
-				// A pick issued before the save can still resolve during this
-				// await: it moves selectedBookId to the new book, and the
-				// preflight would then restore the OLD book onto the new
-				// release (a mixed book/release payload). Abort before any
-				// PUT. (A pick issued DURING the save is blocked by the
-				// saving guard, so this catches the pre-save pick only.)
-				if (candidate.selectedBookId !== book.id || selectionStale(candidate)) {
-					throw selectionChangedDuringSave();
-				}
-				candidate.details = { book: detail, release: candidate.details.release, detailLoaded: true };
+			// Synchronous guard BEFORE any PUT: a by-ASIN pick whose
+			// canonical detail fetch failed keeps the by-asin hit, which
+			// lacks `external`. buildUpdate would then send asin: '',
+			// silently clearing a previously captured ASIN from an
+			// unverified book. The Save button is disabled on exactly this
+			// check, so this only fires for a race (the row became
+			// unverified or preview-less between the click and now): abort
+			// the whole batch (save nothing) rather than clear some ASINs
+			// while others remain.
+			if (
+				ready.some((c) => !c.details.detailLoaded || (outputPreviews[c.bookId] ?? '') === '')
+			) {
+				throw new Error('verify the catalog details before saving');
 			}
 			if (ready.some(selectionStale)) throw selectionChangedDuringSave();
 			// Build every payload SYNCHRONOUSLY (no await between the
@@ -1953,27 +2073,11 @@
 				pageRetry = () => void saveMatches(ready);
 				pageRetryHidden = false;
 			} else {
-				const failed = candidates.find(
-					(c) => ready.includes(c) && !c.details.detailLoaded && c.details.book
-				);
-				if (failed) {
-					pageError = {
-						...cleaned,
-						message: `Could not verify the catalog ASIN for ${failed.title}; retry the save.`
-					};
-					// The detail 500s: retry the save (which re-preflights).
-					// A full reload would discard the manual selections, and
-					// an unscoped retry could queue a source that became
-					// savable after the failure — so scope to this attempt.
-					pageRetry = () => void saveMatches(ready);
-					pageRetryHidden = false;
-				} else {
-					pageError = cleaned;
-					// A genuine failure (PUT rejected, etc.): the alert's
-					// default reload is the right recovery.
-					pageRetry = null;
-					pageRetryHidden = false;
-				}
+				pageError = cleaned;
+				// A genuine failure (PUT rejected, etc.): the alert's
+				// default reload is the right recovery.
+				pageRetry = null;
+				pageRetryHidden = false;
 			}
 			throw e;
 		} finally {
@@ -2152,19 +2256,79 @@
 	<div class="match__output">
 		<span class="match__output-label">Output preview</span>
 		<div class="match__output-value">
-		{#if !outputScheme}
+		{#if !outputScheme && !settingsError}
 			<a href="/settings">{settingsLoaded ? 'Set an output scheme' : 'Check output settings'}</a>
 		{:else if !c.details.book}
 			<span>Select a record</span>
 		{:else if proposedRelativeName(c)}
 			<code>{proposedRelativeName(c)}</code>
+		{:else if !outputScheme}
+			<!-- A settings failure stands in for the missing scheme: say
+			     so truthfully (not "Resolving…", which implies a
+			     pending name) — the Retry settings note below is
+			     the recovery. -->
+			<span>Output settings unavailable</span>
 		{:else}
-			<!-- Scheme set, record selected, name not settled: the preview
-			     is queued, in flight, or retrying — all pending, never an
-			     empty scheme. -->
+			<!-- Scheme set, record selected, name not settled: the
+			     preview is queued, in flight, or retrying — all
+			     pending, never an empty scheme. -->
 			<span>Resolving…</span>
 		{/if}
 		</div>
+		{#if settingsError}
+			<!-- A /settings failure, shown WHATEVER the scheme value: a
+			     stale failure can stand even after a newer success set
+			     a nonempty scheme, and that must be visible (and
+			     retryable) rather than hidden behind the scheme.
+			     Retry re-fetches the settings WITHOUT reloading the
+			     batch (the candidates are untouched). -->
+			<span class="match__output-settings-error" role="note">
+				Output settings unavailable; previews are paused.
+				<button
+					type="button"
+					class="match__output-verify"
+					disabled={saving || removingMany || settingsLoading}
+					onclick={() => void loadSettings()}
+				>
+					Retry settings
+				</button>
+			</span>
+		{/if}
+		{#if c.details.book && effectiveMetaErrors[c.bookId]}
+			<!-- A failed saved-overrides GET: the row is out of the
+			     cache (not catalog-only null), so its preview path
+			     never settles and Save stays disabled. Retry
+			     re-fetches the overrides; on success the preview
+			     settles with the operator's manual overrides. -->
+			<span class="match__output-unverified" role="note">
+				Could not load saved overrides; retry.
+				<button
+					type="button"
+					class="match__output-verify match__output-overrides-retry"
+					disabled={saving || removingMany}
+					onclick={() => retryEffectiveMeta(c.bookId)}
+				>
+					Retry
+				</button>
+			</span>
+		{:else if c.details.book && !c.details.detailLoaded}
+			<!-- A by-ASIN fallback hit (or a failed detail fetch) carries
+			     no verified catalog metadata: the save is blocked until
+			     the canonical detail is loaded, so the preview shows
+			     the name that will actually be saved. Verify
+			     re-fetches the canonical detail (and release). -->
+			<span class="match__output-unverified" role="note">
+				Catalog details unverified; verify before saving.
+				<button
+					type="button"
+					class="match__output-verify"
+					disabled={saving || removingMany}
+					onclick={() => retryCandidate(c)}
+				>
+					Verify
+				</button>
+			</span>
+		{/if}
 		<details class="match__fullpath"><summary>Output path and naming details</summary><p>Preview only; the processor reports the final output path.</p><code>{fullOutputPath(c)}</code></details>
 	</div>
 {/snippet}
@@ -2224,7 +2388,7 @@
 						<Button
 							class="match__save"
 							loading={saving}
-							disabled={includedReadyCount === 0 || removingMany}
+							disabled={includedReadyCount === 0 || removingMany || !saveReady}
 							onclick={() => void saveMatches()}
 						>
 							{#if saving}
@@ -4714,6 +4878,13 @@
 	.match__output { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: 4px 14px; margin-top: 16px; padding: 12px 14px; border-top: 1px solid var(--m-border-soft); background: var(--m-surface); font-size: 14px; line-height: 1.5; color: var(--m-ink-2); overflow-wrap: anywhere; }
 	.match__output-label { font-size: 12px; font-weight: 500; color: var(--m-muted); }
 	.match__output-value { min-width: 0; }
+	.match__output-unverified { grid-column: 2; font-size: 12px; color: var(--m-amber, #b45309); }
+	/* A standalone note, not tied to a row: span BOTH columns (full width)
+	   so it does not auto-place in the label column and widen it. */
+	.match__output-settings-error { grid-column: 1 / -1; font-size: 12px; color: var(--m-amber, #b45309); }
+	.match__output-verify { padding: 1px 8px; border: 0; border-radius: 4px; background: transparent; color: var(--m-amber, #b45309); font: inherit; font-weight: 600; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+	.match__output-verify:hover { background: var(--m-surface-hover); }
+	.match__output-verify:disabled { opacity: .5; cursor: not-allowed; }
 	.match__output > .match__fullpath { grid-column: 2; margin-top: 0; }
 	.match__output code { font-size: 13px; color: var(--m-ink-2); }
 	.match__output a { color: var(--m-ink-2); text-decoration: underline; text-underline-offset: 3px; }
@@ -4741,6 +4912,7 @@
 		.match__chosen > .match__output { padding: 12px 16px; }
 		.match__output { grid-template-columns: minmax(0, 1fr); gap: 3px; }
 		.match__output > .match__fullpath { grid-column: 1; }
+		.match__output-unverified { grid-column: 1; }
 		.match__output-value > a { display: inline-flex; align-items: center; min-height: 44px; }
 		.match__editor-head, .match__source-nav { padding-left: 16px; padding-right: 16px; }
 	}
