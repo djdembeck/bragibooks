@@ -26,12 +26,12 @@ RUN apt-get update && \
     mkdir -p /config /input /output
 WORKDIR /app
 COPY --from=builder /build/bragibooks /usr/local/bin/
-# The authoritative processing cutover requires engine v2.2.0: schema 1
-# jobs, the canonical {book_id} token in supplied mode, and plural people
-# tokens (verified at startup via --capabilities, not the version string
-# alone). Pinned to the multi-arch INDEX digest, not an architecture
-# manifest digest.
-COPY --from=ghcr.io/djdembeck/m4b-merge:v2.2.1@sha256:e7f4264914a5e8564325c1dcf3da6a591b6528f2b256960bf3a69c3a695892a3 /usr/local/bin/m4b-merge /usr/local/bin/
+# The authoritative processing snapshot requires engine v2.3.0: schema 1
+# jobs, resolver 2, the canonical {book_id} token plus the {asin} and
+# {release_id} naming tokens in supplied mode, and plural people tokens
+# (verified at startup via --capabilities, not the version string alone).
+# Pinned to the multi-arch INDEX digest, not an architecture manifest digest.
+COPY --from=ghcr.io/djdembeck/m4b-merge:v2.3.0@sha256:f6ec53324c14b66728b0ad96abaa7c3448baab68f24ad187ad90502ae02656a4 /usr/local/bin/m4b-merge /usr/local/bin/
 COPY docker/entrypoint.sh /usr/local/bin/bragibooks-entrypoint
 RUN chmod 0755 /usr/local/bin/bragibooks-entrypoint
 # The image runs as root by default (matching the legacy image); the
