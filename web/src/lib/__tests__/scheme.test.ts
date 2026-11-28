@@ -16,7 +16,9 @@ const pluralTokens = [
 	{ name: 'series_position', value: 'series_position', example: '2' },
 	{ name: 'year', value: 'year', example: '1925' },
 	{ name: 'genre', value: 'genre', example: 'Fiction' },
-	{ name: 'book_id', value: 'book_id', example: '12345' }
+	{ name: 'book_id', value: 'book_id', example: '12345' },
+	{ name: 'asin', value: 'asin', example: 'B08XYZ1234' },
+	{ name: 'release_id', value: 'release_id', example: 'rel123abc456' }
 ];
 
 describe('validateScheme', () => {
@@ -102,6 +104,8 @@ describe('buildSuppliedMetadata', () => {
 			series_position: '2',
 			year: 1925,
 			book_id: '12345',
+			asin: 'B08XYZ1234',
+			release_id: 'rel123abc456',
 			genres: ['Fiction']
 		});
 		expect('metadata_id' in meta).toBe(false);

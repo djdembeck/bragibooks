@@ -347,6 +347,12 @@
 		const year = d.year ?? snapshot?.year ?? null;
 		if (year) metaPayload.year = year;
 		if (snapshot?.audiobookdb_book_id) metaPayload.book_id = snapshot.audiobookdb_book_id;
+		// The snapshot's captured identifiers resolve the {asin} and
+		// {release_id} tokens: the preview must carry the SAME values the
+		// queued job's snapshot sends (absent = no segment), so a preview
+		// path and the run path can never diverge on an id segment.
+		if (snapshot?.asin) metaPayload.asin = snapshot.asin;
+		if (snapshot?.audiobookdb_release_id) metaPayload.release_id = snapshot.audiobookdb_release_id;
 		return metaPayload;
 	});
 
@@ -1103,6 +1109,7 @@
 		book_id: 0,
 		audiobookdb_book_id: '',
 		audiobookdb_release_id: '',
+		asin: '',
 		title: '',
 		subtitle: '',
 		authors: [],

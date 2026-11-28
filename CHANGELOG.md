@@ -39,6 +39,19 @@ All notable changes to this project will be documented in this file. See [standa
   immutable per-book assets that a queued job keeps even after later edits.
   A queued job's frozen metadata, write policy, and asset references are
   unchanged by later edits (verified by behavior tests).
+- Output path naming gains the Audible ASIN and the selected AudiobookDB
+  release id: the `{asin}` token is **restored** (lost in the engine
+  cutover; the Python app supported it) and `{release_id}` is **added**.
+  The authoritative snapshot gains an `asin` column (migration v22) that
+  is captured explicitly at Match save and by updates that name an ASIN —
+  never backfilled from the book row's `books.asin`, so a historical
+  snapshot's ASIN stays empty until a Match save or an explicit ASIN
+  update rewrites it, and a selection change that omits the ASIN clears
+  it. Match saves and the metadata editor's preview send the same
+  identifiers the queued job will use. The engine resolver pin moves to
+  `"2"` (m4b-merge >= 2.3.0, schema_version stays 1): queued jobs
+  captured under resolver `"1"` must be re-previewed and requeued; their
+  stored identities are not rewritten.
 
 ### Fixed
 

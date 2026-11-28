@@ -127,7 +127,10 @@ func TestValidateCapabilitiesRejectsMissingScalarFields(t *testing.T) {
 	good := &Capabilities{
 		SchemaVersion:   AcceptedEngineSchemaVersion,
 		ResolverVersion: PinnedEngineResolverVersion,
-		PathTokens:      []PathToken{{Name: "book_id"}, {Name: "authors"}, {Name: "narrators"}},
+		PathTokens: []PathToken{
+			{Name: "book_id"}, {Name: "authors"}, {Name: "narrators"},
+			{Name: "asin"}, {Name: "release_id"},
+		},
 		FieldPolicies: FieldPolicies{
 			Values:       []string{WritePolicyValueWrite, WritePolicyValuePreserve, WritePolicyValueClear},
 			ScalarFields: SupportedWriteFields,
@@ -183,5 +186,26 @@ func TestValidateCapabilitiesRejectsMissingScalarFields(t *testing.T) {
 	emptyResolver.ResolverVersion = ""
 	if _, err := p.validateCapabilities(&emptyResolver); err == nil {
 		t.Fatal("engine with a missing resolver_version accepted; the identity comparison would be meaningless")
+	}
+	// An old-resolver engine ("1") speaks the pre-{asin}/{release_id}
+	// naming semantics: its identity comparison would reject every queued
+	// job, so the gate must refuse it at startup with a nameable error.
+	oldResolver := *good
+	oldResolver.ResolverVersion = "1"
+	if _, err := p.validateCapabilities(&oldResolver); err == nil {
+		t.Fatal("engine with the old resolver_version 1 accepted; queued jobs captured under 2 would be refused at run time")
+	}
+	// An engine that dropped one of the resolver-2 naming tokens would
+	// boot, then fail every {asin}/{release_id} path format at run time:
+	// the gate must name the missing token at startup.
+	noAsin := *good
+	noAsin.PathTokens = []PathToken{{Name: "book_id"}, {Name: "authors"}, {Name: "narrators"}, {Name: "release_id"}}
+	if _, err := p.validateCapabilities(&noAsin); err == nil {
+		t.Fatal("engine without the {asin} token accepted; an {asin} path format would fail at job time")
+	}
+	noReleaseID := *good
+	noReleaseID.PathTokens = []PathToken{{Name: "book_id"}, {Name: "authors"}, {Name: "narrators"}, {Name: "asin"}}
+	if _, err := p.validateCapabilities(&noReleaseID); err == nil {
+		t.Fatal("engine without the {release_id} token accepted; a {release_id} path format would fail at job time")
 	}
 }

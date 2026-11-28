@@ -41,7 +41,11 @@ export function buildSuppliedMetadata(tokens: EngineToken[]): Record<string, unk
 		authors: people('authors', 'author'),
 		narrators: people('narrators', 'narrator')
 	};
-	for (const key of ['subtitle', 'series_name', 'series_position', 'year', 'book_id']) {
+	// asin and release_id are the resolver-2 identifiers: the sample
+	// resolves them from the engine's examples so a Settings example with
+	// {asin}/{release_id} tokens renders the same segments a queued job
+	// would (absent token = no key, matching toSupplied's nil omission).
+	for (const key of ['subtitle', 'series_name', 'series_position', 'year', 'book_id', 'asin', 'release_id']) {
 		const v = value(key);
 		if (v) meta[key] = key === 'year' ? Number(v) : v;
 	}

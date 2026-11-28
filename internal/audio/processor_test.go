@@ -26,7 +26,7 @@ func TestCheckVersionForUsesCandidatesOwnReport(t *testing.T) {
 	// shared dir would let the last write win for every path.
 	live := writeVersionFake(t, t.TempDir(), "2.4.1")
 	oldCandidate := writeVersionFake(t, t.TempDir(), "1.0.0")
-	newCandidate := writeVersionFake(t, t.TempDir(), "2.2.0")
+	newCandidate := writeVersionFake(t, t.TempDir(), "2.3.0")
 	proc := NewProcessor(live, "", "", 1, "{author}/{title}", "info")
 
 	// Candidate below the floor, live binary current: the live cache must

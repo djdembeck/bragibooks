@@ -1366,6 +1366,14 @@
 			.find((v) => v !== '');
 		if (subtitle) meta.subtitle = subtitle;
 		if (book.id) meta.book_id = book.id;
+		// The identifiers the save captures: the selection's external ASIN
+		// (the same extractAsin buildUpdate sends) and the selected release
+		// id. Included only when non-empty so the preview payload matches
+		// the snapshot (absent = no segment), and a {asin}/{release_id}
+		// scheme renders the same path here as the queued job will.
+		const asin = extractAsin(book.external) ?? '';
+		if (asin) meta.asin = asin;
+		if (release?.id) meta.release_id = release.id;
 		const year = Number(yearOf(releaseDate));
 		if (Number.isFinite(year) && year > 0) meta.year = year;
 		// Same series normalization the save captures: the stored books.series
@@ -1813,9 +1821,14 @@
 			.join(', ');
 		return {
 			title: release?.title || book?.title || candidate.title,
-			asin: extractAsin(book?.external) || undefined,
+			// ALWAYS send both identifiers (never undefined): omission/null
+			// is treated as UNCHANGED by the Go patch handler, so the empty
+			// string is what clears a stale value when this selection has
+			// no ASIN (or no release) — the snapshot's ASIN follows the
+			// selection, and the release id must match the book saved.
+			asin: extractAsin(book?.external) ?? '',
 			audiobookdb_book_id: book?.id,
-			audiobookdb_release_id: release?.id,
+			audiobookdb_release_id: release?.id ?? '',
 			description: book?.description || undefined,
 			release_date: releaseDate,
 			series: series || undefined,

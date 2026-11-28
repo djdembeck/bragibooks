@@ -406,6 +406,7 @@ export interface BookMetadataSnapshot {
 	book_id: number;
 	audiobookdb_book_id: string;
 	audiobookdb_release_id: string;
+	asin: string;
 	title: string;
 	subtitle: string;
 	authors: string[];
