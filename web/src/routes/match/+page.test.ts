@@ -211,7 +211,25 @@ function wireApi(
 		}
 		return {};
 	});
-	postMock.mockResolvedValue({ relative_path: 'Winter’s Lament.m4b' });
+	// Resolves a preview path the way the engine would for these tests:
+	// substitute {title} and {asin} from the posted metadata into the
+	// posted scheme, keeping any literal segment. The preview mock must
+	// return a path DERIVED from the posted metadata (not a constant) so
+	// the preflight's resolved-path comparison sees real divergence.
+	function resolveTestPath(body: { metadata: Record<string, unknown>; path_format: string }): string {
+		const title = String(body.metadata.title ?? '');
+		const asin = String(body.metadata.asin ?? '');
+		return body.path_format
+			.replaceAll('{title}', title)
+			.replaceAll('{asin}', asin)
+			.replace(/[\\\/]/g, '_');
+	}
+	postMock.mockImplementation(
+		async (path: string, body: Record<string, unknown>) =>
+			path === '/engine/preview'
+				? { relative_path: resolveTestPath(body as { metadata: Record<string, unknown>; path_format: string }) }
+				: {}
+	);
 }
 
 describe('match engine-preview payload', () => {
@@ -419,7 +437,7 @@ describe('match ASIN fast path', () => {
 		// carries it. The mock detail (the /search/books/ response) is the
 		// source of truth here. The by-asin route gets its own overrides
 		// map; it carries the SAME `external` ASIN as the canonical detail
-		// so the naming fingerprint is stable (the series change alone
+		// so the resolved path is stable (the series change alone
 		// would not alter the {title}/{asin} scheme's path).
 		wireApi(
 			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }], series: [{ name: 'Grim Hollow', id: 's1', position: 2 }] },
@@ -525,8 +543,8 @@ describe('match ASIN fast path', () => {
 		await mountAndSettle();
 		// The detail fetch ran once (and failed) during autoMatch: the
 		// candidate is still savable on the by-asin hit (which carries the
-		// SAME `external` ASIN as the canonical detail, so the naming
-		// fingerprint is stable across the preflight refetch).
+		// SAME `external` ASIN as the canonical detail, so the resolved
+		// path is stable across the preflight refetch).
 		expect(callsWith('/search/books/')).toHaveLength(1);
 		const save = mountTarget?.querySelector<HTMLButtonElement>('button.match__save');
 		expect(save).not.toBeNull();
@@ -700,7 +718,7 @@ describe('match ASIN fast path', () => {
 			{},
 			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } },
 			undefined,
-			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] }, // same ASIN as canonical detail (stable fingerprint)
+			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] }, // same ASIN as canonical detail (stable resolved path)
 			{},
 			b2 // the title-search hit the operator would pick
 		);
@@ -1049,15 +1067,16 @@ describe('match ASIN fast path', () => {
 		}
 	});
 
-	it('aborts the save when the canonical detail changes the output name (preview fingerprint)', async () => {
+	it('aborts the save when the canonical detail changes the resolved output path', async () => {
 		// A by-ASIN fallback hit lacks `external` (no ASIN); with a
 		// {title}/{asin} scheme the preview the operator sees has no ASIN.
 		// The save's preflight fetches the canonical detail, which
-		// DISCOVERS the ASIN — the naming fingerprint changes. The save must
+		// DISCOVERS the ASIN — the resolved path changes. The save must
 		// abort BEFORE any PUT (the operator never approved the new name),
 		// set the "verified catalog details changed the output name" page
-		// error, and hide the Retry action. A second save (now loaded) PUTs
-		// the verified ASIN.
+		// error, hide the Retry action, and keep Save DISABLED until the
+		// preview resolves to the new path. Once it does, a second save
+		// PUTs the verified ASIN.
 		wireApi(
 			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
 			{},
@@ -1067,18 +1086,26 @@ describe('match ASIN fast path', () => {
 			{}
 		);
 		const base = getMock.getMockImplementation()!;
+		// The scheme uses {asin}, so the discovered ASIN changes the path.
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') {
+				return { output_scheme: '{title}/{asin}', output_dir: '/out' };
+			}
+			return base(path);
+		});
 		let detailCalls = 0;
+		const base2 = getMock.getMockImplementation()!;
 		getMock.mockImplementation(async (path: string) => {
 			if (path.startsWith('/search/books/')) {
 				detailCalls += 1;
 				// The detail 500s on the autoMatch fetch (call 1), leaving
 				// the candidate unverified (detailLoaded=false). The
 				// preflight refetch (call 2) SUCCEEDS with the canonical
-				// detail, which carries `external` — the fingerprint change.
+				// detail, which carries `external` — the path change.
 				if (detailCalls === 1) throw new Error('API 500: internal server error');
-				return base(path);
+				return base2(path);
 			}
-			return base(path);
+			return base2(path);
 		});
 		await mountAndSettle();
 		// The detail 500ed on autoMatch: the candidate is unverified.
@@ -1088,12 +1115,20 @@ describe('match ASIN fast path', () => {
 		const onUnhandled = () => {};
 		process.on('unhandledRejection', onUnhandled);
 		try {
+			// The preview is dispatched on a timer; the operator cannot
+			// save until it settles (Save is disabled until the scheme is
+			// resolved). Wait for the approved (no-ASIN) path to render.
+			await vi.waitUntil(
+				() => (mountTarget?.querySelector('.match__output')?.textContent ?? '').includes('Winter’s Lament'),
+				{ timeout: 4000, interval: 5 }
+			);
 			const save = mountTarget?.querySelector<HTMLButtonElement>('button.match__save');
 			expect(save).not.toBeNull();
+			expect(save!.disabled).toBe(false);
 			save!.click();
-			// The preflight refetch SUCCEEDS (call 2) but the fingerprint
-			// changed (the by-asin hit had no ASIN, the canonical detail
-			// does): the save aborts BEFORE any PUT.
+			// The preflight refetch SUCCEEDS (call 2) but the resolved
+			// path changed (the by-asin hit had no ASIN, the canonical
+			// detail does): the save aborts BEFORE any PUT.
 			await vi.waitUntil(
 				() => mountTarget?.querySelector('.match__alert') != null,
 				{ timeout: 4000, interval: 5 }
@@ -1107,7 +1142,20 @@ describe('match ASIN fast path', () => {
 			// The candidate is now loaded (detailLoaded=true) with the
 			// canonical detail: the unverified note is gone.
 			expect(mountTarget?.querySelector('.match__output-unverified')).toBeNull();
-			// A SECOND save (now loaded) PUTs the verified ASIN.
+			// The re-approval gate: Save is DISABLED while the preview
+			// has not resolved to the new (ASIN) path yet.
+			const saveDisabled = () => {
+				const s = mountTarget?.querySelector<HTMLButtonElement>('button.match__save');
+				return s?.disabled ?? true;
+			};
+			// The preview effect re-runs from the updated details and
+			// resolves the ASIN path; once it does, the expected path
+			// matches and Save re-enables.
+			await vi.waitUntil(() => !saveDisabled(), { timeout: 4000, interval: 5 });
+			// The preview now shows the ASIN path.
+			const previewName = mountTarget?.querySelector('.match__output');
+			expect(previewName?.textContent).toContain('B00B5HZGUG');
+			// A SECOND save (re-approval satisfied) PUTs the verified ASIN.
 			const save2 = mountTarget?.querySelector<HTMLButtonElement>('button.match__save');
 			expect(save2).not.toBeNull();
 			save2!.click();
@@ -1123,15 +1171,18 @@ describe('match ASIN fast path', () => {
 		}
 	});
 
-	it('saves when the fingerprint is stable across the preflight (no-change case)', async () => {
-		// The by-asin hit carries the SAME `external` ASIN as the canonical
-		// detail: the naming fingerprint is stable across the preflight
-		// refetch, so the save does NOT abort and PUTs on the first attempt.
+	it('saves when the resolved path is unchanged across the preflight (no-change case)', async () => {
+		// Scheme {title}: the canonical detail DISCOVERS an ASIN the by-asin
+		// hit lacked, but the configured scheme does not use {asin}, so the
+		// resolved path is identical. The save must NOT abort and PUTs on
+		// the first attempt (no re-approval gate).
 		wireApi(
 			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
 			{},
 			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } },
-			() => ({ ...BOOK, external: [{ type: 'amazon', id: 'B00B5HZGUG' }] })
+			// The by-asin hit is {...BOOK} — no `external` (unverified).
+			undefined,
+			{}
 		);
 		const base = getMock.getMockImplementation()!;
 		let detailCalls = 0;
@@ -1140,8 +1191,8 @@ describe('match ASIN fast path', () => {
 				detailCalls += 1;
 				// The detail 500s on the autoMatch fetch (call 1), leaving
 				// the candidate unverified. The preflight refetch (call 2)
-				// SUCCEEDS with the same `external` ASIN — stable
-				// fingerprint, no abort.
+				// SUCCEEDS with the canonical detail (which has the ASIN),
+				// but the {title} path is unchanged — no abort.
 				if (detailCalls === 1) throw new Error('API 500: internal server error');
 				return base(path);
 			}
@@ -1152,15 +1203,17 @@ describe('match ASIN fast path', () => {
 		const save = mountTarget?.querySelector<HTMLButtonElement>('button.match__save');
 		expect(save).not.toBeNull();
 		save!.click();
-		// The preflight refetch succeeds with a STABLE fingerprint: the
-		// save proceeds and PUTs.
+		// The preflight refetch succeeds with an UNCHANGED resolved path:
+		// the save proceeds and PUTs on the first attempt.
 		await vi.waitUntil(
 			() => putMock.mock.calls.length > 0,
 			{ timeout: 4000, interval: 5 }
 		);
 		const body = putMock.mock.calls[0][1] as Record<string, unknown>;
 		expect(body.asin).toBe('B00B5HZGUG');
-		// No page error (the fingerprint did not change).
+		// No page error (the resolved path did not change).
 		expect(mountTarget?.querySelector('.match__alert')).toBeNull();
+		// No re-approval gate was set: Save stays enabled.
+		expect(save!.disabled).toBe(false);
 	});
 });

@@ -116,6 +116,16 @@
 	// it), a reload would discard the operator's unsaved selections and a
 	// re-save is meaningless until they re-review: hide the Retry button.
 	let pageRetryHidden = $state(false);
+	// When the preflight discovers that the canonical detail changes the
+	// resolved output path, the operator must see the new preview before
+	// saving again. This map tracks the EXPECTED canonical path per book;
+	// Save is disabled until the preview effect resolves that exact path.
+	let previewReapproval = $state<Record<number, string>>({});
+	const reapprovalPending = $derived(
+		Object.entries(previewReapproval).some(
+			([bookId, expected]) => (outputPreviews[Number(bookId)] ?? '') !== expected
+		)
+	);
 	// Prevents the empty state from flashing before the first request starts.
 	let initialLoadComplete = $state(false);
 
@@ -268,10 +278,13 @@
 		await dl.run(async () => {
 			// A reload rebuilds the candidates from scratch: a leftover
 			// save-retry closure would re-run a save against a fresh batch,
-			// so clear it (and the hidden flag) alongside the error.
+			// so clear it (and the hidden flag) alongside the error. An
+			// expected re-approval path belongs to the OLD batch; clear it
+			// so it cannot strand the Save button on the new one.
 			pageError = null;
 			pageRetry = null;
 			pageRetryHidden = false;
+			previewReapproval = {};
 			try {
 				// Naming preview needs the root + scheme.
 				try {
@@ -629,6 +642,10 @@
 		candidate.selectedReleaseId = null;
 		candidate.details = { book: null, release: null, detailLoaded: false };
 		candidate.manualPick = manual;
+		// A new selection makes any expected re-approval path obsolete
+		// (it was computed for the previous edition): clear it so it
+		// cannot strand the Save button.
+		delete previewReapproval[candidate.bookId];
 		closePicker();
 		try {
 			// A freshly fetched book is always the canonical detail (the
@@ -685,6 +702,10 @@
 		candidate.selectedReleaseId = releaseId;
 		candidate.releaseError = null;
 		candidate.releaseLoading = true;
+		// A new edition makes any expected re-approval path obsolete
+		// (it was computed for the previous release): clear it so it
+		// cannot strand the Save button.
+		delete previewReapproval[candidate.bookId];
 		try {
 			const release = await getReleaseDetail(releaseId);
 			if (seq !== candidate.seq) return;
@@ -1405,6 +1426,34 @@
 		return base;
 	}
 
+	// Resolves a candidate's EFFECTIVE preview path for a given book/release
+	// (the same payload the preview effect posts): the override layer is
+	// applied on top of the base capture, then the engine resolves the
+	// configured scheme. Returns '' on any failure (the caller treats an
+	// empty path as "no approved name to compare against").
+	async function resolvePreviewPath(
+		bookId: number,
+		book: AudiobookDBBook,
+		release: AudiobookDBRelease | null
+	): Promise<string> {
+		if (!(bookId in effectiveMetaCache)) {
+			await ensureEffectiveMeta(bookId);
+		}
+		const eff = effectiveMetaCache[bookId] ?? null;
+		const meta = eff
+			? effectivePreviewMeta(eff, book, release)
+			: captureMetadata(book, release);
+		try {
+			const resp = await post<{ relative_path: string }>('/engine/preview', {
+				metadata: meta,
+				path_format: outputScheme
+			});
+			return resp.relative_path;
+		} catch {
+			return '';
+		}
+	}
+
 	// Trims the rune set Go's unicode.IsSpace covers (what
 	// strings.TrimSpace in genreTitles, internal/api/snapshot.go,
 	// trims); the class mirrors IsSpace, which excludes U+FEFF.
@@ -1855,6 +1904,10 @@
 
 	async function saveMatches(scope?: MatchCandidate[]) {
 		if (removingMany || saving) return;
+		// A preflight discovered that the canonical detail changes the
+		// resolved output path: the operator must see the updated preview
+		// (and re-approve) before the save can run again.
+		if (reapprovalPending) return;
 		// Unscoped (the Save button) saves every currently savable source.
 		// Scoped (a save-failure Retry) saves ONLY the sources approved for
 		// that attempt: recomputing isSavable would queue a source that
@@ -1912,15 +1965,22 @@
 				if (candidate.details.detailLoaded) continue;
 				const book = candidate.details.book;
 				if (!book) continue;
-				// The naming fingerprint the preview the operator approved
-				// was built from (the same captureMetadata payload the
-				// preview posts). A by-ASIN fallback hit lacks `external`,
-				// so a {title}/{asin} scheme previews without an ASIN; the
-				// canonical detail below may discover one, changing the
-				// output name the operator never saw.
-				const beforeFp = JSON.stringify(
-					captureMetadata(book, candidate.details.release)
-				);
+				// The resolved path the operator approved (the preview the
+				// save button enabled from). A by-ASIN fallback hit lacks
+				// `external`, so a {title}/{asin} scheme previews without an
+				// ASIN; the canonical detail below may discover one,
+				// changing the output path the operator never saw. Read the
+				// settled preview when it is; the preview is dispatched on a
+				// timer, so a not-yet-settled path is resolved here directly
+				// (deterministic, independent of the render timer).
+				let approvedPath = outputPreviews[candidate.bookId] ?? '';
+				if (approvedPath === '') {
+					approvedPath = await resolvePreviewPath(
+						candidate.bookId,
+						book,
+						candidate.details.release
+					);
+				}
 				const detail = await getBookDetail(book.id);
 				// A pick issued before the save can still resolve during this
 				// await: it moves selectedBookId to the new book, and the
@@ -1933,15 +1993,21 @@
 				}
 				candidate.details = { book: detail, release: candidate.details.release, detailLoaded: true };
 				// The canonical detail may carry metadata (an ASIN, a
-				// subtitle, people) the fallback hit lacked: the naming
-				// fingerprint the operator approved no longer matches what
-				// the save would capture. Abort BEFORE any PUT so the
-				// preview (which reruns from the updated details) shows the
-				// real name; the operator must press Save again.
-				const afterFp = JSON.stringify(
-					captureMetadata(detail, candidate.details.release)
+				// subtitle) the fallback hit lacked. Compare the EFFECTIVE
+				// RESOLVED PATH (the configured scheme against the
+				// override-layered metadata), not the raw metadata: a
+				// scheme that does not use the changed field must not
+				// abort. Abort BEFORE any PUT when the path changed (or
+				// the approved preview was never settled) so the operator
+				// sees the real name; Save re-enables once the preview
+				// resolves to the expected path (previewReapproval).
+				const canonicalPath = await resolvePreviewPath(
+					candidate.bookId,
+					detail,
+					candidate.details.release
 				);
-				if (beforeFp !== afterFp) {
+				if (approvedPath === '' || canonicalPath !== approvedPath) {
+					previewReapproval[candidate.bookId] = canonicalPath;
 					throw new PreviewChangedDuringSave(candidate.title);
 				}
 			}
@@ -2023,9 +2089,10 @@
 	}
 
 	// Thrown (and caught) by saveMatches when the canonical detail fetch
-	// changes the naming fingerprint (the same payload the preview posts):
-	// the output name the operator approved would not be the one saved.
-	// Carries the candidate title for the page error message.
+	// changes the EFFECTIVE RESOLVED OUTPUT PATH (the configured scheme
+	// against the override-layered metadata): the output path the operator
+	// approved would not be the one saved. Carries the candidate title for
+	// the page error message.
 	class PreviewChangedDuringSave extends Error {}
 
 	function buildUpdate(candidate: MatchCandidate): UpdateBookRequest {
@@ -2271,7 +2338,7 @@
 						<Button
 							class="match__save"
 							loading={saving}
-							disabled={includedReadyCount === 0 || removingMany}
+							disabled={includedReadyCount === 0 || removingMany || reapprovalPending}
 							onclick={() => void saveMatches()}
 						>
 							{#if saving}
