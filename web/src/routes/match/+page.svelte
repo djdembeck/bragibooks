@@ -282,17 +282,32 @@
 	// reload the batch: this is callable on its own (the "Retry settings"
 	// action) and leaves the loaded candidates untouched — only the preview
 	// inputs change, so the preview effect re-runs from them.
-	async function loadSettings() {
+	// A request SEQUENCE guards against overlapping retries: a stale
+	// response (an older failure that settles AFTER a newer success) must
+	// not overwrite the fresh values. Only the latest request applies.
+	let settingsSeq = 0;
+	let settingsLoading = $state(false);
+	// Exported (part of the component's public API, exposed on the Svelte 5
+	// mount() proxy) so the "Retry settings" action and a concurrent reload
+	// share one sequenced path.
+	export async function loadSettings() {
+		const seq = ++settingsSeq;
+		settingsLoading = true;
 		try {
 			const settings = await get<Settings>('/settings');
+			if (seq !== settingsSeq) return; // a newer request superseded it
 			outputDir = settings.output_dir || '';
 			outputScheme = settings.output_scheme || '';
 			settingsLoaded = true;
 			settingsError = null;
 		} catch (e) {
 			// Previews stay visibly unresolved (the empty state offers a
-			// retry); the batch itself is unaffected.
+			// retry); the batch itself is unaffected. A stale failure
+			// (superseded by a newer request) must not clear a success.
+			if (seq !== settingsSeq) return;
 			settingsError = toCleanedError(e);
+		} finally {
+			if (seq === settingsSeq) settingsLoading = false;
 		}
 	}
 
@@ -2252,7 +2267,7 @@
 					<button
 						type="button"
 						class="match__output-verify"
-						disabled={saving || removingMany}
+						disabled={saving || removingMany || settingsLoading}
 						onclick={() => void loadSettings()}
 					>
 						Retry settings
@@ -2282,7 +2297,7 @@
 				Could not load saved overrides; retry.
 				<button
 					type="button"
-					class="match__output-verify"
+					class="match__output-verify match__output-overrides-retry"
 					disabled={saving || removingMany}
 					onclick={() => retryEffectiveMeta(c.bookId)}
 				>

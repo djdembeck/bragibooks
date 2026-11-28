@@ -965,8 +965,10 @@ describe('match ASIN fast path', () => {
 	it('clears a failed saved-overrides GET on retry and settles the preview with the override', async () => {
 		// A FAILED overrides GET must not cache null (the valid "no
 		// overrides" state): the row stays out of the cache, its preview
-		// path never settles, and Save stays disabled. Retry re-fetches;
-		// on success the preview settles WITH the operator's override.
+		// path never settles, and Save stays disabled. The detail fetch
+		// SUCCEEDS (the row is verified), so the test exercises ONLY the
+		// overrides path. The overrides counter is scoped to
+		// /books/7/metadata, not the /search/books/ detail request.
 		wireApi(
 			{},
 			{},
@@ -983,34 +985,25 @@ describe('match ASIN fast path', () => {
 				if (metaCalls === 1) throw new Error('API 500: internal server error');
 				return { overrides: { title: 'Overridden Title' } };
 			}
-			if (path.startsWith('/search/books/')) {
-				// The canonical detail 500s on the autoMatch fetch (so the
-				// row starts unverified); the Verify re-fetch succeeds.
-				if (callsWith('/search/books/').length === 0) {
-					throw new Error('API 500: internal server error');
-				}
-			}
 			return base(path);
 		});
 		await mountAndSettle();
-		// The detail 500'd on the autoMatch fetch: the row is unverified
-		// (Save disabled). Verify re-fetches the canonical detail (which
-		// now succeeds), verifying the row and running the preview effect.
-		expect(callsWith('/search/books/')).toHaveLength(1);
-		expect(saveButton()?.disabled).toBe(true);
-		verifyButton()!.click();
-		// Verified (detail loaded). The preview effect now runs and the
-		// overrides GET fails: the row is out of the cache (not
-		// catalog-only null), so its preview path never settles and Save
-		// stays disabled. The note offers a Retry.
+		// The detail fetch succeeded: the row is verified. The preview
+		// effect now runs and the overrides GET fails: the row is out of
+		// the cache (not catalog-only null), so its preview path never
+		// settles and Save stays disabled. The note offers a Retry.
 		const overridesNote = noteWithText('saved overrides');
 		expect(overridesNote).not.toBeNull();
 		expect(saveButton()?.disabled).toBe(true);
-		// Retry clears the error and re-fetches the overrides; on success
-		// the preview settles WITH the override, enabling Save.
-		overridesNote!.querySelector<HTMLButtonElement>('button')!.click();
+		// Click the OVERRIDES retry action specifically (its stable class,
+		// not the .match__output-verify Verify button).
+		const overridesRetry = mountTarget?.querySelector<HTMLButtonElement>('.match__output-overrides-retry');
+		expect(overridesRetry).not.toBeNull();
+		overridesRetry!.click();
 		flushSync();
+		// On success the preview settles WITH the override, enabling Save.
 		await waitSaveEnabled();
+		expect(metaCalls).toBe(2);
 		saveButton()!.click();
 		await vi.waitUntil(() => putMock.mock.calls.length > 0, { timeout: 4000, interval: 5 });
 		// The settled preview used the OVERRIDE, not the catalog value.
@@ -1058,5 +1051,56 @@ describe('match ASIN fast path', () => {
 		expect(saveButton()?.disabled).toBe(false);
 		saveButton()!.click();
 		await vi.waitUntil(() => putMock.mock.calls.length > 0, { timeout: 4000, interval: 5 });
+	});
+
+	it('keeps a successful /settings load when a stale failure settles after it', async () => {
+		// Overlapping /settings requests must be sequenced: a STALE failure
+		// (an OLDER request that settles AFTER a newer success) must not
+		// overwrite the fresh values. The initial load fails (note shown);
+		// the operator retries (call 2), which FAILS SLOWLY (30 ms); a
+		// concurrent loadSettings (call 3) SUCCEEDS FAST and settles FIRST.
+		// The slow failure (call 2) then settles LAST — it is stale (seq 2
+		// < current seq 3) and must not clear the success.
+		wireApi(
+			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } }
+		);
+		const base = getMock.getMockImplementation()!;
+		let settingsCalls = 0;
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') {
+				const n = ++settingsCalls;
+				if (n === 1) throw new Error('API 500: internal server error');
+				if (n === 2) {
+					// The retry: fails, but SLOWLY, so it settles AFTER the
+					// concurrent success (call 3).
+					await new Promise<void>((r) => setTimeout(r, 30));
+					throw new Error('API 500: internal server error');
+				}
+				return base(path);
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		// The initial settings GET failed: the note offers a retry.
+		await vi.waitUntil(() => noteWithText('Output settings'), { timeout: 4000, interval: 5 });
+		const settingsNote = noteWithText('Output settings');
+		expect(settingsNote).not.toBeNull();
+		// Click the retry (call 2, the slow failure) and, concurrently,
+		// fire a second loadSettings (call 3, the fast success). The fast
+		// success settles first (seq 3, current); the slow failure settles
+		// last (seq 2, stale) and must not clear it.
+		settingsNote!.querySelector<HTMLButtonElement>('button')!.click();
+		flushSync();
+		void (component as unknown as { loadSettings: () => Promise<void> }).loadSettings();
+		await vi.waitUntil(() => settingsCalls >= 3, { timeout: 4000, interval: 5 });
+		// The successful load stands: the stale failure did not clear it,
+		// so no settings-error note and the previews can settle.
+		await vi.waitUntil(() => !noteWithText('Output settings'), { timeout: 4000, interval: 5 });
+		expect(noteWithText('Output settings')).toBeNull();
+		// The scheme is populated, so the previews settle and Save enables.
+		await waitSaveEnabled();
+		expect(saveButton()?.disabled).toBe(false);
 	});
 });
