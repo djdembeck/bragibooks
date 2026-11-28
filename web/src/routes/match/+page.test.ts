@@ -955,10 +955,13 @@ describe('match ASIN fast path', () => {
 
 	function noteWithText(text: string): HTMLSpanElement | null {
 		const needle = text.toLowerCase();
+		// Both the per-row notes (.match__output-unverified) and the
+		// settings-error note (.match__output-settings-error, rendered
+		// regardless of the scheme value) are searched.
 		return (
-			[...(mountTarget?.querySelectorAll<HTMLSpanElement>('.match__output-unverified') ?? [])].find(
-				(n) => (n.textContent ?? '').toLowerCase().includes(needle)
-			) ?? null
+			[
+				...(mountTarget?.querySelectorAll<HTMLSpanElement>('.match__output-unverified, .match__output-settings-error') ?? [])
+			].find((n) => (n.textContent ?? '').toLowerCase().includes(needle)) ?? null
 		);
 	}
 
@@ -1094,10 +1097,16 @@ describe('match ASIN fast path', () => {
 		settingsNote!.querySelector<HTMLButtonElement>('button')!.click();
 		flushSync();
 		void (component as unknown as { loadSettings: () => Promise<void> }).loadSettings();
+		// All three requests have been ISSUED; the slow failure (call 2,
+		// 30 ms) has NOT settled yet.
 		await vi.waitUntil(() => settingsCalls >= 3, { timeout: 4000, interval: 5 });
+		// Give the slow failure (call 2) time to SETTLE. It settles after
+		// the fast success (call 3); without the seq guard it would set
+		// settingsError here and re-show the note, so this delay is what
+		// makes the assertion below load-bearing.
+		await new Promise<void>((r) => setTimeout(r, 100));
 		// The successful load stands: the stale failure did not clear it,
 		// so no settings-error note and the previews can settle.
-		await vi.waitUntil(() => !noteWithText('Output settings'), { timeout: 4000, interval: 5 });
 		expect(noteWithText('Output settings')).toBeNull();
 		// The scheme is populated, so the previews settle and Save enables.
 		await waitSaveEnabled();

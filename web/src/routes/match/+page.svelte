@@ -2256,37 +2256,39 @@
 	<div class="match__output">
 		<span class="match__output-label">Output preview</span>
 		<div class="match__output-value">
-		{#if !outputScheme}
-			{#if settingsError}
-				<!-- A transient /settings failure left the scheme
-				     empty: every preview is skipped. Retry
-				     re-fetches the settings WITHOUT reloading
-				     the batch (the candidates are untouched). -->
-				<span class="match__output-unverified" role="note">
-					Output settings unavailable; previews are paused.
-					<button
-						type="button"
-						class="match__output-verify"
-						disabled={saving || removingMany || settingsLoading}
-						onclick={() => void loadSettings()}
-					>
-						Retry settings
-					</button>
-				</span>
-			{:else}
-				<a href="/settings">{settingsLoaded ? 'Set an output scheme' : 'Check output settings'}</a>
-			{/if}
+		{#if !outputScheme && !settingsError}
+			<a href="/settings">{settingsLoaded ? 'Set an output scheme' : 'Check output settings'}</a>
 		{:else if !c.details.book}
 			<span>Select a record</span>
 		{:else if proposedRelativeName(c)}
 			<code>{proposedRelativeName(c)}</code>
 		{:else}
-			<!-- Scheme set, record selected, name not settled: the preview
-			     is queued, in flight, or retrying — all pending, never an
-			     empty scheme. -->
+			<!-- Scheme set (or a settings error stands in for it), record
+			     selected, name not settled: the preview is queued, in
+			     flight, or retrying — all pending, never an empty
+			     scheme. -->
 			<span>Resolving…</span>
 		{/if}
 		</div>
+		{#if settingsError}
+			<!-- A /settings failure, shown WHATEVER the scheme value: a
+			     stale failure can stand even after a newer success set
+			     a nonempty scheme, and that must be visible (and
+			     retryable) rather than hidden behind the scheme.
+			     Retry re-fetches the settings WITHOUT reloading the
+			     batch (the candidates are untouched). -->
+			<span class="match__output-settings-error" role="note">
+				Output settings unavailable; previews are paused.
+				<button
+					type="button"
+					class="match__output-verify"
+					disabled={saving || removingMany || settingsLoading}
+					onclick={() => void loadSettings()}
+				>
+					Retry settings
+				</button>
+			</span>
+		{/if}
 		{#if c.details.book && effectiveMetaErrors[c.bookId]}
 			<!-- A failed saved-overrides GET: the row is out of the
 			     cache (not catalog-only null), so its preview path
