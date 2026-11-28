@@ -1056,6 +1056,32 @@ describe('match ASIN fast path', () => {
 		await vi.waitUntil(() => putMock.mock.calls.length > 0, { timeout: 4000, interval: 5 });
 	});
 
+	it('shows a truthful status (not Resolving…) when settings are unavailable', async () => {
+		// With no scheme AND a settings error, the value area must NOT say
+		// "Resolving…" (which implies a pending name). It says "Output
+		// settings unavailable" and the Retry settings note is present.
+		wireApi(
+			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } }
+		);
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') throw new Error('API 500: internal server error');
+			return base(path);
+		});
+		await mountAndSettle();
+		// The settings GET failed: the note is shown.
+		const settingsNote = noteWithText('Output settings');
+		expect(settingsNote).not.toBeNull();
+		// The value area shows the truthful status, not "Resolving…".
+		const valueArea = mountTarget?.querySelector('.match__output-value');
+		expect(valueArea).not.toBeNull();
+		const valueText = (valueArea?.textContent ?? '').trim();
+		expect(valueText).toBe('Output settings unavailable');
+		expect(valueText).not.toContain('Resolving');
+	});
+
 	it('keeps a successful /settings load when a stale failure settles after it', async () => {
 		// Overlapping /settings requests must be sequenced: a STALE failure
 		// (an OLDER request that settles AFTER a newer success) must not

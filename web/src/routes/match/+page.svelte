@@ -2262,11 +2262,16 @@
 			<span>Select a record</span>
 		{:else if proposedRelativeName(c)}
 			<code>{proposedRelativeName(c)}</code>
+		{:else if !outputScheme}
+			<!-- A settings failure stands in for the missing scheme: say
+			     so truthfully (not "Resolving…", which implies a
+			     pending name) — the Retry settings note below is
+			     the recovery. -->
+			<span>Output settings unavailable</span>
 		{:else}
-			<!-- Scheme set (or a settings error stands in for it), record
-			     selected, name not settled: the preview is queued, in
-			     flight, or retrying — all pending, never an empty
-			     scheme. -->
+			<!-- Scheme set, record selected, name not settled: the
+			     preview is queued, in flight, or retrying — all
+			     pending, never an empty scheme. -->
 			<span>Resolving…</span>
 		{/if}
 		</div>
@@ -4874,6 +4879,9 @@
 	.match__output-label { font-size: 12px; font-weight: 500; color: var(--m-muted); }
 	.match__output-value { min-width: 0; }
 	.match__output-unverified { grid-column: 2; font-size: 12px; color: var(--m-amber, #b45309); }
+	/* A standalone note, not tied to a row: span BOTH columns (full width)
+	   so it does not auto-place in the label column and widen it. */
+	.match__output-settings-error { grid-column: 1 / -1; font-size: 12px; color: var(--m-amber, #b45309); }
 	.match__output-verify { padding: 1px 8px; border: 0; border-radius: 4px; background: transparent; color: var(--m-amber, #b45309); font: inherit; font-weight: 600; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
 	.match__output-verify:hover { background: var(--m-surface-hover); }
 	.match__output-verify:disabled { opacity: .5; cursor: not-allowed; }
