@@ -105,6 +105,12 @@
 	}
 
 	let candidates = $state<MatchCandidate[]>([]);
+	// Exported (on the Svelte 5 mount() proxy) so tests can reach the live
+	// candidate rows (the picker UI is focused-mode-only). A getter keeps it
+	// internal state (not a prop, which a SvelteKit page does not receive).
+	export function getCandidates(): MatchCandidate[] {
+		return candidates;
+	}
 	const dl: DelayedLoadState = delayedLoad({ delay: 200 });
 	let saving = $state(false);
 	let pageError = $state<CleanedAdbError | null>(null);
@@ -301,10 +307,17 @@
 			settingsLoaded = true;
 			settingsError = null;
 		} catch (e) {
-			// Previews stay visibly unresolved (the empty state offers a
-			// retry); the batch itself is unaffected. A stale failure
-			// (superseded by a newer request) must not clear a success.
+			// A refresh failure must INVALIDATE the active settings: leaving
+			// a previous outputScheme/outputDir in place would keep previews
+			// (and Save) naming from STALE settings the operator no longer
+			// trusts. Clear them so the preview effect stops and saveReady
+			// is false; the Retry settings action restores them. A stale
+			// failure (superseded by a newer request) must not clear a
+			// success.
 			if (seq !== settingsSeq) return;
+			settingsLoaded = false;
+			outputScheme = '';
+			outputDir = '';
 			settingsError = toCleanedError(e);
 		} finally {
 			if (seq === settingsSeq) settingsLoading = false;
@@ -622,7 +635,9 @@
 
 	// ── Selection + edition changes (race-guarded) ─────────────
 
-	async function selectResult(
+	// Exported (on the Svelte 5 mount() proxy) so tests can drive a pick
+	// directly (the picker UI is focused-mode-only).
+	export async function selectResult(
 		candidate: MatchCandidate,
 		bookId: string,
 		manual: boolean
@@ -668,9 +683,19 @@
 		// releases list still contains it.
 		const keepReleaseId =
 			candidate.details.book?.id === bookId ? candidate.selectedReleaseId : null;
-		// The row's PREVIOUS record, kept so a failed re-fetch (a Verify)
-		// can restore the unverified hit instead of erroring the row.
-		const priorDetails = candidate.details;
+		// The row's FULL previous selection state, kept so a failed re-fetch
+		// (a Verify / alternate pick) restores EVERYTHING — not just
+		// details. Restoring details alone would leave selectedBookId
+		// pointing at the attempted pick (and selectedReleaseId cleared),
+		// so isSavable could silently drop a verified, preview-settled row
+		// from the save set.
+		const priorSelection = {
+			selectedBookId: candidate.selectedBookId,
+			selectedReleaseId: candidate.selectedReleaseId,
+			details: candidate.details,
+			manualPick: candidate.manualPick,
+			asinPick: candidate.asinPick
+		};
 		candidate.loading = true;
 		candidate.error = null;
 		candidate.releaseError = null;
@@ -726,10 +751,16 @@
 			// by-ASIN hit stays selected and unverified (the operator can
 			// Verify again) rather than becoming an errored, unsavable row
 			// with no record. A genuinely failed FIRST match still errors
-			// (it had no previous record to keep).
+			// (it had no previous record to keep). The FULL selection is
+			// restored — selectedBookId/selectedReleaseId as well as
+			// details — so a verified row is not dropped from the save set.
 			if (seq === candidate.seq) {
-				if (priorDetails.book != null) {
-					candidate.details = priorDetails;
+				if (priorSelection.details.book != null) {
+					candidate.selectedBookId = priorSelection.selectedBookId;
+					candidate.selectedReleaseId = priorSelection.selectedReleaseId;
+					candidate.details = priorSelection.details;
+					candidate.manualPick = priorSelection.manualPick;
+					candidate.asinPick = priorSelection.asinPick;
 				} else {
 					candidate.error = toCleanedError(new Error('catalog record unavailable'));
 					candidate.details = { book: null, release: null, detailLoaded: false };
@@ -1315,6 +1346,13 @@
 	// series, genres) — so the name shown here is the name the job will
 	// publish. No local token substitution: the engine owns the resolver.
 	let outputPreviews = $state<Record<number, string>>({});
+	// A PER-BOOK preview-failure flag. A persistently failing preview
+	// (engine down, invalid format for this engine) would otherwise look
+	// exactly like a PENDING preview ("Resolving…" forever, outputPreviews
+	// empty). Recording the failure lets the row show a distinct
+	// "preview failed" status with a Retry, and keeps Save disabled while
+	// it stands. Cleared on a successful settle or an explicit retry.
+	let previewErrors = $state<Record<number, boolean>>({});
 	// Bounded concurrency for batch mode: every row previews its own capture
 	// payload (batch mode shows one row per source, so a focused-only
 	// request left every other row without a name). The bookkeeping (what
@@ -1403,6 +1441,16 @@
 		void ensureEffectiveMeta(bookId);
 	}
 
+	// The "retry" action for a FAILED preview: clear the per-book failure and
+	// re-wake the effect. The effect re-wants the row (no longer skipped),
+	// plan() requeues it (the failed settle dropped its payload/preview), and
+	// it re-dispatches. On success the preview settles and the failure
+	// clears.
+	function retryPreview(bookId: number) {
+		delete previewErrors[bookId];
+		previewBatchVersion++;
+	}
+
 	$effect(() => {
 		void previewBatchVersion;
 		void effectiveMetaVersion;
@@ -1420,6 +1468,12 @@
 				// purpose (not catalog-only null), so its preview path
 				// never settles and Save stays disabled. Do NOT refetch
 				// here — only the explicit Retry re-requests it.
+				continue;
+			}
+			if (c.bookId in previewErrors) {
+				// A FAILED preview: stop re-dispatching every backoff tick
+				// (the row reads "preview failed", not "Resolving…"). Only
+				// the explicit Retry re-wants it.
 				continue;
 			}
 			if (!(c.bookId in effectiveMetaCache)) {
@@ -1461,6 +1515,14 @@
 					// permanent pending row).
 				} finally {
 					settle(batch, d.id, d.payload, d.gen, { ok, value });
+					// Track the per-book failure so a persistently failing
+					// preview reads as "failed" (with a Retry), not as a
+					// pending "Resolving…" forever. A success clears it.
+					if (ok) {
+						delete previewErrors[d.id];
+					} else {
+						previewErrors[d.id] = true;
+					}
 					// Sync the render state: settled values and pending
 					// slots both live in the module's bookkeeping now.
 					outputPreviews = { ...batch.previews };
@@ -2268,6 +2330,11 @@
 			     pending name) — the Retry settings note below is
 			     the recovery. -->
 			<span>Output settings unavailable</span>
+		{:else if c.bookId in previewErrors}
+			<!-- A persistently FAILED preview: not "Resolving…"
+			     (that implies a pending name) — say it failed. The
+			     Retry note below re-dispatches. -->
+			<span>Output name preview failed</span>
 		{:else}
 			<!-- Scheme set, record selected, name not settled: the
 			     preview is queued, in flight, or retrying — all
@@ -2291,6 +2358,22 @@
 					onclick={() => void loadSettings()}
 				>
 					Retry settings
+				</button>
+			</span>
+		{/if}
+		{#if c.details.book && c.bookId in previewErrors}
+			<!-- A persistently FAILED preview: distinct from a pending
+			     "Resolving…". Save stays disabled while it stands; Retry
+			     clears the failure and re-dispatches the preview. -->
+			<span class="match__output-unverified" role="note">
+				Output name preview failed; retry.
+				<button
+					type="button"
+					class="match__output-verify match__output-preview-retry"
+					disabled={saving || removingMany}
+					onclick={() => retryPreview(c.bookId)}
+				>
+					Retry
 				</button>
 			</span>
 		{/if}
