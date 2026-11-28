@@ -47,20 +47,32 @@ vi.mock('#lib/components/index.js', () => {
 		anchor.before(el);
 	};
 	// Renders the real `.match__alert` container the page wraps it in, plus
-	// a clickable Retry button when onretry is supplied — so the page-error
+	// a clickable Retry button while onretry is supplied — so the page-error
 	// retry test can exercise the actual retry path (not just assert the
-	// container appeared).
+	// container appeared). Svelte re-invokes a function component when a
+	// read prop changes (the Button stub's live getters rely on the same
+	// behavior), so the stub is IDEMPOTENT: it removes any button a prior
+	// invocation left and appends one only while onretry is present. This
+	// mirrors the real Alert's {#if onretry} — the stale-scope rejection
+	// sets onretry to undefined and the button must disappear.
 	const Alert = (anchor: ChildNode, props: { onretry?: () => void }) => {
 		const wrap = document.createElement('div');
 		wrap.className = 'match__alert';
-		if (props.onretry) {
-			const btn = document.createElement('button');
-			btn.type = 'button';
-			btn.className = 'match__alert-retry';
-			btn.textContent = 'Retry';
-			btn.onclick = props.onretry;
-			wrap.appendChild(btn);
-		}
+		const btn = document.createElement('button');
+		btn.type = 'button';
+		btn.className = 'match__alert-retry';
+		btn.textContent = 'Retry';
+		btn.onclick = () => props.onretry?.();
+		// A Svelte function component runs once; onretry changes later, so
+		// expose a live `hidden` getter reading the props proxy (the same
+		// pattern as the Button stub's `disabled` getter). The real Alert's
+		// {#if onretry} removes the button when onretry is undefined; the
+		// stub keeps it in the DOM and hides it instead.
+		Object.defineProperty(btn, 'hidden', {
+			get: () => !props.onretry,
+			configurable: true
+		});
+		wrap.appendChild(btn);
 		anchor.before(wrap);
 	};
 	return {
@@ -938,7 +950,96 @@ describe('match ASIN fast path', () => {
 			expect(putMock.mock.calls.some((c) => (c[0] as string).includes('/books/8'))).toBe(false);
 		} finally {
 			// Let any in-flight fire-and-forget work settle before the handler
-			// is removed, so a rejection does not surface as unhandled.
+			// is removed, so a rejection does not surface as an unhandled error.
+			await drain();
+			process.off('unhandledRejection', onUnhandled);
+		}
+	});
+
+	it('hides Retry when the scoped retry finds the batch changed', async () => {
+		// The ASIN-verification failure (book 7's detail 500s) sets pageRetry
+		// to a scoped re-save. If the operator then un-includes the approved
+		// source, the scope is STALE: the re-save must reject it with a
+		// "batch changed" error and HIDE the Retry button — a reload (the
+		// alert's fallback) would discard the operator's unsaved selections,
+		// and a re-save is meaningless until they re-review.
+		wireApi(
+			{},
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } },
+			() => ({ ...BOOK, external: [] }), // by-asin hit (book + release set)
+			{},
+			{},
+			undefined,
+			false
+		);
+		const base = getMock.getMockImplementation()!;
+		let b1Calls = 0;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search/books/b1')) {
+				b1Calls += 1;
+				// The detail 500s on every fetch (autoMatch + save preflight).
+				if (b1Calls <= 2) throw new Error('API 500: internal server error');
+				return base(path);
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		// Book 7 is savable (by-asin hit: book + release set) but unverified
+		// (detail 500s). Its include checkbox renders in batch mode.
+		expect(b1Calls).toBe(1);
+		const include7 = mountTarget?.querySelector<HTMLInputElement>(
+			'input[aria-label="Include Winter’s Lament.mp3 in this save"]'
+		);
+		expect(include7).not.toBeNull();
+		const onUnhandled = () => {};
+		process.on('unhandledRejection', onUnhandled);
+		try {
+			const save = mountTarget?.querySelector<HTMLButtonElement>('button.match__save');
+			expect(save).not.toBeNull();
+			save!.click();
+			// The first save's preflight re-fetches book 7 (500s): the page
+			// error surfaces WITH a Retry button (the scoped re-save).
+			let retryBtn: HTMLButtonElement | null = null;
+			await vi.waitUntil(
+				() => {
+					retryBtn = mountTarget?.querySelector<HTMLButtonElement>('.match__alert-retry') ?? null;
+					return retryBtn != null;
+				},
+				{ timeout: 4000, interval: 5 }
+			);
+			expect(retryBtn).not.toBeNull();
+			expect(putMock.mock.calls).toHaveLength(0);
+			// Now un-include the approved source: the failed save's scope
+			// (book 7) is no longer savable. Re-query the checkbox in case
+			// the DOM re-rendered after the save failed.
+			const include7Now = mountTarget?.querySelector<HTMLInputElement>(
+				'input[aria-label="Include Winter’s Lament.mp3 in this save"]'
+			);
+			expect(include7Now).not.toBeNull();
+			include7Now!.click();
+			flushSync();
+			// Clicking Retry re-runs the save SCOPED to book 7, which is no
+			// longer savable — the scope check rejects it with the "batch
+			// changed" error and hides the Retry button.
+			retryBtn!.click();
+			flushSync();
+			// The "batch changed" error renders its alert container, and the
+			// Retry button is HIDDEN (onretry is undefined; the stub exposes
+			// a live `hidden` getter, the real Alert removes the button).
+			expect(mountTarget?.querySelector('.match__alert')).not.toBeNull();
+			const retryAfter = mountTarget?.querySelector<HTMLButtonElement>('.match__alert-retry');
+			expect(retryAfter).not.toBeNull();
+			expect(retryAfter!.hidden).toBe(true);
+			// No save ran, and no reload was triggered by the rejection.
+			expect(putMock.mock.calls).toHaveLength(0);
+			const pendingGets = getMock.mock.calls.filter(
+				(c) => (c[0] as string).startsWith('/books?')
+			).length;
+			expect(pendingGets).toBe(1);
+		} finally {
+			// Let any in-flight fire-and-forget work settle before the handler
+			// is removed, so a rejection does not surface as an unhandled error.
 			await drain();
 			process.off('unhandledRejection', onUnhandled);
 		}

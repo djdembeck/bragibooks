@@ -112,6 +112,10 @@
 	// re-runs the save (keeping the operator's manual selections/exclusions);
 	// every other page error falls back to loadPending (a full reload).
 	let pageRetry = $state<(() => void) | null>(null);
+	// When the batch changed since a failed save (the scoped retry rejected
+	// it), a reload would discard the operator's unsaved selections and a
+	// re-save is meaningless until they re-review: hide the Retry button.
+	let pageRetryHidden = $state(false);
 	// Prevents the empty state from flashing before the first request starts.
 	let initialLoadComplete = $state(false);
 
@@ -264,9 +268,10 @@
 		await dl.run(async () => {
 			// A reload rebuilds the candidates from scratch: a leftover
 			// save-retry closure would re-run a save against a fresh batch,
-			// so clear it alongside the error.
+			// so clear it (and the hidden flag) alongside the error.
 			pageError = null;
 			pageRetry = null;
+			pageRetryHidden = false;
 			try {
 				// Naming preview needs the root + scheme.
 				try {
@@ -323,6 +328,7 @@
 			} catch (e) {
 				pageError = toCleanedError(e);
 				pageRetry = null;
+				pageRetryHidden = false;
 			}
 		});
 		initialLoadComplete = true;
@@ -826,6 +832,7 @@
 		} catch (e) {
 			pageError = toCleanedError(e);
 			pageRetry = null;
+			pageRetryHidden = false;
 			candidate.removing = false;
 			candidate.removingConfirming = false;
 			candidate._removeSnapshot = undefined;
@@ -1864,7 +1871,11 @@
 						rateLimited: false,
 						raw: 'batch changed since failed save'
 					};
+					// A reload would discard the operator's unsaved selections
+					// and a re-save is meaningless until they re-review: hide
+					// the Retry button for this error.
 					pageRetry = null;
+					pageRetryHidden = true;
 					return;
 				}
 			}
@@ -1873,6 +1884,7 @@
 		saving = true;
 		pageError = null;
 		pageRetry = null;
+		pageRetryHidden = false;
 		// Capture each candidate's identity at the moment the save starts.
 		// A selection change (selectResult / chooseRelease) bumps seq and
 		// swaps the book/release; if one lands mid-preflight, the preflight
@@ -1939,6 +1951,7 @@
 				// to THIS attempt's set so a retry cannot queue a source
 				// that became savable after the failure.
 				pageRetry = () => void saveMatches(ready);
+				pageRetryHidden = false;
 			} else {
 				const failed = candidates.find(
 					(c) => ready.includes(c) && !c.details.detailLoaded && c.details.book
@@ -1953,11 +1966,13 @@
 					// an unscoped retry could queue a source that became
 					// savable after the failure — so scope to this attempt.
 					pageRetry = () => void saveMatches(ready);
+					pageRetryHidden = false;
 				} else {
 					pageError = cleaned;
 					// A genuine failure (PUT rejected, etc.): the alert's
 					// default reload is the right recovery.
 					pageRetry = null;
+					pageRetryHidden = false;
 				}
 			}
 			throw e;
@@ -2259,8 +2274,10 @@
 		<div class="match__alert">
 			<!-- The ASIN-verification and selection-changed failures set
 				pageRetry (re-run the save, keeping manual selections); every
-				other page error falls back to a full reload (loadPending). -->
-			<Alert variant="error" onretry={pageRetry ?? loadPending}>
+				other page error falls back to a full reload (loadPending).
+				The stale-scope rejection hides Retry (a reload would discard
+				unsaved selections and a re-save needs a re-review). -->
+			<Alert variant="error" onretry={pageRetryHidden ? undefined : (pageRetry ?? loadPending)}>
 				{pageError.message}
 				<ErrorDetail raw={pageError.raw} needsSettings={pageError.needsSettings} />
 			</Alert>
