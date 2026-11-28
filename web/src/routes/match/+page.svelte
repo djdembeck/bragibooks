@@ -1912,6 +1912,15 @@
 				if (candidate.details.detailLoaded) continue;
 				const book = candidate.details.book;
 				if (!book) continue;
+				// The naming fingerprint the preview the operator approved
+				// was built from (the same captureMetadata payload the
+				// preview posts). A by-ASIN fallback hit lacks `external`,
+				// so a {title}/{asin} scheme previews without an ASIN; the
+				// canonical detail below may discover one, changing the
+				// output name the operator never saw.
+				const beforeFp = JSON.stringify(
+					captureMetadata(book, candidate.details.release)
+				);
 				const detail = await getBookDetail(book.id);
 				// A pick issued before the save can still resolve during this
 				// await: it moves selectedBookId to the new book, and the
@@ -1923,6 +1932,18 @@
 					throw selectionChangedDuringSave();
 				}
 				candidate.details = { book: detail, release: candidate.details.release, detailLoaded: true };
+				// The canonical detail may carry metadata (an ASIN, a
+				// subtitle, people) the fallback hit lacked: the naming
+				// fingerprint the operator approved no longer matches what
+				// the save would capture. Abort BEFORE any PUT so the
+				// preview (which reruns from the updated details) shows the
+				// real name; the operator must press Save again.
+				const afterFp = JSON.stringify(
+					captureMetadata(detail, candidate.details.release)
+				);
+				if (beforeFp !== afterFp) {
+					throw new PreviewChangedDuringSave(candidate.title);
+				}
 			}
 			if (ready.some(selectionStale)) throw selectionChangedDuringSave();
 			// Build every payload SYNCHRONOUSLY (no await between the
@@ -1941,7 +1962,19 @@
 			await goto('/process');
 		} catch (e) {
 			const cleaned = toCleanedError(e);
-			if (e instanceof SelectionChangedDuringSave) {
+			if (e instanceof PreviewChangedDuringSave) {
+				pageError = {
+					...cleaned,
+					message: `The verified catalog details changed the output name for ${e.message}; review the updated preview and save again.`
+				};
+				// The preview now reflects the canonical detail; a retry
+				// would re-preflight against already-loaded details and
+				// pass, but the operator must see the new name first.
+				// Hide the Retry action (a reload would discard the
+				// operator's unsaved selections).
+				pageRetry = null;
+				pageRetryHidden = true;
+			} else if (e instanceof SelectionChangedDuringSave) {
 				pageError = {
 					...cleaned,
 					message: 'The selection changed while preparing the save; review and save again.'
@@ -1988,6 +2021,12 @@
 	function selectionChangedDuringSave(): SelectionChangedDuringSave {
 		return new SelectionChangedDuringSave('selection changed during save');
 	}
+
+	// Thrown (and caught) by saveMatches when the canonical detail fetch
+	// changes the naming fingerprint (the same payload the preview posts):
+	// the output name the operator approved would not be the one saved.
+	// Carries the candidate title for the page error message.
+	class PreviewChangedDuringSave extends Error {}
 
 	function buildUpdate(candidate: MatchCandidate): UpdateBookRequest {
 		const book = candidate.details.book;
@@ -2165,6 +2204,14 @@
 			<span>Resolving…</span>
 		{/if}
 		</div>
+		{#if c.details.book && !c.details.detailLoaded}
+			<!-- A by-ASIN fallback hit (or a failed detail fetch) carries no
+			     verified catalog metadata: the save's preflight fetches the
+			     canonical detail, which may change the output name (an
+			     ASIN, a subtitle). Flag the preview so the operator knows
+			     the saved name may differ from what is shown. -->
+			<span class="match__output-unverified" role="note">Catalog details unverified; the saved name may change.</span>
+		{/if}
 		<details class="match__fullpath"><summary>Output path and naming details</summary><p>Preview only; the processor reports the final output path.</p><code>{fullOutputPath(c)}</code></details>
 	</div>
 {/snippet}
@@ -4714,6 +4761,7 @@
 	.match__output { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: 4px 14px; margin-top: 16px; padding: 12px 14px; border-top: 1px solid var(--m-border-soft); background: var(--m-surface); font-size: 14px; line-height: 1.5; color: var(--m-ink-2); overflow-wrap: anywhere; }
 	.match__output-label { font-size: 12px; font-weight: 500; color: var(--m-muted); }
 	.match__output-value { min-width: 0; }
+	.match__output-unverified { grid-column: 2; font-size: 12px; color: var(--m-amber, #b45309); }
 	.match__output > .match__fullpath { grid-column: 2; margin-top: 0; }
 	.match__output code { font-size: 13px; color: var(--m-ink-2); }
 	.match__output a { color: var(--m-ink-2); text-decoration: underline; text-underline-offset: 3px; }
@@ -4741,6 +4789,7 @@
 		.match__chosen > .match__output { padding: 12px 16px; }
 		.match__output { grid-template-columns: minmax(0, 1fr); gap: 3px; }
 		.match__output > .match__fullpath { grid-column: 1; }
+		.match__output-unverified { grid-column: 1; }
 		.match__output-value > a { display: inline-flex; align-items: center; min-height: 44px; }
 		.match__editor-head, .match__source-nav { padding-left: 16px; padding-right: 16px; }
 	}
