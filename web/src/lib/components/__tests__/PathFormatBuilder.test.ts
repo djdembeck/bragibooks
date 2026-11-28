@@ -1,5 +1,5 @@
 import { flushSync, mount, unmount, type Component } from 'svelte';
-import { setEngineTokens } from '#lib/scheme.js';
+import { SAMPLE_BOOK_ID, setEngineTokens } from '#lib/scheme.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import PFBProbe from './PFBProbe.svelte';
 
@@ -51,6 +51,43 @@ describe('PathFormatBuilder example root', () => {
 		flushSync();
 		expect(code!.textContent).toBe('/new/shelf/A/T.m4a');
 		expect(postMock.mock.calls.length).toBe(postsBefore); // no refetch
+
+		unmount(comp);
+		target.remove();
+	});
+
+	it('previews with a Bragi-shaped book id and explains the omitted metadata_id', async () => {
+		// #555: the sample payload used to copy the engine's catalog-id
+		// examples, so {book_id} rendered as a number and {metadata_id} was
+		// dropped without explanation. The preview must send the ADB-shaped
+		// sample and the builder must say why metadata_id is omitted.
+		vi.useFakeTimers();
+		setEngineTokens([
+			{ name: 'title', value: 'title', example: 'T' },
+			{ name: 'book_id', value: 'canonical ADB book id', example: '575' },
+			{ name: 'metadata_id', value: 'catalog lookup id', example: 'B08XYZ1234' }
+		]);
+		postMock.mockResolvedValue({ relative_path: `${SAMPLE_BOOK_ID}/T.m4a` });
+		const target = document.createElement('div');
+		document.body.appendChild(target);
+		const comp = mount(PFBProbe as Component, {
+			target,
+			props: {
+				value: '{metadata_id}/{book_id}/{title}',
+				initialOutputDir: '/out',
+				onInit: () => {}
+			}
+		});
+		flushSync();
+		await vi.advanceTimersByTimeAsync(300);
+		flushSync();
+
+		const [, payload] = postMock.mock.calls[0];
+		expect(payload.metadata.book_id).toBe(SAMPLE_BOOK_ID);
+		expect('metadata_id' in payload.metadata).toBe(false);
+		expect(target.querySelector('.pbf-preview')!.textContent).toBe(`/out/${SAMPLE_BOOK_ID}/T.m4a`);
+		const warning = target.querySelector('.pbf-warning');
+		expect(warning?.textContent).toContain('{metadata_id} is omitted from Bragi output paths');
 
 		unmount(comp);
 		target.remove();
