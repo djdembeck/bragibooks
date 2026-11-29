@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -636,9 +637,15 @@ func applyFileMode(result *JobRunResult, inputs []string, mode string) string {
 	// A symlinked source must not be moved or linked: os.Rename moves
 	// the link itself and os.Link hard-links the link (not its target),
 	// so a relative file symlink can install a broken link over the
-	// processed output. Lstat rejects anything but a regular file.
+	// processed output. Lstat rejects anything but a regular file. The
+	// inode identity is captured here so the symlink mode can later
+	// confirm the installed target is THIS file, not a same-named
+	// replacement (EvalSymlinks compares pathnames, not inodes).
+	var srcIno uint64
 	if fi, err := os.Lstat(src); err != nil || !fi.Mode().IsRegular() {
 		return fmt.Sprintf("file mode %q: source %s is not a regular file (symlink?) — kept the processed copy", mode, src)
+	} else if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		srcIno = st.Ino
 	}
 
 	switch mode {
@@ -692,7 +699,15 @@ func applyFileMode(result *JobRunResult, inputs []string, mode string) string {
 		if merr != nil {
 			return fmt.Sprintf("file mode symlink: %v — kept the processed copy", merr)
 		}
-		defer os.RemoveAll(tmp)
+		// The backup is the recovery copy once the link replaces
+		// `out`; a failed rollback must not let the deferred cleanup
+		// delete it.
+		keepTmp := false
+		defer func() {
+			if !keepTmp {
+				os.RemoveAll(tmp)
+			}
+		}()
 		// Keep the processed output's inode alive under the temp dir
 		// (a hardlink, not a second full copy — same filesystem, no
 		// extra space, permissions intact) so a failed install or
@@ -724,13 +739,28 @@ func applyFileMode(result *JobRunResult, inputs []string, mode string) string {
 		// pre-check above and the rename (the rename itself cannot
 		// fail, since it only replaces a regular file with a link in
 		// the same directory). Verify the INSTALLED link resolves to
-		// the source; on mismatch restore the processed copy from the
-		// backup hardlink, which is why the backup is kept until this
-		// point.
+		// the source AND is the same inode that passed the initial
+		// regular-file check — EvalSymlinks compares pathnames, so a
+		// source replaced in place by a different file would pass the
+		// path check alone. On mismatch restore the processed copy
+		// from the backup hardlink, which is why the backup is kept
+		// until this point.
 		got, gerr := filepath.EvalSymlinks(out)
-		if gerr != nil || got != want {
+		var targetIno uint64
+		if gerr == nil {
+			if lfi, lerr := os.Lstat(got); lerr == nil {
+				if lst, ok := lfi.Sys().(*syscall.Stat_t); ok {
+					targetIno = lst.Ino
+				}
+			}
+		}
+		if gerr != nil || got != want || (srcIno != 0 && targetIno != srcIno) {
 			if rerr := os.Rename(backupPath, out); rerr != nil {
-				return fmt.Sprintf("file mode symlink: installed link does not resolve to the source, and the processed copy could not be restored: %v", rerr)
+				// The backup is the only recovery copy left; retain
+				// it (skip the temp cleanup) and report its path so
+				// the processed output stays recoverable.
+				keepTmp = true
+				return fmt.Sprintf("file mode symlink: installed link does not resolve to the source, and the processed copy could not be restored (%v) — the processed output is retained at %s", rerr, backupPath)
 			}
 			return "file mode symlink: installed link does not resolve to the source — restored the processed copy"
 		}
