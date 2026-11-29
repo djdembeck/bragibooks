@@ -7,12 +7,13 @@ import (
 
 // TestMain installs the engine's verified path-token vocabulary (the real
 // startup path does this from --capabilities): validation is
-// capability-driven, so the suite needs the engine's token set, which no
-// longer includes the legacy {asin} token.
+// capability-driven, so the suite needs the engine's token set, which
+// includes the {asin} and {release_id} tokens (resolver "2").
 func TestMain(m *testing.M) {
 	SetPathFormatTokens([]string{
 		"author", "authors", "narrator", "narrators", "title", "subtitle",
 		"series_name", "series_position", "year", "genre", "metadata_id", "book_id",
+		"asin", "release_id",
 	})
 	m.Run()
 }
@@ -47,10 +48,13 @@ func TestValidatePathFormat(t *testing.T) {
 		{name: "closed unicode brace is an unsupported token", template: "{author}/{.Grüße}", wantErrFr: `unsupported token {.Grüße}`},
 		// E0: a closed brace expression the engine does not know is rejected
 		// by the engine's parser, so it must be rejected here too.
-		{name: "unsupported token rejected", template: "{asin}", wantErrFr: `unsupported token {asin}`},
+		{name: "unsupported token rejected", template: "{isbn}", wantErrFr: `unsupported token {isbn}`},
 		{name: "unsupported token mid-scheme", template: "{author}/{isbn}/{title}", wantErrFr: `unsupported token {isbn}`},
 		// A token the engine knows stays valid.
 		{name: "known token accepted", template: "{author}/{title}/{book_id}"},
+		// The {asin} and {release_id} tokens (resolver "2") are supported.
+		{name: "asin token accepted", template: "{asin}"},
+		{name: "release_id token accepted", template: "{title}/{release_id}"},
 		// An UNCLOSED brace is literal text (the legacy pass-through), not a
 		// token: no E0, only the placeholder/element rules apply.
 		{name: "unclosed brace is literal text", template: "vol {x", wantErrFr: "must include at least one placeholder"},

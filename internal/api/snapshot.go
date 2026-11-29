@@ -48,11 +48,15 @@ type SnapshotChapter struct {
 // by array position, so the operator's ordering is the output ordering
 // (#479). ADBBookID is the canonical AudiobookDB book id that feeds the
 // {book_id} token (#480), distinct from the legacy ASIN and the provider
-// metadata_id.
+// metadata_id. ASIN is the book's Audible ASIN captured EXPLICITLY at
+// Match save (or by an update that names an ASIN): it feeds the {asin}
+// naming token and is never backfilled from books.asin — a historical
+// row stays ” until a Match save or an explicit ASIN update rewrites it.
 type BookSnapshot struct {
 	BookID       int64  `json:"book_id"`
 	ADBBookID    string `json:"audiobookdb_book_id"`
 	ADBReleaseID string `json:"audiobookdb_release_id"`
+	ASIN         string `json:"asin"`
 	Title        string `json:"title"`
 	// Subtitle is the independently captured subtitle value: the selected
 	// release's own subtitle, falling back to the book's, then the book's
@@ -81,7 +85,12 @@ type BookSnapshot struct {
 // toSupplied converts a snapshot into the engine's input_supplied payload.
 // The captured ADBBookID is forwarded as book_id so the {book_id} naming
 // token (#480) resolves to the canonical AudiobookDB book id; the engine
-// (>= 2.2.0) accepts a supplied book_id directly.
+// (>= 2.2.0) accepts a supplied book_id directly. The explicitly captured
+// ASIN and the selected release id are forwarded as asin/release_id (engine
+// >= 2.3.0, resolver "2") so the {asin} and {release_id} naming tokens
+// resolve to exactly what the snapshot captured: an empty (blank) value is
+// omitted (nil), never sent as "", so a segment-less book stays
+// segment-less.
 func (s *BookSnapshot) toSupplied() audio.SuppliedMetadata {
 	// authors must serialize as an array (even when empty): the engine's
 	// SuppliedInput.authors is a Vec<String> whose serde default accepts a
@@ -112,6 +121,12 @@ func (s *BookSnapshot) toSupplied() audio.SuppliedMetadata {
 	}
 	if s.ADBBookID != "" {
 		meta.BookID = &s.ADBBookID
+	}
+	if asin := strings.TrimSpace(s.ASIN); asin != "" {
+		meta.ASIN = &asin
+	}
+	if releaseID := strings.TrimSpace(s.ADBReleaseID); releaseID != "" {
+		meta.ReleaseID = &releaseID
 	}
 	return meta
 }
@@ -199,6 +214,14 @@ func snapshotRelevantChanged(req *UpdateBookRequest) bool {
 //     INVALIDATES the row (deletes it) and reports 500: a book with no
 //     snapshot row is refused at queue time with an explicit re-match and
 //     re-preview message, never run on stale data.
+//
+// The snapshotASIN parameter is nil: a historical capture (the editor's
+// first-time row creation, save, and reset) stores the ASIN the capture
+// itself names — which, with no Match save in flight, is the existing
+// row's captured ASIN or empty for a first capture. It must NOT read
+// books.asin: a stale books.asin from a pre-cutover edit would be
+// promoted into the snapshot and name output the operator never selected
+// through Match (the explicit-capture rule, migration v22).
 func (h *Handler) captureSnapshot(ctx context.Context, bookID int64, changed bool) (catalogDegraded bool, err error) {
 	// The per-book lock spans the WHOLE capture, starting with the reads:
 	// the book row, the ordered people, and the existing snapshot are all
@@ -217,7 +240,7 @@ func (h *Handler) captureSnapshot(ctx context.Context, bookID int64, changed boo
 	if h.svc.ProcessingSvc != nil {
 		defer h.svc.ProcessingSvc.lockBookCover(bookID)()
 	}
-	return h.captureSnapshotUnlocked(ctx, bookID, changed)
+	return h.captureSnapshotUnlocked(ctx, bookID, changed, nil)
 }
 
 // captureSnapshotUnlocked is the capture core with the per-book lock
@@ -225,7 +248,15 @@ func (h *Handler) captureSnapshot(ctx context.Context, bookID int64, changed boo
 // writes AND the capture, so an enqueue in that window cannot freeze the
 // pre-update snapshot; a sync.Mutex is not re-entrant, so the locked
 // wrapper above must not call this while holding the lock).
-func (h *Handler) captureSnapshotUnlocked(ctx context.Context, bookID int64, changed bool) (catalogDegraded bool, err error) {
+//
+// snapshotASIN is the AUTHORITATIVE snapshot ASIN for this capture:
+// non-nil means "store this value (trimmed; empty clears)", nil means
+// "preserve the existing snapshot's ASIN, or empty when there is no row".
+// It is never read from books.asin here: the explicit-capture rule (v22)
+// is that a historical capture must not promote a stale books.asin into
+// the snapshot, and a Match save's ASIN is the request's own value, not
+// the row the caller just wrote.
+func (h *Handler) captureSnapshotUnlocked(ctx context.Context, bookID int64, changed bool, snapshotASIN *string) (catalogDegraded bool, err error) {
 	var (
 		title, description, series, releaseDate, coverURL string
 		adbBook, adbRelease                               sql.NullString
@@ -298,6 +329,19 @@ func (h *Handler) captureSnapshotUnlocked(ctx context.Context, bookID int64, cha
 		if sameBook && existing.ADBReleaseID == snap.ADBReleaseID {
 			snap.Subtitle = existing.Subtitle
 		}
+	}
+
+	// The snapshot ASIN follows the authoritative-capture rule (v22): a
+	// non-nil snapshotASIN stores the trimmed value (empty clears — a
+	// selection change that omitted the ASIN must not let the previous
+	// one survive); a nil snapshotASIN preserves the existing row's
+	// captured ASIN, or empty for a first capture. books.asin is NEVER
+	// read here, so a historical first capture on a book whose books.asin
+	// was hand-edited stays '' until a Match save names an ASIN.
+	if snapshotASIN != nil {
+		snap.ASIN = strings.TrimSpace(*snapshotASIN)
+	} else if existing != nil {
+		snap.ASIN = existing.ASIN
 	}
 
 	// Catalog enrichment for the SELECTED release: genres, chapters, and a
@@ -498,20 +542,22 @@ func (h *Handler) upsertSnapshot(s *BookSnapshot) error {
 		year = sql.NullInt64{Int64: int64(*s.Year), Valid: true}
 	}
 	_, err := h.svc.DB.Exec(
-		`INSERT INTO book_snapshots (book_id, audiobookdb_book_id, audiobookdb_release_id, title,
-	   subtitle, authors, narrators, series_name, series_position, description, genres, year, cover_file, chapters, captured_at)
-	 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+		`INSERT INTO book_snapshots (book_id, audiobookdb_book_id, audiobookdb_release_id, asin,
+	   title, subtitle, authors, narrators, series_name, series_position, description,
+	   genres, year, cover_file, chapters, captured_at)
+	 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
 	 ON CONFLICT(book_id) DO UPDATE SET
 	   audiobookdb_book_id=excluded.audiobookdb_book_id,
 	   audiobookdb_release_id=excluded.audiobookdb_release_id,
+	   asin=excluded.asin,
 	   title=excluded.title,
 	   subtitle=excluded.subtitle,
 	   authors=excluded.authors, narrators=excluded.narrators,
 	   series_name=excluded.series_name, series_position=excluded.series_position,
 	   description=excluded.description, genres=excluded.genres, year=excluded.year,
 	   cover_file=excluded.cover_file, chapters=excluded.chapters, captured_at=datetime('now')`,
-		s.BookID, s.ADBBookID, s.ADBReleaseID, s.Title,
-		s.Subtitle,
+		s.BookID, s.ADBBookID, s.ADBReleaseID, s.ASIN,
+		s.Title, s.Subtitle,
 		string(authors), string(narrators), s.SeriesName, s.SeriesPosition,
 		s.Description, string(genres), year, s.CoverFile, string(chapters),
 	)
@@ -531,19 +577,19 @@ func (h *Handler) loadSnapshot(bookID int64) (*BookSnapshot, error) {
 // capture, usable by both the API handler and the processing worker.
 func loadBookSnapshot(db *sql.DB, bookID int64) (*BookSnapshot, error) {
 	var (
-		adbBook, adbRelease, title, subtitle, seriesName, seriesPosition, description string
-		authorsJSON, narratorsJSON, genresJSON, chaptersJSON                          string
-		coverFile                                                                     string
-		year, bookIDCol                                                               sql.NullInt64
-		capturedAt                                                                    sql.NullString
+		adbBook, adbRelease, asin, title, subtitle, seriesName, seriesPosition, description string
+		authorsJSON, narratorsJSON, genresJSON, chaptersJSON                                string
+		coverFile                                                                           string
+		year, bookIDCol                                                                     sql.NullInt64
+		capturedAt                                                                          sql.NullString
 	)
 	err := db.QueryRow(
-		`SELECT book_id, audiobookdb_book_id, audiobookdb_release_id, title,
+		`SELECT book_id, audiobookdb_book_id, audiobookdb_release_id, asin, title,
 		        subtitle, authors, narrators, series_name, series_position, description, genres,
 		        year, cover_file, chapters, captured_at
 		 FROM book_snapshots WHERE book_id = ?`,
 		bookID,
-	).Scan(&bookIDCol, &adbBook, &adbRelease, &title, &subtitle, &authorsJSON,
+	).Scan(&bookIDCol, &adbBook, &adbRelease, &asin, &title, &subtitle, &authorsJSON,
 		&narratorsJSON, &seriesName, &seriesPosition, &description, &genresJSON,
 		&year, &coverFile, &chaptersJSON, &capturedAt)
 	if err == sql.ErrNoRows {
@@ -554,7 +600,7 @@ func loadBookSnapshot(db *sql.DB, bookID int64) (*BookSnapshot, error) {
 	}
 	s := &BookSnapshot{
 		BookID: bookIDCol.Int64, ADBBookID: adbBook, ADBReleaseID: adbRelease,
-		Title: title, Subtitle: subtitle, SeriesName: seriesName,
+		ASIN: asin, Title: title, Subtitle: subtitle, SeriesName: seriesName,
 		SeriesPosition: seriesPosition, Description: description,
 		CoverFile: coverFile, CapturedAt: capturedAt.String,
 	}

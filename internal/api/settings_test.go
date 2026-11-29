@@ -737,7 +737,9 @@ func TestUpdateSettingsOutputSchemeValidation(t *testing.T) {
 		{name: "clean scheme accepted", scheme: `{author}/{title}`, want: http.StatusOK, wantBody: `"output_scheme":"{author}/{title}"`},
 		{name: "reserved device name rejected", scheme: `{con}`, want: http.StatusBadRequest, wantBody: "output scheme:"},
 		{name: "year scheme accepted (warnings do not gate)", scheme: `{author}/{year}`, want: http.StatusOK, wantBody: `"output_scheme":"{author}/{year}"`},
-		{name: "asin alone rejected", scheme: `{asin}`, want: http.StatusBadRequest, wantBody: "output scheme:"},
+		{name: "asin alone accepted (resolver 2)", scheme: `{asin}`, want: http.StatusOK, wantBody: `"output_scheme":"{asin}"`},
+		{name: "release_id alone accepted (resolver 2)", scheme: `{release_id}`, want: http.StatusOK, wantBody: `"output_scheme":"{release_id}"`},
+		{name: "unknown token rejected", scheme: `{isbn}`, want: http.StatusBadRequest, wantBody: "output scheme:"},
 		// Relative-path rules (matching the boot check): an absolute scheme or
 		// a ".." traversal must be refused at save time, not make the next
 		// startup fatal.
@@ -1027,9 +1029,9 @@ func TestSettingsBinarySwapRevalidatesSchemesAgainstCandidate(t *testing.T) {
 	// {series_position}, which the stored profile scheme uses.
 	candidate := filepath.Join(t.TempDir(), "candidate-engine")
 	script := `#!/bin/sh
-if [ "$1" = "--version" ]; then echo "m4b-merge 2.2.0"; exit 0; fi
+if [ "$1" = "--version" ]; then echo "m4b-merge 2.3.0"; exit 0; fi
 if [ "$1" = "--capabilities" ]; then
-  echo '{"schema_version":1,"resolver_version":"1","default_path_format":"{title}","path_tokens":[{"name":"book_id","value":"b","example":"B"},{"name":"authors","value":"a","example":"A"},{"name":"narrators","value":"n","example":"N"},{"name":"author","value":"a","example":"A"},{"name":"title","value":"t","example":"T"}],"field_policies":{"values":["write","preserve","clear"],"scalar_fields":["title","subtitle","authors","narrators","series","description","genres","year"]},"cover_policies":{"constraint":"str","variants":["write_url","preserve","clear"]},"chapter_policies":{"constraint":"str","variants":["write","preserve","clear"]}}'
+  echo '{"schema_version":1,"resolver_version":"2","default_path_format":"{title}","path_tokens":[{"name":"book_id","value":"b","example":"B"},{"name":"authors","value":"a","example":"A"},{"name":"narrators","value":"n","example":"N"},{"name":"author","value":"a","example":"A"},{"name":"asin","value":"s","example":"B08XYZ1234"},{"name":"release_id","value":"r","example":"rel123abc456"},{"name":"title","value":"t","example":"T"}],"field_policies":{"values":["write","preserve","clear"],"scalar_fields":["title","subtitle","authors","narrators","series","description","genres","year"]},"cover_policies":{"constraint":"str","variants":["write_url","preserve","clear"]},"chapter_policies":{"constraint":"str","variants":["write","preserve","clear"]}}'
   exit 0
 fi
 exit 0

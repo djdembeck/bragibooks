@@ -92,6 +92,9 @@ func TestRunMigrationsRealShape(t *testing.T) {
 	if !hasColumn(t, db, "processing_jobs", "book_pre_status") {
 		t.Error("processing_jobs.book_pre_status missing (v13 regression)")
 	}
+	if !hasColumn(t, db, "book_snapshots", "asin") {
+		t.Error("book_snapshots.asin missing (v22)")
+	}
 	// Re-applying is a no-op (columns are idempotently skipped).
 	if err := RunMigrations(db); err != nil {
 		t.Fatalf("RunMigrations re-apply: %v", err)
@@ -552,6 +555,52 @@ func TestRunMigrationsV20ToV21PinsTheOnUpgradePath(t *testing.T) {
 	}
 	if unbatched != 0 {
 		t.Errorf("unbatched row batch_closed = %d, want 0 (the default, not backfilled)", unbatched)
+	}
+}
+
+// TestRunMigrationsV21ToV22PinsTheSnapshotASIN pins the explicit-capture
+// cutover: a pre-v22 book_snapshots row (no asin column) upgrades with the
+// column present and DEFAULTING TO EMPTY — a historical snapshot must NOT
+// be backfilled from books.asin, so an existing row with a non-empty
+// books.asin still reads an empty asin after the upgrade, until a Match save or
+// an explicit ASIN update rewrites it.
+func TestRunMigrationsV21ToV22PinsTheSnapshotASIN(t *testing.T) {
+	// v21 shape: apply the production migrations up to (excluding) v22.
+	old := migrations
+	migrations = migrations[:21]
+	defer func() { migrations = old }()
+
+	db := openTestDB(t)
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations to v21: %v", err)
+	}
+	if hasColumn(t, db, "book_snapshots", "asin") {
+		t.Fatal("v21 fixture already has the asin column")
+	}
+	// A book whose books.asin is set (the tempting backfill source) and a
+	// snapshot row captured before the column existed.
+	if _, err := db.Exec(`INSERT INTO books (id, title, status, asin) VALUES (1, 'Legacy Book', 'matched', 'B0LEGACY123')`); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO book_snapshots (book_id, title, authors, narrators) VALUES (1, 'Legacy Book', '[]', '[]')`); err != nil {
+		t.Fatalf("seed snapshot: %v", err)
+	}
+
+	// Upgrade: restore the full list; only v22 is pending.
+	migrations = old
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations v21->v22: %v", err)
+	}
+
+	if !hasColumn(t, db, "book_snapshots", "asin") {
+		t.Fatal("asin missing after v22")
+	}
+	var asin string
+	if err := db.QueryRow(`SELECT asin FROM book_snapshots WHERE book_id = 1`).Scan(&asin); err != nil {
+		t.Fatalf("read snapshot asin: %v", err)
+	}
+	if asin != "" {
+		t.Errorf("historical snapshot asin = %q, want '' (no backfill from books.asin)", asin)
 	}
 }
 

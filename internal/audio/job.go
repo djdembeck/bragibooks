@@ -7,7 +7,7 @@ import (
 )
 
 // This file is Bragi's typed mirror of the m4b-merge engine's structured
-// job protocol (schema_version 1, resolver_version "1") and its machine
+// job protocol (schema_version 1, resolver_version "2") and its machine
 // execution result. The engine is the authority for the wire contract; these
 // types must stay field-for-field compatible with the pinned engine image.
 // The job is always input_supplied: Bragi never performs a worker-time
@@ -25,8 +25,11 @@ const AcceptedEngineSchemaVersion = 1
 // gate requires: the identity every queued snapshot was captured under. An
 // engine reporting anything else (including an empty/missing value, which
 // decodes as "") speaks different naming semantics and must not be started
-// with existing jobs in the queue.
-const PinnedEngineResolverVersion = "1"
+// with existing jobs in the queue. Resolver "2" (m4b-merge >= 2.3.0) added
+// the {asin} and {release_id} naming tokens on top of the "1" vocabulary:
+// jobs queued under "1" must be re-previewed and requeued, never run
+// silently under the widened token set.
+const PinnedEngineResolverVersion = "2"
 
 // EngineIdentity is the schema/resolver pair that names the naming semantics
 // a job was captured under. It is snapshotted at queue time and re-checked
@@ -56,6 +59,11 @@ type JobChapter struct {
 // naming token (#480). Since engine 2.2.0 supplied jobs accept it directly:
 // it overrides no catalog fetch (there is none in supplied mode) and the
 // provider mode keeps its catalog id authoritative.
+//
+// ASIN and ReleaseID (engine >= 2.3.0, resolver "2") are naming data for
+// the {asin} and {release_id} tokens: used as-is, never looked up, and
+// blank (absent) values yield no path segment. Both are distinct from
+// MetadataID and BookID — never alias one to the other.
 type SuppliedMetadata struct {
 	Title          string   `json:"title"`
 	Subtitle       *string  `json:"subtitle,omitempty"`
@@ -67,6 +75,8 @@ type SuppliedMetadata struct {
 	Genres         []string `json:"genres,omitempty"`
 	Year           *int     `json:"year,omitempty"`
 	BookID         *string  `json:"book_id,omitempty"`
+	ASIN           *string  `json:"asin,omitempty"`
+	ReleaseID      *string  `json:"release_id,omitempty"`
 }
 
 // WritePolicies names the per-atom operation for the scalar metadata fields.
@@ -238,9 +248,15 @@ type jobPreviewResult struct {
 
 // PreviewMetadata is the effective resolved metadata the preview reports. It
 // mirrors the engine's BookMetadata projection for the supported fields.
+// ASIN and ReleaseID are *string without omitempty: the engine's
+// Option<String> fields serialize as null when absent, and a preview that
+// supplies an id must report it back verbatim (the Match and editor
+// surfaces compare preview metadata against the queued job's snapshot).
 type PreviewMetadata struct {
 	MetadataID     string   `json:"metadata_id"`
 	BookID         string   `json:"book_id"`
+	ASIN           *string  `json:"asin"`
+	ReleaseID      *string  `json:"release_id"`
 	Title          string   `json:"title"`
 	Subtitle       *string  `json:"subtitle"`
 	Authors        []string `json:"authors"`

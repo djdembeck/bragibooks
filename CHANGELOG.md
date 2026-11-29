@@ -39,6 +39,19 @@ All notable changes to this project will be documented in this file. See [standa
   immutable per-book assets that a queued job keeps even after later edits.
   A queued job's frozen metadata, write policy, and asset references are
   unchanged by later edits (verified by behavior tests).
+- Output path naming gains the Audible ASIN and the selected AudiobookDB
+  release id: the `{asin}` token is **restored** (lost in the engine
+  cutover; the Python app supported it) and `{release_id}` is **added**.
+  The authoritative snapshot gains an `asin` column (migration v22) that
+  is captured explicitly at Match save and by updates that name an ASIN —
+  never backfilled from the book row's `books.asin`, so a historical
+  snapshot's ASIN stays empty until a Match save or an explicit ASIN
+  update rewrites it, and a selection change that omits the ASIN clears
+  it. Match saves and the metadata editor's preview send the same
+  identifiers the queued job will use. The engine resolver pin moves to
+  `"2"` (m4b-merge >= 2.3.0, schema_version stays 1): queued jobs
+  captured under resolver `"1"` must be re-previewed and requeued; their
+  stored identities are not rewritten.
 
 ### Fixed
 
@@ -52,7 +65,7 @@ All notable changes to this project will be documented in this file. See [standa
   silent gap in the preview.
 - Authoritative processing hardening (post-review):
   - Every engine run re-verifies the exact binary it launches (version floor and protocol) before starting, so a re-pointed or swapped engine binary can no longer run queued jobs past the fail-closed gate; saving a new engine binary runs the same gate before the save is accepted, and a passing change refreshes the stored capabilities and token registry.
-  - The boot capability gate now also requires the engine to report the pinned resolver_version (`"1"`; an empty value is rejected) and to advertise all three scalar/cover policy values `write`, `preserve`, and `clear`, so an engine that dropped one fails at startup with a nameable diagnosis instead of refusing the matching jobs at run time.
+  - The boot capability gate now also requires the engine to report the pinned resolver_version (`"2"`; an empty value is rejected) and to advertise the cover policy values `write_url`, `preserve`, and `clear` (plus the scalar write policies), so an engine that dropped one fails at startup with a nameable diagnosis instead of refusing the matching jobs at run time.
   - Published-artifact containment is checked component by component: a symlinked directory (or file) that resolves outside the output root is rejected, not just a symlinked final file.
   - Post-success staging cleanup is scoped to the run's own engine process ID, so a concurrently running job's in-flight staging in the same output root is never deleted; the per-run staged cover carries the job ID, the output root is created before staging, and the staged cover is removed after the run in every case.
   - An authorless snapshot now sends an empty `authors` array (the engine rejects JSON `null` for it), and a blank title uses the `preserve` write policy instead of an unconditional write.

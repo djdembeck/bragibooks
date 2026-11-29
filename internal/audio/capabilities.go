@@ -187,6 +187,13 @@ func (p *Processor) validateCapabilities(caps *Capabilities) (*Capabilities, err
 	if !tokens["authors"] || !tokens["narrators"] {
 		return nil, fmt.Errorf("engine capabilities lack plural people tokens; an m4b-merge >= 2.1.1 is required")
 	}
+	// The resolver-2 naming tokens: a job can carry asin/release_id only
+	// when the engine's path resolver accepts the tokens they feed, so an
+	// engine that dropped either (resolver "1" or a regression) must not
+	// boot — a {asin} or {release_id} format would then fail per job.
+	if !tokens["asin"] || !tokens["release_id"] {
+		return nil, fmt.Errorf("engine capabilities lack the {asin} and {release_id} tokens; an m4b-merge >= 2.3.0 (resolver_version 2) is required for the ASIN and release-id naming tokens")
+	}
 	// The per-field write selection (#518) renders its checkbox list from
 	// this vocabulary: a supported field the engine dropped from
 	// scalar_fields would be saved into the settings and silently ignored
