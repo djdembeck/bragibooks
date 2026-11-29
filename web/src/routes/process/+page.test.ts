@@ -514,6 +514,110 @@ describe('queue page history hydration and render bound', () => {
 		expect(banner?.textContent).not.toContain('failure');
 	});
 
+	it('keeps an older batch pageable when a reprocess owns the banner', async () => {
+		// The recent window carries only the newer reprocess row; the older
+		// batch's rows (outside the window) exist only behind the aggregate.
+		// The history disclosure and its paged fetch follow the aggregate,
+		// so those rows stay reachable even though the banner's subject is
+		// the reprocess.
+		const batch = batchAggregate('req-1', 32, 32);
+		const repro = jobFixture('repro-1', 99, 33);
+		recordQueuedJobs(['repro-1']);
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) return { books: [], total: 0, page: 0, limit: 100 };
+			if (path.startsWith('/output-profiles')) return { profiles: [] };
+			if (path.startsWith('/jobs?')) {
+				const params = new URLSearchParams(path.split('?')[1]);
+				if (params.get('batch_id') === 'req-1') {
+					const offset = Number(params.get('offset') ?? 0);
+					const limit = Number(params.get('limit') ?? 100);
+					return { jobs: batchJobList(32, 'req-1').slice(offset, offset + limit), batch: null };
+				}
+				return { jobs: [repro], batch };
+			}
+			if (path.startsWith('/books/')) return bookFixture(Number(path.split('/').pop()));
+			return {};
+		});
+		component = mount(ProcessPage, { target });
+		flushSync();
+		await vi.waitFor(() => {
+			expect(target.querySelector('.queue-banner-wrap')).not.toBeNull();
+		}, { timeout: 4000 });
+
+		const more = Array.from(
+			(target.querySelector('.job-history') as HTMLElement).querySelectorAll<HTMLButtonElement>(
+				'button.history-more'
+			)
+		).find((button) => String(button.textContent).includes('older'));
+		expect(more).not.toBeNull();
+		expect(String(more!.textContent)).toContain('32');
+		more!.click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(getMock.mock.calls.some((call) => String(call[0]).includes('batch_id=req-1'))).toBe(true);
+			},
+			{ timeout: 4000 }
+		);
+	});
+
+	it('clears a visible reprocess result when a newer batch starts', async () => {
+		// start() adds the new batch's rows and clears the aggregate, so the
+		// newest known run is a batch whose aggregate has not arrived. The
+		// previous reprocess result must not stand in while that batch runs.
+		const readyBooks = [{ ...bookFixture(5), status: 'matched' }];
+		const existing = [...batchJobList(2, 'req-1'), jobFixture('repro-1', 3, 3)];
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				if (path.includes('status=matched')) return { books: readyBooks, total: 1, page: 0, limit: 100 };
+				return { books: [], total: 0, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/output-profiles')) return { profiles: [] };
+			if (path.startsWith('/jobs/')) {
+				const id = path.split('/').pop();
+				if (id === 'new-1') return { ...jobFixture('new-1', 5, 4, 'req-2'), status: 'queued' };
+				return {};
+			}
+			if (path.startsWith('/jobs?')) {
+				return { jobs: existing, batch: batchAggregate('req-1', 2, 2) };
+			}
+			if (path.startsWith('/books/')) return bookFixture(Number(path.split('/').pop()));
+			return {};
+		});
+		recordQueuedJobs(['repro-1']);
+		component = mount(ProcessPage, { target });
+		flushSync();
+		await vi.waitFor(() => {
+			expect(target.querySelector('.queue-banner-wrap')).not.toBeNull();
+		}, { timeout: 4000 });
+
+		const checkboxes = target.querySelectorAll('input[type="checkbox"]');
+		(checkboxes[1] as HTMLInputElement).click();
+		flushSync();
+		postMock.mockResolvedValue({
+			jobs: [{ id: 'new-1', book_id: 5 }],
+			batch_id: 'req-2'
+		});
+		const startButton = Array.from(target.querySelectorAll('button')).find((button) =>
+			String(button.textContent).includes('Start processing')
+		);
+		expect(startButton).not.toBeNull();
+		(startButton as HTMLButtonElement).click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(postMock).toHaveBeenCalled();
+			},
+			{ timeout: 4000 }
+		);
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-banner-wrap')).toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+	});
+
 	it('clears the finished batch banner on start and re-announces the new batch live', async () => {
 		// A finished 2-job batch: its aggregate is the banner's source of
 		// truth, so the completion banner is up. Queuing a NEW batch must

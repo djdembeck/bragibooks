@@ -8,7 +8,7 @@
 	import { createJobLogTracker, type JobLogTracker } from '#lib/jobDestination.js';
 	import { mergeOutputEvent } from '#lib/jobOutput.js';
 	import { liveNow } from '#lib/liveNow.svelte.js';
-	import { summarizeLegacyRun, summarizeRun, type BatchSummary } from '#lib/jobBatch.js';
+	import { summarizeLegacyRun, summarizeRun, type BatchSummary, type LegacyJob } from '#lib/jobBatch.js';
 	import { recordQueuedJobs, runQueuedThisSession } from '#lib/queueSession.js';
 	import { CheckCircle, Clock, ArrowRight, FileText, X } from '@lucide/svelte';
 
@@ -157,7 +157,7 @@
 			// tail rows are unreachable otherwise) — a failure still
 			// surfaces its retry control. With past jobs, "Show all"
 			// reaches the tail, so the fetch stays deferred (F-30).
-			if (pastJobs.length === 0 && batchAggregate && loadedBatchRows < batchAggregate.total) {
+			if (pastJobs.length === 0 && missingBatchRows > 0) {
 				void loadBatchRows(batchAggregate, batchLoadToken);
 			}
 		});
@@ -715,8 +715,11 @@
 	// request, so an older aggregate must not stand in for it. A reprocess
 	// row is summarized alone: queue-order adjacency can group another
 	// request's row into the same span, and the banner must not announce
-	// that row as this run's result. With no aggregate (pre-batch history,
-	// probe degradation) the adjacency walk still covers the rows the page
+	// that row as this run's result. When a newer BATCH row is loaded but
+	// its aggregate is not (start() just cleared it for the new run, or the
+	// refresh has not landed), there is no settled result yet, so no older
+	// reprocess stands in. With no aggregate (pre-batch history, probe
+	// degradation) the adjacency walk still covers the rows the page
 	// holds, but none of those ids belong to this session, so no stale
 	// banner appears.
 	const batchSummary = $derived.by(() => {
@@ -731,28 +734,43 @@
 			createdAt: job.createdAt,
 			cancelRequested: job.cancelRequested,
 		}));
-		const unbatched = rows.filter(
-			(job) => (job.action === 'merge' || job.action == null) && job.batchId == null
-		);
-		const newestUnbatched =
-			unbatched.length > 0
-				? unbatched.reduce((newest, job) => (job.queueOrder > newest.queueOrder ? job : newest))
-				: null;
-		if (newestUnbatched && (!batchAggregate || newestUnbatched.queueOrder > batchAggregate.last_seq)) {
+		let newestUnbatched: LegacyJob | null = null;
+		let newestBatchedOrder = -1;
+		for (const job of rows) {
+			if (job.action !== 'merge' && job.action != null) continue;
+			if (job.batchId == null) {
+				if (!newestUnbatched || job.queueOrder > newestUnbatched.queueOrder) newestUnbatched = job;
+			} else if (job.queueOrder > newestBatchedOrder) {
+				newestBatchedOrder = job.queueOrder;
+			}
+		}
+		if (newestUnbatched && newestUnbatched.queueOrder > newestBatchedOrder) {
+			// A reprocess is one request: summarize its row alone, never the
+			// queue-order adjacency group (which can hold another session's
+			// run).
 			return summarizeLegacyRun([newestUnbatched]);
+		}
+		if (newestBatchedOrder >= 0) {
+			// The newest request batch owns the banner. Its aggregate is the
+			// only valid subject: while that aggregate is absent (start()
+			// cleared it for the new batch, or the fetch has not landed), no
+			// result is settled yet, so an older reprocess must not stand in.
+			if (!batchAggregate || batchAggregate.last_seq < newestBatchedOrder) return null;
+			return summarizeRun(batchAggregate, rows);
 		}
 		return summarizeRun(batchAggregate, rows);
 	});
-	/** The LOADED ROWS THAT BELONG TO THE BANNER'S RUN: its rollup minus
-	 *  what the list does not carry. A count of the whole list
-	 *  (renderedHistory.length) would include unrelated jobs, so the
-	 *  hidden-batch term below must measure the run's own rows, or a failed
-	 *  batch can show no hidden history while its rows were never paged in
-	 *  (and the Review action has no row to land on). */
-	const loadedBatchRows = $derived.by(() => {
-		if (!batchSummary) return 0;
-		const owned = new Set(batchSummary.jobIds);
-		return jobs.filter((job) => owned.has(job.id)).length;
+	/** Rows of the server's latest BATCH that the list does not carry:
+	 *  loadBatchRows pages exactly this aggregate, so the history disclosure
+	 *  and the initial fallback fetch must keep counting it even when the
+	 *  banner's subject is a newer reprocess. A count of the whole list
+	 *  (renderedHistory.length) would include unrelated jobs, so it is not a
+	 *  count of the batch's rows. */
+	const missingBatchRows = $derived.by(() => {
+		if (!batchAggregate) return 0;
+		const owned = new Set(batchAggregate.job_ids);
+		const loaded = jobs.filter((job) => owned.has(job.id)).length;
+		return Math.max(0, batchAggregate.total - loaded);
 	});
 	/** The history rows Recent activity renders: the newest
 	 *  HISTORY_RENDER_LIMIT, plus the banner's run's rows so the
@@ -767,20 +785,16 @@
 		return past.filter((job) => ids.has(job.id));
 	});
 	// The hidden count is the SUM of the unrendered history rows and the
-	// batch's rows the page has not loaded: the two sets are DISJOINT
+	// BATCH's rows the page has not loaded: the two sets are DISJOINT
 	// (older non-batch rows vs. the batch's unloaded tail — a batch's
 	// loaded rows are always inside the render window, so they never count
 	// in the history term), and Math.max undercounts when both are hidden.
-	// The batch term matters because the API caps the job list: a batch
-	// larger than the window has a tail the page never loaded — without it
-	// hiddenHistoryCount is 0 and "Show all" (which pages in the batch's
-	// remaining rows) has no trigger. It compares the batch's OWN loaded
-	// rows against the aggregate's total (never the whole list, which mixes
-	// in unrelated jobs).
+	// The batch term comes from batchAggregate, not from the banner's
+	// subject: loadBatchRows pages the aggregate, so an older batch's tail
+	// must stay reachable even while a newer reprocess owns the banner.
 	const hiddenHistoryCount = $derived.by(() => {
 		const history = pastJobs.length - renderedHistory.length;
-		const batch = batchSummary ? Math.max(0, batchSummary.total - loadedBatchRows) : 0;
-		return history + batch;
+		return history + missingBatchRows;
 	});
 	// Hydrate the rows the bounded view renders: the render cap for
 	// non-batch history, the batch's rows as they page in (loadBatchRows
