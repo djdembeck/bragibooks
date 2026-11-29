@@ -224,6 +224,37 @@ export function plan(
 }
 
 /**
+ * Release a dispatch whose fetch NEVER STARTED (the page canceled its
+ * debounce/retry timer). Unlike `settle`, this records no failure and does
+ * not touch the preview/failure state: the request produced no result. It
+ * only frees the fetch-budget reservation and clears the active ownership
+ * when this generation still owns the id. A superseded dispatch's newer
+ * active entry is left untouched.
+ */
+export function cancelDispatch(
+	state: PreviewBatchState,
+	id: number,
+	payload: string,
+	gen: number
+): void {
+	const count = (state.outstanding.get(id) ?? 0) - 1;
+	if (count > 0) {
+		state.outstanding.set(id, count);
+	} else {
+		state.outstanding.delete(id);
+	}
+	if (count === 0) {
+		state.inFlight.delete(id);
+	}
+	if (
+		(state.genFor.get(id) ?? 0) === gen &&
+		state.activePayload.get(id) === payload
+	) {
+		state.activePayload.delete(id);
+	}
+}
+
+/**
  * Settle one completed fetch. `gen` is the generation `plan` returned for
  * this dispatch (see `Dispatch.gen`); `payload` is the payload the request
  * was made with. The response lands only when the id is still wanted (its

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { tick, untrack } from 'svelte';
+	import { tick, untrack, onDestroy } from 'svelte';
 	import { get, post, put, del } from '#lib/api.js';
 	import { goto } from '$app/navigation';
 	import type {
@@ -37,7 +37,7 @@
 	} from '#lib/matchEvidence.js';
 	import { delayedLoad, type DelayedLoadState } from '#lib/delayedLoad.svelte.js';
 	import { trimSegment } from '#lib/scheme.js';
-	import { newPreviewBatchState, plan, settle } from '#lib/previewBatch.js';
+	import { newPreviewBatchState, plan, settle, cancelDispatch } from '#lib/previewBatch.js';
 
 	type ReviewMode = 'batch' | 'focused';
 
@@ -1411,6 +1411,20 @@
 	// skips the slots that still stand (unchanged payload), and dispatches
 	// the next queued rows.
 	let previewBatchVersion = $state(0);
+	// Scheduled but NOT YET STARTED preview fetches, keyed by book id with
+	// the dispatch generation they belong to. The preview cap counts every
+	// outstanding request (previewBatch's budget), so a retry timer waiting
+	// out its backoff holds a reservation. When plan supersedes the dispatch
+	// or prunes the row, cancel the timer and release the reservation; a
+	// started fetch has no entry here and stays counted until it settles.
+	const previewTimers = new Map<
+		number,
+		{ gen: number; payload: string; timer: ReturnType<typeof setTimeout> }
+	>();
+	onDestroy(() => {
+		for (const entry of previewTimers.values()) clearTimeout(entry.timer);
+		previewTimers.clear();
+	});
 	// The server-computed effective metadata (snapshot + overrides) per
 	// local book id, fetched once per book. The preview payload must use
 	// the SAME effective metadata the queue path uses (processing.go
@@ -1535,6 +1549,18 @@
 			}
 		}
 		const dispatched = plan(batch, wanted, PREVIEW_CONCURRENCY);
+		// Cancel timers for dispatches that are no longer wanted or whose
+		// generation plan just superseded: the fetch never started, so the
+		// reservation must not hold the shared budget while the replacement
+		// waits. Started fetches have no timer and stay counted until they
+		// settle.
+		for (const [id, entry] of [...previewTimers]) {
+			if (!wanted.has(id) || (batch.genFor.get(id) ?? 0) !== entry.gen) {
+				clearTimeout(entry.timer);
+				cancelDispatch(batch, id, entry.payload, entry.gen);
+				previewTimers.delete(id);
+			}
+		}
 		// Pick up the stale-value clears plan made for queued (undispatched)
 		// rows: a settled path for a PREVIOUS edition must not render while
 		// its replacement waits for a free slot (the render cache is cleared
@@ -1549,7 +1575,12 @@
 			// success (settle clears the failCount).
 			const fails = batch.failCount.get(d.id) ?? 0;
 			const delay = Math.min(250 * 2 ** fails, 5000);
-			setTimeout(async () => {
+			const timer = setTimeout(async () => {
+				// The fetch starts NOW: drop the not-started marker so a later
+				// re-plan cannot cancel/release a request that is already out.
+				if (previewTimers.get(d.id)?.gen === d.gen) {
+					previewTimers.delete(d.id);
+				}
 				let ok = false;
 				let value = '';
 				try {
@@ -1592,6 +1623,7 @@
 					previewBatchVersion++;
 				}
 			}, delay);
+			previewTimers.set(d.id, { gen: d.gen, payload: d.payload, timer });
 		}
 	});
 
