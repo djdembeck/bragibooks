@@ -63,6 +63,11 @@ with open(os.path.join(root, rel), "w") as f:
 m = os.environ.get("BRAGI_TEST_CHMOD_OUT")
 if m:
     os.chmod(os.path.dirname(os.path.join(root, rel)), int(m, 8))
+if os.environ.get("BRAGI_TEST_DELETE_SOURCE") and jf.get("inputs"):
+    try:
+        os.remove(jf["inputs"][0])
+    except OSError:
+        pass
 print(json.dumps({
     "schema_version": 1,
     "resolver_version": "` + resolverVersion + `",

@@ -611,7 +611,13 @@ func applyFileMode(result *JobRunResult, inputs []string, mode string) string {
 	if ext != ".m4a" && ext != ".m4b" {
 		return fmt.Sprintf("file mode %q: input %s is not a native .m4a/.m4b (it transcodes) — kept the processed copy", mode, inputs[0])
 	}
-	src := inputs[0]
+	// Resolve to an absolute path: the symlink target is computed
+	// relative to `out`'s directory, and filepath.Rel needs both ends
+	// absolute (queued inputs may be relative).
+	src, err := filepath.Abs(inputs[0])
+	if err != nil {
+		return fmt.Sprintf("file mode %q: cannot resolve source path: %v — kept the processed copy", mode, err)
+	}
 
 	// The source must still exist. With completed_dir set, the engine
 	// moves the source in Stage 5, so by replacement time the original
@@ -670,6 +676,15 @@ func applyFileMode(result *JobRunResult, inputs []string, mode string) string {
 		linkPath := filepath.Join(tmp, "link")
 		if err := os.Symlink(rel, linkPath); err != nil {
 			return fmt.Sprintf("file mode symlink: %v — kept the processed copy", err)
+		}
+		// os.Symlink succeeds even when the target is gone, and the
+		// relative target does not resolve from the temp dir (it is
+		// computed against `out`'s final directory, where the link
+		// lands after the rename). Re-stat the source right before the
+		// rename so a source that vanished since the Stat above cannot
+		// leave a dangling link in `out`'s place.
+		if _, err := os.Stat(src); err != nil {
+			return fmt.Sprintf("file mode symlink: source vanished before install — kept the processed copy")
 		}
 		if err := os.Rename(linkPath, out); err != nil {
 			return fmt.Sprintf("file mode symlink: %v — kept the processed copy", err)
