@@ -13,11 +13,12 @@ import (
 
 // DirectoryEntry represents a single file or directory in the listing.
 type DirectoryEntry struct {
-	Name    string `json:"name"`
-	Type    string `json:"type"` // "file" or "dir"
-	Path    string `json:"path"`
-	Size    int64  `json:"size"`
-	ModTime string `json:"mod_time"` // RFC 3339 timestamp
+	Name      string `json:"name"`
+	Type      string `json:"type"` // "file" or "dir"
+	Path      string `json:"path"`
+	Size      int64  `json:"size"`
+	ModTime   string `json:"mod_time"` // RFC 3339 timestamp
+	Completed bool   `json:"completed"`
 }
 
 // DirectoryTreeEntry extends DirectoryEntry with recursive children.
@@ -229,6 +230,13 @@ func (h *Handler) ListDirectories(w http.ResponseWriter, r *http.Request) {
 			entries[i].Path = filepath.Join(path, entries[i].Name)
 		}
 	}
+	// Mark entries whose source path has a completed book; the flag binds
+	// to the final client-facing path above.
+	if done := h.doneSourcePaths(); done != nil {
+		for i := range entries {
+			entries[i].Completed = done[canonicalRoot(entries[i].Path)]
+		}
+	}
 
 	resp := ListDirectoriesResponse{
 		Path:    path,
@@ -273,6 +281,34 @@ func (h *Handler) ListDirectories(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// doneSourcePaths returns the set of canonical source paths that have a
+// completed (status='done') book, for marking listing entries completed.
+// Normalization is LEXICAL (expandTilde + Clean + Abs via canonicalRoot),
+// never symlink-resolving: books.src_path stores the client string verbatim,
+// so a resolved form would miss its book. A DB read failure degrades to an
+// empty set — the listing must never fail because the flag is unavailable.
+func (h *Handler) doneSourcePaths() map[string]bool {
+	rows, err := h.svc.DB.Query("SELECT src_path FROM books WHERE status = 'done'")
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	m := make(map[string]bool)
+	for rows.Next() {
+		var p string
+		if rows.Scan(&p) == nil {
+			m[canonicalRoot(p)] = true
+		}
+	}
+	// A late iteration error degrades to the empty set (nil): a partial map
+	// would mark an arbitrary subset completed, which is worse than marking
+	// nothing. Mirrors the index listing's treatment of late row errors.
+	if rows.Err() != nil {
+		return nil
+	}
+	return m
 }
 
 // StreamDirectories handles GET /api/directories/stream?path=/some/dir.

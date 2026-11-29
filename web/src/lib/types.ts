@@ -233,6 +233,9 @@ export interface DirectoryEntry {
 	path: string;
 	size: number;
 	mod_time: string;
+	/** True when a status='done' book exists for this source path; the
+	 *  Import page hides completed entries by default. */
+	completed?: boolean;
 }
 
 export interface DirectoriesResponse {

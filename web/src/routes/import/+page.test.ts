@@ -142,6 +142,90 @@ describe('import index-enable failure recovery', () => {
 	});
 });
 
+describe('import show-completed filter', () => {
+	let target: HTMLElement;
+	let component: Record<string, any>;
+
+	beforeEach(() => {
+		vi.useFakeTimers();
+		getMock.mockReset();
+		putMock.mockReset();
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return settingsFixture();
+			if (path.startsWith('/directories'))
+				return {
+					path: '/in',
+					entries: [
+						{ name: 'old', type: 'dir', path: '/in/old', completed: true, size: 0, mod_time: '' },
+						{ name: 'new', type: 'dir', path: '/in/new', completed: false, size: 0, mod_time: '' }
+					]
+				};
+			return {};
+		});
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		try {
+			unmount(component);
+		} catch {
+			// not mounted (an earlier step failed)
+		}
+		target.remove();
+		vi.useRealTimers();
+	});
+
+	async function mountPage() {
+		component = mount(ImportPage, { target });
+		flushSync();
+		// Settle the mount-time load chain: settings -> directory listing.
+		await vi.advanceTimersByTimeAsync(0);
+	}
+
+	function showCompletedCheckbox(): HTMLInputElement {
+		const cb = target.querySelector<HTMLInputElement>('input[aria-label="Show completed"]');
+		if (!cb) throw new Error('Show completed checkbox not rendered');
+		return cb;
+	}
+
+	it('hides completed entries by default and the checkbox brings them back', async () => {
+		await mountPage();
+
+		expect(target.textContent).toContain('new');
+		// The toolbar checkbox label also reads "Show completed", so
+		// assert on the entry row's select control, not the page text.
+		expect(target.querySelector('input[aria-label="Select directory old"]')).toBeNull();
+
+		showCompletedCheckbox().click();
+		flushSync();
+		expect(target.querySelector('input[aria-label="Select directory old"]')).not.toBeNull();
+	});
+
+	it('offers the all-completed empty state and its show-completed action', async () => {
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return settingsFixture();
+			if (path.startsWith('/directories'))
+				return {
+					path: '/in',
+					entries: [{ name: 'old', type: 'dir', path: '/in/old', completed: true, size: 0, mod_time: '' }]
+				};
+			return {};
+		});
+		await mountPage();
+
+		expect(target.textContent).toContain('All entries here are completed.');
+
+		const button = [...target.querySelectorAll('button')].find(
+			b => b.textContent?.trim() === 'Show completed'
+		);
+		if (!button) throw new Error('empty-state Show completed button not rendered');
+		button.click();
+		flushSync();
+		expect(target.querySelector('input[aria-label="Select directory old"]')).not.toBeNull();
+	});
+});
+
 describe('import enabled-index listing', () => {
 	let target: HTMLElement;
 	let component: Record<string, any>;

@@ -1843,6 +1843,38 @@ func TestListDirectoriesIndexMode(t *testing.T) {
 		if ev["title"] == "" {
 			t.Fatalf("evidence.title empty: %v", ev)
 		}
+		// Completed flag: a done book at a's source path marks it, a
+		// pending book at b's does not.
+		if _, err := db.Exec("INSERT INTO books (title, src_path, status) VALUES (?, ?, ?)",
+			"DoneA", filepath.Join(root, "a"), "done"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec("INSERT INTO books (title, src_path, status) VALUES (?, ?, ?)",
+			"FreshB", filepath.Join(root, "b"), "pending"); err != nil {
+			t.Fatal(err)
+		}
+		req2 := httptest.NewRequest(http.MethodGet, "/api/directories?path="+url.QueryEscape(root)+"&index=1", nil)
+		rec2 := httptest.NewRecorder()
+		h.ListDirectories(rec2, req2)
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("GET index mode (completed): status = %d, want 200 (body %s)", rec2.Code, rec2.Body.String())
+		}
+		var body2 map[string]any
+		if err := json.Unmarshal(rec2.Body.Bytes(), &body2); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		entries2, _ := body2["entries"].([]any)
+		completed := map[string]bool{}
+		for _, e := range entries2 {
+			em, _ := e.(map[string]any)
+			completed[em["name"].(string)] = em["completed"] == true
+		}
+		if completed["a"] != true {
+			t.Fatalf("entry a completed = %v, want true", completed["a"])
+		}
+		if completed["b"] != false {
+			t.Fatalf("entry b completed = %v, want false", completed["b"])
+		}
 	})
 
 	t.Run("root-mismatch-falls-back-to-filesystem", func(t *testing.T) {
