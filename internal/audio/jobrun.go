@@ -685,6 +685,15 @@ func applyFileMode(result *JobRunResult, inputs []string, mode string) string {
 			return fmt.Sprintf("file mode hardlink: %v — kept the processed copy", err)
 		}
 	case "symlink":
+		// If the source identity could not be captured (e.g. a Windows
+		// sharing violation on the identity lookup), the installed link
+		// cannot be verified against the original source — keep the
+		// processed copy rather than publish an unverified link. (On
+		// Unix the identity is always available, so this is a no-op
+		// there.)
+		if !srcIdentified {
+			return "file mode symlink: source identity unavailable — kept the processed copy"
+		}
 		// Relative target so the library survives a mount rename.
 		// Compute the target relative to `out`'s RESOLVED final
 		// directory: an intermediate directory symlink at a different
@@ -752,7 +761,12 @@ func applyFileMode(result *JobRunResult, inputs []string, mode string) string {
 		var tgtID fileID
 		tgtIdentified := false
 		if gerr == nil {
-			tgtID, tgtIdentified = targetIdentity(got)
+			// Read the identity through the INSTALLED link (out), not
+			// through the EvalSymlinks snapshot (got): got is a point-in-
+			// time resolution, and a path change after the snapshot could
+			// let the check pass against the original file even though
+			// out now resolves elsewhere.
+			tgtID, tgtIdentified = targetIdentity(out)
 		}
 		// Restore the processed copy when the link's target is not the
 		// validated source: the path check failed, the identity differs,
