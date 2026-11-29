@@ -740,9 +740,10 @@ func migrateSettings(legacyDB *sql.DB, newDB sqlExecer, liveBaseURL string) erro
 	existingAPIEnabled, existingAPIKeyDigest := 0, ""
 	existingLegacyMigrated, existingIndexingEnabled := 0, 0
 	existingMetadataFields, existingMetadataChapters := "", "write"
+	existingFileMode := "copy"
 	if err := newDB.QueryRow(
-		"SELECT audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, api_enabled, api_key_digest, COALESCE(legacy_token_migrated, 0), COALESCE(indexing_enabled, 0), COALESCE(metadata_fields, ''), COALESCE(metadata_chapters, 'write') FROM settings WHERE id = 1",
-	).Scan(&existingAPIKey, &existingBaseURL, &existingBinary, &existingAPIEnabled, &existingAPIKeyDigest, &existingLegacyMigrated, &existingIndexingEnabled, &existingMetadataFields, &existingMetadataChapters); err != nil && err != sql.ErrNoRows {
+		"SELECT audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, api_enabled, api_key_digest, COALESCE(legacy_token_migrated, 0), COALESCE(indexing_enabled, 0), COALESCE(metadata_fields, ''), COALESCE(metadata_chapters, 'write'), COALESCE(file_mode, 'copy') FROM settings WHERE id = 1",
+	).Scan(&existingAPIKey, &existingBaseURL, &existingBinary, &existingAPIEnabled, &existingAPIKeyDigest, &existingLegacyMigrated, &existingIndexingEnabled, &existingMetadataFields, &existingMetadataChapters, &existingFileMode); err != nil && err != sql.ErrNoRows {
 		return fmt.Errorf("read existing settings for merge: %w", err)
 	}
 
@@ -752,14 +753,14 @@ func migrateSettings(legacyDB *sql.DB, newDB sqlExecer, liveBaseURL string) erro
 	// index — and the per-field write selection) survive the
 	// INSERT OR REPLACE.
 	_, err = newDB.Exec(`
-		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, metadata_fields, metadata_chapters, updated_at)
-		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, 'us', ?, ?, ?, ?, ?, ?, datetime('now'))
+		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, metadata_fields, metadata_chapters, file_mode, updated_at)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, 'us', ?, ?, ?, ?, ?, ?, ?, datetime('now'))
 	`, existingAPIKey,
 		nonEmptyOr(existingBaseURL, nonEmptyOr(liveBaseURL, "https://audiobookdb.org")),
 		nonEmptyOr(existingBinary, "m4b-merge"),
 		inputDir, outputDir, completedDir, numCPUs, outputScheme,
 		existingAPIEnabled, existingAPIKeyDigest, existingLegacyMigrated, existingIndexingEnabled,
-		existingMetadataFields, existingMetadataChapters)
+		existingMetadataFields, existingMetadataChapters, existingFileMode)
 	return err
 }
 

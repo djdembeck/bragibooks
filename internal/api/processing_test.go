@@ -3593,3 +3593,51 @@ func TestQueueBatchRegistersStatesBeforeRowsClaimable(t *testing.T) {
 		t.Errorf("service.jobs size = %d; want 2 (the first batch's states only — the failed batch's registrations must be rolled back)", got)
 	}
 }
+
+// TestProcessJobFileModeWarningInOutput pins the fallback visibility
+// (#523): a run whose file mode falls back to copy (a multi-input job
+// under "move") must carry the fallback notice into the job's output
+// log — the surface the operator reads in the job detail — while the
+// job itself reaches "done".
+func TestProcessJobFileModeWarningInOutput(t *testing.T) {
+	h, svc := newTestJobsHandler(t)
+	bin := writeMergingBinary(t, t.TempDir())
+	svc.proc = testProcessor(&audio.Processor{Binary: bin, OutputDir: t.TempDir(), PathFormat: "{title}", LogLevel: "info", FileMode: "move"})
+
+	srcDir := t.TempDir()
+	src1 := filepath.Join(srcDir, "a.m4a")
+	src2 := filepath.Join(srcDir, "b.m4a")
+	for _, s := range []string{src1, src2} {
+		if err := os.WriteFile(s, []byte("source-bytes"), 0o644); err != nil {
+			t.Fatalf("write source: %v", err)
+		}
+	}
+	if _, err := h.svc.DB.Exec(
+		"INSERT INTO books (id, title, status) VALUES (1, 'Book', 'matched')",
+	); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+	seedSnapshot(t, h.svc.DB, 1)
+
+	ctx := t.Context()
+	svc.RunWorkers(ctx, 1)
+
+	id, err := svc.QueueJob(ctx, 1, []string{src1, src2}, queueDestination{}, "")
+	if err != nil {
+		t.Fatalf("queue job: %v", err)
+	}
+	waitJobStatus(t, h.svc.DB, id, "done")
+
+	var output string
+	if err := h.svc.DB.QueryRow(
+		"SELECT output FROM processing_jobs WHERE id = ?", id,
+	).Scan(&output); err != nil {
+		t.Fatalf("read job output: %v", err)
+	}
+	if !strings.Contains(output, "kept the processed copy") {
+		t.Errorf("job output lacks the file-mode fallback warning:\n%s", output)
+	}
+	if !strings.Contains(output, "single") {
+		t.Errorf("job output lacks the single-input diagnosis:\n%s", output)
+	}
+}
