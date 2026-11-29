@@ -343,22 +343,23 @@ describe('generation accounting', () => {
 
 	it('does not treat an invalidated request as the active payload', () => {
 		const s = state();
-		// Both slots are held: id 1 (payload A) and id 2 (payload X).
-		plan(
-			s,
-			new Map([
-				[1, 'A'],
-				[2, 'X']
-			]),
-			2
-		);
-		// id 1's payload changes under the saturated cap: B queues, and
+		const wantedAll = new Map([
+			[1, 'A'],
+			[2, 'X'],
+			[3, 'Z']
+		]);
+		// Both fetch budget units are held: id 1 (payload A) and id 2
+		// (payload X). id 3 waits in the queue.
+		plan(s, wantedAll, 2);
+		expect(s.inFlight).toEqual(new Set([1, 2]));
+		// id 1's payload changes under the saturated budget: B queues, and
 		// the outstanding A request is invalidated.
 		plan(
 			s,
 			new Map([
 				[1, 'B'],
-				[2, 'X']
+				[2, 'X'],
+				[3, 'Z']
 			]),
 			2
 		);
@@ -366,27 +367,15 @@ describe('generation accounting', () => {
 		// The operator switches BACK to A while the original A request is
 		// still outstanding. The invalidated request must not be treated
 		// as active; A is queued for a fresh dispatch.
-		plan(
-			s,
-			new Map([
-				[1, 'A'],
-				[2, 'X']
-			]),
-			2
-		);
-		// id 2 settles, freeing a slot: the fresh A dispatch goes out
-		// before the old A request settles.
+		plan(s, wantedAll, 2);
+		// id 2 settles, freeing one budget unit. The fresh A dispatch goes
+		// out, but id 3 must wait: old A + fresh A already fill the cap.
 		settle(s, 2, 'X', 1, { ok: true, value: 'x.m4b' });
-		const d = plan(
-			s,
-			new Map([
-				[1, 'A'],
-				[2, 'X']
-			]),
-			2
-		);
+		const d = plan(s, wantedAll, 2);
 		expect(d.map((x) => x.id)).toEqual([1]);
 		expect(d.map((x) => x.payload)).toEqual(['A']);
+		expect(s.inFlight).toEqual(new Set([1]));
+		expect(s.queue).toEqual(new Set([3]));
 	});
 });
 
