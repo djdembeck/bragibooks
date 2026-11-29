@@ -358,6 +358,55 @@ func TestBuildMatchEvidenceRuntimeDifferent(t *testing.T) {
 	}
 }
 
+// TestBuildMatchEvidenceLanguageEquivalence is the repro+regression for
+// issue #565: ffprobe reports a source language as an ISO 639 code
+// ("eng", "fre", "deu", or a region-tagged form such as "en-US"), while
+// AudiobookDB sends the expanded English name ("English"). The comparison
+// must treat both spellings of the same language as equal and keep
+// genuinely different languages flagged.
+func TestBuildMatchEvidenceLanguageEquivalence(t *testing.T) {
+	tests := []struct {
+		name    string
+		source  string
+		catalog string
+		state   string
+	}{
+		{name: "ISO 639-3 code", source: "eng", catalog: "English", state: models.ComparisonMatch},
+		{name: "ISO 639-1 code", source: "en", catalog: "English", state: models.ComparisonMatch},
+		{name: "region-tagged code", source: "en-US", catalog: "English", state: models.ComparisonMatch},
+		{name: "uppercase code", source: "ENG", catalog: "English", state: models.ComparisonMatch},
+		{name: "expanded name", source: "English", catalog: "English", state: models.ComparisonMatch},
+		{name: "ISO 639-2/B code", source: "fre", catalog: "French", state: models.ComparisonMatch},
+		{name: "ISO 639-2/T code", source: "fra", catalog: "French", state: models.ComparisonMatch},
+		{name: "ISO 639-2/B German", source: "ger", catalog: "German", state: models.ComparisonMatch},
+		{name: "ISO 639-2/T German", source: "deu", catalog: "German", state: models.ComparisonMatch},
+		{name: "different code", source: "eng", catalog: "German", state: models.ComparisonDifferent},
+		{name: "different names", source: "English", catalog: "French", state: models.ComparisonDifferent},
+		{name: "undetermined tag", source: "und", catalog: "English", state: models.ComparisonDifferent},
+		// A region subtag on an undetermined language must not infer one:
+		// x/text derives "en" from "und-US", which would claim a language
+		// the tag never stated.
+		{name: "undetermined tag with region", source: "und-US", catalog: "English", state: models.ComparisonDifferent},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			snap := completeSourceSnap(map[string]audio.SourceField{
+				audio.FieldLanguage: {
+					Values: []string{tt.source}, Source: audio.SourceEmbedded, Status: audio.StatusPresent,
+				},
+			})
+			catalog := evidenceTestCatalog()
+			catalog.Release.Language = audiobookdb.NameRef{Name: tt.catalog}
+			report := buildMatchEvidence(snap, catalog, false, evidenceSelection("book-a", "release-a"))
+			comparison := report.Comparisons["language"]
+			if comparison.State != tt.state {
+				t.Errorf("language %q vs %q = %q; want %q (reason: %s)",
+					tt.source, tt.catalog, comparison.State, tt.state, comparison.Reason)
+			}
+		})
+	}
+}
+
 func TestBuildMatchEvidenceDatePrecisionMismatch(t *testing.T) {
 	snap := completeSourceSnap(map[string]audio.SourceField{
 		audio.FieldDate: {Values: []string{"2020"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
