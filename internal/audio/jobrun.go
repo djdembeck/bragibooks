@@ -81,7 +81,13 @@ func newEngineCommand(ctx context.Context, binary, jobFile, logLevel string, num
 //     preserve the staging tree, and surface a re-preview/requeue message.
 //  4. On "succeeded": validate every artifact (relative, no "..", no symlink
 //     escape out of OutputRoot, regular file, present) and remove the engine's
-//     leftover staging siblings, then report the final paths.
+//     leftover staging siblings, then report the final paths. Sanctioned
+//     exception: in symlink file mode the final PrimaryOutput is itself a
+//     symlink whose target (the source) lives outside OutputRoot. That swap
+//     happens AFTER this validation step, so the contained engine artifact is
+//     what was validated; the replacement is the documented file-mode
+//     outcome, not an engine escape. Re-validation of a stored dest_path must
+//     special-case symlink mode (the target is trusted by construction).
 //  5. On any non-success: PRESERVE the staging tree (the engine retained its
 //     recoverable staged entry) and surface the diagnosed group errors.
 //
@@ -93,7 +99,9 @@ type JobRunResult struct {
 	// "partial_failure", or "failed".
 	Status string
 	// OutputFiles are the final, validated produced paths (audio + any
-	// sidecars), present only when every group succeeded.
+	// sidecars), present only when every group succeeded. In symlink file
+	// mode the audio path is a symlink to the (trusted) source outside
+	// OutputRoot — see RunJob step 4's sanctioned exception.
 	OutputFiles []string
 	// PrimaryOutput is the audio artifact's final path ("" if none), for the
 	// book's output_file column.
@@ -625,6 +633,13 @@ func applyFileMode(result *JobRunResult, inputs []string, mode string) string {
 	if _, err := os.Stat(src); err != nil {
 		return fmt.Sprintf("file mode %q: source %s no longer exists (moved by completed directory?) — kept the processed copy", mode, src)
 	}
+	// A symlinked source must not be moved or linked: os.Rename moves
+	// the link itself and os.Link hard-links the link (not its target),
+	// so a relative file symlink can install a broken link over the
+	// processed output. Lstat rejects anything but a regular file.
+	if fi, err := os.Lstat(src); err != nil || !fi.Mode().IsRegular() {
+		return fmt.Sprintf("file mode %q: source %s is not a regular file (symlink?) — kept the processed copy", mode, src)
+	}
 
 	switch mode {
 	case "move":
@@ -686,8 +701,27 @@ func applyFileMode(result *JobRunResult, inputs []string, mode string) string {
 		if _, err := os.Stat(src); err != nil {
 			return fmt.Sprintf("file mode symlink: source vanished before install — kept the processed copy")
 		}
+		// The rename below consumes the processed output; keep a backup
+		// in the same temp dir so a post-install verification failure
+		// can restore it.
+		backupPath := filepath.Join(tmp, "backup")
+		if err := copyFileContents(out, backupPath); err != nil {
+			return fmt.Sprintf("file mode symlink: %v — kept the processed copy", err)
+		}
 		if err := os.Rename(linkPath, out); err != nil {
 			return fmt.Sprintf("file mode symlink: %v — kept the processed copy", err)
+		}
+		// Verify the installed link resolves to the source. The relative
+		// target is computed lexically, and an intermediate directory
+		// symlink at a different depth can make the kernel resolve it to
+		// the wrong file — if so, restore the processed copy.
+		got, err := filepath.EvalSymlinks(out)
+		want, werr := filepath.EvalSymlinks(src)
+		if err != nil || werr != nil || got != want {
+			if rerr := os.Rename(backupPath, out); rerr != nil {
+				return fmt.Sprintf("file mode symlink: installed link does not resolve to the source, and the processed copy could not be restored: %v", rerr)
+			}
+			return "file mode symlink: installed link does not resolve to the source — restored the processed copy"
 		}
 	default:
 		// Defensive: startup validation (main.go) refuses unknown
@@ -696,7 +730,31 @@ func applyFileMode(result *JobRunResult, inputs []string, mode string) string {
 		// output intact and warn.
 		return fmt.Sprintf("file mode %q: unknown mode — kept the processed copy", mode)
 	}
-	return ""
+	// The mode applied: the output now carries the source's bytes. The
+	// engine's fetched metadata (cover, chapters, corrected tags) was
+	// written into the processed copy, which was replaced — so the
+	// operator should see that tradeoff in the job log (the fallback
+	// paths above warn the same way; a silent success would hide it).
+	return fmt.Sprintf("file mode %q applied — the output carries the source's own bytes; fetched metadata (cover, chapters, corrected tags) was not applied", mode)
+}
+
+// copyFileContents copies the regular file at src to dst (created with
+// 0644). Used for the symlink-mode backup of the processed output.
+func copyFileContents(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
 }
 
 // validatePublishedArtifact enforces the containment contract for one

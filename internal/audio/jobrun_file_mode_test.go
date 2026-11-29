@@ -70,8 +70,8 @@ func TestFileModeMoveConsumesSource(t *testing.T) {
 	if got := readBytes(t, res.PrimaryOutput); string(got) != "source-bytes" {
 		t.Errorf("output bytes = %q, want the source's bytes", got)
 	}
-	if len(res.Warnings) != 0 {
-		t.Errorf("warnings = %v, want none", res.Warnings)
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "applied") {
+		t.Errorf("warnings = %v, want the single applied-note", res.Warnings)
 	}
 }
 
@@ -95,8 +95,8 @@ func TestFileModeHardlinkSharesInode(t *testing.T) {
 	if got := readBytes(t, res.PrimaryOutput); string(got) != "source-bytes" {
 		t.Errorf("output bytes = %q, want the source's bytes", got)
 	}
-	if len(res.Warnings) != 0 {
-		t.Errorf("warnings = %v, want none", res.Warnings)
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "applied") {
+		t.Errorf("warnings = %v, want the single applied-note", res.Warnings)
 	}
 }
 
@@ -122,8 +122,49 @@ func TestFileModeSymlinkResolvesToSource(t *testing.T) {
 	if got := readBytes(t, res.PrimaryOutput); string(got) != "source-bytes" {
 		t.Errorf("output bytes = %q, want the source's bytes", got)
 	}
-	if len(res.Warnings) != 0 {
-		t.Errorf("warnings = %v, want none", res.Warnings)
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "applied") {
+		t.Errorf("warnings = %v, want the single applied-note", res.Warnings)
+	}
+}
+
+// TestFileModeSymlinkedSourceFallsBackToCopy: a source reached through a
+// file symlink must not be moved or hard-linked (os.Rename moves the link
+// itself; os.Link hard-links the link, not its target) — the mode falls
+// back to copy with a warning and the processed output stays.
+func TestFileModeSymlinkedSourceFallsBackToCopy(t *testing.T) {
+	for _, mode := range []string{"move", "hardlink"} {
+		t.Run(mode, func(t *testing.T) {
+			proc, _ := newFileModeProcessor(t, mode)
+			srcDir := t.TempDir()
+			real := filepath.Join(srcDir, "real.m4a")
+			if err := os.WriteFile(real, []byte("source-bytes"), 0o644); err != nil {
+				t.Fatalf("write source: %v", err)
+			}
+			link := filepath.Join(srcDir, "a.m4a")
+			if err := os.Symlink(real, link); err != nil {
+				t.Fatalf("symlink: %v", err)
+			}
+			jf := jobFileForRunTest()
+			jf.Inputs = []string{link}
+			root := t.TempDir()
+			jf.OutputRoot = root
+			res, err := proc.RunJob(context.Background(), "filemode-srclink", jf, JobRunOptions{
+				OutputRoot: root,
+				Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "2"},
+			})
+			if err != nil {
+				t.Fatalf("RunJob: %v", err)
+			}
+			if _, err := os.Stat(link); err != nil {
+				t.Errorf("source symlink gone after %s: %v", mode, err)
+			}
+			if got := readBytes(t, res.PrimaryOutput); string(got) != "book" {
+				t.Errorf("output bytes = %q, want the engine's bytes (processed copy kept)", got)
+			}
+			if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "not a regular file") {
+				t.Errorf("warnings = %v, want the single symlink-source fallback warning", res.Warnings)
+			}
+		})
 	}
 }
 
@@ -236,6 +277,7 @@ func TestFileModeEmptyIsCopyDefault(t *testing.T) {
 // applyFileMode's os.MkdirTemp fails and the processed copy survives
 // with a warning (no data loss on the failure path).
 func TestFileModeHardlinkFailureKeepsOutput(t *testing.T) {
+	skipIfRoot(t)
 	t.Setenv("BRAGI_TEST_CHMOD_OUT", "500")
 	proc, _ := newFileModeProcessor(t, "hardlink")
 	res, _ := runFileModeJob(t, proc, "a.m4a", "source-bytes")
@@ -273,6 +315,7 @@ func TestFileModeSymlinkSourceVanishesKeepsOutput(t *testing.T) {
 // symlink — the unwritable output directory makes MkdirTemp fail and the
 // processed copy survives with a warning.
 func TestFileModeSymlinkFailureKeepsOutput(t *testing.T) {
+	skipIfRoot(t)
 	t.Setenv("BRAGI_TEST_CHMOD_OUT", "500")
 	proc, _ := newFileModeProcessor(t, "symlink")
 	res, _ := runFileModeJob(t, proc, "a.m4a", "source-bytes")
