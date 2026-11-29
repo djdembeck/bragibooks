@@ -1425,9 +1425,14 @@
 		number,
 		{ gen: number; payload: string; timer: ReturnType<typeof setTimeout> }
 	>();
+	// Started preview POSTs, so leaving the page aborts them instead of
+	// leaving them to consume the server's shared preview slots.
+	const activePreviewControllers = new Set<AbortController>();
 	onDestroy(() => {
 		for (const entry of previewTimers.values()) clearTimeout(entry.timer);
 		previewTimers.clear();
+		for (const controller of activePreviewControllers) controller.abort();
+		activePreviewControllers.clear();
 	});
 	// The server-computed effective metadata (snapshot + overrides) per
 	// local book id, fetched once per book. The preview payload must use
@@ -1593,6 +1598,7 @@
 				let ok = false;
 				let value = '';
 				const controller = new AbortController();
+				activePreviewControllers.add(controller);
 				const deadline = setTimeout(
 					() => controller.abort(),
 					PREVIEW_REQUEST_DEADLINE_MS
@@ -1610,6 +1616,7 @@
 					// pins a permanent pending row).
 				} finally {
 					clearTimeout(deadline);
+					activePreviewControllers.delete(controller);
 					// OWNERSHIP, captured BEFORE settle (which mutates
 					// payloadFor/genFor): only the dispatch that still owns
 					// the id's slot may write previewErrors. A superseded
