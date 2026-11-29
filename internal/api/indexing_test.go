@@ -1844,7 +1844,15 @@ func TestListDirectoriesIndexMode(t *testing.T) {
 			t.Fatalf("evidence.title empty: %v", ev)
 		}
 		// Completed flag: a done book at a's source path marks it, a
-		// pending book at b's does not.
+		// pending book at b's does not. Age a past the book's created_at
+		// (default datetime('now'), second-truncated): a same-second
+		// mtime could read as a replacement under the identity check.
+		aged := time.Now().Add(-time.Hour)
+		for _, p := range []string{filepath.Join(root, "a"), filepath.Join(root, "a", "x.mp3")} {
+			if err := os.Chtimes(p, aged, aged); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if _, err := db.Exec("INSERT INTO books (title, src_path, status) VALUES (?, ?, ?)",
 			"DoneA", filepath.Join(root, "a"), "done"); err != nil {
 			t.Fatal(err)

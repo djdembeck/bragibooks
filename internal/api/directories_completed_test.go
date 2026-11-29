@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bragibooks/bragibooks/internal/config"
 	dbpkg "github.com/bragibooks/bragibooks/internal/db"
@@ -41,7 +42,16 @@ func TestListDirectoriesCompletedFlag(t *testing.T) {
 	cm.Store(cm.Config())
 	h := &Handler{svc: &Services{DB: db, Config: cm}}
 
-	// No IndexSvc: the filesystem path is exercised.
+	// No IndexSvc: the filesystem path is exercised. The "done" fixture
+	// is aged past the book's created_at (default datetime('now'),
+	// second-truncated): with a same-second mtime the identity check
+	// could read it as a replacement.
+	aged := time.Now().Add(-time.Hour)
+	for _, p := range []string{filepath.Join(root, "done"), filepath.Join(root, "done", "a.mp3")} {
+		if err := os.Chtimes(p, aged, aged); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if _, err := db.Exec("INSERT INTO books (title, src_path, status) VALUES (?, ?, ?)",
 		"Done", filepath.Join(root, "done"), "done"); err != nil {
 		t.Fatal(err)
@@ -107,6 +117,80 @@ func TestListDirectoriesCompletedFlag(t *testing.T) {
 		}
 	})
 
+	t.Run("stale path: moved, replaced, original restored", func(t *testing.T) {
+		// Deterministic import record: the ORIGINAL source (mtime two
+		// hours old) was present when the book was imported (one hour
+		// old). The engine keeps src_path after moving the source to the
+		// completed directory, so each case below reuses the same path.
+		// created_at is UTC (datetime('now')); the offsets are hours
+		// apart, so the local zone is irrelevant.
+		swap := filepath.Join(root, "swap")
+		original := time.Now().UTC().Add(-2 * time.Hour)
+		imported := time.Now().UTC().Add(-time.Hour)
+		restoreOriginal := func() {
+			t.Helper()
+			if err := os.MkdirAll(swap, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(swap, "f.mp3"), []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(filepath.Join(swap, "f.mp3"), original, original); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(swap, original, original); err != nil {
+				t.Fatal(err)
+			}
+		}
+		restoreOriginal()
+		if _, err := db.Exec("INSERT INTO books (title, src_path, status, created_at) VALUES (?, ?, ?, ?)",
+			"Swap", swap, "done", imported.Format("2006-01-02 15:04:05")); err != nil {
+			t.Fatal(err)
+		}
+
+		// Original still present (mtime not newer than the import
+		// record): the imported source — completed.
+		got := list(root)
+		if got["swap"] != true {
+			t.Fatalf("swap dir (original present) completed = %v, want true", got["swap"])
+		}
+
+		// Source moved away (the engine moves it to the completed
+		// directory; src_path is kept): NOT completed.
+		if err := os.RemoveAll(swap); err != nil {
+			t.Fatal(err)
+		}
+		got = list(root)
+		if got["swap"] != false {
+			t.Fatalf("swap dir (source removed) completed = %v, want false", got["swap"])
+		}
+
+		// A NEW (non-empty) source at the same path, created AFTER the
+		// import record, is a replacement, not the imported source: NOT
+		// completed.
+		if err := os.MkdirAll(swap, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(swap, "new.mp3"), []byte("y"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		got = list(root)
+		if got["swap"] != false {
+			t.Fatalf("swap dir (replacement source) completed = %v, want false", got["swap"])
+		}
+
+		// The original restored (mtime older than the import record) is
+		// the imported source again: completed.
+		if err := os.RemoveAll(swap); err != nil {
+			t.Fatal(err)
+		}
+		restoreOriginal()
+		got = list(root)
+		if got["swap"] != true {
+			t.Fatalf("swap dir (original restored) completed = %v, want true", got["swap"])
+		}
+	})
+
 	t.Run("normalization", func(t *testing.T) {
 		// A stored src_path with a trailing separator must align to the
 		// canonical entry path via canonicalRoot.
@@ -141,6 +225,113 @@ func TestListDirectoriesCompletedFlag(t *testing.T) {
 			t.Fatalf("done dir (trailing-separator src_path) completed = %v, want true", completed["done"])
 		}
 	})
+}
+
+// TestDoneSourcePathsLexicalForms pins finding A: books.src_path stores the
+// client string VERBATIM, so a done book imported via a tilde or relative
+// alias of the listed path must still mark it completed. The scoped query
+// reaches such rows by carrying every lexical form in its IN list.
+func TestDoneSourcePathsLexicalForms(t *testing.T) {
+	// Tilde alias: point HOME at a temp dir so ~/in/done is a lexical
+	// alias of <home>/in/done.
+	// The sources predate the import record (created_at is second-
+	// granularity), so the mtime identity check accepts them.
+	original := time.Now().UTC().Add(-time.Hour)
+	imported := time.Now().UTC().Add(-30 * time.Minute)
+	aged := func(p string) {
+		t.Helper()
+		if err := os.Chtimes(p, original, original); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if got, err := os.UserHomeDir(); err != nil || got != home {
+		t.Fatalf("UserHomeDir = %q, %v; want %q", got, err, home)
+	}
+	if err := os.MkdirAll(filepath.Join(home, "in", "done"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "in", "done", "a.mp3"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	aged(filepath.Join(home, "in", "done", "a.mp3"))
+	aged(filepath.Join(home, "in", "done"))
+
+	// Relative alias: a base under the server's working directory, so
+	// <base>/in2/done has a relative lexical form.
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := os.MkdirTemp(cwd, "reltest-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(base)
+	if err := os.MkdirAll(filepath.Join(base, "in2", "done"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "in2", "done", "b.mp3"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	aged(filepath.Join(base, "in2", "done", "b.mp3"))
+	aged(filepath.Join(base, "in2", "done"))
+	relBase, err := filepath.Rel(cwd, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := dbpkg.Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := dbpkg.RunMigrations(db); err != nil {
+		t.Fatal(err)
+	}
+	cm := config.NewConfigManager()
+	cm.SetConfigPath(filepath.Join(t.TempDir(), "config.yaml"))
+	cm.Store(cm.Config())
+	h := &Handler{svc: &Services{DB: db, Config: cm}}
+
+	tildePath := "~/in/done"
+	relPath := filepath.Join(relBase, "in2", "done")
+	for _, p := range []string{tildePath, relPath} {
+		if _, err := db.Exec("INSERT INTO books (title, src_path, status, created_at) VALUES (?, ?, ?, ?)",
+			"Alias", p, "done", imported.Format("2006-01-02 15:04:05")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for dir, want := range map[string]bool{
+		filepath.Join(home, "in"):  true,
+		filepath.Join(base, "in2"): true,
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/api/directories?path="+url.QueryEscape(dir), nil)
+		rec := httptest.NewRecorder()
+		h.ListDirectories(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status = %d, want 200 (body %s)", dir, rec.Code, rec.Body.String())
+		}
+		var resp ListDirectoriesResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		found := false
+		for _, e := range resp.Entries {
+			if e.Name == "done" {
+				found = true
+				if e.Completed != want {
+					t.Fatalf("%s: completed = %v, want %v (stored aliases %q, %q)", dir, e.Completed, want, tildePath, relPath)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("GET %s: no entry named done: %s", dir, rec.Body.String())
+		}
+	}
 }
 
 // containsNDJSONCompleted reports whether the NDJSON body carries an entry

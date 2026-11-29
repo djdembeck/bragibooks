@@ -8,6 +8,7 @@
 		IndexedDirectoryEntry, IndexedDirectoriesResponse, IndexEvidence,
 		IndexState
 	} from '#lib/types.js';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { PageHeader, Alert, ErrorDetail, Button, Skeleton, EmptyState } from '#lib/components/index.js';
 	import { delayedLoad, type DelayedLoadState } from '#lib/delayedLoad.svelte.js';
 	import { toCleanedError, type CleanedAdbError } from '#lib/adbError.js';
@@ -45,8 +46,12 @@
 	let showCompleted = $state(false);
 	// Paths observed completed across listings, retained across directory
 	// navigation so a selection made in one directory stays excluded from
-	// the import payload after the user browses elsewhere.
-	const completedPaths = new Set<string>();
+	// the import payload after the user browses elsewhere. SvelteSet (not
+	// $state around a native Set, whose .add/.delete/.has are NOT
+	// reactive) so a re-list's .add/.delete (a selected source marked
+	// completed, or a stale completed cleared) re-runs the derived
+	// selection count and the dispatch button state.
+	let completedPaths = new SvelteSet<string>();
 	let sortBy = $state<'name' | 'date' | 'size'>('name');
 	let sortDir = $state<'asc' | 'desc'>('asc');
 	onDestroy(() => {
@@ -141,7 +146,7 @@
 			if (response.index !== undefined) indexState = response.index ?? null;
 			if (seq !== listingSeq || (background && (bg !== bgListingSeq || reListPath !== currentPath))) return;
 			entries = validEntries(response.entries || []);
-			for (const e of entries) if (e.completed === true) completedPaths.add(e.path);
+			syncCompletedPaths(entries);
 			currentPath = response.path || path;
 			return;
 		}
@@ -151,7 +156,7 @@
 		indexState = null;
 		if (seq !== listingSeq || (background && (bg !== bgListingSeq || reListPath !== currentPath))) return;
 		entries = validEntries(response.entries || []);
-		for (const e of entries) if (e.completed === true) completedPaths.add(e.path);
+		syncCompletedPaths(entries);
 		currentPath = response.path || path;
 	}
 
@@ -252,6 +257,18 @@
 
 	function validEntries(list: IndexedDirectoryEntry[]): IndexedDirectoryEntry[] {
 		return list.filter((e) => e.name && e.path && e.name !== '.' && e.name !== '..');
+	}
+
+	// Replace the completion status ONLY for the paths this response
+	// covers (add if completed, remove if not) — a newer listing that
+	// reports completed:false must clear a stale cached status — while
+	// retaining the status of paths in OTHER directories (the
+	// cross-navigation retention above).
+	function syncCompletedPaths(list: IndexedDirectoryEntry[]) {
+		for (const e of list) {
+			if (e.completed === true) completedPaths.add(e.path);
+			else completedPaths.delete(e.path);
+		}
 	}
 
 	async function loadDirectory(path: string) {

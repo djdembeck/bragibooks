@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // DirectoryEntry represents a single file or directory in the listing.
@@ -232,7 +233,7 @@ func (h *Handler) ListDirectories(w http.ResponseWriter, r *http.Request) {
 	}
 	// Mark entries whose source path has a completed book; the flag binds
 	// to the final client-facing path above.
-	if done := h.doneSourcePaths(); done != nil {
+	if done := h.doneSourcePaths(pathsOf(entries)); done != nil {
 		for i := range entries {
 			entries[i].Completed = done[canonicalRoot(entries[i].Path)]
 		}
@@ -283,32 +284,182 @@ func (h *Handler) ListDirectories(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// doneSourcePaths returns the set of canonical source paths that have a
-// completed (status='done') book, for marking listing entries completed.
-// Normalization is LEXICAL (expandTilde + Clean + Abs via canonicalRoot),
-// never symlink-resolving: books.src_path stores the client string verbatim,
-// so a resolved form would miss its book. A DB read failure degrades to an
-// empty set — the listing must never fail because the flag is unavailable.
-func (h *Handler) doneSourcePaths() map[string]bool {
-	rows, err := h.svc.DB.Query("SELECT src_path FROM books WHERE status = 'done'")
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-	m := make(map[string]bool)
-	for rows.Next() {
-		var p string
-		if rows.Scan(&p) == nil {
-			m[canonicalRoot(p)] = true
+// doneSourcePaths returns the subset of paths that are completed: a
+// completed (status='done') book AND a source that currently exists at the
+// path and is plausibly the imported one. The lookup is scoped to the
+// lexical forms of the canonical paths being listed — never the full books
+// table — so an empty or one-child directory pays one lookup instead of a
+// full-table scan on every listing call. Normalization is LEXICAL
+// (expandTilde + Clean + Abs via canonicalRoot), never symlink-resolving:
+// books.src_path stores the client string verbatim, so a resolved form
+// would miss its book — and the IN list carries EVERY lexical form a
+// stored alias could take (srcPathForms), so a book imported via a
+// relative or tilde path of the same location is found. A done book keeps
+// its original src_path after processing (the source move to the completed
+// directory is done by the engine, with no Go-side src_path write), so a
+// NEW source later arriving at that same path must not be marked completed
+// by the stale book: isImportedSource keeps completion bound to a source
+// that is there NOW and not newer than the import record. A DB read failure
+// degrades to an empty set — the listing must never fail because the flag
+// is unavailable.
+//
+// completionChunkSize bounds one lookup's bind parameters below SQLite's
+// host-parameter limit (default 999): a directory large enough to exceed
+// the limit is looked up in several chunked queries whose results merge,
+// instead of one oversized query failing and degrading the whole listing
+// to no completion flags. Six is the maximum lexical forms per canonical
+// path (srcPathForms), so a chunk binds at most 6×completionChunkSize.
+const completionChunkSize = 120
+
+func (h *Handler) doneSourcePaths(paths []string) map[string]bool {
+	canonical := make([]string, 0, len(paths))
+	seen := make(map[string]struct{}, len(paths))
+	for _, p := range paths {
+		c := canonicalRoot(p)
+		if _, ok := seen[c]; !ok {
+			seen[c] = struct{}{}
+			canonical = append(canonical, c)
 		}
 	}
-	// A late iteration error degrades to the empty set (nil): a partial map
-	// would mark an arbitrary subset completed, which is worse than marking
-	// nothing. Mirrors the index listing's treatment of late row errors.
-	if rows.Err() != nil {
-		return nil
+	if len(canonical) == 0 {
+		return map[string]bool{}
+	}
+	// books.src_path stores the client string VERBATIM, so a stored row for
+	// a clean canonical path C carries C in any lexical form that
+	// canonicalRoot maps to C (srcPathForms). The IN lookup carries every
+	// form, O(entries), never the full table; the Go-side canonicalRoot
+	// membership check below makes the match EXACT, so the superset fetch
+	// can never mark a path that is not being listed.
+	var args []any
+	for _, c := range canonical {
+		for _, f := range srcPathForms(c) {
+			args = append(args, f)
+		}
+	}
+	m := make(map[string]bool, len(canonical))
+	for start := 0; start < len(args); start += completionChunkSize {
+		end := start + completionChunkSize
+		if end > len(args) {
+			end = len(args)
+		}
+		rows, err := h.svc.DB.Query(
+			"SELECT src_path, created_at FROM books WHERE status = 'done' AND src_path IN ("+
+				strings.Repeat("?,", len(args[start:end])-1)+"?)",
+			args[start:end]...,
+		)
+		if err != nil {
+			return nil
+		}
+		for rows.Next() {
+			var p, created string
+			if rows.Scan(&p, &created) == nil {
+				c := canonicalRoot(p)
+				if _, ok := seen[c]; ok && isImportedSource(c, importTime(created)) {
+					m[c] = true
+				}
+			}
+		}
+		// A late iteration (or close) error degrades to the empty set
+		// (nil): a partial map would mark an arbitrary subset completed,
+		// which is worse than marking nothing. Mirrors the index listing's
+		// treatment of late row errors.
+		if rows.Close() != nil || rows.Err() != nil {
+			return nil
+		}
 	}
 	return m
+}
+
+// srcPathForms returns every lexical form a stored books.src_path for the
+// clean canonical path c could take: the client string is stored VERBATIM
+// and canonicalRoot (expandTilde + Clean + Abs) maps each of these to c —
+// the absolute form, with a trailing separator, the tilde form (under the
+// user's home), and the relative form (under the server's working
+// directory). Duplicates (e.g. cwd == home) collapse to one entry.
+func srcPathForms(c string) []string {
+	sep := string(filepath.Separator)
+	forms := []string{c, c + sep}
+	add := func(f ...string) {
+		for _, x := range f {
+			dup := false
+			for _, y := range forms {
+				if x == y {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				forms = append(forms, x)
+			}
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		home = filepath.Clean(home)
+		switch {
+		case c == home:
+			add("~" + sep) // expandTilde("~/") = home
+		case strings.HasPrefix(c, home+sep):
+			t := "~" + c[len(home):] // e.g. ~/books/done
+			add(t, t+sep)
+		}
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		cwd = filepath.Clean(cwd)
+		switch {
+		case c == cwd:
+			add(".")
+		case strings.HasPrefix(c, cwd+sep):
+			if r, err := filepath.Rel(cwd, c); err == nil && !strings.HasPrefix(r, "..") {
+				add(r, r+sep)
+			}
+		}
+	}
+	return forms
+}
+
+// importTime parses books.created_at (SQLite datetime('now'): UTC, second
+// granularity). The parse is pinned to time.UTC: a location-less parse
+// yields a local-zone time, which would shift the mtime comparison by the
+// local offset. A missing or unparseable value yields the zero time: the
+// identity check then falls back to existence alone.
+func importTime(s string) time.Time {
+	t, err := time.ParseInLocation("2006-01-02 15:04:05", s, time.UTC)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+// isImportedSource reports whether the source currently at p is plausibly
+// the source the done book, imported at importedAt, was processed from. A
+// stat failure (vanished, unreadable) is treated as absent: a completed
+// flag must never outlive its source. The schema records no size or hash
+// of the source at import time — books.created_at is the only import-time
+// identity it carries — so the check is a heuristic with an explicit
+// direction: a source whose mtime is NEWER than the import record appeared
+// (or changed) after the import, so it is a REPLACEMENT and the path is
+// not completed; at or older is accepted. Residual limitation: the
+// second-granularity created_at cannot separate a replacement written in
+// the same second as the import, and a replacement with an artificially
+// aged mtime passes.
+func isImportedSource(p string, importedAt time.Time) bool {
+	fi, err := os.Stat(p)
+	if err != nil {
+		return false
+	}
+	if importedAt.IsZero() {
+		return true
+	}
+	return !fi.ModTime().After(importedAt)
+}
+
+// pathsOf extracts the entry paths for a scoped completion lookup.
+func pathsOf(entries []DirectoryEntry) []string {
+	paths := make([]string, len(entries))
+	for i := range entries {
+		paths[i] = entries[i].Path
+	}
+	return paths
 }
 
 // StreamDirectories handles GET /api/directories/stream?path=/some/dir.
@@ -327,7 +478,7 @@ func (h *Handler) StreamDirectories(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if done := h.doneSourcePaths(); done != nil {
+	if done := h.doneSourcePaths(pathsOf(entries)); done != nil {
 		for i := range entries {
 			entries[i].Completed = done[canonicalRoot(entries[i].Path)]
 		}

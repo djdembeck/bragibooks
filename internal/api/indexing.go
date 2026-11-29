@@ -1941,7 +1941,7 @@ func (h *Handler) listIndexedChildren(dir string) ([]IndexedDirectoryEntry, bool
 	}
 	// Mark entries whose source path has a completed book; the paths are
 	// already rebased onto the lexical display root the client sees.
-	if done := h.doneSourcePaths(); done != nil {
+	if done := h.doneSourcePaths(indexedPathsOf(out)); done != nil {
 		for i := range out {
 			out[i].Completed = done[canonicalRoot(out[i].Path)]
 		}
@@ -1958,6 +1958,15 @@ func (h *Handler) listIndexedChildren(dir string) ([]IndexedDirectoryEntry, bool
 		out = []IndexedDirectoryEntry{}
 	}
 	return out, true, nil
+}
+
+// indexedPathsOf extracts the entry paths for a scoped completion lookup.
+func indexedPathsOf(entries []IndexedDirectoryEntry) []string {
+	paths := make([]string, len(entries))
+	for i := range entries {
+		paths[i] = entries[i].Path
+	}
+	return paths
 }
 
 // IndexedDirectoryEntry extends DirectoryEntry with the per-path evidence
