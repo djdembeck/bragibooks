@@ -13,6 +13,19 @@ export interface PreviewBatchState {
 	previews: Record<number, string>;
 	/** The payload each settled value / in-flight request was made for. */
 	payloadFor: Map<number, string>;
+	/**
+	 * The payload of the NEWEST dispatched, UNSETTLED request per id (active
+	 * request ownership). Set on dispatch; deleted when an OWNING settle
+	 * lands (success or failure); a superseded settle leaves the newer entry
+	 * untouched. This is separate from payloadFor, which is the LAST
+	 * settled/failed payload kept for backoff and payload-change detection:
+	 * a failed payload leaves payloadFor set while activePayload is cleared,
+	 * so a failed row's own payload is never mistaken for an in-flight
+	 * request (plan's in-flight skip must key on activePayload, not
+	 * payloadFor, or a failed current payload cannot retry under spare
+	 * capacity).
+	 */
+	activePayload: Map<number, string>;
 	/** Book ids with a fetch currently in flight. */
 	inFlight: Set<number>;
 	/** Book ids awaiting a free slot (dispatch order). */
@@ -53,6 +66,7 @@ export function newPreviewBatchState(): PreviewBatchState {
 	return {
 		previews: {},
 		payloadFor: new Map(),
+		activePayload: new Map(),
 		inFlight: new Set(),
 		queue: new Set(),
 		genFor: new Map(),
@@ -84,12 +98,14 @@ export function plan(
 		const id = Number(key);
 		if (!wantedIds.has(id)) {
 			state.payloadFor.delete(id);
+			state.activePayload.delete(id);
 			delete state.previews[id];
 		}
 	}
 	for (const id of [...state.inFlight]) {
 		if (!wantedIds.has(id)) {
 			state.payloadFor.delete(id);
+			state.activePayload.delete(id);
 			state.inFlight.delete(id);
 		}
 	}
@@ -101,8 +117,12 @@ export function plan(
 	for (const [id, payload] of wanted) {
 		if (state.inFlight.has(id)) {
 			// A fetch for THIS payload is in flight: the pending slot
-			// stands.
-			if (state.payloadFor.get(id) === payload) continue;
+			// stands. Key on activePayload (the newest dispatched, unsettled
+			// request), NOT payloadFor: a failed CURRENT payload leaves
+			// payloadFor set but activePayload cleared, so it must NOT be
+			// treated as in-flight here (or it could never retry under spare
+			// capacity).
+			if (state.activePayload.get(id) === payload) continue;
 			// The payload was superseded while a fetch is in flight:
 			// requeue the id and invalidate the in-flight response's
 			// ownership NOW (bump the latest generation), even when the
@@ -181,6 +201,7 @@ export function plan(
 		state.outstanding.set(id, (state.outstanding.get(id) ?? 0) + 1);
 		state.inFlight.add(id);
 		state.payloadFor.set(id, payload);
+		state.activePayload.set(id, payload);
 		state.previews[id] = '';
 		dispatched.push({ id, payload, gen });
 	}
@@ -222,6 +243,11 @@ export function settle(
 	// saturated-cap case) all fail this check and settle as state no-ops.
 	const latest = state.genFor.get(id) === gen && state.payloadFor.get(id) === payload;
 	if (latest) {
+		// An OWNING settle (the latest generation, recorded payload intact):
+		// the request is no longer active, so clear its active-ownership
+		// entry (both success and failure). A superseded settle (not latest)
+		// leaves the newer active entry untouched below.
+		state.activePayload.delete(id);
 		if (result.ok) {
 			state.previews[id] = result.value ?? '';
 			state.failCount.delete(id);

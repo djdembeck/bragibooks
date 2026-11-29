@@ -1398,7 +1398,9 @@ describe('match ASIN fast path', () => {
 		expect(putMock.mock.calls.length).toBe(1);
 	});
 
-	it('does not carry a preview failure into a switched edition', async () => {
+	it(
+		'does not carry a preview failure into a switched edition',
+		async () => {
 		// The preview failure state is scoped to the PAYLOAD (edition +
 		// scheme): edition A's persistent failure (2+ failures → the "preview
 		// failed" note) must NOT be inherited by edition B after a switch. B
@@ -1424,17 +1426,25 @@ describe('match ASIN fast path', () => {
 			}
 			return baseGet(path);
 		});
-		let previewCalls = 0;
+		// r1 (edition A) ALWAYS fails (it never recovers, so the note can
+		// only clear by the payload switch, not by r1 succeeding). r2 (edition
+		// B) is held PENDING until the test resolves it, so the note's
+		// disappearance can be attributed to the switch, not to r2 settling.
+		let r2Started = false;
+		// Initialized to a no-op (never null) so the resolve call is typed
+		// as callable; the mock replaces it when r2's request starts.
+		let resolveR2: (value: { relative_path: string }) => void = () => {};
 		postMock.mockImplementation(
 			async (path: string, body?: Record<string, unknown>) => {
 				if (path === '/engine/preview') {
-					previewCalls++;
 					const b = body as { metadata?: { release_id?: string } } | undefined;
-					// Edition A (the default r1) fails; edition B (r2)
-					// succeeds on its first dispatch.
-					if (b?.metadata?.release_id === 'r2') return { relative_path: 'resolved-path' };
-					if (previewCalls <= 2) throw new Error('API 500: internal server error');
-					return { relative_path: 'resolved-path' };
+					if (b?.metadata?.release_id === 'r2') {
+						r2Started = true;
+						return new Promise<{ relative_path: string }>((res) => {
+							resolveR2 = res;
+						});
+					}
+					throw new Error('API 500: internal server error');
 				}
 				return {};
 			}
@@ -1454,11 +1464,23 @@ describe('match ASIN fast path', () => {
 		select!.value = 'r2';
 		select!.dispatchEvent(new Event('change', { bubbles: true }));
 		flushSync();
-		// Edition B settles cleanly: no failure note, and Save enables. The
-		// note must NOT appear for B (A's failure was not inherited).
-		await vi.waitUntil(() => !noteWithText('Output name preview failed'), { timeout: 10000, interval: 10 });
+		// The r2 preview request has started (a distinct payload from r1).
+		// Settle the timer queue first: the switch re-runs the preview effect
+		// (the release detail settles after the first run, so r2 may
+		// re-dispatch once), and the note assertion must not race that.
+		await vi.waitUntil(() => r2Started, { timeout: 10000, interval: 10 });
+		await new Promise<void>((r) => setTimeout(r, 800));
+		// While r2 is STILL PENDING, the old r1 "preview failed" note must
+		// already be GONE: it was scoped to r1's payload and cleared by the
+		// switch (r1 keeps failing, so it did not clear by succeeding). The
+		// note must NOT survive into r2, and r2 has not failed (it is
+		// pending), so it cannot reappear.
 		expect(noteWithText('Output name preview failed')).toBeNull();
+		// Now resolve r2: it settles cleanly and Save enables.
+		resolveR2({ relative_path: 'resolved-path' });
 		await waitSaveEnabled();
 		expect(saveButton()?.disabled).toBe(false);
-	});
+		},
+		20000
+	);
 });
