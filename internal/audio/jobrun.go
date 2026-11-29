@@ -705,25 +705,39 @@ func applyFileMode(result *JobRunResult, inputs []string, mode string) string {
 		if err := os.Symlink(rel, linkPath); err != nil {
 			return fmt.Sprintf("file mode symlink: %v — kept the processed copy", err)
 		}
-		// Verify the target BEFORE publishing the link, so a relative
-		// target that resolves to the wrong file (or a source that
-		// vanished since the Stat above) can never be visible at `out`.
-		// Resolve from finalDir — the directory the link will land in —
-		// not from the temp dir where linkPath sits: the target is
-		// relative to finalDir, so the kernel will resolve it from
-		// there after the rename.
-		got, gerr := filepath.EvalSymlinks(filepath.Join(finalDir, rel))
+		// Pre-check: resolve the target from finalDir — the directory
+		// the link will land in — not from the temp dir where linkPath
+		// sits (the target is relative to finalDir, so the kernel
+		// resolves it from there after the rename). This keeps a
+		// lexically-wrong target from ever being published.
 		want, werr := filepath.EvalSymlinks(src)
-		if gerr != nil || werr != nil || got != want {
+		if werr != nil {
+			return "file mode symlink: source vanished before install — kept the processed copy"
+		}
+		if got, gerr := filepath.EvalSymlinks(filepath.Join(finalDir, rel)); gerr != nil || got != want {
 			return "file mode symlink: target does not resolve to the source — kept the processed copy"
 		}
 		if err := os.Rename(linkPath, out); err != nil {
 			return fmt.Sprintf("file mode symlink: %v — kept the processed copy", err)
 		}
-		// The installed link is verified; drop the recovery backup. The
-		// backup is a hardlink, so RemoveAll(tmp) would have kept the
-		// output alive anyway — an explicit remove keeps `out`'s inode
-		// count at one.
+		// Post-install check: the source can still move between the
+		// pre-check above and the rename (the rename itself cannot
+		// fail, since it only replaces a regular file with a link in
+		// the same directory). Verify the INSTALLED link resolves to
+		// the source; on mismatch restore the processed copy from the
+		// backup hardlink, which is why the backup is kept until this
+		// point.
+		got, gerr := filepath.EvalSymlinks(out)
+		if gerr != nil || got != want {
+			if rerr := os.Rename(backupPath, out); rerr != nil {
+				return fmt.Sprintf("file mode symlink: installed link does not resolve to the source, and the processed copy could not be restored: %v", rerr)
+			}
+			return "file mode symlink: installed link does not resolve to the source — restored the processed copy"
+		}
+		// The installed link is verified; drop the recovery backup.
+		// The backup is a hardlink, so RemoveAll(tmp) would have kept
+		// the output alive anyway — an explicit remove keeps `out`'s
+		// inode count at one.
 		_ = os.Remove(backupPath)
 	default:
 		// Defensive: startup validation (main.go) refuses unknown
