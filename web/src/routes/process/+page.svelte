@@ -744,7 +744,15 @@
 				newestBatchedOrder = job.queueOrder;
 			}
 		}
-		if (newestUnbatched && newestUnbatched.queueOrder > newestBatchedOrder) {
+		// The aggregate can describe a batch whose rows are not in `jobs`
+		// (refreshBatchAggregate takes only `resp.batch`, and the API picks
+		// the newest batch independently of the row window), so the
+		// reprocess must beat BOTH the newest loaded batch row and the
+		// server's batch marker.
+		if (
+			newestUnbatched &&
+			newestUnbatched.queueOrder > Math.max(newestBatchedOrder, batchAggregate?.last_seq ?? -1)
+		) {
 			// A reprocess is one request: summarize its row alone, never the
 			// queue-order adjacency group (which can hold another session's
 			// run).

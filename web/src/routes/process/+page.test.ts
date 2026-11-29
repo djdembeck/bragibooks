@@ -514,6 +514,27 @@ describe('queue page history hydration and render bound', () => {
 		expect(banner?.textContent).not.toContain('failure');
 	});
 
+	it('does not announce a reprocess older than the latest batch aggregate', async () => {
+		// The aggregate is fetched independently of the row window, so it
+		// can describe a batch newer than the loaded rows. A reprocess
+		// between the loaded batch rows and that aggregate must not own the
+		// banner and leave its stale result up.
+		const repro = jobFixture('repro-1', 90, 21);
+		const older = [
+			jobFixture('old-19', 19, 19, 'req-1'),
+			jobFixture('old-20', 20, 20, 'req-1')
+		];
+		const batch: BatchAggregate = {
+			...batchAggregate('req-2', 2, 22),
+			job_ids: ['new-21', 'new-22']
+		};
+		recordQueuedJobs(['repro-1']);
+		await mountWith([...older, repro], batch);
+
+		expect(target.querySelector('.queue-banner-wrap')).toBeNull();
+		expect(target.querySelector('.job-history')).not.toBeNull();
+	});
+
 	it('keeps an older batch pageable when a reprocess owns the banner', async () => {
 		// The recent window carries only the newer reprocess row; the older
 		// batch's rows (outside the window) exist only behind the aggregate.
