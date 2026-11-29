@@ -18,15 +18,23 @@
 	// would contradict the field's "leave empty" help. Real validation for
 	// non-empty values is unchanged.
 	const isEmpty = $derived(serializeParts(parts) === '');
-	const { errors: allErrors, warnings: allWarnings } = $derived(validateScheme(parts));
+	const { errors: allErrors, warnings: allWarnings } = $derived.by(() => {
+		// validateScheme reads the engine token registry through the store's
+		// get(), which is not a runes-reactive read. Touch the store so a
+		// capability refresh (an engine swap while Settings keeps this
+		// builder mounted) recomputes token-dependent errors and the
+		// {metadata_id} warning without waiting for a format edit.
+		void $engineTokens;
+		return validateScheme(parts);
+	});
 	const errors = $derived(allowEmpty && isEmpty ? [] : allErrors);
 	const warnings = $derived(allowEmpty && isEmpty ? [] : allWarnings);
 
 	// Live name example: the ENGINE's non-mutating job preview over the
-	// token's own example values (the engine's capability document supplies
-	// them; Bragi no longer resolves a sample book locally). Debounced, and
-	// stale responses are discarded so a slow preview can never paint over a
-	// newer edit.
+	// sample metadata in previewMetadata (the engine's capability examples,
+	// plus Bragi-shaped ids; Bragi does not resolve a sample book locally).
+	// Debounced, and stale responses are discarded so a slow preview can
+	// never paint over a newer edit.
 	let exampleRel = $state('');
 	let exampleLoading = $state(false);
 	let exampleError = $state<string | null>(null);
@@ -84,11 +92,13 @@
 		return () => clearTimeout(timer);
 	});
 
-	/** The engine's own example values for each token, in the effective
+	/** The engine's sample values for each token, in the effective
 	 *  snapshot shape the preview endpoint decodes (SuppliedMetadata: arrays
-	 *  for people/genres, no metadata_id). People tokens are selected from
-	 *  the capability vocabulary (plural preferred) so the example matches
-	 *  what a real job sends. Shared with scheme.test.ts for parity. */
+	 *  for people/genres, no metadata_id, and a Bragi-shaped AudiobookDB book
+	 *  id rather than the engine's catalog-id example). People tokens are
+	 *  selected from the capability vocabulary (plural preferred) so the
+	 *  example matches what a real job sends. Shared with scheme.test.ts for
+	 *  parity. */
 	function previewMetadata(): Record<string, unknown> {
 		return buildSuppliedMetadata($engineTokens);
 	}
@@ -275,7 +285,7 @@
 	{/each}
 
 	<p class="pbf-preview-label">
-		Example — engine preview of this format with the engine's sample values{allowEmpty && isEmpty ? ' — leaving this empty uses the global path format' : errors.length > 0 ? ' — format is invalid, not applied' : exampleError ? ' — preview unavailable' : exampleLoading ? ' — resolving…' : outputDir ? '' : ' — output folder not set'}:
+		Example — engine preview of this format with sample values{allowEmpty && isEmpty ? ' — leaving this empty uses the global path format' : errors.length > 0 ? ' — format is invalid, not applied' : exampleError ? ' — preview unavailable' : exampleLoading ? ' — resolving…' : outputDir ? '' : ' — output folder not set'}:
 	</p>
 	<code class="pbf-preview">{example || (exampleError ? 'preview unavailable' : '—')}</code>
 </div>

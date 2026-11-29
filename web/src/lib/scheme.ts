@@ -23,13 +23,25 @@ export interface EngineToken {
 }
 
 /**
+ * AudiobookDB's canonical book id, in the format every real job supplies:
+ * 12 alphanumeric characters (real ids look like `Bq93nTyJUUbd`). The
+ * engine's own `book_id` capability example (`575`) is a catalog-id sample
+ * that no Bragi job sends, so the preview uses this Bragi-shaped value
+ * instead (#555).
+ */
+export const SAMPLE_BOOK_ID = 'aB3dE5gH7jK9';
+
+/**
  * Build the example metadata the engine's non-mutating preview endpoint
  * decodes (audio.SuppliedMetadata): arrays for people and genres, a numeric
- * year, and NO `metadata_id` (the Go struct has no such field, so it would
- * be silently dropped and the example would lie). People tokens are selected
- * from the capability vocabulary — plural preferred, singular only if the
- * engine reports no plural token — so the example matches what a real job
- * sends (#479 ordered people; #480 canonical {book_id}).
+ * year, and NO `metadata_id` (the engine's supplied input has no such field
+ * and rejects unknown ones, and a real Bragi job is supplied-mode, so the
+ * example would lie). People tokens are selected from the capability
+ * vocabulary — plural preferred, singular only if the engine reports no
+ * plural token — so the example matches what a real job sends (#479 ordered
+ * people; #480 canonical {book_id}). `book_id` is a Bragi-shaped sample
+ * rather than the engine's catalog-id example: the preview must show the
+ * 12-character AudiobookDB id a job actually supplies.
  */
 export function buildSuppliedMetadata(tokens: EngineToken[]): Record<string, unknown> {
 	const value = (name: string) => tokens.find((t) => t.name === name)?.example ?? '';
@@ -45,10 +57,14 @@ export function buildSuppliedMetadata(tokens: EngineToken[]): Record<string, unk
 	// resolves them from the engine's examples so a Settings example with
 	// {asin}/{release_id} tokens renders the same segments a queued job
 	// would (absent token = no key, matching toSupplied's nil omission).
-	for (const key of ['subtitle', 'series_name', 'series_position', 'year', 'book_id', 'asin', 'release_id']) {
+	// book_id is a Bragi-shaped sample instead (see above): every job
+	// supplies the canonical AudiobookDB id, not the engine's catalog-id
+	// example.
+	for (const key of ['subtitle', 'series_name', 'series_position', 'year', 'asin', 'release_id']) {
 		const v = value(key);
 		if (v) meta[key] = key === 'year' ? Number(v) : v;
 	}
+	if (has('book_id')) meta['book_id'] = SAMPLE_BOOK_ID;
 	const genre = value('genre');
 	if (genre) meta['genres'] = [genre];
 	return meta;
@@ -369,6 +385,19 @@ export function validateScheme(parts: Part[]): { errors: string[]; warnings: str
 		// format would otherwise be rejected while the registry is still
 		// loading.
 		errors.push('Add at least one placeholder such as {title}.');
+	}
+
+	// W1: `{metadata_id}` can never resolve in a Bragi job. Bragi queues
+	// supplied-metadata jobs, and the engine's supplied input has no
+	// metadata_id field (unknown fields are rejected), so the engine drops
+	// this segment from the real output path too. Say that instead of
+	// leaving the preview looking broken; the engine's own example shows
+	// what a catalog-lookup job would substitute.
+	if (keys.has('metadata_id') && raw.includes('{metadata_id}')) {
+		const example = get(engineTokens).find((t) => t.name === 'metadata_id')?.example;
+		warnings.push(
+			`{metadata_id} is omitted from Bragi output paths: metadata is supplied directly, so there is no catalog id for this token${example ? ` (engine example: ${example})` : ''}.`
+		);
 	}
 
 	return { errors, warnings };

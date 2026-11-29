@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildSuppliedMetadata, parseParts, serializeParts, setEngineTokens, trimSegment, validateScheme } from '../scheme';
+import { SAMPLE_BOOK_ID, buildSuppliedMetadata, parseParts, serializeParts, setEngineTokens, trimSegment, validateScheme } from '../scheme';
 
 const tokens = [
 	{ name: 'author', value: 'author', example: 'A. Author' },
@@ -103,12 +103,21 @@ describe('buildSuppliedMetadata', () => {
 			series_name: 'A Series',
 			series_position: '2',
 			year: 1925,
-			book_id: '12345',
+			book_id: SAMPLE_BOOK_ID,
 			asin: 'B08XYZ1234',
 			release_id: 'rel123abc456',
 			genres: ['Fiction']
 		});
 		expect('metadata_id' in meta).toBe(false);
+	});
+
+	it('samples a Bragi-shaped 12-character AudiobookDB book id, not the engine catalog-id example', () => {
+		// #555: real jobs supply the canonical ADB id (12 alphanumeric
+		// characters); the engine's own example here is '12345', so a sample
+		// copied from it would render a number in the Settings preview.
+		expect(pluralTokens.find((t) => t.name === 'book_id')?.example).toBe('12345');
+		expect(SAMPLE_BOOK_ID).toMatch(/^[A-Za-z0-9]{12}$/);
+		expect(buildSuppliedMetadata(pluralTokens).book_id).toBe(SAMPLE_BOOK_ID);
 	});
 
 	it('selects plural people tokens when the capability vocabulary has them', () => {
@@ -121,5 +130,35 @@ describe('buildSuppliedMetadata', () => {
 		const meta = buildSuppliedMetadata(tokens); // only `author`, no `authors`/`narrator`
 		expect(meta.authors).toEqual(['A. Author']);
 		expect(meta.narrators).toEqual([]); // key present, empty: the Go field is not omitempty
+	});
+});
+
+describe('validateScheme metadata_id warning', () => {
+	const withMetadataId = [
+		...pluralTokens,
+		{ name: 'metadata_id', value: 'catalog lookup id', example: 'B08XYZ1234' }
+	];
+
+	it('explains that {metadata_id} is omitted instead of leaving a silent empty segment', () => {
+		setEngineTokens(withMetadataId);
+		const { errors, warnings } = validateScheme(parseParts('{authors}/{metadata_id}/{title}'));
+		expect(errors).toEqual([]);
+		expect(warnings).toEqual([
+			'{metadata_id} is omitted from Bragi output paths: metadata is supplied directly, so there is no catalog id for this token (engine example: B08XYZ1234).'
+		]);
+	});
+
+	it('warns without an example when the engine reports none', () => {
+		setEngineTokens([...pluralTokens, { name: 'metadata_id', value: 'catalog lookup id', example: '' }]);
+		const { warnings } = validateScheme(parseParts('{metadata_id}/{title}'));
+		expect(warnings).toEqual([
+			'{metadata_id} is omitted from Bragi output paths: metadata is supplied directly, so there is no catalog id for this token.'
+		]);
+	});
+
+	it('does not warn for a format without metadata_id', () => {
+		setEngineTokens(withMetadataId);
+		const { warnings } = validateScheme(parseParts('{authors}/{title}'));
+		expect(warnings).toEqual([]);
 	});
 });
