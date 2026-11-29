@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { newPreviewBatchState, plan, settle, type PreviewBatchState } from '../previewBatch';
+import {
+	cancelDispatch,
+	newPreviewBatchState,
+	plan,
+	settle,
+	type PreviewBatchState
+} from '../previewBatch';
 
 function state(): PreviewBatchState {
 	return newPreviewBatchState();
@@ -339,6 +345,66 @@ describe('generation accounting', () => {
 		settle(s, 1, 'payload-1', 1, { ok: true, value: 'STALE.m4b' });
 		expect(s.previews[1]).toBe('NEW.m4b');
 		expect(s.inFlight).toEqual(new Set());
+	});
+
+	it('does not treat an invalidated request as the active payload', () => {
+		const s = state();
+		const wantedAll = new Map([
+			[1, 'A'],
+			[2, 'X'],
+			[3, 'Z']
+		]);
+		// Both fetch budget units are held: id 1 (payload A) and id 2
+		// (payload X). id 3 waits in the queue.
+		plan(s, wantedAll, 2);
+		expect(s.inFlight).toEqual(new Set([1, 2]));
+		// id 1's payload changes under the saturated budget: B queues, and
+		// the outstanding A request is invalidated.
+		plan(
+			s,
+			new Map([
+				[1, 'B'],
+				[2, 'X'],
+				[3, 'Z']
+			]),
+			2
+		);
+		expect(s.activePayload.has(1)).toBe(false);
+		// The operator switches BACK to A while the original A request is
+		// still outstanding. The invalidated request must not be treated
+		// as active; A is queued for a fresh dispatch.
+		plan(s, wantedAll, 2);
+		// id 2 settles, freeing one budget unit. The fresh A dispatch goes
+		// out, but id 3 must wait: old A + fresh A already fill the cap.
+		settle(s, 2, 'X', 1, { ok: true, value: 'x.m4b' });
+		const d = plan(s, wantedAll, 2);
+		expect(d.map((x) => x.id)).toEqual([1]);
+		expect(d.map((x) => x.payload)).toEqual(['A']);
+		expect(s.inFlight).toEqual(new Set([1]));
+		expect(s.queue).toEqual(new Set([3]));
+	});
+
+	it('releases the budget for a canceled dispatch that never started', () => {
+		const s = state();
+		const d = plan(s, wanted(1), 2);
+		expect(s.inFlight).toEqual(new Set([1]));
+		cancelDispatch(s, 1, 'payload-1', d[0].gen);
+		expect(s.inFlight).toEqual(new Set());
+		expect(s.outstanding.get(1)).toBeUndefined();
+		// The canceled row is requeued and can dispatch immediately.
+		const d2 = plan(s, wanted(1), 2);
+		expect(d2.map((x) => x.id)).toEqual([1]);
+	});
+
+	it('leaves a newer active dispatch alone when canceling a superseded one', () => {
+		const s = state();
+		const a = plan(s, new Map([[1, 'A']]), 2);
+		const b = plan(s, new Map([[1, 'B']]), 2);
+		expect(b.map((x) => x.payload)).toEqual(['B']);
+		cancelDispatch(s, 1, 'A', a[0].gen);
+		expect(s.activePayload.get(1)).toBe('B');
+		expect(s.outstanding.get(1)).toBe(1);
+		expect(s.inFlight).toEqual(new Set([1]));
 	});
 });
 

@@ -16,8 +16,10 @@ export interface PreviewBatchState {
 	/**
 	 * The payload of the NEWEST dispatched, UNSETTLED request per id (active
 	 * request ownership). Set on dispatch; deleted when an OWNING settle
-	 * lands (success or failure); a superseded settle leaves the newer entry
-	 * untouched. This is separate from payloadFor, which is the LAST
+	 * lands (success or failure), or when plan invalidates an in-flight id
+	 * because its wanted payload changed (the superseded request neither
+	 * counts as active nor may paint). A superseded settle leaves the newer
+	 * entry untouched. This is separate from payloadFor, which is the LAST
 	 * settled/failed payload kept for backoff and payload-change detection:
 	 * a failed payload leaves payloadFor set while activePayload is cleared,
 	 * so a failed row's own payload is never mistaken for an in-flight
@@ -26,7 +28,7 @@ export interface PreviewBatchState {
 	 * capacity).
 	 */
 	activePayload: Map<number, string>;
-	/** Book ids with a fetch currently in flight. */
+	/** Book ids with at least one fetch currently in flight. */
 	inFlight: Set<number>;
 	/** Book ids awaiting a free slot (dispatch order). */
 	queue: Set<number>;
@@ -40,10 +42,12 @@ export interface PreviewBatchState {
 	genFor: Map<number, number>;
 	/**
 	 * Outstanding (dispatched, unsettled) requests per id. A payload
-	 * change while in flight re-dispatches a second request for the same
-	 * id under ONE slot: the superseded request stays counted here until
-	 * it finishes, so an older settle can never free the slot its newer
-	 * replacement owns. The slot is released when the count reaches 0.
+	 * change while in flight dispatches a second request for the same id;
+	 * BOTH requests consume the fetch budget (plan's cap sums this map),
+	 * so a replacement cannot push the real fetch count past `concurrency`.
+	 * The superseded request stays counted until it finishes, so an older
+	 * settle can never free the slot its newer replacement owns. The id's
+	 * slot is released when the count reaches 0.
 	 */
 	outstanding: Map<number, number>;
 	/**
@@ -81,12 +85,13 @@ export function newPreviewBatchState(): PreviewBatchState {
  * a settled value or an in-flight slot standing while its payload is
  * unchanged, requeues an in-flight id whose payload was superseded (its
  * old response fails its ownership check on settle — even when the
- * replacement cannot dispatch yet under a saturated cap), and fills free
- * slots up to `concurrency`. Each dispatch owns a generation: one id
- * holds ONE slot no matter how many of its requests are outstanding, and
- * the slot is released only by the owning (latest) generation. Returns
- * the ids the caller must start fetching (with the generation to pass
- * back to `settle`).
+ * replacement cannot dispatch yet under a saturated budget), and fills
+ * the free fetch budget up to `concurrency`. Each dispatch owns a
+ * generation. Every outstanding request counts against the budget, so a
+ * superseded request and its replacement may both run but cannot push the
+ * real fetch count past the cap; the id's slot is released only when its
+ * last outstanding request settles. Returns the ids the caller must start
+ * fetching (with the generation to pass back to `settle`).
  */
 export function plan(
 	state: PreviewBatchState,
@@ -149,6 +154,11 @@ export function plan(
 				// PREVIOUS edition must not stay visible (the row reads as
 				// pending until the new payload settles).
 				state.genFor.set(id, (state.genFor.get(id) ?? 0) + 1);
+				// The outstanding request is now superseded; it no longer
+				// owns the id as the active payload. Clearing this is what
+				// lets a switch BACK to the old payload requeue (instead
+				// of skipping as if that request were still current).
+				state.activePayload.delete(id);
 				state.failCount.delete(id);
 				state.previews[id] = '';
 			}
@@ -193,14 +203,17 @@ export function plan(
 		if (fa !== fb) return fa - fb;
 		return (order.get(a) ?? 0) - (order.get(b) ?? 0);
 	});
+	let outstandingTotal = 0;
+	for (const n of state.outstanding.values()) outstandingTotal += n;
 	for (const id of ordered) {
-		if (state.inFlight.size >= concurrency) break;
+		if (outstandingTotal >= concurrency) break;
 		const payload = wanted.get(id);
 		if (payload == null) continue;
 		state.queue.delete(id);
 		const gen = (state.genFor.get(id) ?? 0) + 1;
 		state.genFor.set(id, gen);
 		state.outstanding.set(id, (state.outstanding.get(id) ?? 0) + 1);
+		outstandingTotal += 1;
 		state.inFlight.add(id);
 		state.payloadFor.set(id, payload);
 		state.activePayload.set(id, payload);
@@ -208,6 +221,37 @@ export function plan(
 		dispatched.push({ id, payload, gen });
 	}
 	return dispatched;
+}
+
+/**
+ * Release a dispatch whose fetch NEVER STARTED (the page canceled its
+ * debounce/retry timer). Unlike `settle`, this records no failure and does
+ * not touch the preview/failure state: the request produced no result. It
+ * only frees the fetch-budget reservation and clears the active ownership
+ * when this generation still owns the id. A superseded dispatch's newer
+ * active entry is left untouched.
+ */
+export function cancelDispatch(
+	state: PreviewBatchState,
+	id: number,
+	payload: string,
+	gen: number
+): void {
+	const count = (state.outstanding.get(id) ?? 0) - 1;
+	if (count > 0) {
+		state.outstanding.set(id, count);
+	} else {
+		state.outstanding.delete(id);
+	}
+	if (count === 0) {
+		state.inFlight.delete(id);
+	}
+	if (
+		(state.genFor.get(id) ?? 0) === gen &&
+		state.activePayload.get(id) === payload
+	) {
+		state.activePayload.delete(id);
+	}
 }
 
 /**
@@ -220,9 +264,10 @@ export function plan(
  * generation's slot, and it stays painted-blocked even when the
  * replacement was still waiting for a free slot. The slot is held while
  * the id's requests are outstanding — a payload change while in flight
- * re-dispatches a second request for the same id under ONE slot — and is
- * released when the OWNING (newest dispatched) generation settles: an
- * older superseded settle can never free the slot its replacement owns.
+ * runs a second request for the same id, and both requests consumed the
+ * fetch budget — and the id's slot is released when its LAST outstanding
+ * request settles, not when a particular generation does. An older
+ * superseded settle can never free the slot its replacement owns.
  * An owning failure drops the slot so the id re-enters the queue on the
  * next plan. Returns the id (always, so the caller re-plans to advance).
  */
