@@ -1401,6 +1401,10 @@
 	// stands, what is requeued, what a response may change) lives in the
 	// pure #lib/previewBatch module.
 	const PREVIEW_CONCURRENCY = 3;
+	// The server bounds one engine preview at 30 s; the client deadline is
+	// deliberately longer so a normal response is never aborted, while a
+	// stalled response still releases its fetch-budget reservation.
+	const PREVIEW_REQUEST_DEADLINE_MS = 45_000;
 	const batch = newPreviewBatchState();
 	// Version counter that wakes the effect below. A $state Set is NOT a
 	// working wake: Svelte 5 proxies plain objects and arrays, not native
@@ -1421,9 +1425,14 @@
 		number,
 		{ gen: number; payload: string; timer: ReturnType<typeof setTimeout> }
 	>();
+	// Started preview POSTs, so leaving the page aborts them instead of
+	// leaving them to consume the server's shared preview slots.
+	const activePreviewControllers = new Set<AbortController>();
 	onDestroy(() => {
 		for (const entry of previewTimers.values()) clearTimeout(entry.timer);
 		previewTimers.clear();
+		for (const controller of activePreviewControllers) controller.abort();
+		activePreviewControllers.clear();
 	});
 	// The server-computed effective metadata (snapshot + overrides) per
 	// local book id, fetched once per book. The preview payload must use
@@ -1588,16 +1597,26 @@
 				}
 				let ok = false;
 				let value = '';
+				const controller = new AbortController();
+				activePreviewControllers.add(controller);
+				const deadline = setTimeout(
+					() => controller.abort(),
+					PREVIEW_REQUEST_DEADLINE_MS
+				);
 				try {
 					const body = JSON.parse(d.payload);
-					const resp = await post<{ relative_path: string }>('/engine/preview', body);
+					const resp = await post<{ relative_path: string }>('/engine/preview', body, {
+						signal: controller.signal
+					});
 					ok = true;
 					value = resp.relative_path;
 				} catch {
 					// ok stays false: the slot is dropped and the id
-					// requeues (a failed fetch retries, never pins a
-					// permanent pending row).
+					// requeues (a failed or aborted fetch retries, never
+					// pins a permanent pending row).
 				} finally {
+					clearTimeout(deadline);
+					activePreviewControllers.delete(controller);
 					// OWNERSHIP, captured BEFORE settle (which mutates
 					// payloadFor/genFor): only the dispatch that still owns
 					// the id's slot may write previewErrors. A superseded
