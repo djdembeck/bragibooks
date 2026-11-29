@@ -99,13 +99,18 @@ function batchJobList(n: number, batchId: string): ProcessingJob[] {
 	return Array.from({ length: n }, (_, i) => jobFixture(`job-${String(i + 1).padStart(2, '0')}`, i + 1, i + 1, batchId));
 }
 
-// n UNBATCHED legacy rows that sit NEWER than a batch (queue orders
-// startSeq..startSeq+n-1, books after the batch's books). They make the
-// render bound hide some rows (hiddenHistoryCount > 0), so the "Show all"
-// toggle renders and its click is what triggers the deferred paged batch
-// fetch (F-30: the batch's rows are no longer fetched on initial load).
-function legacyJobList(n: number, startSeq: number): ProcessingJob[] {
-	return Array.from({ length: n }, (_, i) => jobFixture(`leg-${String(i + 1).padStart(2, '0')}`, 1000 + i + 1, startSeq + i));
+// n audit rows (imports) that sit NEWER than a batch (queue orders
+// startSeq..startSeq+n-1, books after the batch's books). They are past
+// jobs but not merge runs, so the banner's subject stays the batch while
+// the render bound still hides some rows (hiddenHistoryCount > 0): the
+// "Show all" toggle renders, and its click is what triggers the deferred
+// paged batch fetch (F-30: the batch's rows are no longer fetched on
+// initial load).
+function auditJobList(n: number, startSeq: number): ProcessingJob[] {
+	return Array.from({ length: n }, (_, i) => ({
+		...jobFixture(`aud-${String(i + 1).padStart(2, '0')}`, 1000 + i + 1, startSeq + i),
+		action: 'import'
+	}));
 }
 
 function batchAggregate(batchId: string, n: number, lastSeq: number): BatchAggregate {
@@ -278,7 +283,7 @@ describe('queue page history hydration and render bound', () => {
 		// jobs render "Show all", so the tail is deferred until the user
 		// asks for the full history (F-30): the initial load keeps the
 		// aggregate for counts and defers the per-row log fetches.
-		const jobs = [...batchJobList(120, 'req-1'), ...legacyJobList(25, 121)];
+		const jobs = [...batchJobList(120, 'req-1'), ...auditJobList(25, 121)];
 		const batch = batchAggregate('req-1', 120, 120);
 		// The run was queued from this session: its banner may announce it.
 		recordQueuedJobs(batch.job_ids);
@@ -421,6 +426,92 @@ describe('queue page history hydration and render bound', () => {
 		document.body.appendChild(target);
 		await mountWith(jobs, batch);
 		expect(banner()).toBeNull();
+	});
+
+	it('keeps each run dismissal independent across tabs', async () => {
+		// Two tabs share localStorage. Dismissing the OLDER run in one tab
+		// must not overwrite the newer run's marker: revisiting the newer
+		// run's tab would then re-announce an already dismissed result.
+		const olderJobs = batchJobList(2, 'req-1');
+		const olderBatch = batchAggregate('req-1', 2, 2);
+		const newerJobs: ProcessingJob[] = [
+			{ ...jobFixture('new-1', 3, 3, 'req-2'), status: 'done' },
+			{ ...jobFixture('new-2', 4, 4, 'req-2'), status: 'done' }
+		];
+		const newerBatch = batchAggregate('req-2', 2, 4);
+		// Both requests were queued from this tab session (two tabs in it).
+		recordQueuedJobs([...olderBatch.job_ids, ...newerBatch.job_ids]);
+		const banner = () => target.querySelector('.queue-banner-wrap');
+		const dismiss = () =>
+			target.querySelector<HTMLButtonElement>('button[aria-label="Dismiss batch result"]')!;
+
+		// Newer tab: dismiss its run.
+		await mountWith(newerJobs, newerBatch);
+		await vi.waitFor(
+			() => {
+				expect(banner()).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+		dismiss().click();
+		flushSync();
+		expect(banner()).toBeNull();
+
+		// Older tab: dismiss the older run after the newer one was closed.
+		unmount(component);
+		target.remove();
+		target = document.createElement('div');
+		document.body.appendChild(target);
+		await mountWith(olderJobs, olderBatch);
+		await vi.waitFor(
+			() => {
+				expect(banner()).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+		dismiss().click();
+		flushSync();
+
+		// Back in the newer tab: its dismissal survived the older write.
+		unmount(component);
+		target.remove();
+		target = document.createElement('div');
+		document.body.appendChild(target);
+		await mountWith(newerJobs, newerBatch);
+		expect(banner()).toBeNull();
+	});
+
+	it('announces a newer reprocess run instead of an older batch aggregate', async () => {
+		// A reprocess has no batch id, so the server's aggregate still
+		// describes the older request batch. Its queue order is newer, so
+		// the reprocess row is the banner subject; the old batch stays in
+		// Recent activity.
+		const jobs = [...batchJobList(2, 'req-1'), jobFixture('repro-1', 3, 3)];
+		recordQueuedJobs(['repro-1']);
+		await mountWith(jobs, batchAggregate('req-1', 2, 2));
+
+		const banner = target.querySelector('.queue-banner-wrap');
+		expect(banner).not.toBeNull();
+		expect(banner?.textContent).toContain('Book processed');
+		expect(banner?.textContent).not.toContain('Batch complete');
+	});
+
+	it('announces only the reprocess row queued from this session, not an adjacent older run', async () => {
+		// Two reprocesses queued back to back: the earlier one (another
+		// session, failed) is adjacent in queue order, but the banner's
+		// subject is this session's single row. The old failure stays in
+		// Recent activity.
+		const jobs: ProcessingJob[] = [
+			{ ...jobFixture('old-repro', 1, 1), status: 'error' },
+			{ ...jobFixture('new-repro', 2, 2), status: 'done' }
+		];
+		recordQueuedJobs(['new-repro']);
+		await mountWith(jobs, null);
+
+		const banner = target.querySelector('.queue-banner-wrap');
+		expect(banner).not.toBeNull();
+		expect(banner?.textContent).toContain('Book processed');
+		expect(banner?.textContent).not.toContain('failure');
 	});
 
 	it('clears the finished batch banner on start and re-announces the new batch live', async () => {
@@ -579,10 +670,10 @@ describe('queue page history hydration and render bound', () => {
 		// The banner counts the batch from the aggregate; the rows past
 		// the failed page are only reachable through the retry (the bare
 		// return used to abandon the rest of the batch for the load). F-30:
-		// the paged fetch is deferred until "Show all", so 25 newer
-		// unbatched legacy rows (queue orders 33-57) make the toggle
-		// render; its click starts the (failing) fetch.
-		const jobs = [...batchJobList(32, 'req-1'), ...legacyJobList(25, 33)];
+		// the paged fetch is deferred until "Show all", so 25 newer audit
+		// rows (queue orders 33-57) make the toggle render; its click
+		// starts the (failing) fetch.
+		const jobs = [...batchJobList(32, 'req-1'), ...auditJobList(25, 33)];
 		const batch = batchAggregate('req-1', 32, 32);
 		let batchPageFails = 1; // the first paged fetch fails, the retry succeeds
 		getMock.mockImplementation(async (path: string) => {
@@ -650,12 +741,12 @@ describe('queue page history hydration and render bound', () => {
 		all[0] = { ...all[0], status: 'error' };
 		all[1] = { ...all[1], status: 'error' };
 		// F-30: the paged fetch is deferred until "Show all", so 25 newer
-		// unbatched legacy rows make the toggle render. The recent window
-		// (newest 100) is 25 legacy + 75 batch rows, all done: no failed
-		// row, so the Review action stays withheld until the paged fetch
-		// brings in the oldest (failed) rows.
-		const legacy = legacyJobList(25, 121);
-		const recent = [...all, ...legacy].sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, 100);
+		// audit rows make the toggle render. The recent window (newest 100)
+		// is 25 audit + 75 batch rows, all done: no failed row, so the
+		// Review action stays withheld until the paged fetch brings in the
+		// oldest (failed) rows.
+		const audit = auditJobList(25, 121);
+		const recent = [...all, ...audit].sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, 100);
 		const batch = { ...batchAggregate('req-1', 120, 120), done: 118, failed: 2 };
 		let batchPageFailing = true;
 		getMock.mockImplementation(async (path: string) => {
@@ -725,9 +816,9 @@ describe('queue page history hydration and render bound', () => {
 		// runs the button is disabled, a second click starts nothing,
 		// and when the retry fails the button is enabled again for the
 		// next attempt. F-30: the paged fetch is deferred until "Show
-		// all", so 25 newer unbatched legacy rows make the toggle render;
-		// its click starts the (failing) initial fetch.
-		const jobs = [...batchJobList(32, 'req-1'), ...legacyJobList(25, 33)];
+		// all", so 25 newer audit rows make the toggle render; its click
+		// starts the (failing) initial fetch.
+		const jobs = [...batchJobList(32, 'req-1'), ...auditJobList(25, 33)];
 		const batch = batchAggregate('req-1', 32, 32);
 		let batchPageFails = true;
 		const batchPageCalls = () =>
@@ -813,9 +904,9 @@ describe('queue page history hydration and render bound', () => {
 		// click is a no-op that starts no second paged loop; and once
 		// the retry lands, every batch row is appended exactly once.
 		// F-30: the paged fetch is deferred until "Show all", so 25 newer
-		// unbatched legacy rows make the toggle render; its click starts
-		// the (failing) initial fetch.
-		const jobs = [...batchJobList(32, 'req-1'), ...legacyJobList(25, 33)];
+		// audit rows make the toggle render; its click starts the
+		// (failing) initial fetch.
+		const jobs = [...batchJobList(32, 'req-1'), ...auditJobList(25, 33)];
 		const batch = batchAggregate('req-1', 32, 32);
 		let batchPageFails = true;
 		const batchPageCalls = () =>

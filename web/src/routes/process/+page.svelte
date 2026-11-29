@@ -8,7 +8,7 @@
 	import { createJobLogTracker, type JobLogTracker } from '#lib/jobDestination.js';
 	import { mergeOutputEvent } from '#lib/jobOutput.js';
 	import { liveNow } from '#lib/liveNow.svelte.js';
-	import { summarizeRun, type BatchSummary } from '#lib/jobBatch.js';
+	import { summarizeLegacyRun, summarizeRun, type BatchSummary } from '#lib/jobBatch.js';
 	import { recordQueuedJobs, runQueuedThisSession } from '#lib/queueSession.js';
 	import { CheckCircle, Clock, ArrowRight, FileText, X } from '@lucide/svelte';
 
@@ -706,41 +706,52 @@
 	});
 	const pendingBooks = $derived(books.filter((b) => b.status === 'pending'));
 	const pastJobs = $derived(jobs.filter((job) => !isActiveJob(job)));
-	// The banner tracks the latest merge run (batch) so a finished queue has
-	// a result to look at, not just Recent activity. It states a result only
-	// — while a batch runs, the live job cards own that state. Dismissal is
-	// per run: a newer batch re-announces itself. The rollup comes from the
-	// server's bounded batch aggregate (counts + row ids, computed in SQL
-	// over the whole batch); only when the response carries no aggregate
-	// (pre-batch history, probe degradation) does it fall back to the
-	// queue-order adjacency walk over the rows the page holds.
-	const batchSummary = $derived(
-		summarizeRun(
-			batchAggregate,
-			jobs.map((job) => ({
-				id: job.id,
-				status: job.status,
-				action: job.action,
-				batchId: job.batchId,
-				queueOrder: job.queueOrder,
-				startedAt: job.startedAt,
-				completedAt: job.completedAt,
-				createdAt: job.createdAt,
-				cancelRequested: job.cancelRequested,
-			}))
-		)
-	);
-	/** The LOADED ROWS THAT BELONG TO THE BATCH: the banner's rollup minus
+	// The banner tracks the latest merge run so a finished queue has a
+	// result to look at, not just Recent activity. It states a result only
+	// — while a run is in flight, the live job cards own that state.
+	// The subject is the newest run across two shapes: the server's
+	// bounded batch aggregate (one queue request, counts + row ids computed
+	// in SQL) and a newer UNBATCHED job — a reprocess is its own single-job
+	// request, so an older aggregate must not stand in for it. A reprocess
+	// row is summarized alone: queue-order adjacency can group another
+	// request's row into the same span, and the banner must not announce
+	// that row as this run's result. With no aggregate (pre-batch history,
+	// probe degradation) the adjacency walk still covers the rows the page
+	// holds, but none of those ids belong to this session, so no stale
+	// banner appears.
+	const batchSummary = $derived.by(() => {
+		const rows = jobs.map((job) => ({
+			id: job.id,
+			status: job.status,
+			action: job.action,
+			batchId: job.batchId,
+			queueOrder: job.queueOrder,
+			startedAt: job.startedAt,
+			completedAt: job.completedAt,
+			createdAt: job.createdAt,
+			cancelRequested: job.cancelRequested,
+		}));
+		const unbatched = rows.filter(
+			(job) => (job.action === 'merge' || job.action == null) && job.batchId == null
+		);
+		const newestUnbatched =
+			unbatched.length > 0
+				? unbatched.reduce((newest, job) => (job.queueOrder > newest.queueOrder ? job : newest))
+				: null;
+		if (newestUnbatched && (!batchAggregate || newestUnbatched.queueOrder > batchAggregate.last_seq)) {
+			return summarizeLegacyRun([newestUnbatched]);
+		}
+		return summarizeRun(batchAggregate, rows);
+	});
+	/** The LOADED ROWS THAT BELONG TO THE BANNER'S RUN: its rollup minus
 	 *  what the list does not carry. A count of the whole list
-	 *  (renderedHistory.length) would include unrelated non-batch jobs, so
-	 *  it is not a count of the batch's rows — the hidden-batch term below
-	 *  must measure the batch's own rows against the aggregate's total, or
-	 *  a failed batch can show no hidden history while its rows were never
-	 *  paged in (and the Review action has no row to land on). */
+	 *  (renderedHistory.length) would include unrelated jobs, so the
+	 *  hidden-batch term below must measure the run's own rows, or a failed
+	 *  batch can show no hidden history while its rows were never paged in
+	 *  (and the Review action has no row to land on). */
 	const loadedBatchRows = $derived.by(() => {
 		if (!batchSummary) return 0;
-		if (!batchAggregate) return jobs.filter((job) => batchSummary.jobIds.includes(job.id)).length;
-		const owned = new Set(batchAggregate.job_ids);
+		const owned = new Set(batchSummary.jobIds);
 		return jobs.filter((job) => owned.has(job.id)).length;
 	});
 	/** The history rows Recent activity renders: the newest
@@ -785,32 +796,37 @@
 	// The banner announces the result of the user's OWN run: the jobs
 	// queued from this tab session (queueSession), never a stale terminal
 	// batch the server re-ships on every /jobs call. Dismissal is per run
-	// and DURABLE — the marker (only the run identity, never job data) is
-	// persisted so a dismissed run does not come back on the next visit,
-	// while a newer batch (new identity) re-announces itself.
-	const BATCH_DISMISSED_KEY = 'bragibooks_queue_batch_dismissed';
+	// and DURABLE: each run's marker lives under its own key, so dismissing
+	// an older run in another tab cannot overwrite (and thereby undo) the
+	// latest run's dismissal, while a newer batch (new identity) still
+	// re-announces itself.
+	const BATCH_DISMISSED_PREFIX = 'bragibooks_queue_batch_dismissed:';
+	// In-memory dismissal for this view: it also carries a dismissal whose
+	// storage write failed (private mode, blocked storage), so the X still
+	// closes the banner the user just dismissed.
 	let dismissedBatchId = $state<string | null>(null);
-	$effect(() => {
-		// Storage can be unavailable (private mode, blocked storage): a
-		// throwing read must not sink the page; the marker is then view-only.
+	function batchDismissed(id: string): boolean {
+		if (dismissedBatchId === id) return true;
 		try {
-			dismissedBatchId = localStorage.getItem(BATCH_DISMISSED_KEY);
+			return localStorage.getItem(BATCH_DISMISSED_PREFIX + id) === '1';
 		} catch {
-			dismissedBatchId = null;
+			// Storage unavailable — the view marker above is all we have.
+			return false;
 		}
-	});
+	}
 	const batchVisible = $derived(
 		batchSummary !== null &&
 			batchSummary.allTerminal &&
 			runQueuedThisSession(batchSummary.jobIds) &&
-			dismissedBatchId !== batchSummary.id
+			!batchDismissed(batchSummary.id)
 	);
 
 	function dismissBatch() {
-		if (!batchSummary) return;
-		dismissedBatchId = batchSummary.id;
+		const id = batchSummary?.id;
+		if (!id) return;
+		dismissedBatchId = id;
 		try {
-			localStorage.setItem(BATCH_DISMISSED_KEY, batchSummary.id);
+			localStorage.setItem(BATCH_DISMISSED_PREFIX + id, '1');
 		} catch {
 			// Storage unavailable — the banner stays dismissed for this view.
 		}
