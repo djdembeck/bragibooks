@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -644,8 +643,8 @@ func applyFileMode(result *JobRunResult, inputs []string, mode string) string {
 	var srcIno uint64
 	if fi, err := os.Lstat(src); err != nil || !fi.Mode().IsRegular() {
 		return fmt.Sprintf("file mode %q: source %s is not a regular file (symlink?) — kept the processed copy", mode, src)
-	} else if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-		srcIno = st.Ino
+	} else if ino, ok := inodeOf(src); ok {
+		srcIno = ino
 	}
 
 	switch mode {
@@ -748,11 +747,7 @@ func applyFileMode(result *JobRunResult, inputs []string, mode string) string {
 		got, gerr := filepath.EvalSymlinks(out)
 		var targetIno uint64
 		if gerr == nil {
-			if lfi, lerr := os.Lstat(got); lerr == nil {
-				if lst, ok := lfi.Sys().(*syscall.Stat_t); ok {
-					targetIno = lst.Ino
-				}
-			}
+			targetIno, _ = inodeOf(got)
 		}
 		if gerr != nil || got != want || (srcIno != 0 && targetIno != srcIno) {
 			if rerr := os.Rename(backupPath, out); rerr != nil {
