@@ -640,15 +640,15 @@ func applyFileMode(result *JobRunResult, inputs []string, mode string) string {
 	// inode identity is captured here so the symlink mode can later
 	// confirm the installed target is THIS file, not a same-named
 	// replacement (EvalSymlinks compares pathnames, not inodes).
-	var srcLo, srcHi uint64
+	var srcID fileID
 	srcIdentified := false
 	if fi, err := os.Lstat(src); err != nil || !fi.Mode().IsRegular() {
 		return fmt.Sprintf("file mode %q: source %s is not a regular file (symlink?) — kept the processed copy", mode, src)
-	} else if lo, hi, ok := fileIdentity(src, fi); ok {
+	} else if id, ok := fileIdentity(src, fi); ok {
 		// Identity captured from the SAME Lstat that validated the
 		// regular file — no second lookup a concurrent same-path
 		// replacement could slip between.
-		srcLo, srcHi, srcIdentified = lo, hi, true
+		srcID, srcIdentified = id, true
 	}
 
 	switch mode {
@@ -749,12 +749,17 @@ func applyFileMode(result *JobRunResult, inputs []string, mode string) string {
 		// from the backup hardlink, which is why the backup is kept
 		// until this point.
 		got, gerr := filepath.EvalSymlinks(out)
-		var tgtLo, tgtHi uint64
+		var tgtID fileID
 		tgtIdentified := false
 		if gerr == nil {
-			tgtLo, tgtHi, tgtIdentified = targetIdentity(got)
+			tgtID, tgtIdentified = targetIdentity(got)
 		}
-		if gerr != nil || got != want || (srcIdentified && tgtIdentified && (tgtLo != srcLo || tgtHi != srcHi)) {
+		// Restore the processed copy when the link's target is not the
+		// validated source: the path check failed, the identity differs,
+		// OR the target identity could not be determined at all (an
+		// unverified link should not discard the backup).
+		if gerr != nil || got != want || (srcIdentified && !tgtIdentified) ||
+			(srcIdentified && tgtIdentified && !srcID.equal(tgtID)) {
 			if rerr := os.Rename(backupPath, out); rerr != nil {
 				// The backup is the only recovery copy left; retain
 				// it (skip the temp cleanup) and report its path so
