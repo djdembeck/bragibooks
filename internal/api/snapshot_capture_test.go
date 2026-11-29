@@ -14,9 +14,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bragibooks/bragibooks/internal/audio"
 	"github.com/bragibooks/bragibooks/internal/audiobookdb"
 	"github.com/go-chi/chi/v5"
 )
+
+// JobFileForSuppliedTest is a minimal engine job for the wire-contract
+// tests: the input_supplied payload is what under test, so every other
+// field is inert.
+func JobFileForSuppliedTest() audio.JobFile {
+	return audio.JobFile{
+		SchemaVersion: audio.JobSchemaVersion,
+		Inputs:        []string{"/tmp/x/a.m4b"},
+		OutputRoot:    "/tmp/unused",
+		PathFormat:    "{author}/{title}",
+	}
+}
 
 // doUpdateBook drives PUT /api/books/{id} with the given request and returns
 // the recorded response.
@@ -720,5 +733,396 @@ func TestUpdateBookHoldsLockAcrossWriteAndCapture(t *testing.T) {
 	}
 	if s == nil || s.Title != "Post-Update Book" {
 		t.Fatalf("snapshot title = %q; want the post-update value (the capture must run under the lock)", s.Title)
+	}
+}
+
+// TestUpdateBookSelectionReadRunsUnderLock pins the load-bearing half of the
+// UpdateBook lock contract the write/capture test cannot see on its own: the
+// current-selection read (the book/release/asin query that computes
+// selectionChanged and decides what the ASIN write clears) must run UNDER the
+// per-book lock, not before it.
+//
+// The test distinguishes the two orders directly. It holds the per-book lock
+// from the test side FIRST, so a handler that reads-under-lock must block
+// before it can read the row, while a handler that reads-before-lock would
+// read the SEED row and only then block. While the handler is provably
+// blocked (its lock acquisition is pending), the test commits a "writer that
+// ran just before the update acquired the lock": it changes the release and
+// asin. After the lock is released:
+//   - the fixed order reads the CHANGED row (release 9 vs requested 5) →
+//     selectionChanged → clears the ASIN; the snapshot and books.asin end
+//     empty and the stored release is the requested 5.
+//   - the old order read the SEED row (release 5 == requested 5) → no
+//     selection change → the ASIN is preserved (B0STALE), so the assertion
+//     below fails.
+func TestUpdateBookSelectionReadRunsUnderLock(t *testing.T) {
+	h, svc := newTestJobsHandler(t)
+	if _, err := h.svc.DB.Exec(
+		"INSERT INTO books (id, title, status, asin, audiobookdb_book_id, audiobookdb_release_id) VALUES (1, 'Seed Book', 'matched', 'B0OLD', '42', '5')",
+	); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+	seedSnapshot(t, h.svc.DB, 1)
+	h.svc.CoversDir = t.TempDir()
+	av := &atomic.Value{}
+	av.Store(audiobookdb.NewClient("k", "http://127.0.0.1:1")) // catalog down
+	h.svc.AudiobookDB = av
+
+	// Hold the per-book lock from the test side so the handler's
+	// lockBookCover blocks. bookCoverLockFn signals the moment the handler
+	// REACHES the lock — BEFORE the mutex call blocks — so the test can
+	// commit the row change while the handler is guaranteed to be parked at
+	// the lock (not before it has even gotten there). The handler's read
+	// only runs after the test releases its lock, i.e. strictly after the
+	// change.
+	var atLock atomic.Bool
+	svc.bookCoverLockFn = func(bookID int64) func() {
+		atLock.Store(true) // the handler is about to block on the mutex
+		unlock := svc.lockBookCoverDirect(bookID)
+		return unlock
+	}
+	t.Cleanup(func() { svc.bookCoverLockFn = nil })
+
+	// The test owns the lock first; release it exactly once (the deferred
+	// guard makes a t.Fatal on the way down a no-op second unlock).
+	rawTestUnlock := svc.lockBookCoverDirect(1)
+	var testReleased atomic.Bool
+	testUnlock := func() {
+		if testReleased.CompareAndSwap(false, true) {
+			rawTestUnlock()
+		}
+	}
+	defer testUnlock()
+
+	// Request release "5" (the SEED value) with no ASIN. A read-before-lock
+	// handler sees release 5 == requested 5 → no selection change → preserves
+	// the asin. A read-under-lock handler sees the row the test writes below.
+	updDone := make(chan struct{})
+	var updCode int
+	go func() {
+		defer close(updDone)
+		updCode = doUpdateBook(t, h, 1, UpdateBookRequest{AudiobookdbReleaseID: ptrStr("5")}).Code
+	}()
+	// Wait until the handler is provably at the lock (not a fixed sleep:
+	// the hook fires the instant the handler enters lock acquisition, before
+	// the mutex call blocks).
+	deadline := time.Now().Add(2 * time.Second)
+	for !atLock.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("UpdateBook did not reach the per-book lock within 2s")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// A committed writer that ran just before the update acquired the lock:
+	// change the release and asin while the handler is blocked.
+	if _, err := h.svc.DB.Exec(
+		"UPDATE books SET audiobookdb_release_id = '9', asin = 'B0STALE' WHERE id = 1",
+	); err != nil {
+		t.Fatalf("writer update: %v", err)
+	}
+
+	// Release the test's lock; the handler proceeds and (fixed order) reads
+	// the changed row.
+	testUnlock()
+	<-updDone
+	if updCode != http.StatusOK {
+		t.Fatalf("UpdateBook = %d; want 200", updCode)
+	}
+
+	// The fixed read saw release 9 vs requested 5 → selectionChanged → it
+	// cleared the ASIN and wrote release 5. The old read (release 5 == 5)
+	// would have preserved B0STALE.
+	var asin, release string
+	if err := h.svc.DB.QueryRow(
+		"SELECT asin, audiobookdb_release_id FROM books WHERE id = 1",
+	).Scan(&asin, &release); err != nil {
+		t.Fatalf("read book: %v", err)
+	}
+	if asin != "" {
+		t.Errorf("books.asin = %q; want '' (the read under the lock saw the selection change and cleared it)", asin)
+	}
+	if release != "5" {
+		t.Errorf("books.audiobookdb_release_id = %q; want 5 (the requested value)", release)
+	}
+	s, err := h.loadSnapshot(1)
+	if err != nil {
+		t.Fatalf("load snapshot: %v", err)
+	}
+	if s.ASIN != "" {
+		t.Errorf("snapshot asin = %q; want '' (the read under the lock saw the selection change and cleared it)", s.ASIN)
+	}
+}
+
+// TestSnapshotASINExplicitStore pins the explicit-capture rule: a Match
+// save (or update) that names an ASIN stores it in the snapshot, and the
+// books.asin column is never a backfill source.
+func TestSnapshotASINExplicitStore(t *testing.T) {
+	h := newTestHandler(t)
+	av := &atomic.Value{}
+	av.Store(audiobookdb.NewClient("k", "http://127.0.0.1:1")) // catalog down
+	h.svc.AudiobookDB = av
+	h.svc.CoversDir = t.TempDir()
+
+	// A book with a books.asin already set (the tempting backfill source),
+	// and a historical snapshot row with an EMPTY asin (pre-v22 shape).
+	if _, err := h.svc.DB.Exec(
+		`INSERT INTO books (id, title, status, asin, audiobookdb_book_id, audiobookdb_release_id)
+		 VALUES (1, 'Seed Book', 'matched', 'B0LEGACY123', '42', '5')`,
+	); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+	if _, err := h.svc.DB.Exec(
+		`INSERT INTO book_snapshots (book_id, audiobookdb_book_id, audiobookdb_release_id, title, authors, narrators)
+		 VALUES (1, '42', '5', 'Seed Book', '[]', '[]')`,
+	); err != nil {
+		t.Fatalf("seed snapshot: %v", err)
+	}
+
+	// An UNRELATED update (title only) must PRESERVE the existing snapshot
+	// ASIN (empty here) — it must not read books.asin to backfill.
+	w := doUpdateBook(t, h, 1, UpdateBookRequest{Title: ptrStr("Edited")})
+	if w.Code != http.StatusOK {
+		t.Fatalf("unrelated save = %d; want 200", w.Code)
+	}
+	s, err := h.loadSnapshot(1)
+	if err != nil {
+		t.Fatalf("load snapshot: %v", err)
+	}
+	if s.ASIN != "" {
+		t.Errorf("unrelated update: snapshot asin = %q; want '' (no backfill from books.asin)", s.ASIN)
+	}
+
+	// An explicit ASIN update stores the value (even a non-legacy one).
+	w = doUpdateBook(t, h, 1, UpdateBookRequest{ASIN: ptrStr("B0EXPLICIT99")})
+	if w.Code != http.StatusOK {
+		t.Fatalf("explicit asin save = %d; want 200", w.Code)
+	}
+	s, err = h.loadSnapshot(1)
+	if err != nil {
+		t.Fatalf("load snapshot: %v", err)
+	}
+	if s.ASIN != "B0EXPLICIT99" {
+		t.Errorf("explicit update: snapshot asin = %q; want B0EXPLICIT99", s.ASIN)
+	}
+}
+
+// TestSnapshotASINSelectionChangeClears pins the load-bearing rule: when
+// the catalog selection changes and the update does NOT name an ASIN, the
+// previous selection's ASIN must be CLEARED (the old ASIN must not name
+// the new output). An explicit ASIN on the same update wins.
+func TestSnapshotASINSelectionChangeClears(t *testing.T) {
+	h := newTestHandler(t)
+	av := &atomic.Value{}
+	av.Store(audiobookdb.NewClient("k", "http://127.0.0.1:1")) // catalog down
+	h.svc.AudiobookDB = av
+	h.svc.CoversDir = t.TempDir()
+
+	seedSnapshotBook(t, h, 1, "42", "") // existing row: book '42', release '5'
+	// Give the existing snapshot a captured ASIN (a prior Match save set it).
+	if _, err := h.svc.DB.Exec(`UPDATE book_snapshots SET asin = 'B0OLDASIN1' WHERE book_id = 1`); err != nil {
+		t.Fatalf("set snapshot asin: %v", err)
+	}
+
+	// A release change WITHOUT an ASIN must clear the old selection's ASIN.
+	w := doUpdateBook(t, h, 1, UpdateBookRequest{AudiobookdbReleaseID: ptrStr("9")})
+	if w.Code != http.StatusOK {
+		t.Fatalf("release re-match = %d; want 200", w.Code)
+	}
+	s, err := h.loadSnapshot(1)
+	if err != nil {
+		t.Fatalf("load snapshot: %v", err)
+	}
+	if s.ASIN != "" {
+		t.Errorf("release change without asin: snapshot asin = %q; want '' (old selection's asin must not survive)", s.ASIN)
+	}
+
+	// A book change WITHOUT a release must clear BOTH the old release id
+	// and the (already empty) asin, and start the new selection empty.
+	w = doUpdateBook(t, h, 1, UpdateBookRequest{AudiobookdbBookID: ptrStr("77")})
+	if w.Code != http.StatusOK {
+		t.Fatalf("book re-match = %d; want 200", w.Code)
+	}
+	s, err = h.loadSnapshot(1)
+	if err != nil {
+		t.Fatalf("load snapshot: %v", err)
+	}
+	if s.ADBBookID != "77" {
+		t.Fatalf("book id = %q; want 77", s.ADBBookID)
+	}
+	if s.ADBReleaseID != "" {
+		t.Errorf("book change without release: snapshot release = %q; want '' (old release belongs to the old book)", s.ADBReleaseID)
+	}
+	if s.ASIN != "" {
+		t.Errorf("book change without asin: snapshot asin = %q; want ''", s.ASIN)
+	}
+}
+
+// TestSnapshotASINPreservedOnUnrelatedUpdate pins the third branch: a
+// pipeline-only or unrelated metadata update (no ASIN, no selection
+// change) must PRESERVE the existing snapshot ASIN.
+func TestSnapshotASINPreservedOnUnrelatedUpdate(t *testing.T) {
+	h := newTestHandler(t)
+	av := &atomic.Value{}
+	av.Store(audiobookdb.NewClient("k", "http://127.0.0.1:1")) // catalog down
+	h.svc.AudiobookDB = av
+	h.svc.CoversDir = t.TempDir()
+
+	seedSnapshotBook(t, h, 1, "42", "")
+	if _, err := h.svc.DB.Exec(`UPDATE book_snapshots SET asin = 'B0PRESERVED1' WHERE book_id = 1`); err != nil {
+		t.Fatalf("set snapshot asin: %v", err)
+	}
+
+	// A description-only update: no ASIN, no selection change → preserve.
+	w := doUpdateBook(t, h, 1, UpdateBookRequest{Description: ptrStr("A new description")})
+	if w.Code != http.StatusOK {
+		t.Fatalf("description save = %d; want 200", w.Code)
+	}
+	s, err := h.loadSnapshot(1)
+	if err != nil {
+		t.Fatalf("load snapshot: %v", err)
+	}
+	if s.ASIN != "B0PRESERVED1" {
+		t.Errorf("unrelated update: snapshot asin = %q; want B0PRESERVED1 (preserved)", s.ASIN)
+	}
+}
+
+// TestSnapshotASINHistoricalFirstCaptureNoBackfill pins the overrides
+// endpoint's first-capture path: a historical book (no snapshot row) whose
+// books.asin is set gets a first capture that does NOT read books.asin —
+// the new row's asin is empty until a Match save names one.
+func TestSnapshotASINHistoricalFirstCaptureNoBackfill(t *testing.T) {
+	h := newTestHandler(t)
+	av := &atomic.Value{}
+	av.Store(audiobookdb.NewClient("k", "http://127.0.0.1:1")) // catalog down
+	h.svc.AudiobookDB = av
+	h.svc.CoversDir = t.TempDir()
+
+	// A catalog-linked book with a books.asin, but NO snapshot row.
+	if _, err := h.svc.DB.Exec(
+		`INSERT INTO books (id, title, status, asin, audiobookdb_book_id, audiobookdb_release_id)
+		 VALUES (1, 'Seed Book', 'matched', 'B0HIST1234', '42', '5')`,
+	); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+	if _, err := h.svc.DB.Exec(
+		`INSERT INTO people (book_id, name, role) VALUES (1, 'The Author', 'author')`,
+	); err != nil {
+		t.Fatalf("seed people: %v", err)
+	}
+
+	// The overrides endpoint's first-capture path (captureSnapshot with
+	// snapshotASIN=nil) must not promote books.asin into the snapshot.
+	if _, err := h.captureSnapshot(context.Background(), 1, false); err != nil {
+		t.Fatalf("first capture: %v", err)
+	}
+	s, err := h.loadSnapshot(1)
+	if err != nil {
+		t.Fatalf("load snapshot: %v", err)
+	}
+	if s == nil {
+		t.Fatal("first capture produced no snapshot row")
+	}
+	if s.ASIN != "" {
+		t.Errorf("historical first capture: snapshot asin = %q; want '' (no backfill from books.asin)", s.ASIN)
+	}
+}
+
+// TestToSuppliedMapsASINAndReleaseID pins the wire mapping: toSupplied
+// forwards a non-empty snapshot ASIN and release id as trimmed pointers,
+// and omits (nil) a blank value so the job JSON carries no segment.
+func TestToSuppliedMapsASINAndReleaseID(t *testing.T) {
+	// Present values: trimmed pointers, forwarded.
+	s := &BookSnapshot{Title: "T", Authors: []string{}, ASIN: "  B0XYZ12345  ", ADBReleaseID: " rel123abc456 "}
+	m := s.toSupplied()
+	if m.ASIN == nil || *m.ASIN != "B0XYZ12345" {
+		t.Errorf("toSupplied asin = %v; want trimmed B0XYZ12345", m.ASIN)
+	}
+	if m.ReleaseID == nil || *m.ReleaseID != "rel123abc456" {
+		t.Errorf("toSupplied release_id = %v; want trimmed rel123abc456", m.ReleaseID)
+	}
+
+	// Blank values: omitted (nil), not sent as "".
+	s2 := &BookSnapshot{Title: "T", Authors: []string{}, ASIN: "   ", ADBReleaseID: ""}
+	m2 := s2.toSupplied()
+	if m2.ASIN != nil {
+		t.Errorf("blank asin: toSupplied asin = %v; want nil (omitted)", m2.ASIN)
+	}
+	if m2.ReleaseID != nil {
+		t.Errorf("blank release_id: toSupplied release_id = %v; want nil (omitted)", m2.ReleaseID)
+	}
+}
+
+// TestJobJSONContainsASINReleaseIDOnlyWhenPresent pins the job-file wire
+// contract: input_supplied carries asin/release_id keys only when the
+// snapshot has a non-blank value (the engine is deny_unknown_fields and
+// treats blank as absent, so an empty string must not be serialized).
+func TestJobJSONContainsASINReleaseIDOnlyWhenPresent(t *testing.T) {
+	jf := JobFileForSuppliedTest()
+	jf.InputSupplied = (&BookSnapshot{Title: "T", Authors: []string{"A"}, ASIN: "B0XYZ12345", ADBReleaseID: "rel123"}).toSupplied()
+	b, err := audio.JobFileJSON(jf)
+	if err != nil {
+		t.Fatalf("JobFileJSON: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(b, &doc); err != nil {
+		t.Fatalf("unmarshal job: %v", err)
+	}
+	supplied, ok := doc["input_supplied"].(map[string]any)
+	if !ok {
+		t.Fatalf("job has no input_supplied object: %s", b)
+	}
+	if asin, present := supplied["asin"]; !present || asin != "B0XYZ12345" {
+		t.Errorf("present asin = %v (present=%v); want B0XYZ12345", asin, present)
+	}
+	if rid, present := supplied["release_id"]; !present || rid != "rel123" {
+		t.Errorf("present release_id = %v (present=%v); want rel123", rid, present)
+	}
+
+	// Blank values: the keys must be ABSENT from the JSON, not "".
+	jf2 := JobFileForSuppliedTest()
+	jf2.InputSupplied = (&BookSnapshot{Title: "T", Authors: []string{"A"}, ASIN: "", ADBReleaseID: "   "}).toSupplied()
+	b2, err := audio.JobFileJSON(jf2)
+	if err != nil {
+		t.Fatalf("JobFileJSON: %v", err)
+	}
+	var doc2 map[string]any
+	if err := json.Unmarshal(b2, &doc2); err != nil {
+		t.Fatalf("unmarshal job: %v", err)
+	}
+	supplied2, ok := doc2["input_supplied"].(map[string]any)
+	if !ok {
+		t.Fatalf("job has no input_supplied object: %s", b2)
+	}
+	if _, present := supplied2["asin"]; present {
+		t.Errorf("blank asin serialized into job JSON: %s (want the key absent)", b2)
+	}
+	if _, present := supplied2["release_id"]; present {
+		t.Errorf("blank release_id serialized into job JSON: %s (want the key absent)", b2)
+	}
+}
+
+// TestUpdateBookUnknownIDDoesNotLeakLock pins the existence probe: a PUT for
+// an unknown id returns 404 BEFORE acquiring the per-book lock, so no
+// permanent bookCoversMu entry is inserted (lockBookCoverDirect uses
+// LoadOrStore and never deletes). Without the probe, every unknown-id PUT
+// would leak a mutex into the map forever.
+func TestUpdateBookUnknownIDDoesNotLeakLock(t *testing.T) {
+	h, svc := newTestJobsHandler(t)
+
+	// No books seeded: id 999 is unknown.
+	w := doUpdateBook(t, h, 999, UpdateBookRequest{Title: ptrStr("Ghost")})
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("PUT unknown id = %d; want 404", w.Code)
+	}
+
+	// Count bookCoversMu entries: the unknown-id PUT must not have added one.
+	count := 0
+	svc.bookCoversMu.Range(func(_, _ any) bool {
+		count++
+		return true
+	})
+	if count != 0 {
+		t.Errorf("bookCoversMu entries after unknown-id PUT = %d; want 0 (no lock acquired)", count)
 	}
 }

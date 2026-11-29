@@ -38,19 +38,21 @@ func writeDrainHolderJobBinary(t *testing.T, dir string, newSession bool, holder
 import json, os, subprocess, sys
 
 if "--version" in sys.argv:
-    print("m4b-merge 2.2.0")
+    print("m4b-merge 2.3.0")
     sys.exit(0)
 if "--capabilities" in sys.argv:
-    print(json.dumps({"schema_version": 1, "resolver_version": "1",
+    print(json.dumps({"schema_version": 1, "resolver_version": "2",
         "default_path_format": "{author}/{title}",
         "path_tokens": [{"name": "book_id", "value": "b", "example": "B"},
             {"name": "authors", "value": "a", "example": "A"},
             {"name": "narrators", "value": "n", "example": "N"},
+            {"name": "asin", "value": "s", "example": "B08XYZ1234"},
+            {"name": "release_id", "value": "r", "example": "rel123abc456"},
             {"name": "title", "value": "t", "example": "T"}],
         "field_policies": {"values": ["write", "preserve", "clear"],
             "scalar_fields": ["title", "subtitle", "authors", "narrators",
                 "series", "description", "genres", "year"]},
-        "cover_policies": {"constraint": "str", "variants": ["write", "preserve", "clear"]},
+        "cover_policies": {"constraint": "str", "variants": ["write_url", "preserve", "clear"]},
         "chapter_policies": {"constraint": "str", "variants": ["write", "preserve", "clear"]}}))
     sys.exit(0)
 job = None
@@ -74,7 +76,7 @@ with open(os.path.join(root, rel), "w") as f:
 subprocess.Popen(["sleep", "60"], __HOLDER_DEV__)
 doc = {
     "schema_version": 1,
-    "resolver_version": "1",
+    "resolver_version": "2",
     "status": "succeeded",
     "groups": [{
         "group": "main",
@@ -112,7 +114,7 @@ func TestRunJobBoundedDrainDoesNotStallOnInheritedStdout(t *testing.T) {
 	start := time.Now()
 	res, err := proc.RunJob(context.Background(), "drainholder", jf, JobRunOptions{
 		OutputRoot: root,
-		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "1"},
+		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "2"},
 	})
 	elapsed := time.Since(start)
 	if err != nil {
@@ -149,7 +151,7 @@ func TestRunJobBoundedDrainBoundsSessionEscapedStdoutHolder(t *testing.T) {
 	start := time.Now()
 	res, err := proc.RunJob(context.Background(), "drainsession", jf, JobRunOptions{
 		OutputRoot: root,
-		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "1"},
+		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "2"},
 	})
 	elapsed := time.Since(start)
 	if err != nil {
@@ -187,7 +189,7 @@ func TestRunJobBoundedDrainBoundsInheritedStderrHolder(t *testing.T) {
 	start := time.Now()
 	res, err := proc.RunJob(context.Background(), "drainholderstderr", jf, JobRunOptions{
 		OutputRoot: root,
-		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "1"},
+		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "2"},
 	})
 	elapsed := time.Since(start)
 	if err != nil {

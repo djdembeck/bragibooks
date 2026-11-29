@@ -127,12 +127,19 @@ func TestValidateCapabilitiesRejectsMissingScalarFields(t *testing.T) {
 	good := &Capabilities{
 		SchemaVersion:   AcceptedEngineSchemaVersion,
 		ResolverVersion: PinnedEngineResolverVersion,
-		PathTokens:      []PathToken{{Name: "book_id"}, {Name: "authors"}, {Name: "narrators"}},
+		PathTokens: []PathToken{
+			{Name: "book_id"}, {Name: "authors"}, {Name: "narrators"},
+			{Name: "asin"}, {Name: "release_id"},
+		},
 		FieldPolicies: FieldPolicies{
 			Values:       []string{WritePolicyValueWrite, WritePolicyValuePreserve, WritePolicyValueClear},
 			ScalarFields: SupportedWriteFields,
 		},
-		CoverPolicies:   PolicyVariantSet{Variants: []string{"write", "preserve", "clear"}},
+		// The real engine vocabulary, verbatim: a written cover is
+		// "write_url" (or the object form in constraint text), never
+		// bare "write". A fixture that invents "write" is why the boot
+		// gate regressed into rejecting the pinned engine.
+		CoverPolicies:   PolicyVariantSet{Variants: []string{"write_url", "preserve", "clear"}},
 		ChapterPolicies: PolicyVariantSet{Variants: []string{"write", "preserve", "clear"}},
 	}
 	if _, err := p.validateCapabilities(good); err != nil {
@@ -147,9 +154,17 @@ func TestValidateCapabilitiesRejectsMissingScalarFields(t *testing.T) {
 	// reject every unselected-field / preserve job at run time: the gate must
 	// name that at startup.
 	noCoverPreserve := *good
-	noCoverPreserve.CoverPolicies.Variants = []string{"write", "clear"}
+	noCoverPreserve.CoverPolicies.Variants = []string{"write_url", "clear"}
 	if _, err := p.validateCapabilities(&noCoverPreserve); err == nil {
 		t.Fatal("engine without cover preserve accepted; a preserved cover would fail at job time")
+	}
+	// Bragi emits the bare "write_url" for a URL pin with no staged file,
+	// so an engine advertising only preserve/clear cannot honor that job:
+	// the gate must refuse it instead of passing startup.
+	noCoverWriteURL := *good
+	noCoverWriteURL.CoverPolicies.Variants = []string{WritePolicyValuePreserve, WritePolicyValueClear}
+	if _, err := p.validateCapabilities(&noCoverWriteURL); err == nil {
+		t.Fatal("engine without cover write_url accepted; a write_url job would fail at run time")
 	}
 	noChapterPreserve := *good
 	noChapterPreserve.ChapterPolicies.Variants = []string{"write", "clear"}
@@ -171,5 +186,26 @@ func TestValidateCapabilitiesRejectsMissingScalarFields(t *testing.T) {
 	emptyResolver.ResolverVersion = ""
 	if _, err := p.validateCapabilities(&emptyResolver); err == nil {
 		t.Fatal("engine with a missing resolver_version accepted; the identity comparison would be meaningless")
+	}
+	// An old-resolver engine ("1") speaks the pre-{asin}/{release_id}
+	// naming semantics: its identity comparison would reject every queued
+	// job, so the gate must refuse it at startup with a nameable error.
+	oldResolver := *good
+	oldResolver.ResolverVersion = "1"
+	if _, err := p.validateCapabilities(&oldResolver); err == nil {
+		t.Fatal("engine with the old resolver_version 1 accepted; queued jobs captured under 2 would be refused at run time")
+	}
+	// An engine that dropped one of the resolver-2 naming tokens would
+	// boot, then fail every {asin}/{release_id} path format at run time:
+	// the gate must name the missing token at startup.
+	noAsin := *good
+	noAsin.PathTokens = []PathToken{{Name: "book_id"}, {Name: "authors"}, {Name: "narrators"}, {Name: "release_id"}}
+	if _, err := p.validateCapabilities(&noAsin); err == nil {
+		t.Fatal("engine without the {asin} token accepted; an {asin} path format would fail at job time")
+	}
+	noReleaseID := *good
+	noReleaseID.PathTokens = []PathToken{{Name: "book_id"}, {Name: "authors"}, {Name: "narrators"}, {Name: "asin"}}
+	if _, err := p.validateCapabilities(&noReleaseID); err == nil {
+		t.Fatal("engine without the {release_id} token accepted; a {release_id} path format would fail at job time")
 	}
 }

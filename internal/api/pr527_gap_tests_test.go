@@ -921,14 +921,15 @@ func TestSettingsBinarySwapRevalidatesRequestSchemeAgainstCandidate(t *testing.T
 		audio.SetPathFormatTokens([]string{
 			"author", "authors", "narrator", "narrators", "title", "subtitle",
 			"series_name", "series_position", "year", "genre", "metadata_id", "book_id",
+			"asin", "release_id",
 		})
 	})
 
 	candidate := filepath.Join(t.TempDir(), "candidate-engine")
 	script := `#!/bin/sh
-if [ "$1" = "--version" ]; then echo "m4b-merge 2.2.0"; exit 0; fi
+if [ "$1" = "--version" ]; then echo "m4b-merge 2.3.0"; exit 0; fi
 if [ "$1" = "--capabilities" ]; then
-  echo '{"schema_version":1,"resolver_version":"1","default_path_format":"{title}","path_tokens":[{"name":"book_id","value":"b","example":"B"},{"name":"author","value":"a","example":"A"},{"name":"authors","value":"a","example":"A"},{"name":"narrators","value":"n","example":"N"},{"name":"title","value":"t","example":"T"}],"field_policies":{"values":["write","preserve","clear"],"scalar_fields":["title","subtitle","authors","narrators","series","description","genres","year"]},"cover_policies":{"constraint":"str","variants":["write","preserve","clear"]},"chapter_policies":{"constraint":"str","variants":["write","preserve","clear"]}}'
+  echo '{"schema_version":1,"resolver_version":"2","default_path_format":"{title}","path_tokens":[{"name":"book_id","value":"b","example":"B"},{"name":"author","value":"a","example":"A"},{"name":"authors","value":"a","example":"A"},{"name":"narrators","value":"n","example":"N"},{"name":"asin","value":"s","example":"B08XYZ1234"},{"name":"release_id","value":"r","example":"rel123abc456"},{"name":"title","value":"t","example":"T"}],"field_policies":{"values":["write","preserve","clear"],"scalar_fields":["title","subtitle","authors","narrators","series","description","genres","year"]},"cover_policies":{"constraint":"str","variants":["write_url","preserve","clear"]},"chapter_policies":{"constraint":"str","variants":["write","preserve","clear"]}}'
   exit 0
 fi
 exit 0

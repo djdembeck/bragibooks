@@ -172,8 +172,8 @@ func main() {
 	// is enqueued (ApplyConfig alone only refreshes on a settings save).
 	processor.ApplyWriteSelection(cfg.Processing.MetadataFields, cfg.Processing.MetadataChapters)
 
-	// Install the engine's path-format token vocabulary (the legacy {asin}
-	// token is gone: the engine resolves {book_id} and the people tokens)
+	// Install the engine's path-format token vocabulary (the engine
+	// resolves {book_id}, {asin}, {release_id}, and the people tokens)
 	// and the covers directory the worker stages captured covers from.
 	tokenNames := make([]string, 0, len(engineCaps.PathTokens))
 	for _, t := range engineCaps.PathTokens {
@@ -182,15 +182,14 @@ func main() {
 	audio.SetPathFormatTokens(tokenNames)
 
 	// Validate the STORED global path format against the engine's token
-	// vocabulary at boot: the engine no longer accepts the legacy {asin}
-	// token (it resolves {book_id} and the people tokens), and a stored
-	// format containing a token the engine does not know must fail with a
-	// clear diagnosis here — at upgrade time — not only deep in the first
-	// job run. Profile formats are validated at save time; the inherited
-	// global is validated at enqueue, so this boot check is what catches a
-	// pre-existing stored value on upgrade.
+	// vocabulary at boot: a stored format containing a token the engine
+	// does not know must fail with a clear diagnosis here — at upgrade
+	// time — not only deep in the first job run. Profile formats are
+	// validated at save time; the inherited global is validated at
+	// enqueue, so this boot check is what catches a pre-existing stored
+	// value on upgrade.
 	if verr := audio.ValidateRelativePathFormat(cfg.Processing.PathFormat); verr != nil {
-		log.Fatalf("stored global output format %q is not valid for this engine: %v — fix the path format in settings (the legacy {asin} token is no longer supported)", cfg.Processing.PathFormat, verr)
+		log.Fatalf("stored global output format %q is not valid for this engine: %v — fix the path format in settings", cfg.Processing.PathFormat, verr)
 	}
 	// Stored output-profile formats inherit the same token vocabulary. A
 	// profile the engine cannot resolve cannot produce a valid path, so
@@ -211,7 +210,7 @@ func main() {
 			log.Fatalf("read output profile for boot validation: %v", err)
 		}
 		if verr := audio.ValidateRelativePathFormat(scheme); verr != nil {
-			log.Printf("stored output profile %q (id %d) format %q is not valid for this engine: %v — fix the profile in settings (the legacy {asin} token is no longer supported)", pname, pid, scheme, verr)
+			log.Printf("stored output profile %q (id %d) format %q is not valid for this engine: %v — fix the profile in settings", pname, pid, scheme, verr)
 			invalidProfiles = append(invalidProfiles, api.InvalidOutputProfile{ID: pid, Name: pname, Format: scheme, Error: verr.Error()})
 		}
 	}
