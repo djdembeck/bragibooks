@@ -43,6 +43,10 @@
 	let creating = $state(false);
 	let search = $state('');
 	let showCompleted = $state(false);
+	// Paths observed completed across listings, retained across directory
+	// navigation so a selection made in one directory stays excluded from
+	// the import payload after the user browses elsewhere.
+	const completedPaths = new Set<string>();
 	let sortBy = $state<'name' | 'date' | 'size'>('name');
 	let sortDir = $state<'asc' | 'desc'>('asc');
 	onDestroy(() => {
@@ -137,6 +141,7 @@
 			if (response.index !== undefined) indexState = response.index ?? null;
 			if (seq !== listingSeq || (background && (bg !== bgListingSeq || reListPath !== currentPath))) return;
 			entries = validEntries(response.entries || []);
+			for (const e of entries) if (e.completed === true) completedPaths.add(e.path);
 			currentPath = response.path || path;
 			return;
 		}
@@ -146,6 +151,7 @@
 		indexState = null;
 		if (seq !== listingSeq || (background && (bg !== bgListingSeq || reListPath !== currentPath))) return;
 		entries = validEntries(response.entries || []);
+		for (const e of entries) if (e.completed === true) completedPaths.add(e.path);
 		currentPath = response.path || path;
 	}
 
@@ -384,14 +390,8 @@
 	}
 
 	function selectedSourcePaths(): string[] {
-		const completedSet = new Set<string>();
-		if (!showCompleted) {
-			for (const e of entries) {
-				if (e.completed === true) completedSet.add(e.path);
-			}
-		}
 		const paths = Array.from(selectedPaths)
-			.filter((p) => !completedSet.has(p))
+			.filter((p) => showCompleted || !completedPaths.has(p))
 			.sort((a, b) => a.length - b.length || a.localeCompare(b));
 		const kept: string[] = [];
 		for (const path of paths) {

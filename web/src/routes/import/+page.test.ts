@@ -226,6 +226,55 @@ describe('import show-completed filter', () => {
 		expect(footer.querySelector('span')?.textContent).toBe('0');
 	});
 
+	it('keeps a completed selection excluded after navigating away', async () => {
+		// Two directories: /in (with the completed entry) and /in/sub.
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return settingsFixture();
+			if (path.startsWith('/directories?path=%2Fin%2Fsub'))
+				return {
+					path: '/in/sub',
+					entries: [{ name: 'c.mp3', type: 'file', path: '/in/sub/c.mp3', size: 1, mod_time: '' }]
+				};
+			if (path.startsWith('/directories'))
+				return {
+					path: '/in',
+					entries: [
+						{ name: 'old', type: 'dir', path: '/in/old', completed: true, size: 0, mod_time: '' },
+						{ name: 'sub', type: 'dir', path: '/in/sub', size: 0, mod_time: '' }
+					]
+				};
+			return {};
+		});
+		await mountPage();
+
+		// Select the completed directory while it is visible.
+		showCompletedCheckbox().click();
+		flushSync();
+		const selectOld = target.querySelector<HTMLInputElement>('input[aria-label="Select directory old"]');
+		if (!selectOld) throw new Error('completed entry not selectable while shown');
+		selectOld.click();
+		flushSync();
+
+		// Navigate into a subdirectory (the name button drives the
+		// navigation); the selection persists by design.
+		const navSub = [...target.querySelectorAll<HTMLButtonElement>('button.import-entry__name')].find(
+			b => b.textContent?.trim() === 'sub'
+		);
+		if (!navSub) throw new Error('sub directory navigation button not rendered');
+		navSub.click();
+		flushSync();
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+
+		// Hide completed entries from the new directory: the off-directory
+		// completed selection must stay excluded from the payload count.
+		showCompletedCheckbox().click();
+		flushSync();
+		const footer = [...target.querySelectorAll('p')].find((p) => /for match/.test(p.textContent || ''));
+		if (!footer) throw new Error('selection footer not rendered');
+		expect(footer.querySelector('span')?.textContent).toBe('0');
+	});
+
 	it('offers the all-completed empty state and its show-completed action', async () => {
 		getMock.mockImplementation(async (path: string) => {
 			if (path === '/settings') return settingsFixture();
