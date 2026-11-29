@@ -1548,19 +1548,24 @@
 				delete previewErrors[c.bookId];
 			}
 		}
-		const dispatched = plan(batch, wanted, PREVIEW_CONCURRENCY);
 		// Cancel timers for dispatches that are no longer wanted or whose
-		// generation plan just superseded: the fetch never started, so the
-		// reservation must not hold the shared budget while the replacement
-		// waits. Started fetches have no timer and stay counted until they
-		// settle.
+		// payload plan is about to supersede. This MUST run before plan so
+		// the freed budget is available to the same pass's dispatch loop;
+		// the timer removed the request before it ever started a fetch, so
+		// release its reservation without recording a failure. Started
+		// fetches have no timer and stay counted until they settle.
 		for (const [id, entry] of [...previewTimers]) {
-			if (!wanted.has(id) || (batch.genFor.get(id) ?? 0) !== entry.gen) {
+			if (
+				!wanted.has(id) ||
+				wanted.get(id) !== entry.payload ||
+				(batch.genFor.get(id) ?? 0) !== entry.gen
+			) {
 				clearTimeout(entry.timer);
 				cancelDispatch(batch, id, entry.payload, entry.gen);
 				previewTimers.delete(id);
 			}
 		}
+		const dispatched = plan(batch, wanted, PREVIEW_CONCURRENCY);
 		// Pick up the stale-value clears plan made for queued (undispatched)
 		// rows: a settled path for a PREVIOUS edition must not render while
 		// its replacement waits for a free slot (the render cache is cleared
