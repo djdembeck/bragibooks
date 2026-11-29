@@ -18,7 +18,15 @@
 	// would contradict the field's "leave empty" help. Real validation for
 	// non-empty values is unchanged.
 	const isEmpty = $derived(serializeParts(parts) === '');
-	const { errors: allErrors, warnings: allWarnings } = $derived(validateScheme(parts));
+	const { errors: allErrors, warnings: allWarnings } = $derived.by(() => {
+		// validateScheme reads the engine token registry through the store's
+		// get(), which is not a runes-reactive read. Touch the store so a
+		// capability refresh (an engine swap while Settings keeps this
+		// builder mounted) recomputes token-dependent errors and the
+		// {metadata_id} warning without waiting for a format edit.
+		void $engineTokens;
+		return validateScheme(parts);
+	});
 	const errors = $derived(allowEmpty && isEmpty ? [] : allErrors);
 	const warnings = $derived(allowEmpty && isEmpty ? [] : allWarnings);
 

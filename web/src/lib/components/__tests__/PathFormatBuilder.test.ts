@@ -92,4 +92,42 @@ describe('PathFormatBuilder example root', () => {
 		unmount(comp);
 		target.remove();
 	});
+
+	it('recomputes the metadata_id warning when engine capabilities refresh', async () => {
+		// The warning's example comes from the capability registry, and
+		// validateScheme reads it via the store's get() (not a reactive
+		// read). Settings refreshes capabilities after an engine swap while
+		// this builder stays mounted, so the warning must repaint without a
+		// format edit.
+		vi.useFakeTimers();
+		setEngineTokens([
+			{ name: 'title', value: 'title', example: 'T' },
+			{ name: 'metadata_id', value: 'catalog lookup id', example: 'B08XYZ1234' }
+		]);
+		postMock.mockResolvedValue({ relative_path: 'T.m4a' });
+		const target = document.createElement('div');
+		document.body.appendChild(target);
+		const comp = mount(PFBProbe as Component, {
+			target,
+			props: {
+				value: '{metadata_id}/{title}',
+				initialOutputDir: '/out',
+				onInit: () => {}
+			}
+		});
+		flushSync();
+		expect(target.querySelector('.pbf-warning')?.textContent).toContain('B08XYZ1234');
+
+		setEngineTokens([
+			{ name: 'title', value: 'title', example: 'T' },
+			{ name: 'metadata_id', value: 'catalog lookup id', example: 'B09NEW0000' }
+		]);
+		flushSync();
+		const warning = target.querySelector('.pbf-warning')?.textContent ?? '';
+		expect(warning).toContain('B09NEW0000');
+		expect(warning).not.toContain('B08XYZ1234');
+
+		unmount(comp);
+		target.remove();
+	});
 });
