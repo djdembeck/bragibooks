@@ -676,10 +676,15 @@ func applyFileMode(result *JobRunResult, inputs []string, mode string) string {
 		}
 	case "symlink":
 		// Relative target so the library survives a mount rename.
-		// Compute the target relative to `out`'s FINAL directory
-		// (the target string travels with the rename, so creating the
-		// symlink in the temp dir and renaming it into place is safe).
-		rel, err := filepath.Rel(filepath.Dir(out), src)
+		// Compute the target relative to `out`'s RESOLVED final
+		// directory: an intermediate directory symlink at a different
+		// depth would make the kernel resolve the lexical target to the
+		// wrong file.
+		finalDir, err := filepath.EvalSymlinks(filepath.Dir(out))
+		if err != nil {
+			return fmt.Sprintf("file mode symlink: cannot resolve the output directory: %v — kept the processed copy", err)
+		}
+		rel, err := filepath.Rel(finalDir, src)
 		if err != nil {
 			return fmt.Sprintf("file mode symlink: cannot compute relative target: %v — kept the processed copy", err)
 		}
@@ -688,41 +693,38 @@ func applyFileMode(result *JobRunResult, inputs []string, mode string) string {
 			return fmt.Sprintf("file mode symlink: %v — kept the processed copy", merr)
 		}
 		defer os.RemoveAll(tmp)
+		// Keep the processed output's inode alive under the temp dir
+		// (a hardlink, not a second full copy — same filesystem, no
+		// extra space, permissions intact) so a failed install or
+		// verification can restore it.
+		backupPath := filepath.Join(tmp, "backup")
+		if err := os.Link(out, backupPath); err != nil {
+			return fmt.Sprintf("file mode symlink: %v — kept the processed copy", err)
+		}
 		linkPath := filepath.Join(tmp, "link")
 		if err := os.Symlink(rel, linkPath); err != nil {
 			return fmt.Sprintf("file mode symlink: %v — kept the processed copy", err)
 		}
-		// os.Symlink succeeds even when the target is gone, and the
-		// relative target does not resolve from the temp dir (it is
-		// computed against `out`'s final directory, where the link
-		// lands after the rename). Re-stat the source right before the
-		// rename so a source that vanished since the Stat above cannot
-		// leave a dangling link in `out`'s place.
-		if _, err := os.Stat(src); err != nil {
-			return fmt.Sprintf("file mode symlink: source vanished before install — kept the processed copy")
-		}
-		// The rename below consumes the processed output; keep a backup
-		// in the same temp dir so a post-install verification failure
-		// can restore it.
-		backupPath := filepath.Join(tmp, "backup")
-		if err := copyFileContents(out, backupPath); err != nil {
-			return fmt.Sprintf("file mode symlink: %v — kept the processed copy", err)
+		// Verify the target BEFORE publishing the link, so a relative
+		// target that resolves to the wrong file (or a source that
+		// vanished since the Stat above) can never be visible at `out`.
+		// Resolve from finalDir — the directory the link will land in —
+		// not from the temp dir where linkPath sits: the target is
+		// relative to finalDir, so the kernel will resolve it from
+		// there after the rename.
+		got, gerr := filepath.EvalSymlinks(filepath.Join(finalDir, rel))
+		want, werr := filepath.EvalSymlinks(src)
+		if gerr != nil || werr != nil || got != want {
+			return "file mode symlink: target does not resolve to the source — kept the processed copy"
 		}
 		if err := os.Rename(linkPath, out); err != nil {
 			return fmt.Sprintf("file mode symlink: %v — kept the processed copy", err)
 		}
-		// Verify the installed link resolves to the source. The relative
-		// target is computed lexically, and an intermediate directory
-		// symlink at a different depth can make the kernel resolve it to
-		// the wrong file — if so, restore the processed copy.
-		got, err := filepath.EvalSymlinks(out)
-		want, werr := filepath.EvalSymlinks(src)
-		if err != nil || werr != nil || got != want {
-			if rerr := os.Rename(backupPath, out); rerr != nil {
-				return fmt.Sprintf("file mode symlink: installed link does not resolve to the source, and the processed copy could not be restored: %v", rerr)
-			}
-			return "file mode symlink: installed link does not resolve to the source — restored the processed copy"
-		}
+		// The installed link is verified; drop the recovery backup. The
+		// backup is a hardlink, so RemoveAll(tmp) would have kept the
+		// output alive anyway — an explicit remove keeps `out`'s inode
+		// count at one.
+		_ = os.Remove(backupPath)
 	default:
 		// Defensive: startup validation (main.go) refuses unknown
 		// values, so this is reachable only for a value that changed
@@ -736,25 +738,6 @@ func applyFileMode(result *JobRunResult, inputs []string, mode string) string {
 	// operator should see that tradeoff in the job log (the fallback
 	// paths above warn the same way; a silent success would hide it).
 	return fmt.Sprintf("file mode %q applied — the output carries the source's own bytes; fetched metadata (cover, chapters, corrected tags) was not applied", mode)
-}
-
-// copyFileContents copies the regular file at src to dst (created with
-// 0644). Used for the symlink-mode backup of the processed output.
-func copyFileContents(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.Create(dst)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		return err
-	}
-	return out.Close()
 }
 
 // validatePublishedArtifact enforces the containment contract for one
