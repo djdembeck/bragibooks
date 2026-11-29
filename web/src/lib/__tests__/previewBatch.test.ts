@@ -340,6 +340,54 @@ describe('generation accounting', () => {
 		expect(s.previews[1]).toBe('NEW.m4b');
 		expect(s.inFlight).toEqual(new Set());
 	});
+
+	it('does not treat an invalidated request as the active payload', () => {
+		const s = state();
+		// Both slots are held: id 1 (payload A) and id 2 (payload X).
+		plan(
+			s,
+			new Map([
+				[1, 'A'],
+				[2, 'X']
+			]),
+			2
+		);
+		// id 1's payload changes under the saturated cap: B queues, and
+		// the outstanding A request is invalidated.
+		plan(
+			s,
+			new Map([
+				[1, 'B'],
+				[2, 'X']
+			]),
+			2
+		);
+		expect(s.activePayload.has(1)).toBe(false);
+		// The operator switches BACK to A while the original A request is
+		// still outstanding. The invalidated request must not be treated
+		// as active; A is queued for a fresh dispatch.
+		plan(
+			s,
+			new Map([
+				[1, 'A'],
+				[2, 'X']
+			]),
+			2
+		);
+		// id 2 settles, freeing a slot: the fresh A dispatch goes out
+		// before the old A request settles.
+		settle(s, 2, 'X', 1, { ok: true, value: 'x.m4b' });
+		const d = plan(
+			s,
+			new Map([
+				[1, 'A'],
+				[2, 'X']
+			]),
+			2
+		);
+		expect(d.map((x) => x.id)).toEqual([1]);
+		expect(d.map((x) => x.payload)).toEqual(['A']);
+	});
 });
 
 describe('plan + settle together', () => {

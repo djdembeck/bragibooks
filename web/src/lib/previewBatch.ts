@@ -149,6 +149,11 @@ export function plan(
 				// PREVIOUS edition must not stay visible (the row reads as
 				// pending until the new payload settles).
 				state.genFor.set(id, (state.genFor.get(id) ?? 0) + 1);
+				// The outstanding request is now superseded; it no longer
+				// owns the id as the active payload. Clearing this is what
+				// lets a switch BACK to the old payload requeue (instead
+				// of skipping as if that request were still current).
+				state.activePayload.delete(id);
 				state.failCount.delete(id);
 				state.previews[id] = '';
 			}
