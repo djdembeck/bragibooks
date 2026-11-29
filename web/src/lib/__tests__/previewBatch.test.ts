@@ -49,6 +49,151 @@ describe('plan', () => {
 		expect(s.previews[1]).toBe('');
 	});
 
+	it('clears a stale settled path when the payload changes under a saturated cap', () => {
+		const s = state();
+		// Dispatch ids 1, 2, 3 (cap 3); id 4 waits in the queue.
+		plan(s, wanted(1, 2, 3, 4), 3);
+		// Settle id 1 to a real path, then re-plan so id 4 takes the freed
+		// slot: the cap is now SATURATED with 2, 3, 4 in flight, and id 1 is
+		// settled (not in flight) with a visible path.
+		settle(s, 1, 'payload-1', 1, { ok: true, value: 'a.m4b' });
+		plan(s, wanted(1, 2, 3, 4), 3);
+		expect(s.inFlight).toEqual(new Set([2, 3, 4]));
+		expect(s.previews[1]).toBe('a.m4b');
+		// Now id 1's payload changes while NO request for it is in flight:
+		// the replacement is queued, but under the saturated cap it cannot
+		// dispatch.
+		const d = plan(
+			s,
+			new Map([
+				[1, 'payload-1-v2'],
+				[2, 'payload-2'],
+				[3, 'payload-3'],
+				[4, 'payload-4']
+			]),
+			3
+		);
+		// id 1 is queued, not dispatched (the cap is full of 2, 3, 4).
+		expect(d).toEqual([]);
+		// The STALE settled path must be cleared, not left visible: a
+		// nonempty previews[1] would let Save see a settled name that does
+		// not belong to the current payload.
+		expect(s.previews[1]).toBe('');
+		// Free a slot (id 2 settles): the queued replacement for id 1
+		// dispatches, and on settle the NEW path lands.
+		settle(s, 2, 'payload-2', 1, { ok: true, value: 'b.m4b' });
+		const d2 = plan(
+			s,
+			new Map([
+				[1, 'payload-1-v2'],
+				[2, 'payload-2'],
+				[3, 'payload-3'],
+				[4, 'payload-4']
+			]),
+			3
+		);
+		expect(d2.map((x) => x.payload)).toEqual(['payload-1-v2']);
+		expect(s.previews[1]).toBe('');
+	});
+
+	it('does not carry a failure streak into a changed payload', () => {
+		const s = state();
+		// Fail payload-1 twice: a persistent failure streak accumulates.
+		plan(s, wanted(1), 3);
+		settle(s, 1, 'payload-1', 1, { ok: false });
+		expect(s.failCount.get(1)).toBe(1);
+		const d1 = plan(s, wanted(1), 3);
+		expect(d1.map((x) => x.payload)).toEqual(['payload-1']);
+		settle(s, 1, 'payload-1', 2, { ok: false });
+		expect(s.failCount.get(1)).toBe(2);
+		// The payload changes (a new edition): the old edition's failure
+		// streak must NOT carry over — the new payload starts at zero, so it
+		// dispatches immediately (no inherited backoff).
+		const d2 = plan(s, new Map([[1, 'payload-1-v2']]), 3);
+		expect(s.failCount.get(1)).toBeUndefined();
+		expect(d2.map((x) => x.payload)).toEqual(['payload-1-v2']);
+		// A single failure of the NEW payload is a fresh streak (count 1),
+		// not the inherited 2.
+		settle(s, 1, 'payload-1-v2', d2[0].gen, { ok: false });
+		expect(s.failCount.get(1)).toBe(1);
+	});
+
+	it('lets a valid current preview stand while a superseded request is outstanding', () => {
+		const s = state();
+		// Dispatch A; it stays OUTSTANDING (never settles until the end).
+		const da = plan(s, new Map([[1, 'A']]), 3);
+		expect(da.map((x) => x.payload)).toEqual(['A']);
+		// Switch to B while A is in flight: B requeues and dispatches.
+		const db = plan(s, new Map([[1, 'B']]), 3);
+		expect(db.map((x) => x.payload)).toEqual(['B']);
+		// B settles successfully (A is still outstanding).
+		settle(s, 1, 'B', db[0].gen, { ok: true, value: 'b.m4b' });
+		// The id is still inFlight (A outstanding), but B's valid path
+		// STANDS: plan with B wanted does NOT re-dispatch and does NOT clear
+		// the path (the older A request is a no-op on settle).
+		const d = plan(s, new Map([[1, 'B']]), 3);
+		expect(d).toEqual([]);
+		expect(s.previews[1]).toBe('b.m4b');
+		// The late A settle must not disturb B's settled path.
+		settle(s, 1, 'A', da[0].gen, { ok: true, value: 'a.m4b' });
+		expect(s.previews[1]).toBe('b.m4b');
+		expect(s.inFlight).toEqual(new Set());
+	});
+
+	it('keeps a failure streak across replans while a superseded request is outstanding', () => {
+		const s = state();
+		// Dispatch A; it stays OUTSTANDING (never settles).
+		const da = plan(s, new Map([[1, 'A']]), 3);
+		// Switch to B while A is in flight: B dispatches.
+		const db = plan(s, new Map([[1, 'B']]), 3);
+		// B fails (A still outstanding).
+		settle(s, 1, 'B', db[0].gen, { ok: false });
+		expect(s.failCount.get(1)).toBe(1);
+		// Replan with B wanted: the id is inFlight (A outstanding) but this
+		// is a SAME-payload retry (payloadFor === B), so the failure streak
+		// is NOT reset by the in-flight branch. B re-dispatches under spare
+		// capacity.
+		const d2 = plan(s, new Map([[1, 'B']]), 3);
+		expect(d2.map((x) => x.payload)).toEqual(['B']);
+		expect(s.failCount.get(1)).toBe(1); // streak preserved
+		// B fails again: the persistent threshold (2) is reached.
+		settle(s, 1, 'B', d2[0].gen, { ok: false });
+		expect(s.failCount.get(1)).toBe(2);
+		// Replan: the streak (2) survives the in-flight branch (same-payload
+		// retry), so the persistent-failure threshold remains reachable.
+		const d3 = plan(s, new Map([[1, 'B']]), 3);
+		expect(d3.map((x) => x.payload)).toEqual(['B']);
+		expect(s.failCount.get(1)).toBe(2); // streak preserved
+	});
+
+	it('lets a failed current payload retry while a superseded request is outstanding', () => {
+		const s = state();
+		// Dispatch payload A; it stays OUTSTANDING (never settles yet).
+		const da = plan(s, new Map([[1, 'A']]), 3);
+		expect(da.map((x) => x.payload)).toEqual(['A']);
+		// The payload switches to B while A is in flight: B requeues and
+		// dispatches (A's superseded request is still outstanding, under one
+		// slot).
+		const db = plan(s, new Map([[1, 'B']]), 3);
+		expect(db.map((x) => x.payload)).toEqual(['B']);
+		// B FAILS (owning settle). A is still outstanding (inFlight keeps 1).
+		settle(s, 1, 'B', db[0].gen, { ok: false });
+		expect(s.inFlight).toEqual(new Set([1]));
+		// The failed CURRENT payload B must NOT be mistaken for an in-flight
+		// request: with spare capacity, plan requeues/dispatches B again (it
+		// is not skipped).
+		const db2 = plan(s, new Map([[1, 'B']]), 3);
+		expect(db2.map((x) => x.payload)).toEqual(['B']);
+		// The LATE A settle (superseded) must not disturb B's retry: it is a
+		// state no-op (not the latest generation), B stays in flight, and the
+		// id is not requeued.
+		settle(s, 1, 'A', da[0].gen, { ok: true, value: 'a.m4b' });
+		expect(s.inFlight).toEqual(new Set([1]));
+		expect(s.previews[1]).toBe('');
+		const db3 = plan(s, new Map([[1, 'B']]), 3);
+		expect(db3).toEqual([]);
+	});
+
 	it('keeps the newer generation slot when an older generation settles', () => {
 		const s = state();
 		plan(s, wanted(1), 3); // gen 1 in flight for payload-1

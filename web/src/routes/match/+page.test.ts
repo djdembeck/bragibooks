@@ -1138,4 +1138,349 @@ describe('match ASIN fast path', () => {
 		await waitSaveEnabled();
 		expect(saveButton()?.disabled).toBe(false);
 	});
+
+	it('keeps the row selected and savable after a failed pick', async () => {
+		// A failed Verify/alternate pick restores the row's FULL previous
+		// selection (selectedBookId/selectedReleaseId/details/releaseError)
+		// and shows a row notice, not just details. Restoring details alone
+		// would leave selectedBookId at the attempted pick, so isSavable
+		// could silently drop a verified, preview-settled row from the save
+		// set.
+		wireApi(
+			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } }
+		);
+		const base = getMock.getMockImplementation()!;
+		let detailCalls = 0;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search/books/')) {
+				detailCalls++;
+				// The canonical detail 500s on the autoMatch fetch (the row
+				// starts unverified) and on the FAILED alternate pick below
+				// (detailCalls 3); it SUCCEEDS on the Verify re-fetch (call
+				// 2), so the row becomes verified before the pick.
+				if (detailCalls === 1 || detailCalls === 3) {
+					throw new Error('API 500: internal server error');
+				}
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		// The row is unverified (detail 500'd): Save disabled, Verify shown.
+		expect(saveButton()?.disabled).toBe(true);
+		verifyButton()!.click();
+		// The pick re-fetches the detail (succeeds): the row is now verified
+		// and its preview settles, so Save enables.
+		await waitSaveEnabled();
+		expect(saveButton()?.disabled).toBe(false);
+		// Now a FAILED pick of a DISTINCT, uncached book (b2, never
+		// autoMatched) so selectResult does not take the sameLoaded path:
+		// the detail 500s (detailCalls 3) and the row must restore its FULL
+		// previous selection (back on b1) and show a rollback notice.
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search/books/b2')) {
+				// The b2 detail 500s (and counts as a real lookup attempt).
+				detailCalls++;
+				throw new Error('API 500: internal server error');
+			}
+			return base(path);
+		});
+		const proxy = component as unknown as {
+			getCandidates: () => Array<{
+				bookId: number;
+				error: unknown;
+				selectedBookId: string | null;
+				pickNotice: string | null;
+			}>;
+			selectResult: (c: unknown, bookId: string, manual: boolean) => Promise<void>;
+		};
+		const target = proxy.getCandidates()[0];
+		await proxy.selectResult(target, 'b2', true);
+		// The lookup RAN (a real fetch for b2, not a sameLoaded no-op).
+		expect(detailCalls).toBeGreaterThanOrEqual(3);
+		// The row is restored to b1 (not the failed pick): no candidate
+		// error, the full previous selection stands, and the rollback is
+		// not silent (a notice is shown).
+		expect(target?.error).toBeNull();
+		expect(target?.selectedBookId).toBe('b1');
+		expect(target?.pickNotice).not.toBeNull();
+		// The restored b1 payload re-resolves its preview (the failed pick
+		// briefly queued a b2 payload, clearing the settled path): wait for
+		// the preview to re-settle, then Save re-enables.
+		await waitSaveEnabled();
+		expect(saveButton()?.disabled).toBe(false);
+		// The row is included in the next save: clicking Save PUTs it.
+		saveButton()!.click();
+		await vi.waitUntil(() => putMock.mock.calls.length > 0, { timeout: 4000, interval: 5 });
+		expect(putMock.mock.calls.length).toBe(1);
+	});
+
+	it('invalidates settings on a failed refresh and re-enables after retry', async () => {
+		// Initial settings succeed (scheme set, preview settles, Save
+		// enables). A LATER refresh that fails must INVALIDATE the active
+		// scheme/dir (no stale naming) so Save is disabled and no preview is
+		// dispatched with the stale scheme; the Retry settings action
+		// restores them.
+		wireApi(
+			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } }
+		);
+		const base = getMock.getMockImplementation()!;
+		let settingsCalls = 0;
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') {
+				settingsCalls++;
+				if (settingsCalls === 2) throw new Error('API 500: internal server error');
+				return base(path);
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		// Initial settings succeeded: the preview settles and Save enables.
+		await waitSaveEnabled();
+		expect(saveButton()?.disabled).toBe(false);
+		const previewsBefore = postMock.mock.calls.filter((c) => c[0] === '/engine/preview').length;
+		// A LATER refresh fails: the active settings are invalidated.
+		const proxy = component as unknown as { loadSettings: () => Promise<void> };
+		await proxy.loadSettings();
+		// The scheme is cleared: the settings-error note shows, Save is
+		// disabled, and no NEW preview is dispatched with the stale scheme.
+		expect(noteWithText('Output settings')).not.toBeNull();
+		expect(saveButton()?.disabled).toBe(true);
+		await new Promise<void>((r) => setTimeout(r, 100));
+		expect(postMock.mock.calls.filter((c) => c[0] === '/engine/preview').length).toBe(previewsBefore);
+		// The Retry settings action restores them: the note clears, the
+		// scheme is back, the preview settles, and Save re-enables.
+		noteWithText('Output settings')!.querySelector<HTMLButtonElement>('button')!.click();
+		flushSync();
+		await vi.waitUntil(() => !noteWithText('Output settings'), { timeout: 4000, interval: 5 });
+		await waitSaveEnabled();
+		expect(saveButton()?.disabled).toBe(false);
+	});
+
+	it('shows a retry note (not Resolving) for a persistent preview failure', async () => {
+		// A persistently failing preview (2+ consecutive failures, i.e. the
+		// backoff already retried) must read as FAILED (with a Retry), not as
+		// a pending "Resolving…" forever. A SINGLE transient failure stays
+		// pending (the backoff keeps retrying) and does not surface a note —
+		// so the note only appears after the SECOND failure. Save stays
+		// disabled while it stands; a successful retry clears it and
+		// re-enables Save.
+		wireApi(
+			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } }
+		);
+		postMock.mockImplementation(
+			async (path: string) => {
+				if (path === '/engine/preview') throw new Error('API 500: internal server error');
+				return {};
+			}
+		);
+		await mountAndSettle();
+		// The row is verified but its preview fails (the preview dispatches
+		// on a 250 ms timer, then the failure settles): the failure note
+		// shows (not "Resolving…") and Save stays disabled.
+		await vi.waitUntil(() => noteWithText('Output name preview failed'), { timeout: 4000, interval: 5 });
+		const failedNote = noteWithText('Output name preview failed');
+		expect(failedNote).not.toBeNull();
+		const valueArea = mountTarget?.querySelector('.match__output-value');
+		expect((valueArea?.textContent ?? '')).toContain('Output name preview failed');
+		expect(saveButton()?.disabled).toBe(true);
+		// The engine recovers: the preview now succeeds.
+		postMock.mockImplementation(
+			async (path: string, body: Record<string, unknown>) =>
+				path === '/engine/preview'
+					? { relative_path: 'resolved-path' }
+					: {}
+		);
+		// Retry clears the failure and re-dispatches: the note clears, the
+		// preview settles, and Save enables.
+		failedNote!.querySelector<HTMLButtonElement>('.match__output-preview-retry')!.click();
+		flushSync();
+		await vi.waitUntil(() => !noteWithText('Output name preview failed'), { timeout: 4000, interval: 5 });
+		await waitSaveEnabled();
+		expect(saveButton()?.disabled).toBe(false);
+	});
+
+	it('does not show a preview-failure note for a single transient failure', async () => {
+		// A SINGLE transient preview failure stays pending (the backoff
+		// re-dispatches) and must NOT surface the "preview failed" note — the
+		// note is reserved for a PERSISTENT (2+) failure. A transient failure
+		// that recovers on the next dispatch settles cleanly and enables Save.
+		wireApi(
+			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } }
+		);
+		let previewCalls = 0;
+		postMock.mockImplementation(
+			async (path: string, body: Record<string, unknown>) => {
+				if (path === '/engine/preview') {
+					previewCalls++;
+					// The FIRST dispatch fails (a transient blip); the
+					// backoff's next dispatch (the second) succeeds.
+					if (previewCalls === 1) throw new Error('API 500: internal server error');
+					return { relative_path: 'resolved-path' };
+				}
+				return {};
+			}
+		);
+		await mountAndSettle();
+		// The transient failure recovers: the backoff re-dispatches after the
+		// first failure, the preview settles (Save enables), and the
+		// "preview failed" note NEVER appears (it is for 2+ failures).
+		await vi.waitUntil(() => previewCalls >= 1, { timeout: 4000, interval: 5 });
+		await waitSaveEnabled();
+		expect(saveButton()?.disabled).toBe(false);
+		// The backoff DID re-dispatch (2 attempts), confirming the recovery
+		// came from a retry, not the first dispatch.
+		expect(previewCalls).toBeGreaterThanOrEqual(2);
+		// No persistent-failure note surfaced for the single transient blip.
+		expect(noteWithText('Output name preview failed')).toBeNull();
+	});
+
+	it('lets an unmatched row be excluded so the verified row can save', async () => {
+		// Two pending sources: book 7 matches (by-ASIN fast path, verified,
+		// preview settles) and book 8 is UNMATCHED (title search returns
+		// nothing). Every pending source starts included, and the save gate
+		// requires every included row to be verified/preview-settled — so
+		// Save is blocked while the unmatched row is included. The unmatched
+		// row must be UNCHECKABLE (not disabled): unchecking it drops it from
+		// the save set, Save enables, and the save writes only the verified
+		// row.
+		wireApi(
+			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } },
+			undefined,
+			{},
+			{},
+			undefined,
+			[{ id: 8, title: 'No Match Title', src_path: '/in/nomatch.mp3' }]
+		);
+		// The title search for the unmatched book returns no results.
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?') && path.includes('No Match Title')) {
+				return { results: [] };
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		// Book 7 is verified and its preview settles, but book 8 (included,
+		// unmatched) blocks the save.
+		expect(saveButton()?.disabled).toBe(true);
+		// The unmatched row's Include checkbox is present and ENABLED (it
+		// renders checked — the row starts included).
+		const checkboxes = Array.from(
+			mountTarget?.querySelectorAll<HTMLInputElement>('input[type="checkbox"]') ?? []
+		);
+		const nomatchBox = checkboxes.find((b) =>
+			b.getAttribute('aria-label')?.includes('nomatch.mp3')
+		);
+		expect(nomatchBox).toBeDefined();
+		expect(nomatchBox!.disabled).toBe(false);
+		expect(nomatchBox!.checked).toBe(true);
+		// Unchecking the unmatched row drops it from the save set: Save
+		// enables.
+		nomatchBox!.click();
+		flushSync();
+		await waitSaveEnabled();
+		expect(saveButton()?.disabled).toBe(false);
+		// The save writes only the verified row (book 7), not book 8.
+		saveButton()!.click();
+		await vi.waitUntil(() => putMock.mock.calls.length > 0, { timeout: 4000, interval: 5 });
+		const body = putMock.mock.calls[0][1] as Record<string, unknown>;
+		expect(body.asin).toBe('B00B5HZGUG');
+		expect(putMock.mock.calls.length).toBe(1);
+	});
+
+	it(
+		'does not carry a preview failure into a switched edition',
+		async () => {
+		// The preview failure state is scoped to the PAYLOAD (edition +
+		// scheme): edition A's persistent failure (2+ failures → the "preview
+		// failed" note) must NOT be inherited by edition B after a switch. B
+		// dispatches fresh (no inherited backoff) and settles cleanly with no
+		// note, even though A had already failed twice.
+		const book = {
+			external: [{ type: 'amazon', id: 'B00B5HZGUG' }],
+			releases: [
+				{ id: 'r1', title: 'Winter’s Lament (2021)' },
+				{ id: 'r2', title: 'Winter’s Lament (2022)' }
+			]
+		};
+		wireApi(book, {}, { source_asin: { status: 'present', value: 'B00B5HZGUG' } });
+		// The shared wireApi release mock returns the FIXED r1 release for
+		// every requested id; override it to return the release with the
+		// REQUESTED id, so switching to r2 yields a real r2 release (a
+		// distinct preview payload).
+		const baseGet = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return { ...(await baseGet(path)), id };
+			}
+			return baseGet(path);
+		});
+		// r1 (edition A) ALWAYS fails (it never recovers, so the note can
+		// only clear by the payload switch, not by r1 succeeding). r2 (edition
+		// B) is held PENDING until the test resolves it, so the note's
+		// disappearance can be attributed to the switch, not to r2 settling.
+		let r2Started = false;
+		// Initialized to a no-op (never null) so the resolve call is typed
+		// as callable; the mock replaces it when r2's request starts.
+		let resolveR2: (value: { relative_path: string }) => void = () => {};
+		postMock.mockImplementation(
+			async (path: string, body?: Record<string, unknown>) => {
+				if (path === '/engine/preview') {
+					const b = body as { metadata?: { release_id?: string } } | undefined;
+					if (b?.metadata?.release_id === 'r2') {
+						r2Started = true;
+						return new Promise<{ relative_path: string }>((res) => {
+							resolveR2 = res;
+						});
+					}
+					throw new Error('API 500: internal server error');
+				}
+				return {};
+			}
+		);
+		await mountAndSettle();
+		// Edition A (r1) fails persistently (2 failures): the note shows.
+		await vi.waitUntil(() => noteWithText('Output name preview failed'), { timeout: 10000, interval: 10 });
+		expect(noteWithText('Output name preview failed')).not.toBeNull();
+		// The edition picker lives in focused mode: switch to it.
+		await enterFocused();
+		// Switch to edition B (r2): chooseRelease clears the failure state
+		// for the new payload.
+		const select = Array.from(mountTarget?.querySelectorAll<HTMLSelectElement>('select') ?? []).find(
+			(s) => Array.from(s.options).some((o) => o.value === 'r2')
+		);
+		expect(select).toBeDefined();
+		select!.value = 'r2';
+		select!.dispatchEvent(new Event('change', { bubbles: true }));
+		flushSync();
+		// The r2 preview request has started (a distinct payload from r1).
+		// Settle the timer queue first: the switch re-runs the preview effect
+		// (the release detail settles after the first run, so r2 may
+		// re-dispatch once), and the note assertion must not race that.
+		await vi.waitUntil(() => r2Started, { timeout: 10000, interval: 10 });
+		await new Promise<void>((r) => setTimeout(r, 800));
+		// While r2 is STILL PENDING, the old r1 "preview failed" note must
+		// already be GONE: it was scoped to r1's payload and cleared by the
+		// switch (r1 keeps failing, so it did not clear by succeeding). The
+		// note must NOT survive into r2, and r2 has not failed (it is
+		// pending), so it cannot reappear.
+		expect(noteWithText('Output name preview failed')).toBeNull();
+		// Now resolve r2: it settles cleanly and Save enables.
+		resolveR2({ relative_path: 'resolved-path' });
+		await waitSaveEnabled();
+		expect(saveButton()?.disabled).toBe(false);
+		},
+		20000
+	);
 });
