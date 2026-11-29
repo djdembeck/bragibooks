@@ -384,7 +384,15 @@
 	}
 
 	function selectedSourcePaths(): string[] {
-		const paths = Array.from(selectedPaths).sort((a, b) => a.length - b.length || a.localeCompare(b));
+		const completedSet = new Set<string>();
+		if (!showCompleted) {
+			for (const e of entries) {
+				if (e.completed === true) completedSet.add(e.path);
+			}
+		}
+		const paths = Array.from(selectedPaths)
+			.filter((p) => !completedSet.has(p))
+			.sort((a, b) => a.length - b.length || a.localeCompare(b));
 		const kept: string[] = [];
 		for (const path of paths) {
 			const covered = kept.some((parent) => path === parent || path.startsWith(`${parent.replace(/\/$/, '')}/`));
@@ -705,6 +713,15 @@
 						>
 							Clear filter
 						</button>
+						{#if !showCompleted && entries.some((e) => e.completed === true)}
+							<button
+								type="button"
+								class="ml-1 text-[var(--text-secondary)] hover:text-[var(--text)] hover:underline"
+								onclick={() => (showCompleted = true)}
+							>
+								Show completed
+							</button>
+						{/if}
 					</div>
 				{:else if !showCompleted && entries.some((e) => e.completed === true)}
 					<!-- All entries hidden by the completed filter -->

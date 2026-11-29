@@ -327,6 +327,11 @@ func (h *Handler) StreamDirectories(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if done := h.doneSourcePaths(); done != nil {
+		for i := range entries {
+			entries[i].Completed = done[canonicalRoot(entries[i].Path)]
+		}
+	}
 
 	enc := json.NewEncoder(w)
 	for _, entry := range entries {

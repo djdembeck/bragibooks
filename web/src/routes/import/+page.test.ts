@@ -202,6 +202,30 @@ describe('import show-completed filter', () => {
 		expect(target.querySelector('input[aria-label="Select directory old"]')).not.toBeNull();
 	});
 
+	it('excludes hidden completed entries from the import selection', async () => {
+		await mountPage();
+
+		// Select the completed directory while it is visible...
+		showCompletedCheckbox().click();
+		flushSync();
+		const selectOld = target.querySelector<HTMLInputElement>('input[aria-label="Select directory old"]');
+		if (!selectOld) throw new Error('completed entry not selectable while shown');
+		selectOld.click();
+		flushSync();
+
+		// ...then hide completed entries again. The hidden selection must
+		// not ride into the import payload: the footer count reads 0. The
+		// count span sits in the <p> that also carries the "for match"
+		// label, which pins it to the selection footer (not the path bar).
+		showCompletedCheckbox().click();
+		flushSync();
+		const footer = [...target.querySelectorAll('p')].find((p) =>
+			/for match/.test(p.textContent || '')
+		);
+		if (!footer) throw new Error('selection footer not rendered');
+		expect(footer.querySelector('span')?.textContent).toBe('0');
+	});
+
 	it('offers the all-completed empty state and its show-completed action', async () => {
 		getMock.mockImplementation(async (path: string) => {
 			if (path === '/settings') return settingsFixture();

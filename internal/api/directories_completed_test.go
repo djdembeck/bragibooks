@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/bragibooks/bragibooks/internal/config"
@@ -90,6 +91,22 @@ func TestListDirectoriesCompletedFlag(t *testing.T) {
 		}
 	})
 
+	t.Run("stream completion", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/directories/stream?path="+url.QueryEscape(root), nil)
+		rec := httptest.NewRecorder()
+		h.StreamDirectories(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET stream: status = %d, want 200 (body %s)", rec.Code, rec.Body.String())
+		}
+		lines := rec.Body.String()
+		if !containsNDJSONCompleted(lines, "done", true) {
+			t.Fatalf("stream does not mark done dir completed: %s", lines)
+		}
+		if !containsNDJSONCompleted(lines, "fresh", false) {
+			t.Fatalf("stream marks fresh dir completed: %s", lines)
+		}
+	})
+
 	t.Run("normalization", func(t *testing.T) {
 		// A stored src_path with a trailing separator must align to the
 		// canonical entry path via canonicalRoot.
@@ -124,4 +141,22 @@ func TestListDirectoriesCompletedFlag(t *testing.T) {
 			t.Fatalf("done dir (trailing-separator src_path) completed = %v, want true", completed["done"])
 		}
 	})
+}
+
+// containsNDJSONCompleted reports whether the NDJSON body carries an entry
+// named name whose completed field equals want.
+func containsNDJSONCompleted(body, name string, want bool) bool {
+	for _, line := range strings.Split(body, "\n") {
+		if line == "" {
+			continue
+		}
+		var e DirectoryEntry
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			continue
+		}
+		if e.Name == name {
+			return e.Completed == want
+		}
+	}
+	return false
 }
