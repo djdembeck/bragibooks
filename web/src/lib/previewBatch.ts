@@ -115,41 +115,11 @@ export function plan(
 	// dispatch (settle treats a missing record as "not owner").
 	state.queue.clear();
 	for (const [id, payload] of wanted) {
-		if (state.inFlight.has(id)) {
-			// A fetch for THIS payload is in flight: the pending slot
-			// stands. Key on activePayload (the newest dispatched, unsettled
-			// request), NOT payloadFor: a failed CURRENT payload leaves
-			// payloadFor set but activePayload cleared, so it must NOT be
-			// treated as in-flight here (or it could never retry under spare
-			// capacity).
-			if (state.activePayload.get(id) === payload) continue;
-			// The payload was superseded while a fetch is in flight:
-			// requeue the id and invalidate the in-flight response's
-			// ownership NOW (bump the latest generation), even when the
-			// replacement cannot dispatch yet under a saturated cap — a
-			// stale-payload paint must be impossible the moment the new
-			// payload is wanted. The in-flight slot is RETAINED: the
-			// superseded request stays in the concurrency accounting
-			// until it settles, so the id holds one slot while two of its
-			// requests are outstanding. Clear the settled value too: while
-			// the replacement waits for a free slot (the render cache is
-			// cleared only for DISPATCHED rows), a settled path for the
-			// PREVIOUS edition must not stay visible — the row reads as
-			// pending until the new payload settles.
-			state.genFor.set(id, (state.genFor.get(id) ?? 0) + 1);
-			// The payload changed: the previous edition's failure streak no
-			// longer applies to this payload (a new edition must not inherit
-			// the old one's backoff / persistent-failure state).
-			state.failCount.delete(id);
-			state.queue.add(id);
-			state.previews[id] = '';
-			continue;
-		}
-		// No request outstanding. Already settled for THIS payload (a
-		// NONEMPTY value stands): the value is valid. A same-payload retry
-		// after a failure has payloadFor === payload but NO value (settle
-		// deleted it), so it falls through and requeues — not treated as
-		// settled.
+		// 1. A valid CURRENT preview stands: the id is settled for THIS
+		// payload (a NONEMPTY value). Continue even when the id is still in
+		// inFlight because an OLDER superseded request is outstanding — that
+		// stale request must not damage the valid path (it fails its
+		// ownership check on settle and cannot paint).
 		if (
 			state.payloadFor.get(id) === payload &&
 			typeof state.previews[id] === 'string' &&
@@ -157,7 +127,39 @@ export function plan(
 		) {
 			continue;
 		}
-		// No request is outstanding and the value is missing/stale. The
+		if (state.inFlight.has(id)) {
+			// 2a. A fetch for THIS payload is in flight (the newest dispatched,
+			// unsettled request is the current payload): the pending slot
+			// stands. Key on activePayload, NOT payloadFor: a failed CURRENT
+			// payload leaves payloadFor set but activePayload cleared, so it
+			// must not be treated as in-flight (or it could never retry under
+			// spare capacity).
+			if (state.activePayload.get(id) === payload) continue;
+			// 2b. An OLDER request owns the slot, but no current-payload
+			// request is active. The slot is RETAINED (the superseded request
+			// stays in the concurrency accounting until it settles), so the
+			// id holds one slot while two of its requests are outstanding.
+			if (state.payloadFor.get(id) !== payload) {
+				// The wanted payload CHANGED: invalidate the outstanding
+				// request's ownership NOW (bump the latest generation) even
+				// when the replacement cannot dispatch yet under a saturated
+				// cap — a stale-payload paint must be impossible the moment
+				// the new payload is wanted. The previous edition's failure
+				// streak no longer applies, and a settled path for the
+				// PREVIOUS edition must not stay visible (the row reads as
+				// pending until the new payload settles).
+				state.genFor.set(id, (state.genFor.get(id) ?? 0) + 1);
+				state.failCount.delete(id);
+				state.previews[id] = '';
+			}
+			// A SAME-payload retry (payloadFor === payload) must NOT delete
+			// failCount or clear anything: the failure streak and backoff
+			// stand. Only the id is queued (it dispatches under spare
+			// capacity).
+			state.queue.add(id);
+			continue;
+		}
+		// 3. No request outstanding and the value is missing/stale. The
 		// payload CHANGED (a new edition) when the id has NO recorded payload
 		// (fresh) or a DIFFERENT one; a SAME-payload retry after a failure
 		// (settle keeps payloadFor) is NOT a change, so its failure streak and

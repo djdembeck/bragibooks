@@ -118,6 +118,54 @@ describe('plan', () => {
 		expect(s.failCount.get(1)).toBe(1);
 	});
 
+	it('lets a valid current preview stand while a superseded request is outstanding', () => {
+		const s = state();
+		// Dispatch A; it stays OUTSTANDING (never settles until the end).
+		const da = plan(s, new Map([[1, 'A']]), 3);
+		expect(da.map((x) => x.payload)).toEqual(['A']);
+		// Switch to B while A is in flight: B requeues and dispatches.
+		const db = plan(s, new Map([[1, 'B']]), 3);
+		expect(db.map((x) => x.payload)).toEqual(['B']);
+		// B settles successfully (A is still outstanding).
+		settle(s, 1, 'B', db[0].gen, { ok: true, value: 'b.m4b' });
+		// The id is still inFlight (A outstanding), but B's valid path
+		// STANDS: plan with B wanted does NOT re-dispatch and does NOT clear
+		// the path (the older A request is a no-op on settle).
+		const d = plan(s, new Map([[1, 'B']]), 3);
+		expect(d).toEqual([]);
+		expect(s.previews[1]).toBe('b.m4b');
+		// The late A settle must not disturb B's settled path.
+		settle(s, 1, 'A', da[0].gen, { ok: true, value: 'a.m4b' });
+		expect(s.previews[1]).toBe('b.m4b');
+		expect(s.inFlight).toEqual(new Set());
+	});
+
+	it('keeps a failure streak across replans while a superseded request is outstanding', () => {
+		const s = state();
+		// Dispatch A; it stays OUTSTANDING (never settles).
+		const da = plan(s, new Map([[1, 'A']]), 3);
+		// Switch to B while A is in flight: B dispatches.
+		const db = plan(s, new Map([[1, 'B']]), 3);
+		// B fails (A still outstanding).
+		settle(s, 1, 'B', db[0].gen, { ok: false });
+		expect(s.failCount.get(1)).toBe(1);
+		// Replan with B wanted: the id is inFlight (A outstanding) but this
+		// is a SAME-payload retry (payloadFor === B), so the failure streak
+		// is NOT reset by the in-flight branch. B re-dispatches under spare
+		// capacity.
+		const d2 = plan(s, new Map([[1, 'B']]), 3);
+		expect(d2.map((x) => x.payload)).toEqual(['B']);
+		expect(s.failCount.get(1)).toBe(1); // streak preserved
+		// B fails again: the persistent threshold (2) is reached.
+		settle(s, 1, 'B', d2[0].gen, { ok: false });
+		expect(s.failCount.get(1)).toBe(2);
+		// Replan: the streak (2) survives the in-flight branch (same-payload
+		// retry), so the persistent-failure threshold remains reachable.
+		const d3 = plan(s, new Map([[1, 'B']]), 3);
+		expect(d3.map((x) => x.payload)).toEqual(['B']);
+		expect(s.failCount.get(1)).toBe(2); // streak preserved
+	});
+
 	it('lets a failed current payload retry while a superseded request is outstanding', () => {
 		const s = state();
 		// Dispatch payload A; it stays OUTSTANDING (never settles yet).
