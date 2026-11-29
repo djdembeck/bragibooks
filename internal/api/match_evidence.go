@@ -706,16 +706,21 @@ func languageEquivalent(source, selected string) bool {
 	return false
 }
 
-// languageBase canonicalizes an ISO 639 tag to its base language code, which
-// drops region subtags ("en-US" -> "en") and folds ISO 639-2/B and /T
-// spellings onto the same language ("ger"/"deu" -> "de"). A non-tag (the
-// catalog's expanded names) and the undetermined tag have no base.
+// languageBase canonicalizes an ISO 639 tag to its explicitly stated base
+// language, which drops region subtags ("en-US" -> "en") and folds ISO
+// 639-2/B and /T spellings onto the same language ("ger"/"deu" -> "de"). The
+// raw base is used, not Tag.Base: the latter infers a language from the
+// region, so "und-US" would claim "en". A non-tag (the catalog's expanded
+// names) and an undetermined base have no language.
 func languageBase(value string) (string, bool) {
 	tag, err := language.Parse(value)
-	if err != nil || tag == language.Und {
+	if err != nil {
 		return "", false
 	}
-	base, _ := tag.Base()
+	base, _, _ := tag.Raw()
+	if base.String() == language.Und.String() {
+		return "", false
+	}
 	return base.String(), true
 }
 

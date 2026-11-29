@@ -383,6 +383,10 @@ func TestBuildMatchEvidenceLanguageEquivalence(t *testing.T) {
 		{name: "different code", source: "eng", catalog: "German", state: models.ComparisonDifferent},
 		{name: "different names", source: "English", catalog: "French", state: models.ComparisonDifferent},
 		{name: "undetermined tag", source: "und", catalog: "English", state: models.ComparisonDifferent},
+		// A region subtag on an undetermined language must not infer one:
+		// x/text derives "en" from "und-US", which would claim a language
+		// the tag never stated.
+		{name: "undetermined tag with region", source: "und-US", catalog: "English", state: models.ComparisonDifferent},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
