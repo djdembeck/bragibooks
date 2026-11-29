@@ -643,7 +643,10 @@ func applyFileMode(result *JobRunResult, inputs []string, mode string) string {
 	var srcIno uint64
 	if fi, err := os.Lstat(src); err != nil || !fi.Mode().IsRegular() {
 		return fmt.Sprintf("file mode %q: source %s is not a regular file (symlink?) — kept the processed copy", mode, src)
-	} else if ino, ok := inodeOf(src); ok {
+	} else if ino, ok := fileIdentity(src, fi); ok {
+		// Identity captured from the SAME Lstat that validated the
+		// regular file — no second lookup a concurrent same-path
+		// replacement could slip between.
 		srcIno = ino
 	}
 
@@ -747,7 +750,7 @@ func applyFileMode(result *JobRunResult, inputs []string, mode string) string {
 		got, gerr := filepath.EvalSymlinks(out)
 		var targetIno uint64
 		if gerr == nil {
-			targetIno, _ = inodeOf(got)
+			targetIno, _ = targetInodeOf(got)
 		}
 		if gerr != nil || got != want || (srcIno != 0 && targetIno != srcIno) {
 			if rerr := os.Rename(backupPath, out); rerr != nil {
