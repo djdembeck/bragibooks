@@ -1341,4 +1341,124 @@ describe('match ASIN fast path', () => {
 		// No persistent-failure note surfaced for the single transient blip.
 		expect(noteWithText('Output name preview failed')).toBeNull();
 	});
+
+	it('lets an unmatched row be excluded so the verified row can save', async () => {
+		// Two pending sources: book 7 matches (by-ASIN fast path, verified,
+		// preview settles) and book 8 is UNMATCHED (title search returns
+		// nothing). Every pending source starts included, and the save gate
+		// requires every included row to be verified/preview-settled — so
+		// Save is blocked while the unmatched row is included. The unmatched
+		// row must be UNCHECKABLE (not disabled): unchecking it drops it from
+		// the save set, Save enables, and the save writes only the verified
+		// row.
+		wireApi(
+			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } },
+			undefined,
+			{},
+			{},
+			undefined,
+			[{ id: 8, title: 'No Match Title', src_path: '/in/nomatch.mp3' }]
+		);
+		// The title search for the unmatched book returns no results.
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?') && path.includes('No Match Title')) {
+				return { results: [] };
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		// Book 7 is verified and its preview settles, but book 8 (included,
+		// unmatched) blocks the save.
+		expect(saveButton()?.disabled).toBe(true);
+		// The unmatched row's Include checkbox is present and ENABLED (it
+		// renders checked — the row starts included).
+		const checkboxes = Array.from(
+			mountTarget?.querySelectorAll<HTMLInputElement>('input[type="checkbox"]') ?? []
+		);
+		const nomatchBox = checkboxes.find((b) =>
+			b.getAttribute('aria-label')?.includes('nomatch.mp3')
+		);
+		expect(nomatchBox).toBeDefined();
+		expect(nomatchBox!.disabled).toBe(false);
+		expect(nomatchBox!.checked).toBe(true);
+		// Unchecking the unmatched row drops it from the save set: Save
+		// enables.
+		nomatchBox!.click();
+		flushSync();
+		await waitSaveEnabled();
+		expect(saveButton()?.disabled).toBe(false);
+		// The save writes only the verified row (book 7), not book 8.
+		saveButton()!.click();
+		await vi.waitUntil(() => putMock.mock.calls.length > 0, { timeout: 4000, interval: 5 });
+		const body = putMock.mock.calls[0][1] as Record<string, unknown>;
+		expect(body.asin).toBe('B00B5HZGUG');
+		expect(putMock.mock.calls.length).toBe(1);
+	});
+
+	it('does not carry a preview failure into a switched edition', async () => {
+		// The preview failure state is scoped to the PAYLOAD (edition +
+		// scheme): edition A's persistent failure (2+ failures → the "preview
+		// failed" note) must NOT be inherited by edition B after a switch. B
+		// dispatches fresh (no inherited backoff) and settles cleanly with no
+		// note, even though A had already failed twice.
+		const book = {
+			external: [{ type: 'amazon', id: 'B00B5HZGUG' }],
+			releases: [
+				{ id: 'r1', title: 'Winter’s Lament (2021)' },
+				{ id: 'r2', title: 'Winter’s Lament (2022)' }
+			]
+		};
+		wireApi(book, {}, { source_asin: { status: 'present', value: 'B00B5HZGUG' } });
+		// The shared wireApi release mock returns the FIXED r1 release for
+		// every requested id; override it to return the release with the
+		// REQUESTED id, so switching to r2 yields a real r2 release (a
+		// distinct preview payload).
+		const baseGet = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return { ...(await baseGet(path)), id };
+			}
+			return baseGet(path);
+		});
+		let previewCalls = 0;
+		postMock.mockImplementation(
+			async (path: string, body?: Record<string, unknown>) => {
+				if (path === '/engine/preview') {
+					previewCalls++;
+					const b = body as { metadata?: { release_id?: string } } | undefined;
+					// Edition A (the default r1) fails; edition B (r2)
+					// succeeds on its first dispatch.
+					if (b?.metadata?.release_id === 'r2') return { relative_path: 'resolved-path' };
+					if (previewCalls <= 2) throw new Error('API 500: internal server error');
+					return { relative_path: 'resolved-path' };
+				}
+				return {};
+			}
+		);
+		await mountAndSettle();
+		// Edition A (r1) fails persistently (2 failures): the note shows.
+		await vi.waitUntil(() => noteWithText('Output name preview failed'), { timeout: 10000, interval: 10 });
+		expect(noteWithText('Output name preview failed')).not.toBeNull();
+		// The edition picker lives in focused mode: switch to it.
+		await enterFocused();
+		// Switch to edition B (r2): chooseRelease clears the failure state
+		// for the new payload.
+		const select = Array.from(mountTarget?.querySelectorAll<HTMLSelectElement>('select') ?? []).find(
+			(s) => Array.from(s.options).some((o) => o.value === 'r2')
+		);
+		expect(select).toBeDefined();
+		select!.value = 'r2';
+		select!.dispatchEvent(new Event('change', { bubbles: true }));
+		flushSync();
+		// Edition B settles cleanly: no failure note, and Save enables. The
+		// note must NOT appear for B (A's failure was not inherited).
+		await vi.waitUntil(() => !noteWithText('Output name preview failed'), { timeout: 10000, interval: 10 });
+		expect(noteWithText('Output name preview failed')).toBeNull();
+		await waitSaveEnabled();
+		expect(saveButton()?.disabled).toBe(false);
+	});
 });

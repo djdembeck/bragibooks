@@ -96,6 +96,28 @@ describe('plan', () => {
 		expect(s.previews[1]).toBe('');
 	});
 
+	it('does not carry a failure streak into a changed payload', () => {
+		const s = state();
+		// Fail payload-1 twice: a persistent failure streak accumulates.
+		plan(s, wanted(1), 3);
+		settle(s, 1, 'payload-1', 1, { ok: false });
+		expect(s.failCount.get(1)).toBe(1);
+		const d1 = plan(s, wanted(1), 3);
+		expect(d1.map((x) => x.payload)).toEqual(['payload-1']);
+		settle(s, 1, 'payload-1', 2, { ok: false });
+		expect(s.failCount.get(1)).toBe(2);
+		// The payload changes (a new edition): the old edition's failure
+		// streak must NOT carry over — the new payload starts at zero, so it
+		// dispatches immediately (no inherited backoff).
+		const d2 = plan(s, new Map([[1, 'payload-1-v2']]), 3);
+		expect(s.failCount.get(1)).toBeUndefined();
+		expect(d2.map((x) => x.payload)).toEqual(['payload-1-v2']);
+		// A single failure of the NEW payload is a fresh streak (count 1),
+		// not the inherited 2.
+		settle(s, 1, 'payload-1-v2', d2[0].gen, { ok: false });
+		expect(s.failCount.get(1)).toBe(1);
+	});
+
 	it('keeps the newer generation slot when an older generation settles', () => {
 		const s = state();
 		plan(s, wanted(1), 3); // gen 1 in flight for payload-1

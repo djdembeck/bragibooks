@@ -725,6 +725,11 @@
 		candidate.releaseLoading = false;
 		candidate.selectedBookId = bookId;
 		candidate.selectedReleaseId = null;
+		// A new selection is a new preview payload: drop the previous
+		// edition's failure streak (backoff) and "preview failed" notice so
+		// they do not carry over to the new payload.
+		batch.failCount.delete(candidate.bookId);
+		delete previewErrors[candidate.bookId];
 		candidate.details = { book: null, release: null, detailLoaded: false };
 		candidate.manualPick = manual;
 		closePicker();
@@ -819,6 +824,11 @@
 		candidate.selectedReleaseId = releaseId;
 		candidate.releaseError = null;
 		candidate.releaseLoading = true;
+		// A new edition is a new preview payload: drop the previous edition's
+		// failure streak (backoff) and "preview failed" notice so they do not
+		// carry over to the new payload.
+		batch.failCount.delete(candidate.bookId);
+		delete previewErrors[candidate.bookId];
 		try {
 			const release = await getReleaseDetail(releaseId);
 			if (seq !== candidate.seq) return;
@@ -1512,7 +1522,17 @@
 			const meta = eff
 				? effectivePreviewMeta(eff, c.details.book, c.details.release)
 				: captureMetadata(c.details.book, c.details.release);
-			wanted.set(c.bookId, JSON.stringify({ metadata: meta, path_format: outputScheme }));
+			const payload = JSON.stringify({ metadata: meta, path_format: outputScheme });
+			wanted.set(c.bookId, payload);
+			// The preview failure is scoped to the PAYLOAD (the exact
+			// edition + scheme this preview resolves): a row whose wanted
+			// payload differs from the one its recorded failure belongs to
+			// has moved to a new edition and must not inherit the old
+			// edition's "preview failed" notice. plan() clears the matching
+			// failCount backoff the same way.
+			if (c.bookId in previewErrors && batch.payloadFor.get(c.bookId) !== payload) {
+				delete previewErrors[c.bookId];
+			}
 		}
 		const dispatched = plan(batch, wanted, PREVIEW_CONCURRENCY);
 		// Pick up the stale-value clears plan made for queued (undispatched)
@@ -2729,7 +2749,7 @@
 							{@render outputPreview(c)}
 						</div>
 						<div class="batch__footer">
-							<label class="batch__check"><input type="checkbox" checked={c.included && ready} disabled={!ready || removingMany || saving} onchange={(e) => setIncluded(c, e.currentTarget.checked)} aria-label="Include {sourceBase(c)} in this save" /><span>Include in save</span></label>
+							<label class="batch__check"><input type="checkbox" checked={c.included} disabled={c.removing || removingMany || saving} onchange={(e) => setIncluded(c, e.currentTarget.checked)} aria-label="Include {sourceBase(c)} in this save" /><span>Include in save</span></label>
 							<div class="batch__actions"><button type="button" class="match__text-action" aria-label="Review {sourceBase(c)}" disabled={saving || removingMany} onclick={() => openFocused(c.bookId)}>Review</button>{@render sourceMore(c, true)}</div>
 						</div>
 
@@ -3020,15 +3040,16 @@
 							</div>
 						{/if}
 
+						{#if c.pickNotice}<p class="match__edition-note" role="status">{c.pickNotice}</p>{/if}
 						{@render outputPreview(c)}
 						<div class="match__editor-head"><div class="match__editor-actions">							<label
 								class="match__include"
-								class:match__include--disabled={!isReady(c)}
+								class:match__include--disabled={c.removing}
 							>
 								<input
 									type="checkbox"
-									checked={isSavable(c)}
-									disabled={!isReady(c) || saving || removingMany}
+									checked={c.included}
+									disabled={c.removing || saving || removingMany}
 									onchange={(e) => setIncluded(c, e.currentTarget.checked)}
 									aria-label="Include {sourceBase(c)} in this save"
 								/>
@@ -3066,7 +3087,6 @@
 									<ErrorDetail raw={c.releaseError.raw} needsSettings={c.releaseError.needsSettings} />
 								</div>
 							{/if}
-							{#if c.pickNotice}<p class="match__edition-note" role="status">{c.pickNotice}</p>{/if}
 						{#if c.details.book}
 							{@const book = c.details.book}
 							{#if (book.releases?.length ?? 0) > 1}

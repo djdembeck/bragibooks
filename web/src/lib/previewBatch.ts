@@ -117,25 +117,45 @@ export function plan(
 			// PREVIOUS edition must not stay visible — the row reads as
 			// pending until the new payload settles.
 			state.genFor.set(id, (state.genFor.get(id) ?? 0) + 1);
+			// The payload changed: the previous edition's failure streak no
+			// longer applies to this payload (a new edition must not inherit
+			// the old one's backoff / persistent-failure state).
+			state.failCount.delete(id);
 			state.queue.add(id);
 			state.previews[id] = '';
 			continue;
 		}
-		// No request outstanding. Already settled for THIS payload: the
-		// value stands.
-		if (state.payloadFor.get(id) === payload && state.previews[id] !== '') continue;
-		// The payload CHANGED while no request is in flight (and a settled
-		// value stands): the settled path is for the PREVIOUS edition. Clear
-		// it before queueing — under a saturated cap the replacement may wait
-		// for a free slot, and a nonempty stale path would let Save see a
-		// settled name that does not belong to the current payload. A brand-
-		// new id (no prior payload) has no stale value to clear.
+		// No request outstanding. Already settled for THIS payload (a
+		// NONEMPTY value stands): the value is valid. A same-payload retry
+		// after a failure has payloadFor === payload but NO value (settle
+		// deleted it), so it falls through and requeues — not treated as
+		// settled.
 		if (
-			state.payloadFor.has(id) &&
-			state.payloadFor.get(id) !== payload &&
+			state.payloadFor.get(id) === payload &&
+			typeof state.previews[id] === 'string' &&
 			state.previews[id] !== ''
 		) {
-			state.previews[id] = '';
+			continue;
+		}
+		// No request is outstanding and the value is missing/stale. The
+		// payload CHANGED (a new edition) when the id has NO recorded payload
+		// (fresh) or a DIFFERENT one; a SAME-payload retry after a failure
+		// (settle keeps payloadFor) is NOT a change, so its failure streak and
+		// backoff stand. On a change, the previous edition's failure streak
+		// and any settled path are cleared before queueing — under a
+		// saturated cap the replacement may wait for a free slot, and a
+		// nonempty stale path (or an inherited backoff / persistent-failure
+		// state) would let Save see a settled name that does not belong to
+		// the current payload.
+		if (state.payloadFor.get(id) !== payload) {
+			// Hide a STALE settled path (a nonempty value from the previous
+			// edition). A fresh id has no value (undefined) — leave it
+			// undefined so `previews` keeps its shape (only dispatched rows
+			// carry an entry).
+			if (typeof state.previews[id] === 'string' && state.previews[id] !== '') {
+				state.previews[id] = '';
+			}
+			state.failCount.delete(id);
 		}
 		state.queue.add(id);
 	}
@@ -208,9 +228,18 @@ export function settle(
 		} else {
 			// Failure by the latest dispatch: drop the settled slot so the
 			// next plan requeues the id (retry, never a permanent pending
-			// row), and count the failure so plan defers it behind
-			// healthy rows.
-			state.payloadFor.delete(id);
+			// row), and count the failure so plan defers it behind healthy
+			// rows. The payloadFor entry is KEPT (unlike a superseded
+			// settle) so the next plan can tell a SAME-payload retry
+			// (payloadFor === wanted → the failure streak stands, backoff
+			// applies) from a PAYLOAD switch (payloadFor !== wanted → a new
+			// edition, so the streak and any notice are cleared). Without it
+			// a failed row's streak would be indistinguishable from a fresh
+			// id and would be wiped the moment the operator switched
+			// editions. The previews value is DELETED (the id reads as
+			// pending again); the next plan's "value stands" check requires a
+			// NONEMPTY value, so a same-payload retry requeues (payloadFor
+			// === wanted) without clearing the streak.
 			delete state.previews[id];
 			state.failCount.set(id, (state.failCount.get(id) ?? 0) + 1);
 		}
