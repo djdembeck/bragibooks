@@ -395,6 +395,15 @@ export interface ReprocessRequest {
 	path_format?: string;
 }
 
+/** Wire shape of POST /api/process/reprocess: the queued single job plus the
+ *  effective destination pair. A reprocess is not a request batch (no
+ *  batch_id): the queue page groups it by queue-order adjacency. */
+export interface ReprocessResponse {
+	jobs: Array<{ id: string; book_id: number }>;
+	output_dir?: string;
+	output_scheme?: string;
+}
+
 /** Wire shape of GET /api/books/{id}/metadata (the manual editor state). */
 export interface SnapshotChapter {
 	title: string;

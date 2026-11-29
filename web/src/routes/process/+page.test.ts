@@ -1,6 +1,7 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BatchAggregate, BookWithPeople, ProcessingJob } from '#lib/types.js';
+import { recordQueuedJobs } from '#lib/queueSession.js';
 
 // The queue page hydrates the rows it renders: the render cap for
 // non-batch history, and the latest batch's rows as a bounded paged fetch
@@ -204,6 +205,10 @@ describe('queue page history hydration and render bound', () => {
 		postMock.mockReset();
 		streamEventsMock.mockClear();
 		sseHandlers.clear();
+		// The banner's visibility markers: the session's queued jobs and the
+		// durable dismissal. Each test starts on a fresh session/visit.
+		sessionStorage.clear();
+		localStorage.clear();
 		target = document.createElement('div');
 		document.body.appendChild(target);
 	});
@@ -275,6 +280,8 @@ describe('queue page history hydration and render bound', () => {
 		// aggregate for counts and defers the per-row log fetches.
 		const jobs = [...batchJobList(120, 'req-1'), ...legacyJobList(25, 121)];
 		const batch = batchAggregate('req-1', 120, 120);
+		// The run was queued from this session: its banner may announce it.
+		recordQueuedJobs(batch.job_ids);
 		await mountWith(jobs, batch);
 
 		// No paged fetch on initial load: the tail is reachable through
@@ -374,6 +381,48 @@ describe('queue page history hydration and render bound', () => {
 		expect(history().querySelectorAll('button.history-more')).toHaveLength(0);
 	});
 
+	it('does not announce a run queued in a previous session', async () => {
+		// Nothing was queued from this tab session, so the finished batch
+		// is history, not a result to announce: the banner stays down even
+		// though the server's aggregate is terminal.
+		await mountWith(batchJobList(2, 'req-1'), batchAggregate('req-1', 2, 2));
+
+		expect(target.querySelector('.queue-banner-wrap')).toBeNull();
+		expect(target.querySelector('.job-history')).not.toBeNull();
+	});
+
+	it('keeps a dismissed run dismissed on the next visit', async () => {
+		// The run was queued from this session, so its banner is up. The
+		// dismissal must outlive the page component: the fresh visit
+		// refetches the same terminal aggregate, and an in-memory-only
+		// marker would re-announce the run.
+		const jobs = batchJobList(2, 'req-1');
+		const batch = batchAggregate('req-1', 2, 2);
+		recordQueuedJobs(batch.job_ids);
+		await mountWith(jobs, batch);
+		const banner = () => target.querySelector('.queue-banner-wrap');
+		await vi.waitFor(
+			() => {
+				expect(banner()).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		const dismiss = target.querySelector<HTMLButtonElement>('button[aria-label="Dismiss batch result"]');
+		expect(dismiss).not.toBeNull();
+		dismiss!.click();
+		flushSync();
+		expect(banner()).toBeNull();
+
+		// Leave the page and come back: the dismissal is durable.
+		unmount(component);
+		target.remove();
+		target = document.createElement('div');
+		document.body.appendChild(target);
+		await mountWith(jobs, batch);
+		expect(banner()).toBeNull();
+	});
+
 	it('clears the finished batch banner on start and re-announces the new batch live', async () => {
 		// A finished 2-job batch: its aggregate is the banner's source of
 		// truth, so the completion banner is up. Queuing a NEW batch must
@@ -433,6 +482,8 @@ describe('queue page history hydration and render bound', () => {
 			}
 			return {};
 		});
+		// The finished run was queued earlier in this same tab session.
+		recordQueuedJobs(batchAggregate('req-1', 2, 2).job_ids);
 		component = mount(ProcessPage, { target });
 		flushSync();
 		await vi.waitFor(
@@ -625,6 +676,7 @@ describe('queue page history hydration and render bound', () => {
 			if (path.startsWith('/books/')) return bookFixture(Number(path.split('/').pop()));
 			return {};
 		});
+		recordQueuedJobs(batch.job_ids);
 		component = mount(ProcessPage, { target });
 		flushSync();
 		await vi.waitFor(() => {

@@ -12,6 +12,8 @@
 		OutputProfilesResponse,
 		ReprocessPreview,
 		ReprocessRequest,
+		ReprocessResponse,
+		ProcessingResponse,
 		Settings,
 		BookMetadataResponse,
 		BookMetadataDraft,
@@ -25,6 +27,7 @@
 	import { catalogReleaseId, isCatalogId } from '#lib/catalogRelease.js';
 	import { formatJobTime, formatElapsed, elapsedLabel } from '#lib/datetime.js';
 	import { liveNow } from '#lib/liveNow.svelte.js';
+	import { recordQueuedJobs } from '#lib/queueSession.js';
 	import {
 		StatusBadge,
 		AbdTag,
@@ -167,7 +170,13 @@
 		if (!book) return;
 		acting = 'reprocess';
 		try {
-			await post(`/process`, { book_ids: [book.id], src_dirs: [book.src_path] });
+			const response = await post<ProcessingResponse>('/process', {
+				book_ids: [book.id],
+				src_dirs: [book.src_path]
+			});
+			// This tab session queued the run: the queue page's banner may
+			// announce its result.
+			recordQueuedJobs(response.jobs.map((job) => job.id));
 			confirming = null;
 			await refreshAll(); // refresh book status + job list for the new job
 			await goto('/process');
@@ -416,7 +425,10 @@
 			if (overrideFormat.trim()) payload.path_format = overrideFormat.trim();
 		}
 		try {
-			await post('/process/reprocess', payload);
+			const response = await post<ReprocessResponse>('/process/reprocess', payload);
+			// This tab session queued the run: the queue page's banner may
+			// announce its result.
+			recordQueuedJobs(response.jobs.map((job) => job.id));
 			reprocessOpen = false;
 			await refreshAll();
 			await goto('/process');

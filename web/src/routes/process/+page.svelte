@@ -9,6 +9,7 @@
 	import { mergeOutputEvent } from '#lib/jobOutput.js';
 	import { liveNow } from '#lib/liveNow.svelte.js';
 	import { summarizeRun, type BatchSummary } from '#lib/jobBatch.js';
+	import { recordQueuedJobs, runQueuedThisSession } from '#lib/queueSession.js';
 	import { CheckCircle, Clock, ArrowRight, FileText, X } from '@lucide/svelte';
 
 	interface JobItem {
@@ -624,6 +625,9 @@
 			};
 			if (selectedProfileId !== null) payload.output_profile_id = selectedProfileId;
 			const response = await post<ProcessingResponse>('/process', payload);
+			// This session queued these jobs: the completion banner may
+			// announce their run after a reload or a navigation away.
+			recordQueuedJobs(response.jobs.map((job) => job.id));
 			for (const job of response.jobs) {
 				const selectedBook = selected.find((book) => book.id === job.book_id);
 				const item = $state<JobItem>({
@@ -778,10 +782,39 @@
 	const runningJobs = $derived(jobs.filter((j) => j.status.toLowerCase() === 'running').length);
 	const queuedJobs = $derived(jobs.filter((j) => j.status.toLowerCase() === 'queued').length);
 
+	// The banner announces the result of the user's OWN run: the jobs
+	// queued from this tab session (queueSession), never a stale terminal
+	// batch the server re-ships on every /jobs call. Dismissal is per run
+	// and DURABLE — the marker (only the run identity, never job data) is
+	// persisted so a dismissed run does not come back on the next visit,
+	// while a newer batch (new identity) re-announces itself.
+	const BATCH_DISMISSED_KEY = 'bragibooks_queue_batch_dismissed';
 	let dismissedBatchId = $state<string | null>(null);
+	$effect(() => {
+		// Storage can be unavailable (private mode, blocked storage): a
+		// throwing read must not sink the page; the marker is then view-only.
+		try {
+			dismissedBatchId = localStorage.getItem(BATCH_DISMISSED_KEY);
+		} catch {
+			dismissedBatchId = null;
+		}
+	});
 	const batchVisible = $derived(
-		batchSummary !== null && batchSummary.allTerminal && dismissedBatchId !== batchSummary.id
+		batchSummary !== null &&
+			batchSummary.allTerminal &&
+			runQueuedThisSession(batchSummary.jobIds) &&
+			dismissedBatchId !== batchSummary.id
 	);
+
+	function dismissBatch() {
+		if (!batchSummary) return;
+		dismissedBatchId = batchSummary.id;
+		try {
+			localStorage.setItem(BATCH_DISMISSED_KEY, batchSummary.id);
+		} catch {
+			// Storage unavailable — the banner stays dismissed for this view.
+		}
+	}
 	let historyDetails = $state<HTMLDetailsElement>();
 	let showAllHistory = $state(false);
 	// Defer the batch's full rows (output logs) until "Show all" lifts the
@@ -1118,7 +1151,7 @@
 	{:else if batchAction?.href}
 		<a class="batch-action" href={batchAction.href}>View book <ArrowRight size={14} aria-hidden="true" /></a>
 	{/if}
-	<button type="button" class="batch-action batch-action--icon" aria-label="Dismiss batch result" onclick={() => { dismissedBatchId = batchSummary?.id ?? null; }}>
+	<button type="button" class="batch-action batch-action--icon" aria-label="Dismiss batch result" onclick={dismissBatch}>
 		<X size={16} aria-hidden="true" />
 	</button>
 {/snippet}
