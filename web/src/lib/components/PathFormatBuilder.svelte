@@ -18,17 +18,16 @@
 	// would contradict the field's "leave empty" help. Real validation for
 	// non-empty values is unchanged.
 	const isEmpty = $derived(serializeParts(parts) === '');
-	const { errors: allErrors, warnings: allWarnings } = $derived.by(() => {
+	const { errors: allErrors } = $derived.by(() => {
 		// validateScheme reads the engine token registry through the store's
 		// get(), which is not a runes-reactive read. Touch the store so a
 		// capability refresh (an engine swap while Settings keeps this
-		// builder mounted) recomputes token-dependent errors and warnings
-		// without waiting for a format edit.
+		// builder mounted) recomputes token-dependent errors without waiting
+		// for a format edit.
 		void $engineTokens;
 		return validateScheme(parts);
 	});
 	const errors = $derived(allowEmpty && isEmpty ? [] : allErrors);
-	const warnings = $derived(allowEmpty && isEmpty ? [] : allWarnings);
 
 	// Live name example: the ENGINE's non-mutating job preview over the
 	// sample metadata in previewMetadata (the engine's capability examples,
@@ -280,10 +279,6 @@
 	{#if errors.length > 0}
 		<p class="pbf-errors" role="alert">{errors.join(' ')}</p>
 	{/if}
-	{#each warnings as w}
-		<p class="pbf-warning">{w}</p>
-	{/each}
-
 	<p class="pbf-preview-label">
 		Example — engine preview of this format with sample values{allowEmpty && isEmpty ? ' — leaving this empty uses the global path format' : errors.length > 0 ? ' — format is invalid, not applied' : exampleError ? ' — preview unavailable' : exampleLoading ? ' — resolving…' : outputDir ? '' : ' — output folder not set'}:
 	</p>
@@ -458,13 +453,6 @@
 		font-size: 0.75rem;
 		font-weight: 500;
 		color: var(--state-red);
-	}
-
-	.pbf-warning {
-		margin-top: 0;
-		font-size: 0.75rem;
-		font-weight: 500;
-		color: var(--state-amber);
 	}
 
 	.pbf-preview-label {

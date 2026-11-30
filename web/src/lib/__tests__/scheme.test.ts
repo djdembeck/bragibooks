@@ -144,11 +144,10 @@ describe('buildSuppliedMetadata', () => {
 
 describe('validateScheme metadata_id token', () => {
 	// m4b-merge >= 2.3.1 accepts a supplied metadata_id, so the token
-	// resolves in a Bragi job: no "omitted" warning is emitted for it.
-	it('accepts a metadata_id format with no omission warning', () => {
+	// resolves in a Bragi job and validates like any other known token.
+	it('accepts a metadata_id format', () => {
 		setEngineTokens([...pluralTokens, { name: 'metadata_id', value: 'catalog lookup id', example: 'abc123def456' }]);
-		const { errors, warnings } = validateScheme(parseParts('{authors}/{metadata_id}/{title}'));
+		const { errors } = validateScheme(parseParts('{authors}/{metadata_id}/{title}'));
 		expect(errors).toEqual([]);
-		expect(warnings).toEqual([]);
 	});
 });

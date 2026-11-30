@@ -87,8 +87,6 @@ describe('PathFormatBuilder example root', () => {
 		expect(payload.metadata.book_id).toBe(SAMPLE_BOOK_ID);
 		expect(payload.metadata.metadata_id).toBe(SAMPLE_METADATA_ID);
 		expect(target.querySelector('.pbf-preview')!.textContent).toBe(`/out/${SAMPLE_METADATA_ID}/${SAMPLE_BOOK_ID}/T.m4a`);
-		// No "metadata_id is omitted" warning: the token now resolves.
-		expect(target.querySelector('.pbf-warning')?.textContent ?? '').not.toContain('omitted');
 
 		unmount(comp);
 		target.remove();

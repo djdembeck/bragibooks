@@ -284,12 +284,10 @@ function segments(parts: Part[]): Segment[] {
 }
 
 /**
- * Validate a scheme. `errors` block saving (the Go validator mirrors these);
- * `warnings` are advisory UI hints only.
+ * Validate a scheme. `errors` block saving (the Go validator mirrors these).
  */
-export function validateScheme(parts: Part[]): { errors: string[]; warnings: string[] } {
+export function validateScheme(parts: Part[]): { errors: string[] } {
 	const errors: string[] = [];
-	const warnings: string[] = [];
 	const segs = segments(parts);
 	const keys = new Set(get(engineTokens).map((t) => t.name));
 
@@ -318,7 +316,7 @@ export function validateScheme(parts: Part[]): { errors: string[]; warnings: str
 				const key = raw.slice(i + 1, close);
 				if (!keys.has(key)) {
 					errors.push(`Path format contains unsupported token {${key}}.`);
-					return { errors, warnings };
+					return { errors };
 				}
 				i = close;
 			}
@@ -335,11 +333,11 @@ export function validateScheme(parts: Part[]): { errors: string[]; warnings: str
 			for (const ch of piece.lit) {
 				if (isControl(ch)) {
 					errors.push(`Path text cannot contain 0x${ch.codePointAt(0)!.toString(16)}`);
-					return { errors, warnings };
+					return { errors };
 				}
 				if ((ILLEGAL_CHARS as readonly string[]).includes(ch)) {
 					errors.push(`Path text cannot contain "${ch}"`);
-					return { errors, warnings };
+					return { errors };
 				}
 			}
 		}
@@ -355,7 +353,7 @@ export function validateScheme(parts: Part[]): { errors: string[]; warnings: str
 		const base = trimSegment(text.split('.')[0]);
 		if (RESERVED_NAMES.has(base.toLowerCase())) {
 			errors.push(`"${base}" is a reserved device name on Windows.`);
-			return { errors, warnings };
+			return { errors };
 		}
 	}
 
@@ -397,5 +395,5 @@ export function validateScheme(parts: Part[]): { errors: string[]; warnings: str
 		errors.push('Add at least one placeholder such as {title}.');
 	}
 
-	return { errors, warnings };
+	return { errors };
 }

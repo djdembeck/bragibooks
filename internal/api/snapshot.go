@@ -47,8 +47,9 @@ type SnapshotChapter struct {
 // ORDERED arrays: the engine joins them with ", " and orders path segments
 // by array position, so the operator's ordering is the output ordering
 // (#479). ADBBookID is the canonical AudiobookDB book id that feeds the
-// {book_id} token (#480), distinct from the legacy ASIN and the provider
-// metadata_id. ASIN is the book's Audible ASIN captured EXPLICITLY at
+// {book_id} token (#480) and, in supplied mode, the {metadata_id} token
+// (#564), distinct from the legacy ASIN. ASIN is the book's Audible ASIN
+// captured EXPLICITLY at
 // Match save (or by an update that names an ASIN): it feeds the {asin}
 // naming token and is never backfilled from books.asin — a historical
 // row stays ” until a Match save or an explicit ASIN update rewrites it.
@@ -85,12 +86,13 @@ type BookSnapshot struct {
 // toSupplied converts a snapshot into the engine's input_supplied payload.
 // The captured ADBBookID is forwarded as book_id so the {book_id} naming
 // token (#480) resolves to the canonical AudiobookDB book id; the engine
-// (>= 2.2.0) accepts a supplied book_id directly. The explicitly captured
-// ASIN and the selected release id are forwarded as asin/release_id (engine
-// >= 2.3.0, resolver "2") so the {asin} and {release_id} naming tokens
-// resolve to exactly what the snapshot captured: an empty (blank) value is
-// omitted (nil), never sent as "", so a segment-less book stays
-// segment-less.
+// (>= 2.2.0) accepts a supplied book_id directly. The same id is forwarded
+// as metadata_id (engine >= 2.3.1, resolver "3") so the {metadata_id} token
+// resolves in supplied mode too (#564). The explicitly captured ASIN and the
+// selected release id are forwarded as asin/release_id (engine >= 2.3.0) so
+// the {asin} and {release_id} naming tokens resolve to exactly what the
+// snapshot captured: an empty (blank) value is omitted (nil), never sent as
+// "", so a segment-less book stays segment-less.
 func (s *BookSnapshot) toSupplied() audio.SuppliedMetadata {
 	// authors must serialize as an array (even when empty): the engine's
 	// SuppliedInput.authors is a Vec<String> whose serde default accepts a

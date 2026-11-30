@@ -7,7 +7,7 @@ import (
 )
 
 // This file is Bragi's typed mirror of the m4b-merge engine's structured
-// job protocol (schema_version 1, resolver_version "2") and its machine
+// job protocol (schema_version 1, resolver_version "3") and its machine
 // execution result. The engine is the authority for the wire contract; these
 // types must stay field-for-field compatible with the pinned engine image.
 // The job is always input_supplied: Bragi never performs a worker-time

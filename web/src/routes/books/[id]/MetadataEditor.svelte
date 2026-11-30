@@ -346,7 +346,14 @@
 		if (genres.length) metaPayload.genres = genres;
 		const year = d.year ?? snapshot?.year ?? null;
 		if (year) metaPayload.year = year;
-		if (snapshot?.audiobookdb_book_id) metaPayload.book_id = snapshot.audiobookdb_book_id;
+		if (snapshot?.audiobookdb_book_id) {
+			metaPayload.book_id = snapshot.audiobookdb_book_id;
+			// The queued job forwards the same canonical id as the engine's
+			// supplied metadata_id ({metadata_id} token). Send it here too, or
+			// a {metadata_id} format drops the segment in the preview while
+			// the run writes it.
+			metaPayload.metadata_id = snapshot.audiobookdb_book_id;
+		}
 		// The snapshot's captured identifiers resolve the {asin} and
 		// {release_id} tokens: the preview must carry the SAME values the
 		// queued job's snapshot sends (absent = no segment), so a preview

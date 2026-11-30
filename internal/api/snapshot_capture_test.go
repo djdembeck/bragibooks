@@ -1053,6 +1053,39 @@ func TestToSuppliedMapsASINAndReleaseID(t *testing.T) {
 	}
 }
 
+// TestToSuppliedMapsMetadataID pins the {metadata_id} wire mapping: the
+// captured canonical ADB id feeds both book_id and metadata_id, and a
+// snapshot without one omits the key from the job JSON (the engine treats a
+// blank value as absent and drops the segment).
+func TestToSuppliedMapsMetadataID(t *testing.T) {
+	s := &BookSnapshot{Title: "T", Authors: []string{}, ADBBookID: "aB3dE5gH7jK9"}
+	m := s.toSupplied()
+	if m.BookID == nil || *m.BookID != "aB3dE5gH7jK9" {
+		t.Fatalf("toSupplied book_id = %v; want aB3dE5gH7jK9", m.BookID)
+	}
+	if m.MetadataID == nil || *m.MetadataID != "aB3dE5gH7jK9" {
+		t.Fatalf("toSupplied metadata_id = %v; want the same canonical id as book_id", m.MetadataID)
+	}
+
+	jf := JobFileForSuppliedTest()
+	jf.InputSupplied = (&BookSnapshot{Title: "T", Authors: []string{"A"}}).toSupplied()
+	b, err := audio.JobFileJSON(jf)
+	if err != nil {
+		t.Fatalf("JobFileJSON: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(b, &doc); err != nil {
+		t.Fatalf("unmarshal job: %v", err)
+	}
+	supplied, ok := doc["input_supplied"].(map[string]any)
+	if !ok {
+		t.Fatalf("job has no input_supplied object: %s", b)
+	}
+	if v, present := supplied["metadata_id"]; present {
+		t.Errorf("no ADB id: metadata_id = %v (present); want the key absent", v)
+	}
+}
+
 // TestJobJSONContainsASINReleaseIDOnlyWhenPresent pins the job-file wire
 // contract: input_supplied carries asin/release_id keys only when the
 // snapshot has a non-blank value (the engine is deny_unknown_fields and
