@@ -4,6 +4,7 @@ package audio
 
 import (
 	"os"
+	"strings"
 	"syscall"
 	"unsafe"
 )
@@ -56,13 +57,29 @@ type fileStandardInfo struct {
 	Directory      byte
 }
 
+// toLongPath adds the \\?\ extended-length prefix to an absolute path so a
+// raw CreateFile call is not subject to MAX_PATH (matching Go's own
+// extended-length path handling in os.Stat). The callers always pass an
+// absolute path; a relative or already-prefixed path is returned unchanged.
+func toLongPath(p string) string {
+	p = strings.ReplaceAll(p, "/", "\\")
+	if len(p) >= 3 && p[0] == '\\' && p[1] == '\\' && p[2] != '\\' {
+		// UNC path: \\?\UNC\server\share\...
+		return `\\?\UNC` + p[1:]
+	}
+	if len(p) >= 3 && p[1] == ':' && p[2] == '\\' {
+		return `\\?\` + p
+	}
+	return p
+}
+
 // fileIdentity returns the 128-bit file ID plus its volume serial for the
 // file at path. fi is unused on Windows (the ID requires a handle, not the
 // basic stat data); it is in the signature so the Unix and Windows callers
 // share one call. ok is false when the ID cannot be obtained (the caller
 // skips the comparison).
 func fileIdentity(path string, fi os.FileInfo) (fileID, bool) {
-	p, err := syscall.UTF16FromString(path)
+	p, err := syscall.UTF16FromString(toLongPath(path))
 	if err != nil {
 		return fileID{}, false
 	}
