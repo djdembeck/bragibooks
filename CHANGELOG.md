@@ -57,7 +57,7 @@ All notable changes to this project will be documented in this file. See [standa
   engine's supplied `metadata_id` (m4b-merge >= 2.3.1 accepts it in
   supplied mode, where it was previously always empty), so a
   `{metadata_id}` in the output path format writes the book's AudiobookDB
-  id instead of nothing (#510, #564). The engine resolver pin moves to
+  id instead of nothing (#564). The engine resolver pin moves to
   `"3"` (m4b-merge >= 2.3.1, schema_version stays 1): queued jobs captured
   under resolver `"2"` must be re-previewed and requeued; the boot
   capability gate now also requires the engine to advertise the
@@ -72,7 +72,7 @@ All notable changes to this project will be documented in this file. See [standa
   output the way a real job does (#555). `{metadata_id}` now resolves too:
   m4b-merge >= 2.3.1 accepts a supplied `metadata_id`, so the preview sends
   the same Bragi-shaped sample and a `{metadata_id}` format previews the
-  segment a queued job writes (#555, #564, #510).
+  segment a queued job writes (#555, #564).
 - Authoritative processing hardening (post-review):
   - Every engine run re-verifies the exact binary it launches (version floor and protocol) before starting, so a re-pointed or swapped engine binary can no longer run queued jobs past the fail-closed gate; saving a new engine binary runs the same gate before the save is accepted, and a passing change refreshes the stored capabilities and token registry.
   - The boot capability gate now also requires the engine to report the pinned resolver_version (`"2"`; an empty value is rejected) and to advertise the cover policy values `write_url`, `preserve`, and `clear` (plus the scalar write policies), so an engine that dropped one fails at startup with a nameable diagnosis instead of refusing the matching jobs at run time.
