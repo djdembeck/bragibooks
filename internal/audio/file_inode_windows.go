@@ -4,7 +4,6 @@ package audio
 
 import (
 	"os"
-	"strings"
 	"syscall"
 	"unsafe"
 )
@@ -27,15 +26,19 @@ func (a fileID) equal(b fileID) bool {
 
 // Windows file identity: the 128-bit FILE_ID is not in the basic
 // Win32FileAttributeData that os.Stat/os.Lstat populate, so fileIdentity
-// opens the path read-only and queries it with GetFileInformationByHandleEx.
+// opens the path and queries its handle with GetFileInformationByHandleEx.
 // The ID is stable for the life of a file and unique per volume, so a
 // same-path replacement (a new file) gets a different ID — the guard works
 // on Windows, not just Unix.
 //
-// The regular-file validation is bound to the identity handle: the SAME
-// handle that yields the ID is checked (via FileStandardInfo) to confirm it
-// is not a directory, so the identity is not recorded from a separate
-// path-following lookup that a concurrent replacement could slip between.
+// The handle is opened with os.Open, so it shares Go's own path handling
+// (extended-length / \\?\ normalization, MAX_PATH behavior) — the same
+// handling the surrounding os.Stat/os.Lstat calls use. The identity is
+// therefore resolved through the same path-spelling that Go's filesystem
+// calls resolve, and the regular-file validation is bound to the SAME
+// handle that yields the ID (via FileStandardInfo), so a concurrent
+// same-path replacement cannot slip between a validation and an identity
+// lookup.
 
 var getFileInformationByHandleEx = syscall.NewLazyDLL("kernel32.dll").NewProc("GetFileInformationByHandleEx")
 
@@ -57,46 +60,18 @@ type fileStandardInfo struct {
 	Directory      byte
 }
 
-// toLongPath adds the \\?\ extended-length prefix to a path only when it is
-// at or beyond MAX_PATH, so a raw CreateFile call is not subject to MAX_PATH
-// (matching Go's own extended-length path handling). Short paths are returned
-// unchanged so ordinary Win32 normalization still applies — prefixing a short
-// path would make the raw open resolve a different name than os.Stat. Paths
-// already in the \\?\ or \\.\ namespace are returned unchanged.
-func toLongPath(p string) string {
-	p = strings.ReplaceAll(p, "/", "\\")
-	switch {
-	case strings.HasPrefix(p, `\\?\`), strings.HasPrefix(p, `\\.\`):
-		return p // already extended-length
-	case len(p) < syscall.MAX_PATH:
-		return p // short path: keep Win32 normalization
-	}
-	if len(p) >= 3 && p[0] == '\\' && p[1] == '\\' && p[2] != '\\' {
-		// UNC path: \\?\UNC\server\share\...
-		return `\\?\UNC` + p[1:]
-	}
-	if len(p) >= 3 && p[1] == ':' && p[2] == '\\' {
-		return `\\?\` + p
-	}
-	return p
-}
-
 // fileIdentity returns the 128-bit file ID plus its volume serial for the
 // file at path. fi is unused on Windows (the ID requires a handle, not the
 // basic stat data); it is in the signature so the Unix and Windows callers
 // share one call. ok is false when the ID cannot be obtained (the caller
 // skips the comparison).
 func fileIdentity(path string, fi os.FileInfo) (fileID, bool) {
-	p, err := syscall.UTF16FromString(toLongPath(path))
+	f, err := os.Open(path)
 	if err != nil {
 		return fileID{}, false
 	}
-	h, err := syscall.CreateFile(&p[0], syscall.GENERIC_READ, syscall.FILE_SHARE_READ, nil,
-		syscall.OPEN_EXISTING, syscall.FILE_FLAG_BACKUP_SEMANTICS, 0)
-	if err != nil {
-		return fileID{}, false
-	}
-	defer syscall.CloseHandle(h)
+	defer f.Close()
+	h := syscall.Handle(f.Fd())
 	// Confirm the handle is a regular file (not a directory) before
 	// trusting its ID — the same handle that yields the ID.
 	var std fileStandardInfo
