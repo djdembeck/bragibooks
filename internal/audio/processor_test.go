@@ -27,7 +27,7 @@ func TestCheckVersionForUsesCandidatesOwnReport(t *testing.T) {
 	live := writeVersionFake(t, t.TempDir(), "2.3.2")
 	oldCandidate := writeVersionFake(t, t.TempDir(), "1.0.0")
 	newCandidate := writeVersionFake(t, t.TempDir(), "2.3.1")
-	proc := NewProcessor(live, "", "", 1, "{author}/{title}", "info")
+	proc := NewProcessor(live, "", "", 1, "{author}/{title}", "info", "")
 
 	// Candidate below the floor, live binary current: the live cache must
 	// not rescue the candidate.
@@ -98,7 +98,7 @@ func TestUpdateVersionContract(t *testing.T) {
 	t.Run("parses reported version", func(t *testing.T) {
 		t.Parallel()
 		bin := writeVersionFake(t, t.TempDir(), "2.3.2")
-		proc := NewProcessor(bin, "", "", 1, "{author}/{title}", "info")
+		proc := NewProcessor(bin, "", "", 1, "{author}/{title}", "info", "")
 
 		got := proc.UpdateVersion()
 		if got != "2.3.2" {
@@ -112,7 +112,7 @@ func TestUpdateVersionContract(t *testing.T) {
 	t.Run("missing binary reports unknown", func(t *testing.T) {
 		t.Parallel()
 		missing := filepath.Join(t.TempDir(), "does-not-exist")
-		proc := NewProcessor(missing, "", "", 1, "{author}/{title}", "info")
+		proc := NewProcessor(missing, "", "", 1, "{author}/{title}", "info", "")
 
 		got := proc.UpdateVersion()
 		if got != "unknown" {
@@ -130,7 +130,7 @@ func TestUpdateVersionContract(t *testing.T) {
 		if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
 			t.Fatalf("write failing binary: %v", err)
 		}
-		proc := NewProcessor(p, "", "", 1, "{author}/{title}", "info")
+		proc := NewProcessor(p, "", "", 1, "{author}/{title}", "info", "")
 
 		if got := proc.UpdateVersion(); got != "unknown" {
 			t.Errorf("UpdateVersion = %q, want %q", got, "unknown")
@@ -142,7 +142,7 @@ func TestUpdateVersionContract(t *testing.T) {
 		oldBin := writeVersionFake(t, t.TempDir(), "1.0.0")
 		newBin := writeVersionFake(t, t.TempDir(), "2.0.0")
 
-		proc := NewProcessor(oldBin, "", "", 1, "{author}/{title}", "info")
+		proc := NewProcessor(oldBin, "", "", 1, "{author}/{title}", "info", "")
 		cfg := &config.Config{}
 		cfg.M4bMerge.Binary = oldBin
 		proc.ApplyConfig(cfg)
@@ -190,7 +190,7 @@ func TestUpdateVersionContract(t *testing.T) {
 			time.Sleep(20 * time.Millisecond)
 			f.Close()
 		}()
-		proc := NewProcessor(p, "", "", 1, "{author}/{title}", "info")
+		proc := NewProcessor(p, "", "", 1, "{author}/{title}", "info", "")
 		got := proc.UpdateVersion()
 		if got != "4.5.6" {
 			t.Errorf("UpdateVersion = %q, want %q (transient ETXTBSY must be rescued by the probe retry)", got, "4.5.6")
@@ -199,7 +199,7 @@ func TestUpdateVersionContract(t *testing.T) {
 
 	t.Run("storeVersion records value", func(t *testing.T) {
 		t.Parallel()
-		proc := NewProcessor("", "", "", 1, "{author}/{title}", "info")
+		proc := NewProcessor("", "", "", 1, "{author}/{title}", "info", "")
 		proc.StoreVersion("9.9.9")
 		if r := proc.ReadVersion(); r != "9.9.9" {
 			t.Errorf("ReadVersion after StoreVersion = %q, want %q", r, "9.9.9")
@@ -242,7 +242,7 @@ func TestUpdateVersionKillsWrapperProcessGroup(t *testing.T) {
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "sleeper.pid")
 	bin := writeWrapperVersionFake(t, dir, pidFile, "30", "10")
-	proc := NewProcessor(bin, "", "", 1, "{author}/{title}", "info")
+	proc := NewProcessor(bin, "", "", 1, "{author}/{title}", "info", "")
 
 	// Leak insurance: a failed or aborted run must not leave the 30s
 	// sleeper behind. Signal-0 probe first, so a dead/already-reaped

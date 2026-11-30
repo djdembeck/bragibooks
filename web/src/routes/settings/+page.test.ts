@@ -80,7 +80,8 @@ function settingsFixture(): Settings {
 		num_cpus: 1,
 		output_scheme: '{author}/{title}',
 		region: 'us',
-		indexing_enabled: true
+		indexing_enabled: true,
+		file_mode: 'copy'
 	};
 }
 

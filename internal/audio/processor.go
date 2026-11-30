@@ -28,6 +28,7 @@ type Processor struct {
 	NumCPUs      int
 	PathFormat   string
 	LogLevel     string
+	FileMode     string
 	version      string
 	// capabilities is the engine's --capabilities document, verified at
 	// startup and refreshed after any settings change that swaps the binary.
@@ -64,10 +65,10 @@ func (p *Processor) StoreCapabilities(c *Capabilities) {
 
 // snapshot returns a consistent copy of the mutable CLI settings (see the
 // type comment for the locking contract).
-func (p *Processor) snapshot() (binary, outputDir, completedDir, pathFormat, logLevel string, numCPUs int) {
+func (p *Processor) snapshot() (binary, outputDir, completedDir, pathFormat, logLevel string, numCPUs int, fileMode string) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	return p.Binary, p.OutputDir, p.CompletedDir, p.PathFormat, p.LogLevel, p.NumCPUs
+	return p.Binary, p.OutputDir, p.CompletedDir, p.PathFormat, p.LogLevel, p.NumCPUs, p.FileMode
 }
 
 // WriteSelectionSnapshot returns a consistent copy of the saved per-field
@@ -95,7 +96,7 @@ func (p *Processor) WriteSelectionSnapshot() (fields *[]string, chapters string)
 // disabled), and the global relative path format. A blank override in the
 // caller's queue-time destination pair resolves to these live values.
 func (p *Processor) SettingsSnapshot() (outputDir, completedDir, pathFormat string) {
-	_, outputDir, completedDir, pathFormat, _, _ = p.snapshot()
+	_, outputDir, completedDir, pathFormat, _, _, _ = p.snapshot()
 	return
 }
 
@@ -157,10 +158,11 @@ func (p *Processor) ApplyConfig(cfg *config.Config) {
 	p.NumCPUs = cfg.Processing.NumCPUs
 	p.PathFormat = cfg.Processing.PathFormat
 	p.LogLevel = cfg.Processing.LogLevel
+	p.FileMode = cfg.Processing.FileMode
 }
 
 // NewProcessor creates a Processor with the given configuration.
-func NewProcessor(binary, outputDir, completedDir string, numCPUs int, pathFormat string, logLevel string) *Processor {
+func NewProcessor(binary, outputDir, completedDir string, numCPUs int, pathFormat, logLevel, fileMode string) *Processor {
 	return &Processor{
 		Binary:       binary,
 		OutputDir:    outputDir,
@@ -168,6 +170,7 @@ func NewProcessor(binary, outputDir, completedDir string, numCPUs int, pathForma
 		NumCPUs:      numCPUs,
 		PathFormat:   pathFormat,
 		LogLevel:     logLevel,
+		FileMode:     fileMode,
 	}
 }
 
@@ -200,6 +203,7 @@ func (p *Processor) ApplyConfigAndSelection(cfg *config.Config) {
 	p.LogLevel = cfg.Processing.LogLevel
 	p.metadataFields = cfg.Processing.MetadataFields
 	p.metadataChapters = cfg.Processing.MetadataChapters
+	p.FileMode = cfg.Processing.FileMode
 }
 
 // ApplyConfigAndSelectionWithCapabilities is ApplyConfigAndSelection plus
@@ -223,6 +227,7 @@ func (p *Processor) ApplyConfigAndSelectionWithCapabilities(cfg *config.Config, 
 	p.LogLevel = cfg.Processing.LogLevel
 	p.metadataFields = cfg.Processing.MetadataFields
 	p.metadataChapters = cfg.Processing.MetadataChapters
+	p.FileMode = cfg.Processing.FileMode
 	if caps != nil {
 		p.capabilities = caps
 	}
@@ -339,7 +344,7 @@ const MinimumM4bMergeVersion = "2.3.1"
 // Version runs the m4b-merge binary with --version and returns the last
 // whitespace-separated token of its output as the reported version.
 func (p *Processor) Version() (string, error) {
-	binary, _, _, _, _, _ := p.snapshot()
+	binary, _, _, _, _, _, _ := p.snapshot()
 	cmd := exec.Command(binary, "--version")
 	out, err := cmd.Output()
 	if err != nil {

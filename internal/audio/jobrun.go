@@ -81,7 +81,13 @@ func newEngineCommand(ctx context.Context, binary, jobFile, logLevel string, num
 //     preserve the staging tree, and surface a re-preview/requeue message.
 //  4. On "succeeded": validate every artifact (relative, no "..", no symlink
 //     escape out of OutputRoot, regular file, present) and remove the engine's
-//     leftover staging siblings, then report the final paths.
+//     leftover staging siblings, then report the final paths. Sanctioned
+//     exception: in symlink file mode the final PrimaryOutput is itself a
+//     symlink whose target (the source) lives outside OutputRoot. That swap
+//     happens AFTER this validation step, so the contained engine artifact is
+//     what was validated; the replacement is the documented file-mode
+//     outcome, not an engine escape. Re-validation of a stored dest_path must
+//     special-case symlink mode (the target is trusted by construction).
 //  5. On any non-success: PRESERVE the staging tree (the engine retained its
 //     recoverable staged entry) and surface the diagnosed group errors.
 //
@@ -93,7 +99,9 @@ type JobRunResult struct {
 	// "partial_failure", or "failed".
 	Status string
 	// OutputFiles are the final, validated produced paths (audio + any
-	// sidecars), present only when every group succeeded.
+	// sidecars), present only when every group succeeded. In symlink file
+	// mode the audio path is a symlink to the (trusted) source outside
+	// OutputRoot — see RunJob step 4's sanctioned exception.
 	OutputFiles []string
 	// PrimaryOutput is the audio artifact's final path ("" if none), for the
 	// book's output_file column.
@@ -109,6 +117,11 @@ type JobRunResult struct {
 	StagingPreserved string
 	// ExitCode is the engine's process exit code (0 success, nonzero failure).
 	ExitCode int
+	// Warnings carries non-fatal notices from the run (e.g. a file-mode
+	// fallback from move/hardlink/symlink to copy). The worker appends
+	// these to the job's output log so the operator sees them in the
+	// job detail.
+	Warnings []string
 }
 
 // JobRunOptions carries per-run inputs. OutputRoot is the engine's claim root
@@ -122,7 +135,7 @@ type JobRunOptions struct {
 }
 
 func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts JobRunOptions) (*JobRunResult, error) {
-	binary, _, _, _, logLevel, numCPUs := p.snapshot()
+	binary, _, _, _, logLevel, numCPUs, fileMode := p.snapshot()
 
 	if opts.OutputRoot == "" {
 		return nil, errors.New("RunJob: output root is empty")
@@ -480,12 +493,12 @@ func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts J
 	if early := int(earlyPID.Load()); early > 0 {
 		engPID = early
 	}
-	return p.finishJobRun(result, doc, opts, absRoot, engPID, preExisting)
+	return p.finishJobRun(result, doc, opts, absRoot, engPID, preExisting, fileMode, jf.Inputs)
 }
 
 // finishJobRun validates a parsed machine document and reports the outcome.
 // It never deletes recoverable staging on a non-success.
-func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts JobRunOptions, root string, engPID int, preExisting map[string]bool) (*JobRunResult, error) {
+func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts JobRunOptions, root string, engPID int, preExisting map[string]bool, fileMode string, inputs []string) (*JobRunResult, error) {
 	result.Status = doc.Status
 	for _, g := range doc.Groups {
 		if g.Error != nil && *g.Error != "" {
@@ -548,6 +561,19 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 	}
 	result.PrimaryOutput = audioPath
 
+	// File mode (#523): non-copy modes replace the engine's published
+	// output with the source file (move/hardlink/symlink), keeping the
+	// source's bytes. The engine's fetched metadata (cover, chapters,
+	// corrected tags) is NOT applied — the output carries the source's
+	// own tags (upstream: m4b-merge#487). Non-copy modes apply only to
+	// single native-copy runs; any other case falls back to copy (the
+	// engine's output stays) with a visible warning.
+	if fileMode != "copy" && fileMode != "" {
+		if w := applyFileMode(result, inputs, fileMode); w != "" {
+			result.Warnings = append(result.Warnings, w)
+		}
+	}
+
 	// On a clean success the engine's staging siblings are pure residue (the
 	// final files are already claimed); remove them so the output tree stays
 	// clean. Cleanup is scoped to THIS engine process's staging prefix: the
@@ -560,6 +586,221 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 		log.Printf("remove staging siblings under %s: %v", root, err)
 	}
 	return result, nil
+}
+
+// applyFileMode replaces the engine's published output at
+// result.PrimaryOutput with the source file (move/hardlink/symlink).
+// Returns a warning string when a fallback to copy occurred (the
+// engine's output stays), or "" when the mode applied cleanly.
+//
+// No data loss on any failure path: the engine's output is already at
+// `out` before this runs, and every failure branch leaves `out` in
+// place (the processed copy) and returns a warning. move uses
+// os.Rename (atomic, same-filesystem; EXDEV fails before touching
+// `out`). hardlink/symlink create the link in a unique temp dir under
+// `out`'s directory, then os.Rename it over `out` — `out` is never
+// removed first, so a link-creation failure (e.g. EXDEV on the
+// hardlink) leaves the processed output untouched.
+func applyFileMode(result *JobRunResult, inputs []string, mode string) string {
+	out := result.PrimaryOutput
+	if out == "" {
+		return ""
+	}
+
+	// Single native-copy input only: a single .m4a/.m4b is copied
+	// byte-for-byte by the engine (no transcode), so the source is a
+	// 1:1 stand-in for the output. A single .mp3 (or any multi-input
+	// run) transcodes/merges — new bytes — so the source is not a
+	// stand-in and the mode falls back to copy.
+	if len(inputs) != 1 {
+		return fmt.Sprintf("file mode %q: applies only to a single .m4a/.m4b input; this run has %d inputs — kept the processed copy", mode, len(inputs))
+	}
+	ext := strings.ToLower(filepath.Ext(inputs[0]))
+	if ext != ".m4a" && ext != ".m4b" {
+		return fmt.Sprintf("file mode %q: input %s is not a native .m4a/.m4b (it transcodes) — kept the processed copy", mode, inputs[0])
+	}
+	// Resolve to an absolute path: the symlink target is computed
+	// relative to `out`'s directory, and filepath.Rel needs both ends
+	// absolute (queued inputs may be relative).
+	src, err := filepath.Abs(inputs[0])
+	if err != nil {
+		return fmt.Sprintf("file mode %q: cannot resolve source path: %v — kept the processed copy", mode, err)
+	}
+
+	// The source must still exist. With completed_dir set, the engine
+	// moves the source in Stage 5, so by replacement time the original
+	// path is gone — fall back to copy.
+	if _, err := os.Stat(src); err != nil {
+		return fmt.Sprintf("file mode %q: source %s no longer exists (moved by completed directory?) — kept the processed copy", mode, src)
+	}
+	// A symlinked source must not be moved or linked: os.Rename moves
+	// the link itself and os.Link hard-links the link (not its target),
+	// so a relative file symlink can install a broken link over the
+	// processed output. Lstat rejects anything but a regular file. The
+	// inode identity is captured here so the symlink mode can later
+	// confirm the installed target is THIS file, not a same-named
+	// replacement (EvalSymlinks compares pathnames, not inodes).
+	var srcID fileID
+	srcIdentified := false
+	if fi, err := os.Lstat(src); err != nil || !fi.Mode().IsRegular() {
+		return fmt.Sprintf("file mode %q: source %s is not a regular file (symlink?) — kept the processed copy", mode, src)
+	} else if id, ok := fileIdentity(src, fi); ok {
+		// Identity captured from the SAME Lstat that validated the
+		// regular file — no second lookup a concurrent same-path
+		// replacement could slip between.
+		srcID, srcIdentified = id, true
+	}
+
+	switch mode {
+	case "move":
+		// os.Rename overwrites `out` atomically on the same
+		// filesystem; the engine's output at `out` is consumed by the
+		// rename. On EXDEV (different filesystems) the rename fails
+		// before touching `out` — keep the processed copy and warn.
+		if err := os.Rename(src, out); err != nil {
+			if os.IsNotExist(err) {
+				// Source vanished between Stat and Rename (concurrent
+				// completed-dir move): the engine's output is already
+				// at `out`, so the copy fallback is a no-op.
+				return "file mode move: source vanished before rename — kept the processed copy"
+			}
+			return fmt.Sprintf("file mode move: %v — kept the processed copy", err)
+		}
+	case "hardlink":
+		// Create the hardlink in a unique temp dir under `out`'s
+		// directory (same filesystem as `out`), then atomically
+		// rename it over `out`. `out` is never removed first: a
+		// link failure (e.g. EXDEV — `src` on a different filesystem
+		// than `out`) leaves the processed output untouched.
+		tmp, err := os.MkdirTemp(filepath.Dir(out), ".bragi-filemode-*")
+		if err != nil {
+			return fmt.Sprintf("file mode hardlink: %v — kept the processed copy", err)
+		}
+		defer os.RemoveAll(tmp)
+		linkPath := filepath.Join(tmp, "link")
+		if err := os.Link(src, linkPath); err != nil {
+			return fmt.Sprintf("file mode hardlink: %v — kept the processed copy", err)
+		}
+		if err := os.Rename(linkPath, out); err != nil {
+			return fmt.Sprintf("file mode hardlink: %v — kept the processed copy", err)
+		}
+	case "symlink":
+		// If the source identity could not be captured (e.g. a Windows
+		// sharing violation on the identity lookup), the installed link
+		// cannot be verified against the original source — keep the
+		// processed copy rather than publish an unverified link. (On
+		// Unix the identity is always available, so this is a no-op
+		// there.)
+		if !srcIdentified {
+			return "file mode symlink: source identity unavailable — kept the processed copy"
+		}
+		// Relative target so the library survives a mount rename.
+		// Compute the target relative to `out`'s RESOLVED final
+		// directory: an intermediate directory symlink at a different
+		// depth would make the kernel resolve the lexical target to the
+		// wrong file.
+		finalDir, err := filepath.EvalSymlinks(filepath.Dir(out))
+		if err != nil {
+			return fmt.Sprintf("file mode symlink: cannot resolve the output directory: %v — kept the processed copy", err)
+		}
+		rel, err := filepath.Rel(finalDir, src)
+		if err != nil {
+			return fmt.Sprintf("file mode symlink: cannot compute relative target: %v — kept the processed copy", err)
+		}
+		tmp, merr := os.MkdirTemp(filepath.Dir(out), ".bragi-filemode-*")
+		if merr != nil {
+			return fmt.Sprintf("file mode symlink: %v — kept the processed copy", merr)
+		}
+		// The backup is the recovery copy once the link replaces
+		// `out`; a failed rollback must not let the deferred cleanup
+		// delete it.
+		keepTmp := false
+		defer func() {
+			if !keepTmp {
+				os.RemoveAll(tmp)
+			}
+		}()
+		// Keep the processed output's inode alive under the temp dir
+		// (a hardlink, not a second full copy — same filesystem, no
+		// extra space, permissions intact) so a failed install or
+		// verification can restore it.
+		backupPath := filepath.Join(tmp, "backup")
+		if err := os.Link(out, backupPath); err != nil {
+			return fmt.Sprintf("file mode symlink: %v — kept the processed copy", err)
+		}
+		linkPath := filepath.Join(tmp, "link")
+		if err := os.Symlink(rel, linkPath); err != nil {
+			return fmt.Sprintf("file mode symlink: %v — kept the processed copy", err)
+		}
+		// Pre-check: resolve the target from finalDir — the directory
+		// the link will land in — not from the temp dir where linkPath
+		// sits (the target is relative to finalDir, so the kernel
+		// resolves it from there after the rename). This keeps a
+		// lexically-wrong target from ever being published.
+		want, werr := filepath.EvalSymlinks(src)
+		if werr != nil {
+			return "file mode symlink: source vanished before install — kept the processed copy"
+		}
+		if got, gerr := filepath.EvalSymlinks(filepath.Join(finalDir, rel)); gerr != nil || got != want {
+			return "file mode symlink: target does not resolve to the source — kept the processed copy"
+		}
+		if err := os.Rename(linkPath, out); err != nil {
+			return fmt.Sprintf("file mode symlink: %v — kept the processed copy", err)
+		}
+		// Post-install check: the source can still move between the
+		// pre-check above and the rename (the rename itself cannot
+		// fail, since it only replaces a regular file with a link in
+		// the same directory). Verify the INSTALLED link resolves to
+		// the source AND is the same inode that passed the initial
+		// regular-file check — EvalSymlinks compares pathnames, so a
+		// source replaced in place by a different file would pass the
+		// path check alone. On mismatch restore the processed copy
+		// from the backup hardlink, which is why the backup is kept
+		// until this point.
+		got, gerr := filepath.EvalSymlinks(out)
+		var tgtID fileID
+		tgtIdentified := false
+		if gerr == nil {
+			// Read the identity through the INSTALLED link (out), not
+			// through the EvalSymlinks snapshot (got): got is a point-in-
+			// time resolution, and a path change after the snapshot could
+			// let the check pass against the original file even though
+			// out now resolves elsewhere.
+			tgtID, tgtIdentified = targetIdentity(out)
+		}
+		// Restore the processed copy when the link's target is not the
+		// validated source: the path check failed, the identity differs,
+		// OR the target identity could not be determined at all (an
+		// unverified link should not discard the backup).
+		if gerr != nil || got != want || (srcIdentified && !tgtIdentified) ||
+			(srcIdentified && tgtIdentified && !srcID.equal(tgtID)) {
+			if rerr := os.Rename(backupPath, out); rerr != nil {
+				// The backup is the only recovery copy left; retain
+				// it (skip the temp cleanup) and report its path so
+				// the processed output stays recoverable.
+				keepTmp = true
+				return fmt.Sprintf("file mode symlink: installed link does not resolve to the source, and the processed copy could not be restored (%v) — the processed output is retained at %s", rerr, backupPath)
+			}
+			return "file mode symlink: installed link does not resolve to the source — restored the processed copy"
+		}
+		// The installed link is verified; drop the recovery backup.
+		// The backup is a hardlink, so RemoveAll(tmp) would have kept
+		// the output alive anyway — an explicit remove keeps `out`'s
+		// inode count at one.
+		_ = os.Remove(backupPath)
+	default:
+		// Defensive: startup validation (main.go) refuses unknown
+		// values, so this is reachable only for a value that changed
+		// under a live process without a restart. Leave the engine's
+		// output intact and warn.
+		return fmt.Sprintf("file mode %q: unknown mode — kept the processed copy", mode)
+	}
+	// The mode applied: the output now carries the source's bytes. The
+	// engine's fetched metadata (cover, chapters, corrected tags) was
+	// written into the processed copy, which was replaced — so the
+	// operator should see that tradeoff in the job log (the fallback
+	// paths above warn the same way; a silent success would hide it).
+	return fmt.Sprintf("file mode %q applied — the output carries the source's own bytes; fetched metadata (cover, chapters, corrected tags) was not applied", mode)
 }
 
 // validatePublishedArtifact enforces the containment contract for one

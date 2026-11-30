@@ -20,7 +20,7 @@ import (
 // the probe. OutputRoot is a placeholder path the engine never touches during
 // preview.
 func (p *Processor) Preview(ctx context.Context, meta SuppliedMetadata, pathFormat string) (*JobPreviewResponse, error) {
-	binary, _, _, _, logLevel, _ := p.snapshot()
+	binary, _, _, _, logLevel, _, _ := p.snapshot()
 
 	jf := JobFile{
 		SchemaVersion: JobSchemaVersion,

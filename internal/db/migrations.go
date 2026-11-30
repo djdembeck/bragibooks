@@ -421,6 +421,15 @@ UPDATE processing_jobs SET batch_closed = 1 WHERE batch_id IS NOT NULL;
 ALTER TABLE book_snapshots ADD COLUMN asin TEXT NOT NULL DEFAULT '';
 `,
 	},
+	{
+		// v23: output file mode (#523). Settings choose how the finished
+		// .m4b relates to the source: copy (default), move, hardlink, or
+		// symlink. Non-copy modes apply only to single native-copy runs.
+		version: 23,
+		sql: `
+ALTER TABLE settings ADD COLUMN file_mode TEXT NOT NULL DEFAULT 'copy';
+`,
+	},
 }
 
 // RunMigrations applies all pending schema migrations in order.

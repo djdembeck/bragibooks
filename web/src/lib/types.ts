@@ -218,6 +218,8 @@ export interface Settings {
 	metadata_fields_pinned?: boolean;
 	/** True while PROCESSING_METADATA_CHAPTERS pins the policy deployment-side. */
 	metadata_chapters_pinned?: boolean;
+	/** Output file mode (#523): copy | move | hardlink | symlink. */
+	file_mode?: string;
 	/** Stored profiles the current engine rejects (empty when clean). The
 	 *  Settings page renders this as a fixable list. */
 	invalid_output_profiles?: InvalidOutputProfile[];

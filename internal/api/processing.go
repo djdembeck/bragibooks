@@ -1718,6 +1718,9 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 	if result.MachineJSON != "" {
 		output = strings.TrimRight(output, "\n") + "\n\n" + result.MachineJSON
 	}
+	for _, w := range result.Warnings {
+		output = strings.TrimRight(output, "\n") + "\n\n⚠ " + w
+	}
 	s.db.Exec(
 		"UPDATE processing_jobs SET status = ?, output = ?, output_file = ?, completed_at = datetime('now') WHERE id = ?",
 		jobStatusDone, output, outputFile, job.ID,
