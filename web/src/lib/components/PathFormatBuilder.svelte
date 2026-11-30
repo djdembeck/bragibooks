@@ -22,8 +22,8 @@
 		// validateScheme reads the engine token registry through the store's
 		// get(), which is not a runes-reactive read. Touch the store so a
 		// capability refresh (an engine swap while Settings keeps this
-		// builder mounted) recomputes token-dependent errors and the
-		// {metadata_id} warning without waiting for a format edit.
+		// builder mounted) recomputes token-dependent errors and warnings
+		// without waiting for a format edit.
 		void $engineTokens;
 		return validateScheme(parts);
 	});
@@ -94,9 +94,9 @@
 
 	/** The engine's sample values for each token, in the effective
 	 *  snapshot shape the preview endpoint decodes (SuppliedMetadata: arrays
-	 *  for people/genres, no metadata_id, and a Bragi-shaped AudiobookDB book
-	 *  id rather than the engine's catalog-id example). People tokens are
-	 *  selected from the capability vocabulary (plural preferred) so the
+	 *  for people/genres, and Bragi-shaped AudiobookDB ids for metadata_id and
+	 *  book_id rather than the engine's catalog-id examples). People tokens
+	 *  are selected from the capability vocabulary (plural preferred) so the
 	 *  example matches what a real job sends. Shared with scheme.test.ts for
 	 *  parity. */
 	function previewMetadata(): Record<string, unknown> {

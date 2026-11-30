@@ -25,11 +25,11 @@ const AcceptedEngineSchemaVersion = 1
 // gate requires: the identity every queued snapshot was captured under. An
 // engine reporting anything else (including an empty/missing value, which
 // decodes as "") speaks different naming semantics and must not be started
-// with existing jobs in the queue. Resolver "2" (m4b-merge >= 2.3.0) added
-// the {asin} and {release_id} naming tokens on top of the "1" vocabulary:
-// jobs queued under "1" must be re-previewed and requeued, never run
-// silently under the widened token set.
-const PinnedEngineResolverVersion = "2"
+// with existing jobs in the queue. Resolver "3" (m4b-merge >= 2.3.1) added
+// the supplied {metadata_id} and dropped token-only empty segments on top
+// of the "2" vocabulary: jobs queued under "2" must be re-previewed and
+// requeued, never run silently under the widened token set.
+const PinnedEngineResolverVersion = "3"
 
 // EngineIdentity is the schema/resolver pair that names the naming semantics
 // a job was captured under. It is snapshotted at queue time and re-checked
@@ -64,6 +64,12 @@ type JobChapter struct {
 // the {asin} and {release_id} tokens: used as-is, never looked up, and
 // blank (absent) values yield no path segment. Both are distinct from
 // MetadataID and BookID — never alias one to the other.
+//
+// MetadataID (engine >= 2.3.1, resolver "3") is the caller's naming id for
+// the {metadata_id} token: used as-is, never looked up, blank (absent)
+// yields no path segment. In the engine's provider mode the looked-up id
+// stays authoritative; Bragi always runs supplied mode, so the supplied
+// value IS what the token resolves to.
 type SuppliedMetadata struct {
 	Title          string   `json:"title"`
 	Subtitle       *string  `json:"subtitle,omitempty"`
@@ -74,6 +80,7 @@ type SuppliedMetadata struct {
 	Description    *string  `json:"description,omitempty"`
 	Genres         []string `json:"genres,omitempty"`
 	Year           *int     `json:"year,omitempty"`
+	MetadataID     *string  `json:"metadata_id,omitempty"`
 	BookID         *string  `json:"book_id,omitempty"`
 	ASIN           *string  `json:"asin,omitempty"`
 	ReleaseID      *string  `json:"release_id,omitempty"`

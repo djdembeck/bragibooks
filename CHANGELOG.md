@@ -52,17 +52,27 @@ All notable changes to this project will be documented in this file. See [standa
   `"2"` (m4b-merge >= 2.3.0, schema_version stays 1): queued jobs
   captured under resolver `"1"` must be re-previewed and requeued; their
   stored identities are not rewritten.
+- Output path naming gains a resolving `{metadata_id}`: the authoritative
+  snapshot forwards its captured canonical AudiobookDB book id as the
+  engine's supplied `metadata_id` (m4b-merge >= 2.3.1 accepts it in
+  supplied mode, where it was previously always empty), so a
+  `{metadata_id}` in the output path format writes the book's AudiobookDB
+  id instead of nothing (#510, #564). The engine resolver pin moves to
+  `"3"` (m4b-merge >= 2.3.1, schema_version stays 1): queued jobs captured
+  under resolver `"2"` must be re-previewed and requeued; the boot
+  capability gate now also requires the engine to advertise the
+  `{metadata_id}` token, and the pinned Docker image moves to m4b-merge
+  v2.3.1, which carries the resolver-3 empty-segment fix (#511).
 
 ### Fixed
 
 - Settings path-format example: the preview sample now sends a Bragi-shaped
   12-character AudiobookDB book id for `{book_id}` instead of copying the
   engine's catalog-id capability example (`575`), so the example names the
-  output the way a real job does (#555). `{metadata_id}` cannot resolve in a
-  Bragi job — it is a catalog-lookup id, the engine's supplied input has no
-  such field, and a real job omits the segment — so the builder now says the
-  part is omitted (showing the engine's example value) instead of leaving a
-  silent gap in the preview.
+  output the way a real job does (#555). `{metadata_id}` now resolves too:
+  m4b-merge >= 2.3.1 accepts a supplied `metadata_id`, so the preview sends
+  the same Bragi-shaped sample and a `{metadata_id}` format previews the
+  segment a queued job writes (#555, #564, #510).
 - Authoritative processing hardening (post-review):
   - Every engine run re-verifies the exact binary it launches (version floor and protocol) before starting, so a re-pointed or swapped engine binary can no longer run queued jobs past the fail-closed gate; saving a new engine binary runs the same gate before the save is accepted, and a passing change refreshes the stored capabilities and token registry.
   - The boot capability gate now also requires the engine to report the pinned resolver_version (`"2"`; an empty value is rejected) and to advertise the cover policy values `write_url`, `preserve`, and `clear` (plus the scalar write policies), so an engine that dropped one fails at startup with a nameable diagnosis instead of refusing the matching jobs at run time.

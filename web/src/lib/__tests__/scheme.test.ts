@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { SAMPLE_BOOK_ID, buildSuppliedMetadata, parseParts, serializeParts, setEngineTokens, trimSegment, validateScheme } from '../scheme';
+import { SAMPLE_BOOK_ID, SAMPLE_METADATA_ID, buildSuppliedMetadata, parseParts, serializeParts, setEngineTokens, trimSegment, validateScheme } from '../scheme';
 
 const tokens = [
 	{ name: 'author', value: 'author', example: 'A. Author' },
@@ -17,6 +17,7 @@ const pluralTokens = [
 	{ name: 'year', value: 'year', example: '1925' },
 	{ name: 'genre', value: 'genre', example: 'Fiction' },
 	{ name: 'book_id', value: 'book_id', example: '12345' },
+	{ name: 'metadata_id', value: 'metadata_id', example: 'abc123def456' },
 	{ name: 'asin', value: 'asin', example: 'B08XYZ1234' },
 	{ name: 'release_id', value: 'release_id', example: 'rel123abc456' }
 ];
@@ -94,7 +95,7 @@ describe('trimSegment', () => {
 });
 
 describe('buildSuppliedMetadata', () => {
-	it('sends the SuppliedMetadata shape: people/genres arrays, numeric year, no metadata_id', () => {
+	it('sends the SuppliedMetadata shape: people/genres arrays, numeric year, Bragi-shaped metadata_id', () => {
 		const meta = buildSuppliedMetadata(pluralTokens);
 		expect(meta).toEqual({
 			title: 'The Great Gatsby',
@@ -104,11 +105,19 @@ describe('buildSuppliedMetadata', () => {
 			series_position: '2',
 			year: 1925,
 			book_id: SAMPLE_BOOK_ID,
+			metadata_id: SAMPLE_METADATA_ID,
 			asin: 'B08XYZ1234',
 			release_id: 'rel123abc456',
 			genres: ['Fiction']
 		});
-		expect('metadata_id' in meta).toBe(false);
+	});
+
+	it('samples metadata_id with the Bragi-shaped AudiobookDB id, not the engine example', () => {
+		// m4b-merge >= 2.3.1 accepts a supplied metadata_id; a real Bragi job
+		// supplies the canonical ADB id for it, so the preview must not copy
+		// the engine's catalog-id example (a number) into the format preview.
+		expect(pluralTokens.find((t) => t.name === 'metadata_id')?.example).toBe('abc123def456');
+		expect(buildSuppliedMetadata(pluralTokens).metadata_id).toBe(SAMPLE_METADATA_ID);
 	});
 
 	it('samples a Bragi-shaped 12-character AudiobookDB book id, not the engine catalog-id example', () => {
@@ -133,32 +142,13 @@ describe('buildSuppliedMetadata', () => {
 	});
 });
 
-describe('validateScheme metadata_id warning', () => {
-	const withMetadataId = [
-		...pluralTokens,
-		{ name: 'metadata_id', value: 'catalog lookup id', example: 'B08XYZ1234' }
-	];
-
-	it('explains that {metadata_id} is omitted instead of leaving a silent empty segment', () => {
-		setEngineTokens(withMetadataId);
+describe('validateScheme metadata_id token', () => {
+	// m4b-merge >= 2.3.1 accepts a supplied metadata_id, so the token
+	// resolves in a Bragi job: no "omitted" warning is emitted for it.
+	it('accepts a metadata_id format with no omission warning', () => {
+		setEngineTokens([...pluralTokens, { name: 'metadata_id', value: 'catalog lookup id', example: 'abc123def456' }]);
 		const { errors, warnings } = validateScheme(parseParts('{authors}/{metadata_id}/{title}'));
 		expect(errors).toEqual([]);
-		expect(warnings).toEqual([
-			'{metadata_id} is omitted from Bragi output paths: metadata is supplied directly, so there is no catalog id for this token (engine example: B08XYZ1234).'
-		]);
-	});
-
-	it('warns without an example when the engine reports none', () => {
-		setEngineTokens([...pluralTokens, { name: 'metadata_id', value: 'catalog lookup id', example: '' }]);
-		const { warnings } = validateScheme(parseParts('{metadata_id}/{title}'));
-		expect(warnings).toEqual([
-			'{metadata_id} is omitted from Bragi output paths: metadata is supplied directly, so there is no catalog id for this token.'
-		]);
-	});
-
-	it('does not warn for a format without metadata_id', () => {
-		setEngineTokens(withMetadataId);
-		const { warnings } = validateScheme(parseParts('{authors}/{title}'));
 		expect(warnings).toEqual([]);
 	});
 });

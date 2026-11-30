@@ -128,7 +128,7 @@ func TestValidateCapabilitiesRejectsMissingScalarFields(t *testing.T) {
 		SchemaVersion:   AcceptedEngineSchemaVersion,
 		ResolverVersion: PinnedEngineResolverVersion,
 		PathTokens: []PathToken{
-			{Name: "book_id"}, {Name: "authors"}, {Name: "narrators"},
+			{Name: "book_id"}, {Name: "metadata_id"}, {Name: "authors"}, {Name: "narrators"},
 			{Name: "asin"}, {Name: "release_id"},
 		},
 		FieldPolicies: FieldPolicies{

@@ -194,6 +194,12 @@ func (p *Processor) validateCapabilities(caps *Capabilities) (*Capabilities, err
 	if !tokens["asin"] || !tokens["release_id"] {
 		return nil, fmt.Errorf("engine capabilities lack the {asin} and {release_id} tokens; an m4b-merge >= 2.3.0 (resolver_version 2) is required for the ASIN and release-id naming tokens")
 	}
+	// The resolver-3 supplied {metadata_id}: Bragi forwards the captured
+	// AudiobookDB id into the token, so an engine that dropped it (or
+	// predates the resolver) would silently write it empty for every job.
+	if !tokens["metadata_id"] {
+		return nil, fmt.Errorf("engine capabilities lack the {metadata_id} token; an m4b-merge >= 2.3.1 (resolver_version 3) is required for the supplied-mode metadata-id naming token")
+	}
 	// The per-field write selection (#518) renders its checkbox list from
 	// this vocabulary: a supported field the engine dropped from
 	// scalar_fields would be saved into the settings and silently ignored

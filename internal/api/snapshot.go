@@ -121,6 +121,12 @@ func (s *BookSnapshot) toSupplied() audio.SuppliedMetadata {
 	}
 	if s.ADBBookID != "" {
 		meta.BookID = &s.ADBBookID
+		// The engine's ADB provider sets metadata_id to the resolved book's
+		// canonical id (falling back to the caller's id); in supplied mode the
+		// supplied value is what {metadata_id} resolves to. Bragi's snapshot
+		// carries that canonical id, so it feeds both {book_id} and
+		// {metadata_id} — the same value the provider mode would resolve.
+		meta.MetadataID = &s.ADBBookID
 	}
 	if asin := strings.TrimSpace(s.ASIN); asin != "" {
 		meta.ASIN = &asin
