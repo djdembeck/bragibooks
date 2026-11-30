@@ -4,6 +4,7 @@ package audio
 
 import (
 	"os"
+	"strings"
 	"syscall"
 	"unsafe"
 )
@@ -26,19 +27,27 @@ func (a fileID) equal(b fileID) bool {
 
 // Windows file identity: the 128-bit FILE_ID is not in the basic
 // Win32FileAttributeData that os.Stat/os.Lstat populate, so fileIdentity
-// opens the path and queries its handle with GetFileInformationByHandleEx.
+// opens the path read-only and queries it with GetFileInformationByHandleEx.
 // The ID is stable for the life of a file and unique per volume, so a
 // same-path replacement (a new file) gets a different ID — the guard works
 // on Windows, not just Unix.
 //
-// The handle is opened with os.Open, so it shares Go's own path handling
-// (extended-length / \\?\ normalization, MAX_PATH behavior) — the same
-// handling the surrounding os.Stat/os.Lstat calls use. The identity is
-// therefore resolved through the same path-spelling that Go's filesystem
-// calls resolve, and the regular-file validation is bound to the SAME
-// handle that yields the ID (via FileStandardInfo), so a concurrent
-// same-path replacement cannot slip between a validation and an identity
-// lookup.
+// The identity handle is a raw CreateFile, NOT os.Open, for two reasons:
+//   - CreateFile uses FILE_SHARE_READ ONLY, matching the behavior this
+//     guard relied on: a source that another process has open for WRITING
+//     yields a sharing violation, so the identity lookup fails and symlink
+//     mode keeps the processed copy instead of linking to a file being
+//     modified. os.Open shares for write too and would let an active writer
+//     through.
+//   - the source is opened no-follow (FILE_FLAG_OPEN_REPARSE_POINT), so a
+//     same-path symlink swapped in after the caller's os.Lstat is recorded
+//     by its own ID, not the target's — and the post-install check then
+//     fails, keeping the processed copy.
+//
+// The regular-file validation is bound to the identity handle: the SAME
+// handle that yields the ID is checked (via FileStandardInfo) to confirm it
+// is not a directory, so the identity is not recorded from a separate
+// path-following lookup that a concurrent replacement could slip between.
 
 var getFileInformationByHandleEx = syscall.NewLazyDLL("kernel32.dll").NewProc("GetFileInformationByHandleEx")
 
@@ -60,18 +69,52 @@ type fileStandardInfo struct {
 	Directory      byte
 }
 
-// fileIdentity returns the 128-bit file ID plus its volume serial for the
-// file at path. fi is unused on Windows (the ID requires a handle, not the
+// toLongPath adds the \\?\ extended-length prefix to a path only when it is
+// at or beyond MAX_PATH, so a raw CreateFile call is not subject to MAX_PATH
+// (matching Go's own extended-length path handling). Short paths are returned
+// unchanged so ordinary Win32 normalization still applies — prefixing a short
+// path would make the raw open resolve a different name than os.Stat. Paths
+// already in the \\?\ or \\.\ namespace are returned unchanged.
+func toLongPath(p string) string {
+	p = strings.ReplaceAll(p, "/", "\\")
+	switch {
+	case strings.HasPrefix(p, `\\?\`), strings.HasPrefix(p, `\\.\`):
+		return p // already extended-length
+	case len(p) < syscall.MAX_PATH:
+		return p // short path: keep Win32 normalization
+	}
+	if len(p) >= 3 && p[0] == '\\' && p[1] == '\\' && p[2] != '\\' {
+		// UNC path: \\?\UNC\server\share\...
+		return `\\?\UNC` + p[1:]
+	}
+	if len(p) >= 3 && p[1] == ':' && p[2] == '\\' {
+		return `\\?\` + p
+	}
+	return p
+}
+
+// fileIdentityFor opens the file at path and returns its 128-bit ID plus
+// volume serial. fi is unused on Windows (the ID requires a handle, not the
 // basic stat data); it is in the signature so the Unix and Windows callers
 // share one call. ok is false when the ID cannot be obtained (the caller
-// skips the comparison).
-func fileIdentity(path string, fi os.FileInfo) (fileID, bool) {
-	f, err := os.Open(path)
+// skips the comparison). noFollow opens the reparse point itself rather than
+// the file it points at — see the package comment for why the source opens
+// no-follow and the installed target follows.
+func fileIdentityFor(path string, fi os.FileInfo, noFollow bool) (fileID, bool) {
+	p, err := syscall.UTF16FromString(toLongPath(path))
 	if err != nil {
 		return fileID{}, false
 	}
-	defer f.Close()
-	h := syscall.Handle(f.Fd())
+	flags := uint32(syscall.FILE_FLAG_BACKUP_SEMANTICS)
+	if noFollow {
+		flags |= syscall.FILE_FLAG_OPEN_REPARSE_POINT
+	}
+	h, err := syscall.CreateFile(&p[0], syscall.GENERIC_READ, syscall.FILE_SHARE_READ, nil,
+		syscall.OPEN_EXISTING, flags, 0)
+	if err != nil {
+		return fileID{}, false
+	}
+	defer syscall.CloseHandle(h)
 	// Confirm the handle is a regular file (not a directory) before
 	// trusting its ID — the same handle that yields the ID.
 	var std fileStandardInfo
@@ -95,12 +138,21 @@ func fileIdentity(path string, fi os.FileInfo) (fileID, bool) {
 	return fileID{info.Id, info.IdHi, info.VolumeSerialNumber}, true
 }
 
-// targetIdentity stats (following symlinks) the resolved target path and
-// returns its identity — the file the installed link points at.
+// fileIdentity returns the source's identity, opened NO-FOLLOW: the caller
+// has already confirmed via os.Lstat that the source is a regular file (not
+// a symlink), so no-follow is safe and it records a swapped-in symlink by its
+// own ID rather than the target's.
+func fileIdentity(path string, fi os.FileInfo) (fileID, bool) {
+	return fileIdentityFor(path, fi, true)
+}
+
+// targetIdentity stats (following symlinks) the installed link and returns
+// the identity of the file it points at — the source's ID, which the
+// post-install check compares against the captured source ID.
 func targetIdentity(path string) (fileID, bool) {
 	fi, err := os.Stat(path)
 	if err != nil {
 		return fileID{}, false
 	}
-	return fileIdentity(path, fi)
+	return fileIdentityFor(path, fi, false)
 }
