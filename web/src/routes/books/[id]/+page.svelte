@@ -837,6 +837,7 @@
 		</summary>
 		<MetadataEditor
 			bookId={book.id}
+			linkedAudiobookDBBookID={abdBookId}
 			pathFormat={globalPathFormat}
 			open={manualMetadataOpen}
 			onSaved={() => void refreshAll()}

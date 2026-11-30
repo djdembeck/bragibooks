@@ -23,9 +23,20 @@
 		open?: boolean;
 		/** Set when a save completed, so the caller can note the state. */
 		onSaved?: () => void;
+		/** The book record's linked AudiobookDB id. Used only while no
+		 *  snapshot exists: the first metadata save captures this same id
+		 *  into the snapshot, so the pre-save preview must name from it or
+		 *  a {metadata_id} format drops a segment the next job writes. */
+		linkedAudiobookDBBookID?: string;
 	}
 
-	let { bookId, pathFormat, open = false, onSaved }: Props = $props();
+	let {
+		bookId,
+		pathFormat,
+		open = false,
+		onSaved,
+		linkedAudiobookDBBookID = ''
+	}: Props = $props();
 
 	/* ── State ───────────────────────────────────────────────────
 	 * The editor works on the server-computed override draft: every
@@ -346,13 +357,17 @@
 		if (genres.length) metaPayload.genres = genres;
 		const year = d.year ?? snapshot?.year ?? null;
 		if (year) metaPayload.year = year;
-		if (snapshot?.audiobookdb_book_id) {
-			metaPayload.book_id = snapshot.audiobookdb_book_id;
+		// An existing snapshot is authoritative for the naming id. Before the
+		// first save there is none, and that save captures the book record's
+		// linked id, so the pre-save preview must name from it too.
+		const namingBookID = snapshot ? snapshot.audiobookdb_book_id : linkedAudiobookDBBookID;
+		if (namingBookID) {
+			metaPayload.book_id = namingBookID;
 			// The queued job forwards the same canonical id as the engine's
 			// supplied metadata_id ({metadata_id} token). Send it here too, or
 			// a {metadata_id} format drops the segment in the preview while
 			// the run writes it.
-			metaPayload.metadata_id = snapshot.audiobookdb_book_id;
+			metaPayload.metadata_id = namingBookID;
 		}
 		// The snapshot's captured identifiers resolve the {asin} and
 		// {release_id} tokens: the preview must carry the SAME values the
