@@ -588,6 +588,25 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 	return result, nil
 }
 
+// NativeCopySingleInput reports whether the engine handles these inputs as a
+// native copy: exactly one .m4a/.m4b file. The engine's merge mode is Copy
+// only when every input is m4a/m4b, and its strict "preserve" policies
+// (cover, chapters) additionally require a single input — so this is exactly
+// the shape a preserve promise can be honored on. Any other run (a
+// multi-input merge, or a single mp3/flac/wav that transcodes) is rejected
+// by the engine with a diagnosed "requires a single natively-copyable input
+// file" error before any output is created.
+func NativeCopySingleInput(inputs []string) bool {
+	if len(inputs) != 1 {
+		return false
+	}
+	switch strings.ToLower(filepath.Ext(inputs[0])) {
+	case ".m4a", ".m4b":
+		return true
+	}
+	return false
+}
+
 // applyFileMode replaces the engine's published output at
 // result.PrimaryOutput with the source file (move/hardlink/symlink).
 // Returns a warning string when a fallback to copy occurred (the
@@ -612,11 +631,10 @@ func applyFileMode(result *JobRunResult, inputs []string, mode string) string {
 	// 1:1 stand-in for the output. A single .mp3 (or any multi-input
 	// run) transcodes/merges — new bytes — so the source is not a
 	// stand-in and the mode falls back to copy.
-	if len(inputs) != 1 {
-		return fmt.Sprintf("file mode %q: applies only to a single .m4a/.m4b input; this run has %d inputs — kept the processed copy", mode, len(inputs))
-	}
-	ext := strings.ToLower(filepath.Ext(inputs[0]))
-	if ext != ".m4a" && ext != ".m4b" {
+	if !NativeCopySingleInput(inputs) {
+		if len(inputs) != 1 {
+			return fmt.Sprintf("file mode %q: applies only to a single .m4a/.m4b input; this run has %d inputs — kept the processed copy", mode, len(inputs))
+		}
 		return fmt.Sprintf("file mode %q: input %s is not a native .m4a/.m4b (it transcodes) — kept the processed copy", mode, inputs[0])
 	}
 	// Resolve to an absolute path: the symlink target is computed
