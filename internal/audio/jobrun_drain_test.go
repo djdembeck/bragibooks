@@ -106,7 +106,7 @@ func TestRunJobBoundedDrainDoesNotStallOnInheritedStdout(t *testing.T) {
 	}
 	dir := t.TempDir()
 	bin := writeDrainHolderJobBinary(t, dir, false, "stdout")
-	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info")
+	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info", "")
 	root := t.TempDir()
 
 	jf := jobFileForRunTest()
@@ -143,7 +143,7 @@ func TestRunJobBoundedDrainBoundsSessionEscapedStdoutHolder(t *testing.T) {
 	}
 	dir := t.TempDir()
 	bin := writeDrainHolderJobBinary(t, dir, true, "stdout")
-	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info")
+	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info", "")
 	root := t.TempDir()
 
 	jf := jobFileForRunTest()
@@ -181,7 +181,7 @@ func TestRunJobBoundedDrainBoundsInheritedStderrHolder(t *testing.T) {
 	}
 	dir := t.TempDir()
 	bin := writeDrainHolderJobBinary(t, dir, false, "stderr")
-	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info")
+	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info", "")
 	root := t.TempDir()
 
 	jf := jobFileForRunTest()

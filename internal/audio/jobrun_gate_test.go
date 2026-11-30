@@ -60,6 +60,14 @@ rel = "Author/Title.m4b"
 os.makedirs(os.path.join(root, "Author"), exist_ok=True)
 with open(os.path.join(root, rel), "w") as f:
     f.write("book")
+m = os.environ.get("BRAGI_TEST_CHMOD_OUT")
+if m:
+    os.chmod(os.path.dirname(os.path.join(root, rel)), int(m, 8))
+if os.environ.get("BRAGI_TEST_DELETE_SOURCE") and jf.get("inputs"):
+    try:
+        os.remove(jf["inputs"][0])
+    except OSError:
+        pass
 print(json.dumps({
     "schema_version": 1,
     "resolver_version": "` + resolverVersion + `",
@@ -96,7 +104,7 @@ func jobFileForRunTest() JobFile {
 func TestRunJobRefusesIdentityMismatchBeforeLaunch(t *testing.T) {
 	dir := t.TempDir()
 	bin := writeJobProtocolBinary(t, dir, "2") // engine reports resolver 2
-	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info")
+	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info", "")
 	root := t.TempDir()
 
 	argv := filepath.Join(dir, "argv.txt")
@@ -128,7 +136,7 @@ func TestRunJobRefusesIdentityMismatchBeforeLaunch(t *testing.T) {
 func TestRunJobForwardsNumCPUs(t *testing.T) {
 	dir := t.TempDir()
 	bin := writeJobProtocolBinary(t, dir, "2")
-	proc := NewProcessor(bin, t.TempDir(), "", 4, "{author}/{title}", "info")
+	proc := NewProcessor(bin, t.TempDir(), "", 4, "{author}/{title}", "info", "")
 	root := t.TempDir()
 
 	argv := filepath.Join(dir, "argv.txt")
@@ -160,7 +168,7 @@ func TestRunJobForwardsNumCPUs(t *testing.T) {
 func TestRunJobOmitsZeroNumCPUs(t *testing.T) {
 	dir := t.TempDir()
 	bin := writeJobProtocolBinary(t, dir, "2")
-	proc := NewProcessor(bin, t.TempDir(), "", 0, "{author}/{title}", "info")
+	proc := NewProcessor(bin, t.TempDir(), "", 0, "{author}/{title}", "info", "")
 	root := t.TempDir()
 
 	argv := filepath.Join(dir, "argv.txt")
@@ -192,7 +200,7 @@ func TestProbeCapabilitiesAppliesOwnTimeout(t *testing.T) {
 	if err := os.WriteFile(p, []byte("#!/bin/sh\nsleep 30\n"), 0o755); err != nil {
 		t.Fatalf("write hanging binary: %v", err)
 	}
-	proc := NewProcessor(p, "", "", 1, "{author}/{title}", "info")
+	proc := NewProcessor(p, "", "", 1, "{author}/{title}", "info", "")
 	// No deadline on the caller's context: only the probe's own timeout can
 	// bound this.
 	if _, err := proc.ProbeCapabilitiesFor(context.Background(), p); err == nil {
@@ -210,7 +218,7 @@ func TestProbeCapabilitiesAppliesOwnTimeout(t *testing.T) {
 func TestRunJobRefusesPreexistingJobFileSymlink(t *testing.T) {
 	dir := t.TempDir()
 	bin := writeJobProtocolBinary(t, dir, "2")
-	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info")
+	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info", "")
 	root := t.TempDir()
 
 	// A pre-existing job dir holding a SYMLINK at the job-file path: the
@@ -261,7 +269,7 @@ func TestRunJobRefusesPreexistingJobFileSymlink(t *testing.T) {
 func TestRunJobSucceededDocNonzeroExitIsFailure(t *testing.T) {
 	dir := t.TempDir()
 	bin := writeJobProtocolBinary(t, dir, "2", 3) // succeeded doc, exit 3
-	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info")
+	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info", "")
 	root := t.TempDir()
 
 	jf := jobFileForRunTest()

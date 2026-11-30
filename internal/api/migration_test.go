@@ -120,6 +120,7 @@ func setupNewSchema(db *sql.DB) error {
 			indexing_enabled BOOLEAN NOT NULL DEFAULT 0,
 			metadata_fields TEXT NOT NULL DEFAULT '',
 			metadata_chapters TEXT NOT NULL DEFAULT 'write',
+			file_mode TEXT NOT NULL DEFAULT 'copy',
 			created_at TEXT DEFAULT (datetime('now')),
 			updated_at TEXT DEFAULT (datetime('now'))
 		)

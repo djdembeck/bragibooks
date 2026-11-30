@@ -126,7 +126,7 @@ func TestRunJobUnverifiableEnginePIDsFallBackToWrapper(t *testing.T) {
 	dir := t.TempDir()
 	bin := writeForeignPIDJobBinary(t, dir)
 	foreign := spawnForeignPIDHelper(t, dir)
-	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info")
+	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info", "")
 	root := t.TempDir()
 	t.Setenv("BRAGI_TEST_ENGINE_PID", strconv.Itoa(foreign))
 

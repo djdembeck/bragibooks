@@ -604,6 +604,60 @@ func TestRunMigrationsV21ToV22PinsTheSnapshotASIN(t *testing.T) {
 	}
 }
 
+// TestMigrationV23FileModeDefault pins the output file mode column (#523):
+// a fresh-DB settings row defaults to 'copy', and a pre-v23 row (no
+// file_mode column) is backfilled to 'copy' on upgrade.
+func TestMigrationV23FileModeDefault(t *testing.T) {
+	// v22 shape: apply the production migrations up to (excluding) v23.
+	old := migrations
+	migrations = migrations[:22]
+	defer func() { migrations = old }()
+
+	db := openTestDB(t)
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations to v22: %v", err)
+	}
+	if hasColumn(t, db, "settings", "file_mode") {
+		t.Fatal("v22 fixture already has the file_mode column")
+	}
+	// A settings row captured before the column existed.
+	if _, err := db.Exec(`INSERT INTO settings (id) VALUES (1)`); err != nil {
+		t.Fatalf("seed settings row: %v", err)
+	}
+
+	// Upgrade: restore the full list; only v23 is pending.
+	migrations = old
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations v22->v23: %v", err)
+	}
+	if !hasColumn(t, db, "settings", "file_mode") {
+		t.Fatal("file_mode missing after v23")
+	}
+	var fm string
+	if err := db.QueryRow(`SELECT file_mode FROM settings WHERE id = 1`).Scan(&fm); err != nil {
+		t.Fatalf("read settings file_mode: %v", err)
+	}
+	if fm != "copy" {
+		t.Errorf("upgraded row file_mode = %q, want 'copy'", fm)
+	}
+
+	// Fresh DB: a brand-new row (inserted after all migrations) carries
+	// the column's DEFAULT.
+	fresh := openTestDB(t)
+	if err := RunMigrations(fresh); err != nil {
+		t.Fatalf("RunMigrations fresh: %v", err)
+	}
+	if _, err := fresh.Exec(`INSERT INTO settings (id) VALUES (1)`); err != nil {
+		t.Fatalf("seed fresh settings row: %v", err)
+	}
+	if err := fresh.QueryRow(`SELECT file_mode FROM settings WHERE id = 1`).Scan(&fm); err != nil {
+		t.Fatalf("read fresh file_mode: %v", err)
+	}
+	if fm != "copy" {
+		t.Errorf("fresh row file_mode = %q, want 'copy'", fm)
+	}
+}
+
 // captureMigrations temporarily swaps the package's migration list so a
 // failing migration can be injected. Returns a restore function.
 func captureMigrations(t *testing.T) func() {

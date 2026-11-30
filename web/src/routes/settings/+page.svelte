@@ -1079,6 +1079,24 @@
 						<p id="num_cpus_desc_err" class="settings-field-error" role="alert">{fieldErrors.num_cpus}</p>
 					{/if}
 				</div>
+
+				<div class="settings-field col-span-2">
+					<label for="file_mode" class="settings-label">Output file mode</label>
+					<select id="file_mode" bind:value={settings.file_mode}>
+						<option value="copy">Copy — fresh file, source kept (default)</option>
+						<option value="move">Move — source consumed, no duplicate data</option>
+						<option value="hardlink">Hard link — output and source share one inode</option>
+						<option value="symlink">Soft link — output points at the source</option>
+					</select>
+					<p class="settings-help">
+						Applies to single-file (`.m4a`/`.m4b`) runs only; multi-file merges
+						and transcoded inputs always copy. Move, hard link, and soft link
+						keep the source's own bytes — fetched metadata (cover art, chapters,
+						corrected tags) is <em>not</em> applied to the output. If the source
+						file no longer exists (for example, a completed directory moved it),
+						the run falls back to copy.
+					</p>
+				</div>
 			</div>
 		</section>
 
