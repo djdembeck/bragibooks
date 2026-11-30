@@ -144,7 +144,8 @@ func (s *BookSnapshot) toSupplied() audio.SuppliedMetadata {
 // (remove the cover — a per-book editor pin), or "write_url" (embed the
 // operator's cover URL at run time — a per-book editor pin); chapters is
 // "write" (embed the release's chapters + sidecar), "preserve" (skip all
-// chapter mutation; single natively-copyable input only), or "clear"
+// chapter mutation; single natively-copyable input only — a job build on
+// any other input shape degrades it to an explicit clear), or "clear"
 // (remove the chapters — a per-book editor pin). A none-selected
 // selection sets both to preserve: no embedded tag/cover/chapter mutation
 // and no generated chapter sidecar, while naming still uses the effective
@@ -874,8 +875,9 @@ func buildEngineJob(ctx context.Context, args jobArgs, jobID string, snap BookSn
 	// the snapshot captured one (immutable chapter references — the selected
 	// edition's chapters, not a re-derivation from input tracks); an empty
 	// list is an explicit clear. preserve skips all chapter mutation — no
-	// embedding, no sidecar (single natively-copyable input only, enforced
-	// by the engine with a diagnosed error otherwise).
+	// embedding, no sidecar — and is honored only on a single
+	// natively-copyable input; any other run degrades it to clear (the
+	// engine rejects preserve on a merge/transcode).
 	// Chapters honor the frozen policy whenever a selection is present —
 	// including the chapter-policy-only shape (nil Fields, non-default
 	// chapters), which is exactly the independent-setting case.
@@ -885,7 +887,21 @@ func buildEngineJob(ctx context.Context, args jobArgs, jobID string, snap BookSn
 	}
 	switch {
 	case chapterPolicy == audio.ChaptersPolicyValuePreserve:
-		jf.Chapters = json.RawMessage(`"preserve"`)
+		// "preserve" keeps the source's chapters untouched, which the
+		// engine only honors on a single natively-copyable input: a merge
+		// or transcode has no source chapters to carry and the engine
+		// rejects the whole job. A none-selected selection freezes both
+		// cover and chapters to preserve, so emitting it verbatim rejected
+		// every multi-file job under that setting. Degrade to the explicit
+		// clear (no chapters, no sidecar — never the snapshot's chapter
+		// list), the same shape as the editor's chapter clear pin, and say
+		// so in the log.
+		if audio.NativeCopySingleInput(args.SrcPaths) {
+			jf.Chapters = json.RawMessage(`"preserve"`)
+		} else {
+			log.Printf("book %d: chapter policy \"preserve\" needs a single .m4a/.m4b input; this run has %d input(s) and merges/transcodes — sending \"clear\" (no chapters, no sidecar)", snap.BookID, len(args.SrcPaths))
+			jf.Chapters = json.RawMessage(`{"write":{"chapters":[]}}`)
+		}
 	case chapterPolicy == audio.WritePolicyValueClear:
 		// The per-book editor's chapter clear pin: remove the chapters
 		// (the engine's explicit-clear shape, same as an empty write list).

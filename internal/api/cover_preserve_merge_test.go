@@ -10,6 +10,45 @@ import (
 	"github.com/bragibooks/bragibooks/internal/audio"
 )
 
+// TestBuildEngineJobNoneSelectedMergeDegradesBothPreservePolicies guards the
+// none-selected shape: an empty write selection freezes BOTH non-scalar
+// policies to "preserve" (no embedded tag, cover, or chapter mutation), and
+// the engine honors neither on a merge. Both must degrade to their
+// no-mutation forms — clear cover, explicit-empty chapter write — without
+// substituting the snapshot's captured chapter list or generating a sidecar.
+func TestBuildEngineJobNoneSelectedMergeDegradesBothPreservePolicies(t *testing.T) {
+	coverFile := filepath.Join(t.TempDir(), "captured-cover.jpg")
+	if err := os.WriteFile(coverFile, []byte("jpeg"), 0o644); err != nil {
+		t.Fatalf("write cover: %v", err)
+	}
+	mergeInputs := make([]string, 49)
+	for i := range mergeInputs {
+		mergeInputs[i] = fmt.Sprintf("/data/book/track%02d.mp3", i+1)
+	}
+	snap := BookSnapshot{
+		BookID: 573, Title: "Book", Authors: []string{"Author"}, CoverFile: coverFile,
+		Chapters: []SnapshotChapter{{Title: "Captured Ch 1", StartMillis: 0, DurationMillis: 1000}},
+	}
+	sel := &WriteSelection{
+		Fields:   []string{},
+		Cover:    audio.WritePolicyValuePreserve,
+		Chapters: audio.ChaptersPolicyValuePreserve,
+	}
+	jf, staged, err := buildEngineJob(context.Background(), jobArgs{SrcPaths: mergeInputs, Snapshot: &snapshotJSON{Selection: sel}}, "job-573", snap, t.TempDir(), "{title}")
+	if err != nil {
+		t.Fatalf("buildEngineJob: %v", err)
+	}
+	if string(jf.Cover) != `"clear"` {
+		t.Fatalf("cover = %s, want \"clear\" (a merge has no source cover to preserve)", jf.Cover)
+	}
+	if got := string(jf.Chapters); got != `{"write":{"chapters":[]}}` {
+		t.Fatalf("chapters = %s, want the explicit-empty clear (no captured list, no sidecar)", got)
+	}
+	if staged != "" {
+		t.Fatalf("staged cover = %q, want none", staged)
+	}
+}
+
 // TestBuildEngineJobCoverPreserveDegradesWhenNotNativeCopy guards the engine
 // contract for the "preserve" cover policy: the pinned engine honors it only
 // on a single natively-copyable input file, and rejects the whole job with
