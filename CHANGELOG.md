@@ -72,7 +72,9 @@ All notable changes to this project will be documented in this file. See [standa
   save bar so the button does not move. A save blocked by client-side
   validation shows "Settings not saved. Fix the highlighted fields above." A
   second save inside the 3 s success window restarts that countdown instead
-  of letting the first timer end it (#576).
+  of letting the first timer end it (#576). On narrow screens the verdict
+  sits above the button in a height-reserved row, so the stacked bar cannot
+  put it below the viewport.
 - Settings path-format example: the preview sample now sends a Bragi-shaped
   12-character AudiobookDB book id for `{book_id}` instead of copying the
   engine's catalog-id capability example (`575`), so the example names the

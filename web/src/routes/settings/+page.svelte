@@ -1404,8 +1404,10 @@
 
 		<!-- Save — the status region sits after the button and stays mounted in
 		     every state, so the button never moves or changes width and the
-		     result is visible where the user acted. The failure detail sits
-		     BELOW the bar, so it never pushes the button down. -->
+		     result is visible where the user acted. On narrow screens the bar
+		     stacks and the region moves above the button (see the media query)
+		     so the verdict is in view when the button is. The failure detail
+		     sits BELOW the bar, so it never pushes the button down. -->
 		<div class="settings-save">
 			<Button variant="primary" type="submit" disabled={saving} aria-busy={saving}>
 				<Save class="h-4 w-4" aria-hidden="true" />
@@ -1974,6 +1976,16 @@
 		.settings-save {
 			flex-direction: column;
 			align-items: stretch;
+		}
+
+		/* The stacked bar puts the action at the bottom edge of the form,
+		   where the viewport can cut off anything after it. Move the verdict
+		   above the button: the area above a reachable button is in view.
+		   Reserve the wrapped two-line height while idle so a long
+		   validation message cannot move the button when it appears. */
+		.settings-save__status {
+			order: -1;
+			min-height: 2.5rem;
 		}
 
 		.settings-save :global(.btn) {
