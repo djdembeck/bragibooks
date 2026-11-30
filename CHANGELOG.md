@@ -66,6 +66,13 @@ All notable changes to this project will be documented in this file. See [standa
 
 ### Fixed
 
+- The Settings save result now renders beside the Save button. A confirmed
+  save shows "Settings saved." in green. A server failure shows "Settings not
+  saved." in red, with the message and technical detail directly below the
+  save bar so the button does not move. A save blocked by client-side
+  validation shows "Settings not saved. Fix the highlighted fields above." A
+  second save inside the 3 s success window restarts that countdown instead
+  of letting the first timer end it (#576).
 - Settings path-format example: the preview sample now sends a Bragi-shaped
   12-character AudiobookDB book id for `{book_id}` instead of copying the
   engine's catalog-id capability example (`575`), so the example names the

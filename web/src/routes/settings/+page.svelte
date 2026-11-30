@@ -44,7 +44,15 @@
 	const dl: DelayedLoadState = delayedLoad({ delay: 200 });
 	let saving = $state(false);
 	let saved = $state(false);
+	// True when the last Save click was stopped by form validation. Rendered
+	// beside the button (the offending field may be far above the save bar)
+	// and reset by the next save attempt.
+	let validationBlocked = $state(false);
 	let saveError = $state<CleanedAdbError | null>(null);
+	// Auto-clear for the success message. Kept so a second save inside the
+	// first message's 3 s window restarts the countdown instead of letting
+	// the first timer cut the new confirmation short.
+	let savedTimer: ReturnType<typeof setTimeout> | undefined;
 	// The last binary value the SERVER confirmed. Initialized from the
 	// loaded settings and updated only from successful saves: the draft
 	// (settings.m4b_merge_binary) is mutated by the input before the save,
@@ -326,11 +334,24 @@
 	async function save(e: Event) {
 		e.preventDefault();
 		if (!settings) return;
-		if (!runValidation()) return;
 
-		saving = true;
+		// A new attempt replaces the previous result. Clear the success
+		// timer too: otherwise the first save's countdown ends the new
+		// confirmation early.
+		if (savedTimer !== undefined) {
+			clearTimeout(savedTimer);
+			savedTimer = undefined;
+		}
 		saved = false;
 		saveError = null;
+		validationBlocked = false;
+
+		if (!runValidation()) {
+			validationBlocked = true;
+			return;
+		}
+
+		saving = true;
 		try {
 			const updated = await put<Settings>('/settings', settings);
 			if (updated) {
@@ -360,7 +381,10 @@
 			}
 			serverConfirmedBinary = binary;
 			saved = true;
-			setTimeout(() => (saved = false), 3000);
+			savedTimer = setTimeout(() => {
+				saved = false;
+				savedTimer = undefined;
+			}, 3000);
 		} catch (e) {
 			saveError = toCleanedError(e);
 		} finally {
@@ -786,21 +810,6 @@
 			<span class="block text-xs opacity-80 mt-1">{dl.error.message}</span>
 			<ErrorDetail raw={dl.error.raw} />
 		</Alert>
-	</div>
-{/if}
-
-{#if saveError}
-	<div class="mb-6">
-		<Alert variant="error">
-			{saveError.message}
-			<ErrorDetail raw={saveError.raw} />
-		</Alert>
-	</div>
-{/if}
-
-{#if saved}
-	<div class="mb-6" role="status" aria-live="polite">
-		<Alert variant="success">Settings saved.</Alert>
 	</div>
 {/if}
 
@@ -1394,7 +1403,9 @@
 		</section>
 
 		<!-- Save — the status region sits after the button and stays mounted in
-		     both states, so the button never moves or changes width while saving. -->
+		     every state, so the button never moves or changes width and the
+		     result is visible where the user acted. The failure detail sits
+		     BELOW the bar, so it never pushes the button down. -->
 		<div class="settings-save">
 			<Button variant="primary" type="submit" disabled={saving} aria-busy={saving}>
 				<Save class="h-4 w-4" aria-hidden="true" />
@@ -1404,9 +1415,26 @@
 				{#if saving}
 					<Spinner size="1rem" />
 					Saving…
+				{:else if saved}
+					<span class="settings-save__result settings-save__result--ok">Settings saved.</span>
+				{:else if saveError}
+					<span class="settings-save__result settings-save__result--bad">Settings not saved.</span>
+				{:else if validationBlocked}
+					<span class="settings-save__result settings-save__result--bad">
+						Settings not saved. Fix the highlighted fields above.
+					</span>
 				{/if}
 			</span>
 		</div>
+
+		{#if saveError}
+			<div class="settings-save__error">
+				<Alert variant="error">
+					{saveError.message}
+					<ErrorDetail raw={saveError.raw} />
+				</Alert>
+			</div>
+		{/if}
 	</form>
 
 	<DirPicker
@@ -1915,7 +1943,7 @@
 	}
 
 	/* Always rendered (empty when idle) so the live region exists before the
-	   text arrives and the bar keeps the same children in both states. */
+	   text arrives and the bar keeps the same children in every state. */
 	.settings-save__status {
 		display: inline-flex;
 		align-items: center;
@@ -1923,6 +1951,22 @@
 		font-size: 0.8rem;
 		color: var(--text-secondary);
 		font-weight: 500;
+	}
+
+	/* The result reads in the bar itself: green for a save the server
+	   confirmed, red for a failed or validation-blocked attempt. */
+	.settings-save__result--ok {
+		color: var(--state-green);
+	}
+
+	.settings-save__result--bad {
+		color: var(--state-red);
+	}
+
+	/* Failure detail below the bar: the bar's own layout stays fixed, so a
+	   long server message never moves the Save button. */
+	.settings-save__error {
+		margin-top: 1rem;
 	}
 
 	/* Narrow screens */
