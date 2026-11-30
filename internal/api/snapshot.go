@@ -139,7 +139,8 @@ func (s *BookSnapshot) toSupplied() audio.SuppliedMetadata {
 // distinction must survive the JSON round trip, so Fields has no omitempty.
 // Cover and Chapters are the engine policy strings for the two non-scalar
 // write paths: cover is "write" (embed the captured cover), "preserve"
-// (keep the source's cover; single natively-copyable input only), "clear"
+// (keep the source's cover; single natively-copyable input only — a job
+// build on any other input shape degrades it to "clear"), "clear"
 // (remove the cover — a per-book editor pin), or "write_url" (embed the
 // operator's cover URL at run time — a per-book editor pin); chapters is
 // "write" (embed the release's chapters + sidecar), "preserve" (skip all
@@ -783,13 +784,14 @@ func buildEngineJob(ctx context.Context, args jobArgs, jobID string, snap BookSn
 	// write (the default behavior) stages the captured file when one exists
 	// (for an operator cover edit, snap.CoverFile IS the override's asset —
 	// applyMetadataOverride already layered it in), degrading to clear when
-	// it does not; preserve skips all cover mutation (single
-	// natively-copyable input only — the engine rejects it with an explicit
-	// diagnosed error on a merge); clear removes the cover (the per-book
-	// editor's pin); write_url embeds the operator's cover URL at run time
-	// (the per-book editor's pin — the engine's own remote-embed path, the
-	// same surface catalog covers use). The policy is honored whenever a
-	// selection is present, including a pin-forced one with nil Fields.
+	// it does not; preserve skips all cover mutation and is honored only on
+	// a single natively-copyable input, degrading to clear (with a log)
+	// on any merge/transcode the engine would otherwise refuse; clear
+	// removes the cover (the per-book editor's pin); write_url embeds the
+	// operator's cover URL at run time (the per-book editor's pin — the
+	// engine's own remote-embed path, the same surface catalog covers use).
+	// The policy is honored whenever a selection is present, including a
+	// pin-forced one with nil Fields.
 	var stagedCover string
 	coverPolicy := audio.WritePolicyValueWrite
 	if sel != nil {
@@ -797,7 +799,23 @@ func buildEngineJob(ctx context.Context, args jobArgs, jobID string, snap BookSn
 	}
 	switch coverPolicy {
 	case audio.WritePolicyValuePreserve:
-		jf.Cover = json.RawMessage(`"preserve"`)
+		// "preserve" promises the source's own embedded cover is carried
+		// into the output unchanged, which the engine can only honor on a
+		// single natively-copyable input: a merge (or a single transcode)
+		// re-encodes the audio and carries no source cover, so the engine
+		// rejects the job outright. A selection that leaves cover
+		// unselected freezes "preserve", and so does a per-book pin, so
+		// emitting it verbatim would fail every multi-file job under the
+		// setting. Degrade to "clear" (no cover in the output) — the
+		// honest form of "don't touch covers" when there is nothing to
+		// carry — and say so in the log rather than hand the engine a
+		// job it refuses.
+		if audio.NativeCopySingleInput(args.SrcPaths) {
+			jf.Cover = json.RawMessage(`"preserve"`)
+		} else {
+			log.Printf("book %d: cover policy \"preserve\" needs a single .m4a/.m4b input; this run has %d input(s) and merges/transcodes — sending \"clear\" (no cover in the output)", snap.BookID, len(args.SrcPaths))
+			jf.Cover = json.RawMessage(`"clear"`)
+		}
 	case "write_url":
 		// A URL the ENGINE fetches at run time is not a URL Bragi can
 		// vouch for: long after the save-time guard, the engine re-resolves
