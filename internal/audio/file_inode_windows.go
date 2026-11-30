@@ -48,6 +48,15 @@ func (a fileID) equal(b fileID) bool {
 // handle that yields the ID is checked (via FileStandardInfo) to confirm it
 // is not a directory, so the identity is not recorded from a separate
 // path-following lookup that a concurrent replacement could slip between.
+//
+// The identity check is BEST-EFFORT HARDENING: it guards against a same-path
+// replacement between capture and the post-install check, but it resolves the
+// path by name rather than anchoring it to a directory handle (the structural
+// close is deferred). A long path with a trailing dot or space may fail
+// identification because the \\?\ prefix disables Win32 normalization; the
+// failure mode is benign in both directions — symlink mode keeps the
+// processed copy, never drops it. The no-data-loss invariant (a recoverable
+// backup hardlink) holds regardless.
 
 var getFileInformationByHandleEx = syscall.NewLazyDLL("kernel32.dll").NewProc("GetFileInformationByHandleEx")
 
