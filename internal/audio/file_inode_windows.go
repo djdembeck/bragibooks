@@ -57,12 +57,20 @@ type fileStandardInfo struct {
 	Directory      byte
 }
 
-// toLongPath adds the \\?\ extended-length prefix to an absolute path so a
-// raw CreateFile call is not subject to MAX_PATH (matching Go's own
-// extended-length path handling in os.Stat). The callers always pass an
-// absolute path; a relative or already-prefixed path is returned unchanged.
+// toLongPath adds the \\?\ extended-length prefix to a path only when it is
+// at or beyond MAX_PATH, so a raw CreateFile call is not subject to MAX_PATH
+// (matching Go's own extended-length path handling). Short paths are returned
+// unchanged so ordinary Win32 normalization still applies — prefixing a short
+// path would make the raw open resolve a different name than os.Stat. Paths
+// already in the \\?\ or \\.\ namespace are returned unchanged.
 func toLongPath(p string) string {
 	p = strings.ReplaceAll(p, "/", "\\")
+	switch {
+	case strings.HasPrefix(p, `\\?\`), strings.HasPrefix(p, `\\.\`):
+		return p // already extended-length
+	case len(p) < syscall.MAX_PATH:
+		return p // short path: keep Win32 normalization
+	}
 	if len(p) >= 3 && p[0] == '\\' && p[1] == '\\' && p[2] != '\\' {
 		// UNC path: \\?\UNC\server\share\...
 		return `\\?\UNC` + p[1:]
