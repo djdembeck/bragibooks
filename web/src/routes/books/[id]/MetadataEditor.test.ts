@@ -104,8 +104,17 @@ function tagCheckbox(el: HTMLElement, label: string): HTMLInputElement {
 
 /** Mount the editor; `open` defaults to true (the parent shell is open)
  *  so the existing Ctrl+S tests keep their shortcut available. */
-function mountEditor(target: HTMLElement, bookId: number, pathFormat: string | null, open = true) {
-	return mount(MetadataEditor as Component, { target, props: { bookId, pathFormat, open } });
+function mountEditor(
+	target: HTMLElement,
+	bookId: number,
+	pathFormat: string | null,
+	open = true,
+	linkedAudiobookDBBookID = ''
+) {
+	return mount(MetadataEditor as Component, {
+		target,
+		props: { bookId, pathFormat, open, linkedAudiobookDBBookID }
+	});
 }
 
 /** Flush pending microtasks so resolved fetches reach their .then. */
@@ -748,10 +757,16 @@ describe('MetadataEditor naming preview payload', () => {
 		target.remove();
 	});
 
-	it('carries the snapshot asin and release_id in the preview payload (absent when empty)', async () => {
+	it('carries the snapshot naming ids in the preview payload (absent when empty)', async () => {
 		const withIds = {
 			...BASE,
-			snapshot: snap({ book_id: 1, title: 'Book A', asin: 'B08XYZ1234', audiobookdb_release_id: 'rel123abc456' })
+			snapshot: snap({
+				book_id: 1,
+				title: 'Book A',
+				audiobookdb_book_id: 'aB3dE5gH7jK9',
+				asin: 'B08XYZ1234',
+				audiobookdb_release_id: 'rel123abc456'
+			})
 		} satisfies BookMetadataResponse;
 		getImpl = (url) =>
 			url === '/books/1/metadata' ? Promise.resolve(withIds) : Promise.reject(new Error(`unexpected GET ${url}`));
@@ -766,6 +781,10 @@ describe('MetadataEditor naming preview payload', () => {
 		flushSync();
 		const bodies = previewBodies();
 		expect(bodies[0], 'no preview posted').toBeDefined();
+		// The queued job forwards the canonical ADB id as book_id AND
+		// metadata_id; the preview must send both or {metadata_id} diverges.
+		expect(bodies[0].book_id).toBe('aB3dE5gH7jK9');
+		expect(bodies[0].metadata_id).toBe('aB3dE5gH7jK9');
 		expect(bodies[0].asin).toBe('B08XYZ1234');
 		expect(bodies[0].release_id).toBe('rel123abc456');
 		unmount(comp);
@@ -783,10 +802,70 @@ describe('MetadataEditor naming preview payload', () => {
 		flushSync();
 		const emptyBodies = previewBodies().slice(-1);
 		expect(emptyBodies[0], 'no preview posted').toBeDefined();
+		expect(emptyBodies[0]).not.toHaveProperty('book_id');
+		expect(emptyBodies[0]).not.toHaveProperty('metadata_id');
 		expect(emptyBodies[0]).not.toHaveProperty('asin');
 		expect(emptyBodies[0]).not.toHaveProperty('release_id');
 		unmount(comp2);
 		target2.remove();
+	});
+
+	it('previews the book record id before the first snapshot save', async () => {
+		// A linked book with no capture row yet: the first metadata save
+		// creates a snapshot from books.audiobookdb_book_id, so the pre-save
+		// preview must name from that id or {metadata_id} diverges.
+		getImpl = (url) =>
+			url === '/books/1/metadata' ? Promise.resolve(resNoSnap) : Promise.reject(new Error(`unexpected GET ${url}`));
+		postImpl = (url) =>
+			url === '/engine/preview'
+				? Promise.resolve({ relative_path: 'A/B.m4a' })
+				: Promise.reject(new Error(`POST ${url}`));
+		const target = document.createElement('div');
+		document.body.appendChild(target);
+		const comp = mountEditor(target, 1, '{metadata_id}/{title}', true, 'aB3dE5gH7jK9');
+		flushSync();
+		await settle();
+		// A historical book has no captured title: type one so the engine
+		// preview runs (it rejects an empty effective title).
+		const input = titleInput(target);
+		input.value = 'Typed Title';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		flushSync();
+		await vi.advanceTimersByTimeAsync(250);
+		flushSync();
+		const bodies = previewBodies();
+		expect(bodies[0], 'no preview posted').toBeDefined();
+		expect(bodies[0].book_id).toBe('aB3dE5gH7jK9');
+		expect(bodies[0].metadata_id).toBe('aB3dE5gH7jK9');
+		unmount(comp);
+		target.remove();
+	});
+
+	it('keeps an existing snapshot authoritative over the book record id', async () => {
+		const withSnapshot = {
+			...BASE,
+			snapshot: snap({ book_id: 1, title: 'Book A', audiobookdb_book_id: 'SNAP00000001' })
+		} satisfies BookMetadataResponse;
+		getImpl = (url) =>
+			url === '/books/1/metadata'
+				? Promise.resolve(withSnapshot)
+				: Promise.reject(new Error(`unexpected GET ${url}`));
+		postImpl = (url) =>
+			url === '/engine/preview'
+				? Promise.resolve({ relative_path: 'A/B.m4a' })
+				: Promise.reject(new Error(`POST ${url}`));
+		const target = document.createElement('div');
+		document.body.appendChild(target);
+		const comp = mountEditor(target, 1, '{metadata_id}/{title}', true, 'BOOK00000001');
+		flushSync();
+		await settle();
+		await vi.advanceTimersByTimeAsync(250);
+		flushSync();
+		const bodies = previewBodies();
+		expect(bodies[0], 'no preview posted').toBeDefined();
+		expect(bodies[0].metadata_id).toBe('SNAP00000001');
+		unmount(comp);
+		target.remove();
 	});
 });
 

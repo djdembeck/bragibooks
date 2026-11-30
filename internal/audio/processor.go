@@ -330,15 +330,16 @@ func (w *lineStreamWriter) emit(line []byte) {
 	}
 }
 
-// MinimumM4bMergeVersion is the minimum required m4b-merge version. 2.3.0 is
+// MinimumM4bMergeVersion is the minimum required m4b-merge version. 2.3.1 is
 // the first release with the full protocol Bragi's authoritative snapshot
 // cutover runs on: schema_version 1 jobs with the plural people tokens, a
 // supplied-mode canonical book id that feeds the {book_id} naming token
-// (#480), AND resolver_version "2" — the supplied-mode asin/release_id
-// identifiers that feed the restored {asin} token and the new
-// {release_id} token. The capabilities probe is the authoritative protocol
-// gate and this is the coarse floor reported in messages.
-const MinimumM4bMergeVersion = "2.3.0"
+// (#480), resolver_version "2" asin/release_id identifiers, AND
+// resolver_version "3" — the supplied-mode {metadata_id} that feeds the
+// {metadata_id} token plus the drop-of-token-only-empty-segments rule. The
+// capabilities probe is the authoritative protocol gate and this is the
+// coarse floor reported in messages.
+const MinimumM4bMergeVersion = "2.3.1"
 
 // Version runs the m4b-merge binary with --version and returns the last
 // whitespace-separated token of its output as the reported version.

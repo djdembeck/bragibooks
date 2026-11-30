@@ -1,5 +1,5 @@
 import { flushSync, mount, unmount, type Component } from 'svelte';
-import { SAMPLE_BOOK_ID, setEngineTokens } from '#lib/scheme.js';
+import { SAMPLE_BOOK_ID, SAMPLE_METADATA_ID, setEngineTokens } from '#lib/scheme.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import PFBProbe from './PFBProbe.svelte';
 
@@ -56,18 +56,19 @@ describe('PathFormatBuilder example root', () => {
 		target.remove();
 	});
 
-	it('previews with a Bragi-shaped book id and explains the omitted metadata_id', async () => {
-		// #555: the sample payload used to copy the engine's catalog-id
+	it('previews with Bragi-shaped book_id and metadata_id samples, no omission warning', async () => {
+		// #555/#564: the sample payload used to copy the engine's catalog-id
 		// examples, so {book_id} rendered as a number and {metadata_id} was
-		// dropped without explanation. The preview must send the ADB-shaped
-		// sample and the builder must say why metadata_id is omitted.
+		// dropped (with an "omitted" warning). m4b-merge >= 2.3.1 accepts a
+		// supplied metadata_id, so the preview now sends the ADB-shaped sample
+		// for both id tokens and there is no omission warning.
 		vi.useFakeTimers();
 		setEngineTokens([
 			{ name: 'title', value: 'title', example: 'T' },
 			{ name: 'book_id', value: 'canonical ADB book id', example: '575' },
 			{ name: 'metadata_id', value: 'catalog lookup id', example: 'B08XYZ1234' }
 		]);
-		postMock.mockResolvedValue({ relative_path: `${SAMPLE_BOOK_ID}/T.m4a` });
+		postMock.mockResolvedValue({ relative_path: `${SAMPLE_METADATA_ID}/${SAMPLE_BOOK_ID}/T.m4a` });
 		const target = document.createElement('div');
 		document.body.appendChild(target);
 		const comp = mount(PFBProbe as Component, {
@@ -84,50 +85,11 @@ describe('PathFormatBuilder example root', () => {
 
 		const [, payload] = postMock.mock.calls[0];
 		expect(payload.metadata.book_id).toBe(SAMPLE_BOOK_ID);
-		expect('metadata_id' in payload.metadata).toBe(false);
-		expect(target.querySelector('.pbf-preview')!.textContent).toBe(`/out/${SAMPLE_BOOK_ID}/T.m4a`);
-		const warning = target.querySelector('.pbf-warning');
-		expect(warning?.textContent).toContain('{metadata_id} is omitted from Bragi output paths');
+		expect(payload.metadata.metadata_id).toBe(SAMPLE_METADATA_ID);
+		expect(target.querySelector('.pbf-preview')!.textContent).toBe(`/out/${SAMPLE_METADATA_ID}/${SAMPLE_BOOK_ID}/T.m4a`);
 
 		unmount(comp);
 		target.remove();
 	});
 
-	it('recomputes the metadata_id warning when engine capabilities refresh', async () => {
-		// The warning's example comes from the capability registry, and
-		// validateScheme reads it via the store's get() (not a reactive
-		// read). Settings refreshes capabilities after an engine swap while
-		// this builder stays mounted, so the warning must repaint without a
-		// format edit.
-		vi.useFakeTimers();
-		setEngineTokens([
-			{ name: 'title', value: 'title', example: 'T' },
-			{ name: 'metadata_id', value: 'catalog lookup id', example: 'B08XYZ1234' }
-		]);
-		postMock.mockResolvedValue({ relative_path: 'T.m4a' });
-		const target = document.createElement('div');
-		document.body.appendChild(target);
-		const comp = mount(PFBProbe as Component, {
-			target,
-			props: {
-				value: '{metadata_id}/{title}',
-				initialOutputDir: '/out',
-				onInit: () => {}
-			}
-		});
-		flushSync();
-		expect(target.querySelector('.pbf-warning')?.textContent).toContain('B08XYZ1234');
-
-		setEngineTokens([
-			{ name: 'title', value: 'title', example: 'T' },
-			{ name: 'metadata_id', value: 'catalog lookup id', example: 'B09NEW0000' }
-		]);
-		flushSync();
-		const warning = target.querySelector('.pbf-warning')?.textContent ?? '';
-		expect(warning).toContain('B09NEW0000');
-		expect(warning).not.toContain('B08XYZ1234');
-
-		unmount(comp);
-		target.remove();
-	});
 });

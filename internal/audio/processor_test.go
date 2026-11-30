@@ -24,9 +24,9 @@ func TestCheckVersionForUsesCandidatesOwnReport(t *testing.T) {
 	t.Parallel()
 	// One dir per fake: writeVersionFake names its script by version, so a
 	// shared dir would let the last write win for every path.
-	live := writeVersionFake(t, t.TempDir(), "2.4.1")
+	live := writeVersionFake(t, t.TempDir(), "2.3.2")
 	oldCandidate := writeVersionFake(t, t.TempDir(), "1.0.0")
-	newCandidate := writeVersionFake(t, t.TempDir(), "2.3.0")
+	newCandidate := writeVersionFake(t, t.TempDir(), "2.3.1")
 	proc := NewProcessor(live, "", "", 1, "{author}/{title}", "info", "")
 
 	// Candidate below the floor, live binary current: the live cache must
@@ -97,15 +97,15 @@ func TestUpdateVersionContract(t *testing.T) {
 
 	t.Run("parses reported version", func(t *testing.T) {
 		t.Parallel()
-		bin := writeVersionFake(t, t.TempDir(), "2.4.1")
+		bin := writeVersionFake(t, t.TempDir(), "2.3.2")
 		proc := NewProcessor(bin, "", "", 1, "{author}/{title}", "info", "")
 
 		got := proc.UpdateVersion()
-		if got != "2.4.1" {
-			t.Errorf("UpdateVersion = %q, want %q", got, "2.4.1")
+		if got != "2.3.2" {
+			t.Errorf("UpdateVersion = %q, want %q", got, "2.3.2")
 		}
-		if r := proc.ReadVersion(); r != "2.4.1" {
-			t.Errorf("ReadVersion = %q, want %q", r, "2.4.1")
+		if r := proc.ReadVersion(); r != "2.3.2" {
+			t.Errorf("ReadVersion = %q, want %q", r, "2.3.2")
 		}
 	})
 

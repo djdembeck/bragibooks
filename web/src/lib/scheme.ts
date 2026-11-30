@@ -32,11 +32,20 @@ export interface EngineToken {
 export const SAMPLE_BOOK_ID = 'aB3dE5gH7jK9';
 
 /**
+ * The {metadata_id} sample the preview sends. Bragi's real jobs supply the
+ * same canonical AudiobookDB book id for {metadata_id} that they supply for
+ * {book_id} (the engine's ADB provider resolves metadata_id to that id too),
+ * so the preview reuses the Bragi-shaped 12-character sample: a {metadata_id}
+ * format previews the same segment a queued job writes (m4b-merge >= 2.3.1
+ * accepts a supplied metadata_id; before that it was always empty).
+ */
+export const SAMPLE_METADATA_ID = SAMPLE_BOOK_ID;
+
+/**
  * Build the example metadata the engine's non-mutating preview endpoint
  * decodes (audio.SuppliedMetadata): arrays for people and genres, a numeric
- * year, and NO `metadata_id` (the engine's supplied input has no such field
- * and rejects unknown ones, and a real Bragi job is supplied-mode, so the
- * example would lie). People tokens are selected from the capability
+ * year, plus the Bragi-shaped id samples (`metadata_id` and `book_id`).
+ * People tokens are selected from the capability
  * vocabulary — plural preferred, singular only if the engine reports no
  * plural token — so the example matches what a real job sends (#479 ordered
  * people; #480 canonical {book_id}). `book_id` is a Bragi-shaped sample
@@ -65,6 +74,7 @@ export function buildSuppliedMetadata(tokens: EngineToken[]): Record<string, unk
 		if (v) meta[key] = key === 'year' ? Number(v) : v;
 	}
 	if (has('book_id')) meta['book_id'] = SAMPLE_BOOK_ID;
+	if (has('metadata_id')) meta['metadata_id'] = SAMPLE_METADATA_ID;
 	const genre = value('genre');
 	if (genre) meta['genres'] = [genre];
 	return meta;
@@ -274,12 +284,10 @@ function segments(parts: Part[]): Segment[] {
 }
 
 /**
- * Validate a scheme. `errors` block saving (the Go validator mirrors these);
- * `warnings` are advisory UI hints only.
+ * Validate a scheme. `errors` block saving (the Go validator mirrors these).
  */
-export function validateScheme(parts: Part[]): { errors: string[]; warnings: string[] } {
+export function validateScheme(parts: Part[]): { errors: string[] } {
 	const errors: string[] = [];
-	const warnings: string[] = [];
 	const segs = segments(parts);
 	const keys = new Set(get(engineTokens).map((t) => t.name));
 
@@ -308,7 +316,7 @@ export function validateScheme(parts: Part[]): { errors: string[]; warnings: str
 				const key = raw.slice(i + 1, close);
 				if (!keys.has(key)) {
 					errors.push(`Path format contains unsupported token {${key}}.`);
-					return { errors, warnings };
+					return { errors };
 				}
 				i = close;
 			}
@@ -325,11 +333,11 @@ export function validateScheme(parts: Part[]): { errors: string[]; warnings: str
 			for (const ch of piece.lit) {
 				if (isControl(ch)) {
 					errors.push(`Path text cannot contain 0x${ch.codePointAt(0)!.toString(16)}`);
-					return { errors, warnings };
+					return { errors };
 				}
 				if ((ILLEGAL_CHARS as readonly string[]).includes(ch)) {
 					errors.push(`Path text cannot contain "${ch}"`);
-					return { errors, warnings };
+					return { errors };
 				}
 			}
 		}
@@ -345,7 +353,7 @@ export function validateScheme(parts: Part[]): { errors: string[]; warnings: str
 		const base = trimSegment(text.split('.')[0]);
 		if (RESERVED_NAMES.has(base.toLowerCase())) {
 			errors.push(`"${base}" is a reserved device name on Windows.`);
-			return { errors, warnings };
+			return { errors };
 		}
 	}
 
@@ -387,18 +395,5 @@ export function validateScheme(parts: Part[]): { errors: string[]; warnings: str
 		errors.push('Add at least one placeholder such as {title}.');
 	}
 
-	// W1: `{metadata_id}` can never resolve in a Bragi job. Bragi queues
-	// supplied-metadata jobs, and the engine's supplied input has no
-	// metadata_id field (unknown fields are rejected), so the engine drops
-	// this segment from the real output path too. Say that instead of
-	// leaving the preview looking broken; the engine's own example shows
-	// what a catalog-lookup job would substitute.
-	if (keys.has('metadata_id') && raw.includes('{metadata_id}')) {
-		const example = get(engineTokens).find((t) => t.name === 'metadata_id')?.example;
-		warnings.push(
-			`{metadata_id} is omitted from Bragi output paths: metadata is supplied directly, so there is no catalog id for this token${example ? ` (engine example: ${example})` : ''}.`
-		);
-	}
-
-	return { errors, warnings };
+	return { errors };
 }

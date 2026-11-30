@@ -17,7 +17,7 @@ import (
 func newFileModeProcessor(t *testing.T, mode string) (*Processor, string) {
 	t.Helper()
 	dir := t.TempDir()
-	bin := writeJobProtocolBinary(t, dir, "2")
+	bin := writeJobProtocolBinary(t, dir, "3")
 	proc := NewProcessor(bin, "", "", 1, "{author}/{title}", "info", mode)
 	return proc, bin
 }
@@ -38,7 +38,7 @@ func runFileModeJob(t *testing.T, proc *Processor, srcName, srcBytes string) (*J
 	jf.OutputRoot = root
 	res, err := proc.RunJob(context.Background(), "filemode", jf, JobRunOptions{
 		OutputRoot: root,
-		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "2"},
+		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
 	})
 	if err != nil {
 		t.Fatalf("RunJob: %v", err)
@@ -150,7 +150,7 @@ func TestFileModeSymlinkedSourceFallsBackToCopy(t *testing.T) {
 			jf.OutputRoot = root
 			res, err := proc.RunJob(context.Background(), "filemode-srclink", jf, JobRunOptions{
 				OutputRoot: root,
-				Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "2"},
+				Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
 			})
 			if err != nil {
 				t.Fatalf("RunJob: %v", err)
@@ -187,7 +187,7 @@ func TestFileModeMultiInputFallsBackToCopy(t *testing.T) {
 	jf.OutputRoot = root
 	res, err := proc.RunJob(context.Background(), "filemode-multi", jf, JobRunOptions{
 		OutputRoot: root,
-		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "2"},
+		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
 	})
 	if err != nil {
 		t.Fatalf("RunJob: %v", err)
@@ -234,7 +234,7 @@ func TestFileModeSourceMissingFallsBackToCopy(t *testing.T) {
 	jf.OutputRoot = root
 	res, err := proc.RunJob(context.Background(), "filemode-missing", jf, JobRunOptions{
 		OutputRoot: root,
-		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "2"},
+		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
 	})
 	if err != nil {
 		t.Fatalf("RunJob: %v", err)

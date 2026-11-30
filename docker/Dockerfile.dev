@@ -10,10 +10,10 @@ RUN go mod download
 
 COPY . .
 
-# Authoritative processing snapshot: engine v2.3.0 (schema 1, resolver 2,
-# supplied-mode {book_id}/{asin}/{release_id}, plural people tokens), pinned
-# by the immutable multi-arch index digest.
-COPY --from=ghcr.io/djdembeck/m4b-merge:v2.3.0@sha256:f6ec53324c14b66728b0ad96abaa7c3448baab68f24ad187ad90502ae02656a4 /usr/local/bin/m4b-merge /usr/local/bin/m4b-merge
+# Authoritative processing snapshot: engine v2.3.1 (schema 1, resolver 3,
+# supplied-mode {book_id}/{metadata_id}/{asin}/{release_id}, plural people
+# tokens), pinned by the immutable multi-arch index digest.
+COPY --from=ghcr.io/djdembeck/m4b-merge:v2.3.1@sha256:ed1cb71a6dfc8e63886f24a584084d15b9af5095363dbaaad3355a97b9f6165a /usr/local/bin/m4b-merge /usr/local/bin/m4b-merge
 
 EXPOSE 8000
 

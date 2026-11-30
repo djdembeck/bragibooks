@@ -28,12 +28,13 @@ func writeJobProtocolBinary(t *testing.T, dir, resolverVersion string, exitCode 
 import json, os, sys
 
 if "--version" in sys.argv:
-    print("m4b-merge 2.3.0")
+    print("m4b-merge 2.3.1")
     sys.exit(0)
 if "--capabilities" in sys.argv:
     print(json.dumps({"schema_version": 1, "resolver_version": "` + resolverVersion + `",
         "default_path_format": "{author}/{title}",
-        "path_tokens": [{"name": "book_id", "value": "b", "example": "B"},
+        "path_tokens": [{"name": "metadata_id", "value": "m", "example": "M"},
+            {"name": "book_id", "value": "b", "example": "B"},
             {"name": "authors", "value": "a", "example": "A"},
             {"name": "narrators", "value": "n", "example": "N"},
             {"name": "asin", "value": "s", "example": "B08XYZ1234"},
@@ -103,7 +104,7 @@ func jobFileForRunTest() JobFile {
 // different schema/resolver pair BEFORE the mutating command ever runs.
 func TestRunJobRefusesIdentityMismatchBeforeLaunch(t *testing.T) {
 	dir := t.TempDir()
-	bin := writeJobProtocolBinary(t, dir, "2") // engine reports resolver 2
+	bin := writeJobProtocolBinary(t, dir, "2") // engine reports resolver 2, identity below is resolver 1: mismatch
 	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info", "")
 	root := t.TempDir()
 
@@ -135,7 +136,7 @@ func TestRunJobRefusesIdentityMismatchBeforeLaunch(t *testing.T) {
 // be silently discarded by the structured-job cutover.
 func TestRunJobForwardsNumCPUs(t *testing.T) {
 	dir := t.TempDir()
-	bin := writeJobProtocolBinary(t, dir, "2")
+	bin := writeJobProtocolBinary(t, dir, "3")
 	proc := NewProcessor(bin, t.TempDir(), "", 4, "{author}/{title}", "info", "")
 	root := t.TempDir()
 
@@ -146,7 +147,7 @@ func TestRunJobForwardsNumCPUs(t *testing.T) {
 	jf.OutputRoot = root
 	res, err := proc.RunJob(context.Background(), "cpus1", jf, JobRunOptions{
 		OutputRoot: root,
-		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "2"},
+		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
 	})
 	if err != nil {
 		t.Fatalf("RunJob: %v", err)
@@ -167,7 +168,7 @@ func TestRunJobForwardsNumCPUs(t *testing.T) {
 // the engine applies its own available-parallelism default.
 func TestRunJobOmitsZeroNumCPUs(t *testing.T) {
 	dir := t.TempDir()
-	bin := writeJobProtocolBinary(t, dir, "2")
+	bin := writeJobProtocolBinary(t, dir, "3")
 	proc := NewProcessor(bin, t.TempDir(), "", 0, "{author}/{title}", "info", "")
 	root := t.TempDir()
 
@@ -178,7 +179,7 @@ func TestRunJobOmitsZeroNumCPUs(t *testing.T) {
 	jf.OutputRoot = root
 	if _, err := proc.RunJob(context.Background(), "cpus0", jf, JobRunOptions{
 		OutputRoot: root,
-		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "2"},
+		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
 	}); err != nil {
 		t.Fatalf("RunJob: %v", err)
 	}
@@ -217,7 +218,7 @@ func TestProbeCapabilitiesAppliesOwnTimeout(t *testing.T) {
 // could).
 func TestRunJobRefusesPreexistingJobFileSymlink(t *testing.T) {
 	dir := t.TempDir()
-	bin := writeJobProtocolBinary(t, dir, "2")
+	bin := writeJobProtocolBinary(t, dir, "3")
 	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info", "")
 	root := t.TempDir()
 
@@ -242,7 +243,7 @@ func TestRunJobRefusesPreexistingJobFileSymlink(t *testing.T) {
 
 	res, err := proc.RunJob(context.Background(), "sym1", jobFileForRunTest(), JobRunOptions{
 		OutputRoot: root,
-		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "2"},
+		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
 	})
 	if res != nil {
 		t.Fatalf("RunJob returned result %v on a pre-existing job-file symlink", res)
@@ -268,7 +269,7 @@ func TestRunJobRefusesPreexistingJobFileSymlink(t *testing.T) {
 // stays recoverable, instead of validating and publishing it.
 func TestRunJobSucceededDocNonzeroExitIsFailure(t *testing.T) {
 	dir := t.TempDir()
-	bin := writeJobProtocolBinary(t, dir, "2", 3) // succeeded doc, exit 3
+	bin := writeJobProtocolBinary(t, dir, "3", 3) // succeeded doc, exit 3
 	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info", "")
 	root := t.TempDir()
 
@@ -276,7 +277,7 @@ func TestRunJobSucceededDocNonzeroExitIsFailure(t *testing.T) {
 	jf.OutputRoot = root
 	res, err := proc.RunJob(context.Background(), "exit3", jf, JobRunOptions{
 		OutputRoot: root,
-		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "2"},
+		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
 	})
 	if err == nil {
 		t.Fatal("RunJob = nil error; want a failure for a succeeded document with a nonzero exit")
