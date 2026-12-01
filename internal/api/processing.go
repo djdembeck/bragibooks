@@ -47,6 +47,12 @@ type ProcessingService struct {
 	// runJobHook (test-only, production nil) can inject deterministic engine
 	// results into the worker's normal success/failure persistence path.
 	runJobHook func(context.Context, string, audio.JobFile, audio.JobRunOptions) (*audio.JobRunResult, error)
+	// sameRenameDomainFn (test-overridable; production sameRenameDomain)
+	// positively reports whether a rename from the reprocess input into the
+	// frozen completed directory stays on one mounted filesystem. It decides
+	// whether the pre-launch content digest is needed; nil or false captures
+	// the digest (fail-safe).
+	sameRenameDomainFn func(srcPath, completedDir string) bool
 	// bookCoversMu serializes, PER BOOK, the enqueue's snapshot read against
 	// a capture's snapshot write + superseded-cover prune: without it a
 	// capture could prune the cover file in the gap between the enqueue's
@@ -147,13 +153,14 @@ type jobState struct {
 // error and their books reset to 'pending' so they can be re-queued.
 func NewProcessingService(db *sql.DB, proc *audio.Processor, numWorkers int) *ProcessingService {
 	s := &ProcessingService{
-		db:          db,
-		proc:        proc,
-		workers:     numWorkers,
-		jobs:        make(map[string]*jobState),
-		workerCh:    make(chan *models.ProcessingJob, 100),
-		dispatching: make(map[string]struct{}),
-		dispatchSig: make(chan struct{}, 1),
+		db:                 db,
+		proc:               proc,
+		workers:            numWorkers,
+		jobs:               make(map[string]*jobState),
+		workerCh:           make(chan *models.ProcessingJob, 100),
+		dispatching:        make(map[string]struct{}),
+		dispatchSig:        make(chan struct{}, 1),
+		sameRenameDomainFn: sameRenameDomain,
 	}
 	s.sweepOrphans()
 	return s
@@ -1638,6 +1645,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		return
 	}
 
+	var reprocessEvidence reprocessContentEvidence
 	if args.ReprocessInput != nil {
 		if len(args.SrcPaths) != 1 {
 			failInvalidStored(errors.New("moved-source provenance requires exactly one input"))
@@ -1647,7 +1655,13 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 			failInvalidStored(errors.New("reprocess input has no verified file identity"))
 			return
 		}
-		path, identity, err := verifyMovedSource(*args.ReprocessInput)
+		// A completion in another mount domain may be an EXDEV copy, so bind
+		// the input's content now, from its already-verified handle, before
+		// the engine can consume it. Same-domain completion cannot copy, so
+		// skip the full read; the post-run identity match covers it.
+		capture := completedDir != "" &&
+			(s.sameRenameDomainFn == nil || !s.sameRenameDomainFn(args.SrcPaths[0], completedDir))
+		path, identity, evidence, err := verifyMovedSourceContent(*args.ReprocessInput, capture)
 		if err != nil || filepath.Clean(path) != filepath.Clean(args.SrcPaths[0]) {
 			if err == nil {
 				err = errors.New("moved-source path does not match the queued input")
@@ -1656,6 +1670,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 			return
 		}
 		args.ReprocessInput.Identity = identity
+		reprocessEvidence = evidence
 	}
 
 	// runCtx (the per-job cancellation context, not the worker's): the
@@ -1762,6 +1777,21 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		args.MovedSourcePath = result.MovedSourcePath
 		args.MovedSource = &movedSourceProvenance{
 			Root: result.MovedSourceRoot, Relative: result.MovedSourceRelative, Identity: result.MovedSourceIdentity,
+		}
+	}
+	// The engine archives a successful input in the job's frozen completed
+	// directory, and no file mode rewrites the retained ReprocessInput. When
+	// this reprocess's verified input now lives only as the identity matching
+	// completed entry (or, after a cross-device copy, as an entry whose
+	// content matches the digest captured from the input handle), persist that
+	// verified location (and the src path it is bound to) so the next
+	// reprocess resolves it instead of reporting the old path missing. A
+	// missing, unreadable, or changed entry leaves the record untouched and
+	// the next reprocess fails closed.
+	if args.ReprocessInput != nil {
+		if reconciled, paths, ok := reconcileReprocessInputAfterRun(*args.ReprocessInput, args.SrcPaths, completedDir, reprocessEvidence); ok {
+			args.ReprocessInput = &reconciled
+			args.SrcPaths = paths
 		}
 	}
 	argsJSON, argsJSONErr := json.Marshal(args)

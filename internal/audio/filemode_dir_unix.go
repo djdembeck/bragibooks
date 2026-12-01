@@ -20,6 +20,17 @@ func linkSupportUnavailable(err error) bool {
 	return errors.Is(err, unix.EPERM) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EMLINK)
 }
 
+// stagingStat fstats an opened directory handle, so the result binds to the
+// directory the handle refers to, not to a pathname lookup a concurrent
+// same-path replacement could slip between.
+func stagingStat(staging *os.File) (unix.Stat_t, bool) {
+	var st unix.Stat_t
+	if err := unix.Fstat(int(staging.Fd()), &st); err != nil {
+		return unix.Stat_t{}, false
+	}
+	return st, true
+}
+
 func openDirectoryAt(dir *os.File, name string) (*os.File, error) {
 	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, os.PathSeparator) {
 		return nil, errors.New("directory entry name must be a single path component")

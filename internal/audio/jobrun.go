@@ -654,8 +654,10 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 
 	failFinal := func(err error) (*JobRunResult, error) {
 		if finalMode.transaction != nil {
-			if rollbackErr := finalMode.transaction.rollback(); rollbackErr != nil {
+			if rollbackWarning, rollbackErr := finalMode.transaction.rollback(); rollbackErr != nil {
 				err = fmt.Errorf("%w; %v", err, rollbackErr)
+			} else if rollbackWarning != "" {
+				result.Warnings = append(result.Warnings, rollbackWarning)
 			}
 		}
 		result.PrimaryOutput = ""
@@ -705,15 +707,24 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 		if source == nil {
 			return failFinal(errors.New("published symlink has no validated source"))
 		}
+		// The published link targets the source location applyFileMode
+		// verified at finalization time (stagingSource), which may be the
+		// engine's CompletedDir entry when the engine moved the input.
+		// The trust and containment checks must cover THAT location, not
+		// only the original input path the engine may no longer occupy.
+		staged := finalMode.stagingSource
+		if staged.absolute == "" {
+			staged = source.input
+		}
 		trustSource := opts.fileModeHooks.symlinkTargetTrusted
 		if trustSource == nil {
 			trustSource = trustedSymlinkTarget
 		}
-		if !trustSource(source.input.absolute, source.identity) {
+		if !trustSource(staged.absolute, source.identity) {
 			return failFinal(errors.New("published symlink source is no longer trusted"))
 		}
-		canonicalRoot, rootErr := filepath.EvalSymlinks(source.input.rootPath)
-		canonicalSource, sourceErr := filepath.EvalSymlinks(source.input.absolute)
+		canonicalRoot, rootErr := filepath.EvalSymlinks(staged.rootPath)
+		canonicalSource, sourceErr := filepath.EvalSymlinks(staged.absolute)
 		publishedTarget, targetErr := filepath.EvalSymlinks(audioPath)
 		if rootErr != nil || sourceErr != nil || targetErr != nil ||
 			!filepath.IsAbs(canonicalRoot) || !withinRoot(canonicalRoot, canonicalSource) ||

@@ -30,8 +30,7 @@ type fileModeTransaction struct {
 	outputInstalled     bool
 	stagedInstalled     bool
 	mode                string
-	restoreSymlink      func(root *os.Root, backup, output string) error
-	recoveryDirRemove   func(dir *os.File, name string) error
+	hooks               fileModeHooks
 	sourceID            fileID
 	current             *currentSource
 	sourceClaim         string
@@ -47,27 +46,45 @@ type fileModeTransaction struct {
 	closed              bool
 }
 
-func newFileModeTransaction(parent *os.Root, outputDir *os.File, parentPath, outputName string, outputID fileID, sourceID fileID, current *currentSource, mode string, sidecars []sidecarBackup) (*fileModeTransaction, error) {
+func newFileModeTransaction(parent *os.Root, outputDir *os.File, parentPath, outputName string, outputID fileID, sourceID fileID, current *currentSource, mode string, sidecars []sidecarBackup, hooks fileModeHooks) (*fileModeTransaction, error) {
 	directory, err := newFileModeTempDir(parent)
 	if err != nil {
 		return nil, err
 	}
 	backupDir, err := openDirectoryAt(outputDir, directory)
 	if err != nil {
+		_ = parent.Remove(directory)
 		return nil, fmt.Errorf("open audio recovery directory: %w", err)
 	}
 	openedInfo, err := backupDir.Stat()
 	if err != nil {
 		_ = backupDir.Close()
+		_ = parent.Remove(directory)
 		return nil, err
 	}
 	namedInfo, err := parent.Lstat(directory)
 	if err != nil || !namedInfo.IsDir() || !os.SameFile(openedInfo, namedInfo) {
 		_ = backupDir.Close()
+		_ = parent.Remove(directory)
 		if err != nil {
 			return nil, err
 		}
 		return nil, errors.New("audio recovery directory changed")
+	}
+	// Prove the OPENED staging directory itself is private before any
+	// regular file moves into it. The check binds to the same handle every
+	// later staging operation (create, link, rename, remove) uses, so the
+	// directory verified here is the directory the files land in. A
+	// group-writable parent is valid: the staging directory's own 0700
+	// mode (or, on Windows, its ACL) is what protects its contents.
+	trusted := stagingDirectoryTrusted(backupDir)
+	if hooks.stagingDirectoryTrusted != nil {
+		trusted = hooks.stagingDirectoryTrusted(backupDir)
+	}
+	if !trusted {
+		_ = backupDir.Close()
+		_ = parent.Remove(directory)
+		return nil, errors.New("audio recovery staging directory is not private")
 	}
 	recoveryDirPath := filepath.Join(parentPath, directory)
 	return &fileModeTransaction{
@@ -84,6 +101,7 @@ func newFileModeTransaction(parent *os.Root, outputDir *os.File, parentPath, out
 		movedSourceRecover: filepath.Join(recoveryDirPath, "moved-source"),
 		originalID:         outputID,
 		mode:               mode,
+		hooks:              hooks,
 		sourceID:           sourceID,
 		current:            current,
 		sidecars:           sidecars,
@@ -101,6 +119,9 @@ func (tx *fileModeTransaction) claimOutput() error {
 	tx.claimedID, tx.claimedIDOK = fileIdentityAt(tx.backupDir, tx.originalName)
 	if !tx.claimedIDOK || !tx.claimedID.equal(tx.originalID) {
 		return errors.New("processed output changed while being claimed")
+	}
+	if tx.hooks.afterOutputClaim != nil {
+		tx.hooks.afterOutputClaim(tx)
 	}
 	return nil
 }
@@ -208,8 +229,8 @@ func (tx *fileModeTransaction) cleanupRecoveryDirectory() (string, error) {
 }
 
 func (tx *fileModeTransaction) removeRecoveryDirectory() error {
-	if tx.recoveryDirRemove != nil {
-		return tx.recoveryDirRemove(tx.outputDir, tx.backupDirectory)
+	if tx.hooks.recoveryDirRemove != nil {
+		return tx.hooks.recoveryDirRemove(tx.outputDir, tx.backupDirectory)
 	}
 	return removeDirectoryAt(tx.outputDir, tx.backupDirectory, tx.backupDir)
 }
@@ -248,9 +269,13 @@ func (tx *fileModeTransaction) recoveryLocations() []string {
 	return locations
 }
 
-func (tx *fileModeTransaction) rollback() error {
+// rollback restores everything the transaction touched. It returns a
+// warning for cleanup-only conditions (a restored file whose EMPTY recovery
+// directory remains) plus an error for genuine failures; a warning never
+// masks a failure and, on its own, does not make the rollback fail.
+func (tx *fileModeTransaction) rollback() (string, error) {
 	if tx == nil || tx.closed {
-		return nil
+		return "", nil
 	}
 	var failures []string
 	if tx.outputInstalled && tx.installedIDOK {
@@ -345,8 +370,8 @@ func (tx *fileModeTransaction) rollback() error {
 			failures = append(failures, fmt.Sprintf("processed audio recovery remains at %s (identity changed)", tx.originalRecovery))
 		} else {
 			var restoreErr error
-			if tx.mode == "symlink" && tx.restoreSymlink != nil {
-				restoreErr = tx.restoreSymlink(tx.outputParent, filepath.Join(tx.backupDirectory, tx.originalName), tx.outputName)
+			if tx.mode == "symlink" && tx.hooks.restoreSymlink != nil {
+				restoreErr = tx.hooks.restoreSymlink(tx.outputParent, filepath.Join(tx.backupDirectory, tx.originalName), tx.outputName)
 			} else {
 				restoreErr = renameFileAt(tx.backupDir, tx.originalName, tx.outputDir, tx.outputName, true)
 			}
@@ -357,10 +382,18 @@ func (tx *fileModeTransaction) rollback() error {
 			}
 		}
 	}
+	var sidecarNotices string
 	if len(tx.sidecars) > 0 && !tx.sidecarsClosed {
-		if err := restoreChapterSidecars(tx.sidecars); err != nil {
+		// A sidecar file that cannot be restored is a genuine failure; a
+		// restored file whose EMPTY recovery directory remains is a
+		// cleanup-only notice, reported alongside any cleanup warning so
+		// it never masks a failure and never turns a clean rollback into
+		// a failure.
+		notice, err := restoreChapterSidecars(tx.sidecars)
+		if err != nil {
 			failures = append(failures, err.Error())
 		}
+		sidecarNotices = notice
 		tx.sidecarsClosed = true
 	}
 	if len(failures) == 0 {
@@ -375,11 +408,11 @@ func (tx *fileModeTransaction) rollback() error {
 			locations = append(locations, tx.recoveryDirPath)
 		}
 		if tx.outputClaimed {
-			return fmt.Errorf("file-mode recovery requires attention; recovery copy retained at %s; %s", tx.originalRecovery, strings.Join(failures, "; "))
+			return sidecarNotices, fmt.Errorf("file-mode recovery requires attention; recovery copy retained at %s; %s", tx.originalRecovery, strings.Join(failures, "; "))
 		}
-		return fmt.Errorf("file-mode recovery requires attention at %s: %s", strings.Join(locations, ", "), strings.Join(failures, "; "))
+		return sidecarNotices, fmt.Errorf("file-mode recovery requires attention at %s: %s", strings.Join(locations, ", "), strings.Join(failures, "; "))
 	}
-	return nil
+	return sidecarNotices, nil
 }
 
 func (tx *fileModeTransaction) commit() string {

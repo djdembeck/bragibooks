@@ -75,6 +75,14 @@ if os.environ.get("BRAGI_TEST_DELETE_SOURCE") and jf.get("inputs"):
         os.remove(jf["inputs"][0])
     except OSError:
         pass
+if os.environ.get("BRAGI_TEST_MOVE_SOURCE") and jf.get("inputs") and jf.get("completed_directory"):
+    import shutil
+    dest = os.path.join(jf["completed_directory"], os.path.basename(jf["inputs"][0]))
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    try:
+        shutil.move(jf["inputs"][0], dest)
+    except OSError:
+        pass
 replacement = os.environ.get("BRAGI_TEST_REPLACE_SOURCE")
 if replacement and jf.get("inputs"):
     os.replace(replacement, jf["inputs"][0])

@@ -435,6 +435,41 @@ func removeDirectoryAt(dir *os.File, name string, expected *os.File) error {
 	return windows.NtSetInformationFile(windows.Handle(f.Fd()), &ioStatus, (*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), windows.FileDispositionInformation)
 }
 
+// stagingDirectoryTrusted proves an OPENED staging directory is private
+// enough to receive regular files: its owner and DACL allow no write grant
+// to an untrusted principal. The ACL is read from the opened handle, so the
+// check verifies the same directory every later staging operation uses; the
+// parent's own grants are irrelevant to the staging entry's contents.
+func stagingDirectoryTrusted(staging *os.File) bool {
+	info, err := staging.Stat()
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	sd, err := windows.GetSecurityInfo(windows.Handle(staging.Fd()), windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return false
+	}
+	owner, _, err := sd.Owner()
+	if err != nil || owner == nil {
+		return false
+	}
+	acl, _, err := sd.DACL()
+	if err != nil || acl == nil {
+		return false
+	}
+	token, err := windows.OpenCurrentProcessToken()
+	if err != nil {
+		return false
+	}
+	defer token.Close()
+	user, err := token.GetTokenUser()
+	if err != nil {
+		return false
+	}
+	return trustedWindowsACLPolicy(owner, acl, user.User.Sid)
+}
+
 func trustedSymlinkTarget(sourcePath string, expected fileID) bool {
 	canonical, err := filepath.EvalSymlinks(sourcePath)
 	if err != nil {

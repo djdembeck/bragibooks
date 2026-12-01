@@ -69,6 +69,24 @@ func ownedByCurrentUser(info os.FileInfo) bool {
 	return ok && st.Uid == uint32(unix.Geteuid())
 }
 
+// stagingDirectoryTrusted proves an OPENED staging directory is private
+// enough to receive regular files: it must be owned by a trusted principal
+// (this user or root) with no group- or other-write bits. The check is bound
+// to the opened handle (fstat), so it verifies the same directory every
+// later staging operation uses; the parent's own group-writable mode is
+// irrelevant, because the staging entry's name cannot be replaced by a
+// writer the parent grants without a sticky-bit/ownership violation.
+func stagingDirectoryTrusted(staging *os.File) bool {
+	st, ok := stagingStat(staging)
+	if !ok {
+		return false
+	}
+	if st.Uid != uint32(unix.Geteuid()) && st.Uid != 0 {
+		return false
+	}
+	return st.Mode&unix.S_IFMT == unix.S_IFDIR && st.Mode&0o022 == 0
+}
+
 func fileModeDirectoryParentSafe(parent, target *os.File) bool {
 	parentInfo, err := parent.Stat()
 	if err != nil {

@@ -967,6 +967,346 @@ func TestRepeatedCopyReprocessRetainsMovedInputIdentity(t *testing.T) {
 	}
 }
 
+// TestProcessJobReprocessReconcilesCompletedRelocation covers the copy-mode
+// reprocess chain: the engine archives the verified input in the job's frozen
+// completed directory without recording a file-mode MovedSource, so the job
+// record itself must carry the verified completed entry for the next
+// reprocess. A later completed entry with a different identity is NOT adopted:
+// the record keeps the saved identity and reprocess fails closed.
+func TestProcessJobReprocessReconcilesCompletedRelocation(t *testing.T) {
+	h, svc := newTestJobsHandler(t)
+	outputDir, priorDir, completedDir := t.TempDir(), t.TempDir(), t.TempDir()
+	cm := config.NewConfigManager()
+	cfg := cm.Config()
+	cfg.Directories.OutputDir = outputDir
+	cfg.Directories.CompletedDir = completedDir
+	cfg.Processing.PathFormat = "{title}"
+	cm.Store(cfg)
+	h.svc.Config = cm
+	svc.proc = testProcessor(&audio.Processor{
+		OutputDir: outputDir, CompletedDir: completedDir, PathFormat: "{title}", LogLevel: "info",
+	})
+	// Pin the identity-only path: a same-domain completion is a rename, so no
+	// content digest is captured and a changed identity is refused.
+	svc.sameRenameDomainFn = func(string, string) bool { return true }
+
+	prior := filepath.Join(priorDir, "book.m4b")
+	if err := os.WriteFile(prior, []byte("source"), 0o600); err != nil {
+		t.Fatalf("write prior output: %v", err)
+	}
+	priorInfo, err := os.Lstat(prior)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, ok := audio.FileIdentityFor(prior, priorInfo)
+	if !ok {
+		t.Fatal("file identity unavailable")
+	}
+	seedReprocessBook(t, h, 1, "done", prior)
+	priorArgs, err := json.Marshal(jobArgs{
+		SrcPaths:       []string{prior},
+		OutputDir:      outputDir,
+		OutputScheme:   "{title}",
+		ReprocessInput: &movedSourceProvenance{Root: priorDir, Relative: filepath.Base(prior), Identity: identity},
+	})
+	if err != nil {
+		t.Fatalf("marshal prior args: %v", err)
+	}
+	seedMergeRow(t, h, "prior-run", 1, string(priorArgs), "2026-07-03 10:00:00")
+
+	// The engine stand-in archives each successful input in the frozen
+	// completed directory. Run 1 moves the prior output (same identity); run 2
+	// replaces the completed entry with a rewritten copy (new identity), which
+	// the record must not adopt.
+	runs := 0
+	svc.runJobHook = func(_ context.Context, _ string, jf audio.JobFile, opts audio.JobRunOptions) (*audio.JobRunResult, error) {
+		runs++
+		src := jf.Inputs[0]
+		if jf.CompletedDir == nil || *jf.CompletedDir == "" {
+			return nil, fmt.Errorf("engine stand-in received no completed directory")
+		}
+		dest := filepath.Join(*jf.CompletedDir, filepath.Base(src))
+		if runs == 1 {
+			if err := os.Rename(src, dest); err != nil {
+				return nil, fmt.Errorf("relocate input: %w", err)
+			}
+		} else {
+			data, err := os.ReadFile(src)
+			if err != nil {
+				return nil, err
+			}
+			staged := dest + ".staged"
+			if err := os.WriteFile(staged, data, 0o600); err != nil {
+				return nil, err
+			}
+			if err := os.Rename(staged, dest); err != nil {
+				return nil, err
+			}
+			if filepath.Clean(src) != filepath.Clean(dest) {
+				os.Remove(src)
+			}
+		}
+		out := filepath.Join(opts.OutputRoot, "Book.m4b")
+		if err := os.WriteFile(out, []byte("output"), 0o600); err != nil {
+			return nil, err
+		}
+		return &audio.JobRunResult{PrimaryOutput: out}, nil
+	}
+	svc.RunWorkers(t.Context(), 1)
+
+	first := postReprocess(t, h, StartReprocessRequest{BookID: 1})
+	if first.Code != http.StatusOK {
+		t.Fatalf("first reprocess status=%d body=%s", first.Code, first.Body.String())
+	}
+	var firstCreated StartProcessingResponse
+	if err := json.NewDecoder(first.Body).Decode(&firstCreated); err != nil || len(firstCreated.Jobs) != 1 {
+		t.Fatalf("decode first reprocess: jobs=%+v err=%v", firstCreated.Jobs, err)
+	}
+	waitJobStatus(t, h.svc.DB, firstCreated.Jobs[0].ID, "done")
+
+	completedRoot, err := filepath.EvalSymlinks(completedDir)
+	if err != nil {
+		t.Fatalf("resolve completed dir: %v", err)
+	}
+	archived := filepath.Join(completedRoot, filepath.Base(prior))
+	relocated := newestJobArgs(t, h.svc.DB, 1)
+	if relocated.MovedSource != nil {
+		t.Fatalf("copy reprocess recorded a file-mode moved source: %+v", relocated.MovedSource)
+	}
+	if relocated.ReprocessInput == nil || !relocated.ReprocessInput.Identity.Equal(identity) ||
+		relocated.ReprocessInput.Root != completedRoot || relocated.ReprocessInput.Relative != filepath.Base(prior) {
+		t.Fatalf("reconciled reprocess input = %+v; want the identity-matching completed entry", relocated.ReprocessInput)
+	}
+	if len(relocated.SrcPaths) != 1 || relocated.SrcPaths[0] != archived {
+		t.Fatalf("reconciled src_paths = %v; want [%s]", relocated.SrcPaths, archived)
+	}
+	if _, err := os.Stat(prior); !os.IsNotExist(err) {
+		t.Fatalf("prior output %q still exists after engine relocation (err %v)", prior, err)
+	}
+	var preview reprocessPreviewWire
+	if err := json.NewDecoder(getReprocess(t, h, 1).Body).Decode(&preview); err != nil {
+		t.Fatal(err)
+	}
+	if preview.Inputs == nil || preview.Inputs.Found != 1 || preview.Inputs.FoundInMoved != 1 || len(preview.Inputs.Missing) != 0 {
+		t.Fatalf("post-relocation preview = %+v; want the verified completed entry", preview.Inputs)
+	}
+
+	second := postReprocess(t, h, StartReprocessRequest{BookID: 1})
+	if second.Code != http.StatusOK {
+		t.Fatalf("successive reprocess status=%d body=%s", second.Code, second.Body.String())
+	}
+	var secondCreated StartProcessingResponse
+	if err := json.NewDecoder(second.Body).Decode(&secondCreated); err != nil || len(secondCreated.Jobs) != 1 {
+		t.Fatalf("decode second reprocess: jobs=%+v err=%v", secondCreated.Jobs, err)
+	}
+	waitJobStatus(t, h.svc.DB, secondCreated.Jobs[0].ID, "done")
+
+	replacedInfo, err := os.Lstat(archived)
+	if err != nil {
+		t.Fatalf("stat rewritten completed entry: %v", err)
+	}
+	replacedID, ok := audio.FileIdentityFor(archived, replacedInfo)
+	if !ok || replacedID.Equal(identity) {
+		t.Fatalf("completed entry identity = %+v ok=%v; want a different file than the saved identity", replacedID, ok)
+	}
+	after := newestJobArgs(t, h.svc.DB, 1)
+	if after.ReprocessInput == nil || !after.ReprocessInput.Identity.Equal(identity) ||
+		len(after.SrcPaths) != 1 || after.SrcPaths[0] != archived {
+		t.Fatalf("identity mismatch rewrote the record: input=%+v src=%v", after.ReprocessInput, after.SrcPaths)
+	}
+	preview = reprocessPreviewWire{}
+	if err := json.NewDecoder(getReprocess(t, h, 1).Body).Decode(&preview); err != nil {
+		t.Fatal(err)
+	}
+	if preview.Inputs == nil || preview.Inputs.Found != 0 || len(preview.Inputs.Missing) != 1 {
+		t.Fatalf("identity-mismatch preview = %+v; want the input refused", preview.Inputs)
+	}
+	before := jobCountForBook(t, h.svc.DB, 1)
+	if w := postReprocess(t, h, StartReprocessRequest{BookID: 1}); w.Code != http.StatusBadRequest ||
+		!strings.Contains(w.Body.String(), "Moved source could not be verified") {
+		t.Fatalf("identity-mismatch enqueue status=%d body=%s; want 400 + verified-source refusal", w.Code, w.Body.String())
+	}
+	if got := jobCountForBook(t, h.svc.DB, 1); got != before {
+		t.Fatalf("identity-mismatch enqueue created a job: count %d -> %d", before, got)
+	}
+}
+
+// TestProcessJobReprocessAdoptsCrossDeviceCopy covers the engine's EXDEV
+// fallback: completed-directory relocation by copy+delete leaves a different
+// inode, so the saved identity cannot match. The digest captured from the
+// verified input handle before launch proves the same bytes landed in the
+// completed directory, and the record adopts the entry's ACTUAL identity. A
+// later copy whose content differs is refused: the record keeps the saved
+// identity and reprocess fails closed.
+func TestProcessJobReprocessAdoptsCrossDeviceCopy(t *testing.T) {
+	h, svc := newTestJobsHandler(t)
+	outputDir, priorDir, completedDir := t.TempDir(), t.TempDir(), t.TempDir()
+	cm := config.NewConfigManager()
+	cfg := cm.Config()
+	cfg.Directories.OutputDir = outputDir
+	cfg.Directories.CompletedDir = completedDir
+	cfg.Processing.PathFormat = "{title}"
+	cm.Store(cfg)
+	h.svc.Config = cm
+	svc.proc = testProcessor(&audio.Processor{
+		OutputDir: outputDir, CompletedDir: completedDir, PathFormat: "{title}", LogLevel: "info",
+	})
+	// Force the cross-device decision a second filesystem would produce: the
+	// test media lives on one mount, so the real probe would call this same
+	// domain and skip the digest.
+	svc.sameRenameDomainFn = func(string, string) bool { return false }
+
+	prior := filepath.Join(priorDir, "book.m4b")
+	if err := os.WriteFile(prior, []byte("source bytes"), 0o600); err != nil {
+		t.Fatalf("write prior output: %v", err)
+	}
+	priorInfo, err := os.Lstat(prior)
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalIdentity, ok := audio.FileIdentityFor(prior, priorInfo)
+	if !ok {
+		t.Fatal("file identity unavailable")
+	}
+	seedReprocessBook(t, h, 1, "done", prior)
+	priorArgs, err := json.Marshal(jobArgs{
+		SrcPaths:       []string{prior},
+		OutputDir:      outputDir,
+		OutputScheme:   "{title}",
+		ReprocessInput: &movedSourceProvenance{Root: priorDir, Relative: filepath.Base(prior), Identity: originalIdentity},
+	})
+	if err != nil {
+		t.Fatalf("marshal prior args: %v", err)
+	}
+	seedMergeRow(t, h, "prior-run", 1, string(priorArgs), "2026-07-03 10:00:00")
+
+	// The engine stand-in emulates move_completed_files' EXDEV branch: copy to
+	// a staging name in the completed directory, rename it into place (new
+	// inode), then delete the source. Run 1 copies the same bytes; run 2
+	// copies different bytes.
+	runs := 0
+	svc.runJobHook = func(_ context.Context, _ string, jf audio.JobFile, opts audio.JobRunOptions) (*audio.JobRunResult, error) {
+		runs++
+		src := jf.Inputs[0]
+		if jf.CompletedDir == nil || *jf.CompletedDir == "" {
+			return nil, fmt.Errorf("engine stand-in received no completed directory")
+		}
+		content := []byte("replacement bytes")
+		if runs == 1 {
+			data, err := os.ReadFile(src)
+			if err != nil {
+				return nil, err
+			}
+			content = data
+		}
+		dest := filepath.Join(*jf.CompletedDir, filepath.Base(src))
+		staged := dest + ".staged"
+		if err := os.WriteFile(staged, content, 0o600); err != nil {
+			return nil, err
+		}
+		if err := os.Rename(staged, dest); err != nil {
+			return nil, err
+		}
+		if filepath.Clean(src) != filepath.Clean(dest) {
+			if err := os.Remove(src); err != nil {
+				return nil, err
+			}
+		}
+		out := filepath.Join(opts.OutputRoot, "Book.m4b")
+		if err := os.WriteFile(out, []byte("output"), 0o600); err != nil {
+			return nil, err
+		}
+		return &audio.JobRunResult{PrimaryOutput: out}, nil
+	}
+	svc.RunWorkers(t.Context(), 1)
+
+	first := postReprocess(t, h, StartReprocessRequest{BookID: 1})
+	if first.Code != http.StatusOK {
+		t.Fatalf("first reprocess status=%d body=%s", first.Code, first.Body.String())
+	}
+	var firstCreated StartProcessingResponse
+	if err := json.NewDecoder(first.Body).Decode(&firstCreated); err != nil || len(firstCreated.Jobs) != 1 {
+		t.Fatalf("decode first reprocess: jobs=%+v err=%v", firstCreated.Jobs, err)
+	}
+	waitJobStatus(t, h.svc.DB, firstCreated.Jobs[0].ID, "done")
+
+	completedRoot, err := filepath.EvalSymlinks(completedDir)
+	if err != nil {
+		t.Fatalf("resolve completed dir: %v", err)
+	}
+	archived := filepath.Join(completedRoot, filepath.Base(prior))
+	archivedInfo, err := os.Lstat(archived)
+	if err != nil {
+		t.Fatalf("stat completed entry: %v", err)
+	}
+	copiedIdentity, ok := audio.FileIdentityFor(archived, archivedInfo)
+	if !ok {
+		t.Fatal("completed entry identity unavailable")
+	}
+	if copiedIdentity.Equal(originalIdentity) {
+		t.Fatal("completed entry kept the source identity; the copy path was not exercised")
+	}
+	adopted := newestJobArgs(t, h.svc.DB, 1)
+	if adopted.MovedSource != nil {
+		t.Fatalf("copy reprocess recorded a file-mode moved source: %+v", adopted.MovedSource)
+	}
+	if adopted.ReprocessInput == nil || !adopted.ReprocessInput.Identity.Equal(copiedIdentity) ||
+		adopted.ReprocessInput.Root != completedRoot || adopted.ReprocessInput.Relative != filepath.Base(prior) {
+		t.Fatalf("cross-device adoption = %+v; want the completed entry with its copied identity %+v", adopted.ReprocessInput, copiedIdentity)
+	}
+	if len(adopted.SrcPaths) != 1 || adopted.SrcPaths[0] != archived {
+		t.Fatalf("cross-device src_paths = %v; want [%s]", adopted.SrcPaths, archived)
+	}
+	if _, err := os.Stat(prior); !os.IsNotExist(err) {
+		t.Fatalf("prior output %q still exists after the emulated copy+delete (err %v)", prior, err)
+	}
+	var preview reprocessPreviewWire
+	if err := json.NewDecoder(getReprocess(t, h, 1).Body).Decode(&preview); err != nil {
+		t.Fatal(err)
+	}
+	if preview.Inputs == nil || preview.Inputs.Found != 1 || preview.Inputs.FoundInMoved != 1 || len(preview.Inputs.Missing) != 0 {
+		t.Fatalf("post-copy preview = %+v; want the verified completed entry", preview.Inputs)
+	}
+
+	second := postReprocess(t, h, StartReprocessRequest{BookID: 1})
+	if second.Code != http.StatusOK {
+		t.Fatalf("successive reprocess status=%d body=%s", second.Code, second.Body.String())
+	}
+	var secondCreated StartProcessingResponse
+	if err := json.NewDecoder(second.Body).Decode(&secondCreated); err != nil || len(secondCreated.Jobs) != 1 {
+		t.Fatalf("decode second reprocess: jobs=%+v err=%v", secondCreated.Jobs, err)
+	}
+	waitJobStatus(t, h.svc.DB, secondCreated.Jobs[0].ID, "done")
+
+	replaced, err := os.ReadFile(archived)
+	if err != nil {
+		t.Fatalf("read rewritten completed entry: %v", err)
+	}
+	if string(replaced) != "replacement bytes" {
+		t.Fatalf("completed entry content = %q; want the emulated different content", replaced)
+	}
+	after := newestJobArgs(t, h.svc.DB, 1)
+	if after.ReprocessInput == nil || !after.ReprocessInput.Identity.Equal(copiedIdentity) ||
+		len(after.SrcPaths) != 1 || after.SrcPaths[0] != archived {
+		t.Fatalf("differing content rewrote the record: input=%+v src=%v", after.ReprocessInput, after.SrcPaths)
+	}
+	preview = reprocessPreviewWire{}
+	if err := json.NewDecoder(getReprocess(t, h, 1).Body).Decode(&preview); err != nil {
+		t.Fatal(err)
+	}
+	if preview.Inputs == nil || preview.Inputs.Found != 0 || len(preview.Inputs.Missing) != 1 {
+		t.Fatalf("differing-content preview = %+v; want the input refused", preview.Inputs)
+	}
+	before := jobCountForBook(t, h.svc.DB, 1)
+	if w := postReprocess(t, h, StartReprocessRequest{BookID: 1}); w.Code != http.StatusBadRequest ||
+		!strings.Contains(w.Body.String(), "Moved source could not be verified") {
+		t.Fatalf("differing-content enqueue status=%d body=%s; want 400 + verified-source refusal", w.Code, w.Body.String())
+	}
+	if got := jobCountForBook(t, h.svc.DB, 1); got != before {
+		t.Fatalf("differing-content enqueue created a job: count %d -> %d", before, got)
+	}
+}
+
 func TestMovedProvenancePreservesWhitespacePaths(t *testing.T) {
 	base := t.TempDir()
 	root := filepath.Join(base, "output ")

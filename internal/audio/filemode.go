@@ -362,6 +362,10 @@ type sidecarBackup struct {
 	backup     string
 	identity   fileID
 	recoveryAt string
+	// cleanupRemove, when set, removes this backup's (now empty) recovery
+	// directory in place of the platform call. Bound per backup at capture
+	// time so restore and cleanup share one seam.
+	cleanupRemove func(backup *sidecarBackup) error
 }
 
 func (b *sidecarBackup) close() {
@@ -382,6 +386,9 @@ func (b *sidecarBackup) close() {
 func removeSidecarBackupDirectory(backup *sidecarBackup) error {
 	if backup.backupDir == nil {
 		return errors.New("chapter sidecar backup directory handle is unavailable")
+	}
+	if backup.cleanupRemove != nil {
+		return backup.cleanupRemove(backup)
 	}
 	return removeDirectoryAt(backup.dir, backup.directory, backup.backupDir)
 }
@@ -476,7 +483,7 @@ func backupChapterSidecars(root *os.Root, rootPath string, sidecars []string, ho
 		}
 		recoveryAt := filepath.Join(parentPath, tmp, name)
 		if err := renameFileAt(dir, name, backupDir, name, true); err != nil {
-			backup := sidecarBackup{parent: parent, dir: dir, backupDir: backupDir, directory: tmp, original: name, backup: name, identity: identity, recoveryAt: recoveryAt}
+			backup := sidecarBackup{parent: parent, dir: dir, backupDir: backupDir, directory: tmp, original: name, backup: name, identity: identity, recoveryAt: recoveryAt, cleanupRemove: hooks.sidecarCleanupRemove}
 			_ = removeSidecarBackupDirectory(&backup)
 			backup.close()
 			return backups, err
@@ -494,7 +501,7 @@ func backupChapterSidecars(root *os.Root, rootPath string, sidecars []string, ho
 			} else {
 				restoreErr = errors.New("chapter sidecar recovery identity is unavailable")
 			}
-			backup := sidecarBackup{parent: parent, dir: dir, backupDir: backupDir, directory: tmp, original: name, backup: name, identity: identity, recoveryAt: recoveryAt}
+			backup := sidecarBackup{parent: parent, dir: dir, backupDir: backupDir, directory: tmp, original: name, backup: name, identity: identity, recoveryAt: recoveryAt, cleanupRemove: hooks.sidecarCleanupRemove}
 			if restoreErr != nil {
 				backups = append(backups, backup)
 				return backups, fmt.Errorf("chapter sidecar changed during finalization; recovery file retained at %s (restore failed: %v)", recoveryAt, restoreErr)
@@ -506,16 +513,24 @@ func backupChapterSidecars(root *os.Root, rootPath string, sidecars []string, ho
 			backup.close()
 			return backups, errors.New("chapter sidecar changed during finalization")
 		}
-		backups = append(backups, sidecarBackup{
+		backup := sidecarBackup{
 			parent: parent, dir: dir, backupDir: backupDir, directory: tmp, original: name, backup: name,
-			identity: identity, recoveryAt: recoveryAt,
-		})
+			identity: identity, recoveryAt: recoveryAt, cleanupRemove: hooks.sidecarCleanupRemove,
+		}
+		if hooks.afterSidecarBackup != nil {
+			hooks.afterSidecarBackup(&backup)
+		}
+		backups = append(backups, backup)
 	}
 	return backups, nil
 }
 
-func restoreChapterSidecars(backups []sidecarBackup) error {
-	var failures []string
+// restoreChapterSidecars puts each backed-up sidecar back at its original
+// path. A file that cannot be restored is a genuine failure (the error); a
+// restored file whose EMPTY recovery directory cannot be removed is a
+// cleanup-only warning (the return string), never a failure.
+func restoreChapterSidecars(backups []sidecarBackup) (string, error) {
+	var failures, warnings []string
 	for i := len(backups) - 1; i >= 0; i-- {
 		backup := &backups[i]
 		currentID, ok := fileIdentityAt(backup.backupDir, backup.backup)
@@ -528,20 +543,20 @@ func restoreChapterSidecars(backups []sidecarBackup) error {
 			continue
 		}
 		if err := removeSidecarBackupDirectory(backup); err != nil {
-			failures = append(failures, fmt.Sprintf("%s (empty recovery directory retained: %v)", filepath.Dir(backup.recoveryAt), err))
+			warnings = append(warnings, fmt.Sprintf("empty sidecar recovery directory remains at %s (directory removal refused; no files retained)", filepath.Dir(backup.recoveryAt)))
 		}
 	}
 	for i := range backups {
 		backups[i].close()
 	}
 	if len(failures) > 0 {
-		return fmt.Errorf("chapter sidecar recovery files retained at %s", strings.Join(failures, ", "))
+		return strings.Join(warnings, "; "), fmt.Errorf("chapter sidecar recovery files retained at %s", strings.Join(failures, ", "))
 	}
-	return nil
+	return strings.Join(warnings, "; "), nil
 }
 
 func cleanupChapterSidecars(backups []sidecarBackup) string {
-	var retained []string
+	var retained, warnings []string
 	for i := range backups {
 		backup := &backups[i]
 		currentID, ok := fileIdentityAt(backup.backupDir, backup.backup)
@@ -550,14 +565,17 @@ func cleanupChapterSidecars(backups []sidecarBackup) string {
 		} else if err := removeFileAt(backup.backupDir, backup.backup); err != nil {
 			retained = append(retained, backup.recoveryAt)
 		} else if err := removeSidecarBackupDirectory(backup); err != nil {
-			retained = append(retained, filepath.Dir(backup.recoveryAt))
+			// The backup file is removed; only its EMPTY directory remains.
+			// A cleanup-only condition, reported as a warning, never as a
+			// retained recovery file.
+			warnings = append(warnings, fmt.Sprintf("empty sidecar recovery directory remains at %s (directory removal refused; no files retained)", filepath.Dir(backup.recoveryAt)))
 		}
 		backup.close()
 	}
 	if len(retained) > 0 {
 		return "chapter sidecar recovery files remain at " + strings.Join(retained, ", ")
 	}
-	return ""
+	return strings.Join(warnings, "; ")
 }
 
 type fileModeOutcome struct {
@@ -568,6 +586,12 @@ type fileModeOutcome struct {
 	outputIdentity  fileID
 	outputIDOK      bool
 	transaction     *fileModeTransaction
+	// stagingSource is the location applyFileMode verified the source at
+	// finalization time. For a published symlink it is the file the link
+	// targets, which may be the engine's CompletedDir entry rather than the
+	// original input path: the final trust check must cover that location
+	// too, not only the captured input.
+	stagingSource sourceLocation
 }
 
 type fileModeHooks struct {
@@ -591,6 +615,44 @@ type fileModeHooks struct {
 	// deterministic directory-removal refusal, modeling a group-writable
 	// output directory without the sticky bit.
 	recoveryDirRemove func(dir *os.File, name string) error
+	// sidecarCleanupRemove, when set, removes a sidecar backup's (now
+	// empty) recovery directory in place of the platform call. Tests use
+	// it to inject a deterministic empty-directory refusal while a
+	// genuine restore failure is injected through the same transaction's
+	// other seams.
+	sidecarCleanupRemove func(backup *sidecarBackup) error
+	// stagingDirectoryTrusted, when set, reports whether the opened
+	// recovery staging directory is private enough to receive regular
+	// files. It is checked on the opened handle before the first file
+	// moves into staging. Tests use it to inject a deterministic
+	// refusal; production binds the check to the same handle every
+	// staging operation already uses.
+	stagingDirectoryTrusted func(staging *os.File) bool
+	// afterOutputClaim, when set, runs after the processed output has
+	// been claimed into staging and before the staged entry is
+	// installed at the output name. Tests use it to re-occupy the
+	// output name so the no-replace install must refuse.
+	afterOutputClaim func(tx *fileModeTransaction)
+	// afterSidecarBackup, when set, runs after a sidecar is safely in
+	// its recovery directory. Tests use it to arrange a deterministic
+	// restore failure (for example removing the backup) so the
+	// rollback must report a genuine restore error.
+	afterSidecarBackup func(backup *sidecarBackup)
+}
+
+// appendNotices joins cleanup-only notices (for example a retained empty
+// recovery directory) onto a user-facing cause string.
+func appendNotices(cause string, notices ...string) string {
+	var kept []string
+	for _, notice := range notices {
+		if notice != "" {
+			kept = append(kept, notice)
+		}
+	}
+	if len(kept) == 0 {
+		return cause
+	}
+	return cause + "; " + strings.Join(kept, "; ")
 }
 
 func applyFileMode(root *os.Root, rootPath, relative string, outputID fileID, outputIDOK bool, outputParentInfo os.FileInfo, source *fileModeSource, sourceWarning string, mode string, chapterSidecars []string, hooks fileModeHooks) (fileModeOutcome, error) {
@@ -668,34 +730,35 @@ func applyFileMode(root *os.Root, rootPath, relative string, outputID fileID, ou
 
 	backups, err := backupChapterSidecars(root, rootPath, chapterSidecars, hooks)
 	if err != nil {
-		if restoreErr := restoreChapterSidecars(backups); restoreErr != nil {
+		restoreWarning, restoreErr := restoreChapterSidecars(backups)
+		if restoreErr != nil {
 			return fileModeOutcome{}, fmt.Errorf("file mode %q: %v; %w", mode, err, restoreErr)
 		}
-		return fallback(fmt.Sprintf("chapter sidecar could not be moved safely: %v", err))
+		return fallback(appendNotices(fmt.Sprintf("chapter sidecar could not be moved safely: %v", err), restoreWarning))
 	}
 	restoreSidecars := func(cause string) (fileModeOutcome, error) {
-		if restoreErr := restoreChapterSidecars(backups); restoreErr != nil {
+		restoreWarning, restoreErr := restoreChapterSidecars(backups)
+		if restoreErr != nil {
 			return fileModeOutcome{}, fmt.Errorf("file mode %q: %s; %w", mode, cause, restoreErr)
 		}
-		return fallback(cause)
+		return fallback(appendNotices(cause, restoreWarning))
 	}
 	removedSidecars := append([]string(nil), chapterSidecars...)
 
-	tx, err := newFileModeTransaction(outputParent, outputDir, outputParentPath, outputName, outputID, source.identity, current, mode, backups)
+	tx, err := newFileModeTransaction(outputParent, outputDir, outputParentPath, outputName, outputID, source.identity, current, mode, backups, hooks)
 	if err != nil {
 		return restoreSidecars(fmt.Sprintf("file mode %q: could not secure recovery data: %v", mode, err))
 	}
-	tx.restoreSymlink = hooks.restoreSymlink
-	tx.recoveryDirRemove = hooks.recoveryDirRemove
 	handlesTransferred = true
 	rollback := func(reason string, allowFallback bool) (fileModeOutcome, error) {
-		if err := tx.rollback(); err != nil {
-			return fileModeOutcome{}, fmt.Errorf("%s; %w", reason, err)
+		warning, err := tx.rollback()
+		if err != nil {
+			return fileModeOutcome{}, fmt.Errorf("%s; %w", appendNotices(reason, warning), err)
 		}
 		if allowFallback {
-			return fallback(reason)
+			return fallback(appendNotices(reason, warning))
 		}
-		return fileModeOutcome{}, errors.New(reason)
+		return fileModeOutcome{}, errors.New(appendNotices(reason, warning))
 	}
 
 	switch mode {
@@ -749,7 +812,11 @@ func applyFileMode(root *os.Root, rootPath, relative string, outputID fileID, ou
 		tx.stagedInstalled = true
 		tx.installedID = source.identity
 		tx.installedIDOK = true
-		if err := renameFileAt(tx.backupDir, tx.installedName, outputDir, outputName, false); err != nil {
+		// The claim moved the validated output out of outputName, so the
+		// name is free and the install must not clobber anything that
+		// reappeared: no-replace turns a re-occupied name into a safe
+		// rollback, never an overwrite.
+		if err := renameFileAt(tx.backupDir, tx.installedName, outputDir, outputName, true); err != nil {
 			return rollback(fmt.Sprintf("file mode move: %v", err), true)
 		}
 		tx.stagedInstalled = false
@@ -764,7 +831,7 @@ func applyFileMode(root *os.Root, rootPath, relative string, outputID fileID, ou
 		return fileModeOutcome{
 			warning: "file mode move applied — the output carries the source's own bytes; fetched metadata was not applied",
 			applied: true, movedSourcePath: filepath.Join(rootPath, relative), removedSidecars: removedSidecars,
-			outputIdentity: installedID, outputIDOK: true, transaction: tx,
+			outputIdentity: installedID, outputIDOK: true, transaction: tx, stagingSource: current.location,
 		}, nil
 
 	case "hardlink":
@@ -781,7 +848,11 @@ func applyFileMode(root *os.Root, rootPath, relative string, outputID fileID, ou
 		if err := tx.claimOutput(); err != nil {
 			return rollback(fmt.Sprintf("file mode hardlink: %v", err), false)
 		}
-		if err := renameFileAt(tx.backupDir, tx.installedName, outputDir, outputName, false); err != nil {
+		// The claim moved the validated output out of outputName, so the
+		// name is free and the install must not clobber anything that
+		// reappeared: no-replace turns a re-occupied name into a safe
+		// rollback, never an overwrite.
+		if err := renameFileAt(tx.backupDir, tx.installedName, outputDir, outputName, true); err != nil {
 			return rollback(fmt.Sprintf("file mode hardlink: %v", err), true)
 		}
 		tx.stagedInstalled = false
@@ -793,7 +864,7 @@ func applyFileMode(root *os.Root, rootPath, relative string, outputID fileID, ou
 		return fileModeOutcome{
 			warning: "file mode hardlink applied — the output carries the source's own bytes; fetched metadata was not applied",
 			applied: true, removedSidecars: removedSidecars,
-			outputIdentity: installedID, outputIDOK: true, transaction: tx,
+			outputIdentity: installedID, outputIDOK: true, transaction: tx, stagingSource: current.location,
 		}, nil
 
 	case "symlink":
@@ -834,7 +905,11 @@ func applyFileMode(root *os.Root, rootPath, relative string, outputID fileID, ou
 		if err := tx.claimOutput(); err != nil {
 			return rollback(fmt.Sprintf("file mode symlink: %v", err), false)
 		}
-		if err := renameFileAt(tx.backupDir, tx.installedName, outputDir, outputName, false); err != nil {
+		// The claim moved the validated output out of outputName, so the
+		// name is free and the install must not clobber anything that
+		// reappeared: no-replace turns a re-occupied name into a safe
+		// rollback, never an overwrite.
+		if err := renameFileAt(tx.backupDir, tx.installedName, outputDir, outputName, true); err != nil {
 			return rollback(fmt.Sprintf("file mode symlink: %v", err), true)
 		}
 		tx.stagedInstalled = false
@@ -865,7 +940,7 @@ func applyFileMode(root *os.Root, rootPath, relative string, outputID fileID, ou
 		return fileModeOutcome{
 			warning: "file mode symlink applied — the output carries the source's own bytes; fetched metadata was not applied",
 			applied: true, removedSidecars: removedSidecars,
-			outputIdentity: installedID, outputIDOK: true, transaction: tx,
+			outputIdentity: installedID, outputIDOK: true, transaction: tx, stagingSource: current.location,
 		}, nil
 	}
 	return fallback(fmt.Sprintf("file mode %q is unsupported", mode))

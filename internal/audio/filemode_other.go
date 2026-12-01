@@ -56,3 +56,9 @@ func renameFileAt(sourceDir *os.File, sourceName string, destDir *os.File, destN
 func trustedSymlinkTarget(string, fileID) bool {
 	return false
 }
+
+// stagingDirectoryTrusted is false on platforms without rooted directory
+// handles; non-copy finalization never reaches a staging directory there.
+func stagingDirectoryTrusted(*os.File) bool {
+	return false
+}
