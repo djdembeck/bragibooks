@@ -23,6 +23,7 @@ import (
 type Processor struct {
 	mu           sync.RWMutex
 	Binary       string
+	InputDir     string
 	OutputDir    string
 	CompletedDir string
 	NumCPUs      int
@@ -113,6 +114,8 @@ type QueueSnapshot struct {
 	// Chapters is the chapter write policy ("" normalized to the
 	// documented "write" default).
 	Chapters string
+	// InputRoot is the configured source tree at the same settings instant.
+	InputRoot string
 	// OutputDir/CompletedDir/PathFormat are the effective destination
 	// globals (a blank override resolves against these).
 	OutputDir    string
@@ -139,6 +142,7 @@ func (p *Processor) QueueSnapshot() QueueSnapshot {
 	return QueueSnapshot{
 		Fields:       f,
 		Chapters:     c,
+		InputRoot:    p.InputDir,
 		OutputDir:    p.OutputDir,
 		CompletedDir: p.CompletedDir,
 		PathFormat:   p.PathFormat,
@@ -153,6 +157,7 @@ func (p *Processor) ApplyConfig(cfg *config.Config) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.Binary = cfg.M4bMerge.Binary
+	p.InputDir = cfg.Directories.InputDir
 	p.OutputDir = cfg.Directories.OutputDir
 	p.CompletedDir = cfg.Directories.CompletedDir
 	p.NumCPUs = cfg.Processing.NumCPUs
@@ -162,8 +167,8 @@ func (p *Processor) ApplyConfig(cfg *config.Config) {
 }
 
 // NewProcessor creates a Processor with the given configuration.
-func NewProcessor(binary, outputDir, completedDir string, numCPUs int, pathFormat, logLevel, fileMode string) *Processor {
-	return &Processor{
+func NewProcessor(binary, outputDir, completedDir string, numCPUs int, pathFormat, logLevel, fileMode string, inputRoot ...string) *Processor {
+	p := &Processor{
 		Binary:       binary,
 		OutputDir:    outputDir,
 		CompletedDir: completedDir,
@@ -172,6 +177,10 @@ func NewProcessor(binary, outputDir, completedDir string, numCPUs int, pathForma
 		LogLevel:     logLevel,
 		FileMode:     fileMode,
 	}
+	if len(inputRoot) > 0 {
+		p.InputDir = inputRoot[0]
+	}
+	return p
 }
 
 // ApplyWriteSelection refreshes the saved per-field metadata write selection
@@ -196,6 +205,7 @@ func (p *Processor) ApplyConfigAndSelection(cfg *config.Config) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.Binary = cfg.M4bMerge.Binary
+	p.InputDir = cfg.Directories.InputDir
 	p.OutputDir = cfg.Directories.OutputDir
 	p.CompletedDir = cfg.Directories.CompletedDir
 	p.NumCPUs = cfg.Processing.NumCPUs
@@ -220,6 +230,7 @@ func (p *Processor) ApplyConfigAndSelectionWithCapabilities(cfg *config.Config, 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.Binary = cfg.M4bMerge.Binary
+	p.InputDir = cfg.Directories.InputDir
 	p.OutputDir = cfg.Directories.OutputDir
 	p.CompletedDir = cfg.Directories.CompletedDir
 	p.NumCPUs = cfg.Processing.NumCPUs

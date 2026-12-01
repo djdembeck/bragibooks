@@ -2,6 +2,7 @@ package audio
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,6 +29,9 @@ func newFileModeProcessor(t *testing.T, mode string) (*Processor, string) {
 func runFileModeJob(t *testing.T, proc *Processor, srcName, srcBytes string) (*JobRunResult, string) {
 	t.Helper()
 	srcDir := t.TempDir()
+	if err := os.Chmod(srcDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	src := filepath.Join(srcDir, srcName)
 	if err := os.WriteFile(src, []byte(srcBytes), 0o644); err != nil {
 		t.Fatalf("write source: %v", err)
@@ -37,8 +41,9 @@ func runFileModeJob(t *testing.T, proc *Processor, srcName, srcBytes string) (*J
 	root := t.TempDir()
 	jf.OutputRoot = root
 	res, err := proc.RunJob(context.Background(), "filemode", jf, JobRunOptions{
-		OutputRoot: root,
-		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		OutputRoot:  root,
+		Identity:    EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		SourceRoots: []string{srcDir},
 	})
 	if err != nil {
 		t.Fatalf("RunJob: %v", err)
@@ -61,6 +66,9 @@ func TestFileModeMoveConsumesSource(t *testing.T) {
 	proc, _ := newFileModeProcessor(t, "move")
 	res, src := runFileModeJob(t, proc, "a.m4a", "source-bytes")
 
+	if res.MovedSourcePath != res.PrimaryOutput {
+		t.Errorf("moved source path = %q; want the published output %q", res.MovedSourcePath, res.PrimaryOutput)
+	}
 	if _, err := os.Stat(src); !os.IsNotExist(err) {
 		t.Fatalf("source %s still exists after move (err %v)", src, err)
 	}
@@ -106,6 +114,9 @@ func TestFileModeSymlinkResolvesToSource(t *testing.T) {
 	proc, _ := newFileModeProcessor(t, "symlink")
 	res, src := runFileModeJob(t, proc, "a.m4a", "source-bytes")
 
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "applied") {
+		t.Fatalf("warnings = %v; want the symlink mode applied", res.Warnings)
+	}
 	if _, err := os.Stat(src); err != nil {
 		t.Fatalf("source %s gone after symlink: %v", src, err)
 	}
@@ -149,8 +160,9 @@ func TestFileModeSymlinkedSourceFallsBackToCopy(t *testing.T) {
 			root := t.TempDir()
 			jf.OutputRoot = root
 			res, err := proc.RunJob(context.Background(), "filemode-srclink", jf, JobRunOptions{
-				OutputRoot: root,
-				Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+				OutputRoot:  root,
+				Identity:    EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+				SourceRoots: []string{srcDir},
 			})
 			if err != nil {
 				t.Fatalf("RunJob: %v", err)
@@ -242,8 +254,8 @@ func TestFileModeSourceMissingFallsBackToCopy(t *testing.T) {
 	if got := readBytes(t, res.PrimaryOutput); string(got) != "book" {
 		t.Errorf("output bytes = %q, want the engine's bytes", got)
 	}
-	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "no longer exists") {
-		t.Errorf("warnings = %v, want one naming the missing source", res.Warnings)
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "cannot be resolved") {
+		t.Errorf("warnings = %v, want one naming the unresolved source", res.Warnings)
 	}
 }
 
@@ -326,5 +338,254 @@ func TestFileModeSymlinkFailureKeepsOutput(t *testing.T) {
 	}
 	if len(res.Warnings) != 1 {
 		t.Fatalf("warnings = %v, want one failure warning", res.Warnings)
+	}
+}
+
+func TestFileModeMoveSourceReplacementKeepsProcessedCopy(t *testing.T) {
+	proc, _ := newFileModeProcessor(t, "move")
+	sourceRoot := t.TempDir()
+	src := filepath.Join(sourceRoot, "a.m4a")
+	replacement := filepath.Join(sourceRoot, "replacement")
+	if err := os.WriteFile(src, []byte("captured source"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(replacement, []byte("replacement source"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BRAGI_TEST_REPLACE_SOURCE", replacement)
+
+	jf := jobFileForRunTest()
+	jf.Inputs = []string{src}
+	root := t.TempDir()
+	jf.OutputRoot = root
+	res, err := proc.RunJob(context.Background(), "filemode-replaced-source", jf, JobRunOptions{
+		OutputRoot:  root,
+		Identity:    EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		SourceRoots: []string{sourceRoot},
+	})
+	if err != nil {
+		t.Fatalf("RunJob: %v", err)
+	}
+	if got := string(readBytes(t, res.PrimaryOutput)); got != "book" {
+		t.Errorf("output = %q; want the engine's processed copy", got)
+	}
+	if got := string(readBytes(t, src)); got != "replacement source" {
+		t.Errorf("source = %q; want the replacement left untouched", got)
+	}
+	if res.MovedSourcePath != "" || len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "source changed") {
+		t.Errorf("result = %+v; want a copy fallback for the changed source", res)
+	}
+}
+
+func TestFileModeRejectsOutputParentSwap(t *testing.T) {
+	rootPath := t.TempDir()
+	authorDir := filepath.Join(rootPath, "Author")
+	if err := os.Mkdir(authorDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	relative := filepath.Join("Author", "Title.m4b")
+	if err := os.WriteFile(filepath.Join(rootPath, relative), []byte("processed"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sourceRoot := t.TempDir()
+	sourcePath := filepath.Join(sourceRoot, "a.m4a")
+	if err := os.WriteFile(sourcePath, []byte("source"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	source, warning := captureFileModeSource([]string{sourcePath}, []string{sourceRoot}, "")
+	if source == nil || warning != "" {
+		t.Fatalf("capture source = %v, %q", source, warning)
+	}
+	defer source.close()
+	outputRoot, err := os.OpenRoot(rootPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outputRoot.Close()
+	outputInfo, err := outputRoot.Lstat(relative)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputID, outputIDOK := fileIdentity(filepath.Join(rootPath, relative), outputInfo)
+	parentInfo, err := outputRoot.Stat("Author")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	movedAuthor := filepath.Join(rootPath, "Author-original")
+	if err := os.Rename(authorDir, movedAuthor); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "Title.m4b")
+	if err := os.WriteFile(outsideFile, []byte("outside sentinel"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, authorDir); err != nil {
+		t.Fatal(err)
+	}
+
+	outcome, err := applyFileMode(outputRoot, rootPath, relative, outputID, outputIDOK, parentInfo, source, "", "move", nil, fileModeHooks{})
+	if err == nil || outcome.applied {
+		t.Fatalf("applyFileMode = %+v, %v; want a rooted-path failure without publication", outcome, err)
+	}
+	if got := string(readBytes(t, sourcePath)); got != "source" {
+		t.Errorf("source = %q; want source untouched", got)
+	}
+	if got := string(readBytes(t, outsideFile)); got != "outside sentinel" {
+		t.Errorf("outside file = %q; want sentinel untouched", got)
+	}
+	if got := string(readBytes(t, filepath.Join(movedAuthor, "Title.m4b"))); got != "processed" {
+		t.Errorf("processed copy = %q; want it retained", got)
+	}
+}
+
+func TestFileModeSymlinkRollbackFailureReturnsRecoveryError(t *testing.T) {
+	proc, _ := newFileModeProcessor(t, "symlink")
+	sourceRoot := t.TempDir()
+	if err := os.Chmod(sourceRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(sourceRoot, "a.m4a")
+	if err := os.WriteFile(src, []byte("source-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	jf := jobFileForRunTest()
+	jf.Inputs = []string{src}
+	jf.OutputRoot = root
+	res, err := proc.RunJob(context.Background(), "filemode-rollback-failure", jf, JobRunOptions{
+		OutputRoot:  root,
+		Identity:    EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		SourceRoots: []string{sourceRoot},
+		fileModeHooks: fileModeHooks{
+			afterSymlinkInstall: func() {
+				if err := os.Remove(src); err != nil {
+					t.Errorf("remove source after symlink install: %v", err)
+				}
+			},
+			restoreSymlink: func(_ *os.Root, _, _ string) error {
+				return errors.New("injected rollback failure")
+			},
+		},
+	})
+	if err == nil {
+		t.Fatal("RunJob succeeded after symlink rollback failed")
+	}
+	if res.PrimaryOutput != "" || res.StagingPreserved != root {
+		t.Errorf("result = %+v; want no reported output and retained staging", res)
+	}
+	const marker = "recovery copy retained at "
+	message := err.Error()
+	start := strings.Index(message, marker)
+	if start < 0 {
+		t.Fatalf("error %q does not identify the recovery copy", message)
+	}
+	pathAndRest := message[start+len(marker):]
+	recoveryPath, _, ok := strings.Cut(pathAndRest, ";")
+	if !ok {
+		t.Fatalf("error %q has no recovery-path boundary", message)
+	}
+	if got := string(readBytes(t, strings.TrimSpace(recoveryPath))); got != "book" {
+		t.Errorf("recovery copy = %q; want the processed engine output", got)
+	}
+}
+
+func TestFileModeDropsChapterSidecarWhenApplied(t *testing.T) {
+	for _, mode := range []string{"move", "hardlink", "symlink"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("BRAGI_TEST_WRITE_CHAPTERS", "1")
+			proc, _ := newFileModeProcessor(t, mode)
+			res, _ := runFileModeJob(t, proc, "a.m4a", "source-bytes")
+
+			sidecar := res.PrimaryOutput + ".chapters.txt"
+			if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "applied") {
+				if mode != "symlink" || len(res.Warnings) != 1 {
+					t.Fatalf("warnings = %v; want the mode applied or a documented symlink fallback", res.Warnings)
+				}
+				if _, err := os.Stat(sidecar); err != nil {
+					t.Errorf("sidecar after copy fallback = %v; want it retained", err)
+				}
+				if got := string(readBytes(t, res.PrimaryOutput)); got != "book" {
+					t.Errorf("fallback output = %q; want the engine's processed bytes", got)
+				}
+				return
+			}
+			if _, err := os.Stat(sidecar); !os.IsNotExist(err) {
+				t.Errorf("chapter sidecar still exists after source bytes replaced the audio: %v", err)
+			}
+			if len(res.OutputFiles) != 1 || res.OutputFiles[0] != res.PrimaryOutput {
+				t.Errorf("output files = %v; want only the audio after sidecar removal", res.OutputFiles)
+			}
+			if got := string(readBytes(t, res.PrimaryOutput)); got != "source-bytes" {
+				t.Errorf("output = %q; want source bytes", got)
+			}
+		})
+	}
+}
+
+func TestFileModeSourceOutsideAuthorizedRootFallsBack(t *testing.T) {
+	proc, _ := newFileModeProcessor(t, "move")
+	inputRoot := t.TempDir()
+	outside := t.TempDir()
+	src := filepath.Join(outside, "a.m4a")
+	if err := os.WriteFile(src, []byte("outside source"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(inputRoot, "alias")); err != nil {
+		t.Fatal(err)
+	}
+
+	jf := jobFileForRunTest()
+	jf.Inputs = []string{filepath.Join(inputRoot, "alias", "a.m4a")}
+	root := t.TempDir()
+	jf.OutputRoot = root
+	res, err := proc.RunJob(context.Background(), "filemode-outside-source", jf, JobRunOptions{
+		OutputRoot:  root,
+		Identity:    EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		SourceRoots: []string{inputRoot},
+	})
+	if err != nil {
+		t.Fatalf("RunJob: %v", err)
+	}
+	if got := string(readBytes(t, res.PrimaryOutput)); got != "book" {
+		t.Errorf("output = %q; want the processed copy", got)
+	}
+	if got := string(readBytes(t, src)); got != "outside source" {
+		t.Errorf("outside source = %q; want it untouched", got)
+	}
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "outside the authorized input roots") {
+		t.Errorf("warnings = %v; want authorization fallback", res.Warnings)
+	}
+}
+
+func TestFileModeSymlinkFallsBackForWritableSourceDirectory(t *testing.T) {
+	proc, _ := newFileModeProcessor(t, "symlink")
+	sourceRoot := t.TempDir()
+	if err := os.Chmod(sourceRoot, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(sourceRoot, 0o700) })
+	src := filepath.Join(sourceRoot, "a.m4a")
+	if err := os.WriteFile(src, []byte("source-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	jf := jobFileForRunTest()
+	jf.Inputs = []string{src}
+	root := t.TempDir()
+	jf.OutputRoot = root
+	res, err := proc.RunJob(context.Background(), "filemode-untrusted-symlink", jf, JobRunOptions{
+		OutputRoot:  root,
+		Identity:    EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		SourceRoots: []string{sourceRoot},
+	})
+	if err != nil {
+		t.Fatalf("RunJob: %v", err)
+	}
+	if got := string(readBytes(t, res.PrimaryOutput)); got != "book" {
+		t.Errorf("output = %q; want the processed copy", got)
+	}
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "not proven safe from less-trusted changes") {
+		t.Errorf("warnings = %v; want the symlink trust fallback", res.Warnings)
 	}
 }

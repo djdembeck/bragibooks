@@ -761,6 +761,69 @@ func TestUpdateSettingsFileModeInvalid(t *testing.T) {
 	}
 }
 
+func TestUpdateSettingsBlankFileModeUsesCopy(t *testing.T) {
+	t.Setenv("PROCESSING_FILE_MODE", "")
+	h := newTestSettingsHandler(t)
+	cfg := *h.svc.Config.Config()
+	cfg.Processing.FileMode = ""
+	h.svc.Config.Store(&cfg)
+
+	status, got := settingsRoundTrip(t, h, http.MethodGet, "/api/settings")
+	if status != http.StatusOK || got["file_mode"] != "copy" {
+		t.Fatalf("GET file_mode = %v, status %d; want copy and 200", got["file_mode"], status)
+	}
+
+	rec := doPutSettings(t, h, `{"region":"us","file_mode":""}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT blank file_mode: status = %d, want 200 (body %s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"file_mode":"copy"`) {
+		t.Errorf("PUT response %q does not normalize blank file_mode to copy", rec.Body.String())
+	}
+	var stored string
+	if err := h.svc.DB.QueryRow("SELECT file_mode FROM settings WHERE id = 1").Scan(&stored); err != nil {
+		t.Fatalf("read settings file_mode: %v", err)
+	}
+	if stored != "copy" {
+		t.Errorf("stored file_mode = %q, want copy", stored)
+	}
+}
+
+func TestUpdateSettingsDoesNotPersistFileModeEnvironmentOverride(t *testing.T) {
+	t.Setenv("PROCESSING_FILE_MODE", "move")
+	h := newTestSettingsHandler(t)
+	if _, err := h.svc.DB.Exec("INSERT INTO settings (id, file_mode) VALUES (1, 'copy')"); err != nil {
+		t.Fatalf("seed settings row: %v", err)
+	}
+	cfg := *h.svc.Config.Config()
+	cfg.Processing.FileMode = "move"
+	h.svc.Config.Store(&cfg)
+
+	status, settings := settingsRoundTrip(t, h, http.MethodGet, "/api/settings")
+	if status != http.StatusOK || settings["file_mode"] != "move" || settings["file_mode_pinned"] != true {
+		t.Fatalf("GET mode pin = %v, status %d; want move pinned", settings, status)
+	}
+	rec := doPutSettings(t, h, `{"region":"ca","file_mode":"move"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT unrelated setting: status = %d, want 200 (body %s)", rec.Code, rec.Body.String())
+	}
+	var stored string
+	if err := h.svc.DB.QueryRow("SELECT file_mode FROM settings WHERE id = 1").Scan(&stored); err != nil {
+		t.Fatalf("read settings file_mode: %v", err)
+	}
+	if stored != "copy" {
+		t.Errorf("stored file_mode = %q, want the saved copy preference", stored)
+	}
+	if got := h.svc.Config.Config().Processing.FileMode; got != "move" {
+		t.Errorf("live file_mode = %q, want the environment override", got)
+	}
+	if data, err := os.ReadFile(h.svc.Config.ConfigPath()); err != nil {
+		t.Fatalf("read saved config: %v", err)
+	} else if strings.Contains(string(data), "file_mode") {
+		t.Errorf("saved YAML contains an environment-managed file_mode: %s", data)
+	}
+}
+
 func TestUpdateSettingsOutputSchemeValidation(t *testing.T) {
 	cases := []struct {
 		name     string

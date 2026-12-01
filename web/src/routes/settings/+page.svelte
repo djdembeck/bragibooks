@@ -262,6 +262,7 @@
 	// saves of the pinned value, so render those controls read-only.
 	const fieldsPinned = $derived(!!settings?.metadata_fields_pinned);
 	const chaptersPinned = $derived(!!settings?.metadata_chapters_pinned);
+	const fileModePinned = $derived(!!settings?.file_mode_pinned);
 	const chapterPolicy = $derived(settings?.metadata_chapters || 'write');
 	function fieldChecked(field: string): boolean {
 		return selectionDefault || selectedFields.includes(field);
@@ -357,6 +358,8 @@
 			if (updated) {
 				settings.bragibooks_version = updated.bragibooks_version;
 				settings.m4b_merge_version = updated.m4b_merge_version;
+				settings.file_mode = updated.file_mode ?? settings.file_mode;
+				settings.file_mode_pinned = updated.file_mode_pinned ?? settings.file_mode_pinned;
 				// An engine-binary swap in this save re-derives the
 				// invalid-profile list server-side; copy it so the repair
 				// list tracks the live engine (the PUT response carries it
@@ -1091,7 +1094,7 @@
 
 				<div class="settings-field col-span-2">
 					<label for="file_mode" class="settings-label">Output file mode</label>
-					<select id="file_mode" bind:value={settings.file_mode}>
+					<select id="file_mode" bind:value={settings.file_mode} disabled={fileModePinned}>
 						<option value="copy">Copy — fresh file, source kept (default)</option>
 						<option value="move">Move — source consumed, no duplicate data</option>
 						<option value="hardlink">Hard link — output and source share one inode</option>
@@ -1105,6 +1108,11 @@
 						file no longer exists (for example, a completed directory moved it),
 						the run falls back to copy.
 					</p>
+					{#if fileModePinned}
+						<p class="settings-help">
+							The output file mode is set by the deployment (PROCESSING_FILE_MODE) and cannot be changed here.
+						</p>
+					{/if}
 				</div>
 			</div>
 		</section>
@@ -1421,6 +1429,7 @@
 					<span class="settings-save__result settings-save__result--ok">Settings saved.</span>
 				{:else if saveError}
 					<span class="settings-save__result settings-save__result--bad">Settings not saved.</span>
+					<a class="settings-save__error-link" href="#settings-save-error">View error details</a>
 				{:else if validationBlocked}
 					<span class="settings-save__result settings-save__result--bad">
 						Settings not saved. Fix the highlighted fields above.
@@ -1430,7 +1439,7 @@
 		</div>
 
 		{#if saveError}
-			<div class="settings-save__error">
+			<div id="settings-save-error" class="settings-save__error" tabindex="-1">
 				<Alert variant="error">
 					{saveError.message}
 					<ErrorDetail raw={saveError.raw} />
@@ -1963,6 +1972,12 @@
 
 	.settings-save__result--bad {
 		color: var(--state-red);
+	}
+
+	.settings-save__error-link {
+		color: var(--text);
+		text-decoration: underline;
+		text-underline-offset: 0.15em;
 	}
 
 	/* Failure detail below the bar: the bar's own layout stays fixed, so a

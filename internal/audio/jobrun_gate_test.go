@@ -64,11 +64,20 @@ with open(os.path.join(root, rel), "w") as f:
 m = os.environ.get("BRAGI_TEST_CHMOD_OUT")
 if m:
     os.chmod(os.path.dirname(os.path.join(root, rel)), int(m, 8))
+artifacts = [{"relative_path": rel, "kind": "audio", "exists": True}]
+if os.environ.get("BRAGI_TEST_WRITE_CHAPTERS"):
+    sidecar = rel + ".chapters.txt"
+    with open(os.path.join(root, sidecar), "w") as f:
+        f.write("release chapters")
+    artifacts.append({"relative_path": sidecar, "kind": "chapters", "exists": True})
 if os.environ.get("BRAGI_TEST_DELETE_SOURCE") and jf.get("inputs"):
     try:
         os.remove(jf["inputs"][0])
     except OSError:
         pass
+replacement = os.environ.get("BRAGI_TEST_REPLACE_SOURCE")
+if replacement and jf.get("inputs"):
+    os.replace(replacement, jf["inputs"][0])
 print(json.dumps({
     "schema_version": 1,
     "resolver_version": "` + resolverVersion + `",
@@ -76,7 +85,7 @@ print(json.dumps({
     "groups": [{
         "group": "main",
         "outcome": "succeeded",
-        "artifacts": [{"relative_path": rel, "kind": "audio", "exists": True}],
+        "artifacts": artifacts,
         "files_moved": True
     }]
 }))

@@ -613,8 +613,13 @@ describe('settings save result at the save bar', () => {
 		// stretch it.
 		expect(status().textContent).toContain('Settings not saved.');
 		expect(status().textContent).not.toContain('not writable');
+		const link = status().querySelector<HTMLAnchorElement>('.settings-save__error-link');
+		expect(link?.textContent).toBe('View error details');
+		if (!link) throw new Error('failure detail link not rendered');
 		const detail = target.querySelector('.settings-save__error');
 		if (!detail) throw new Error('failure detail not rendered');
+		expect(link.hash).toBe(`#${detail.id}`);
+		expect(detail.id).toBe('settings-save-error');
 		// Detail comes AFTER the bar, so the button cannot be pushed.
 		const bar = target.querySelector('.settings-save')!;
 		expect(bar.compareDocumentPosition(detail) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();

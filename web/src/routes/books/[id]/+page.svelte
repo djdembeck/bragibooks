@@ -390,6 +390,9 @@
 
 	function foundBreakdown(inputs: NonNullable<ReprocessPreview['inputs']>): string {
 		const parts: string[] = [];
+		if (inputs.found_in_moved_output > 0) {
+			parts.push(`${inputs.found_in_moved_output} at the moved output`);
+		}
 		if (inputs.found_in_completed > 0) {
 			parts.push(`${inputs.found_in_completed} in the completed directory`);
 		}
