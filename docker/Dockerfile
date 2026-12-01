@@ -32,7 +32,7 @@ COPY --from=builder /build/bragibooks /usr/local/bin/
 # people tokens (verified at startup via --capabilities, not the version
 # string alone).
 # Pinned to the multi-arch INDEX digest, not an architecture manifest digest.
-COPY --from=ghcr.io/djdembeck/m4b-merge:v2.3.1@sha256:ed1cb71a6dfc8e63886f24a584084d15b9af5095363dbaaad3355a97b9f6165a /usr/local/bin/m4b-merge /usr/local/bin/
+COPY --from=ghcr.io/djdembeck/m4b-merge:v2.3.2@sha256:41d52ee2614f8806883fae01bc233b297dcd91dca03c3a118d4f226bd3824955 /usr/local/bin/m4b-merge /usr/local/bin/
 COPY docker/entrypoint.sh /usr/local/bin/bragibooks-entrypoint
 RUN chmod 0755 /usr/local/bin/bragibooks-entrypoint
 # The image runs as root by default (matching the legacy image); the
