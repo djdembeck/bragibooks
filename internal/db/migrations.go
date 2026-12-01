@@ -422,14 +422,16 @@ ALTER TABLE book_snapshots ADD COLUMN asin TEXT NOT NULL DEFAULT '';
 `,
 	},
 	{
-		// v23: the import-page completion lookup scans
+		// v24: the import-page completion lookup scans
 		// WHERE status = 'done' AND src_path IN (...). idx_books_status
 		// alone leaves every status='done' row to probe against the IN
 		// list; the composite (status, src_path) index serves that exact
 		// predicate in one seek per listed path. Single-column
 		// src_path would be wider without narrowing the status
-		// predicate, so the composite is the small, exact fit.
-		version: 23,
+		// predicate, so the composite is the small, exact fit. Lands
+		// after develop's v23 (settings.file_mode) so the two branches'
+		// migrations no longer collide.
+		version: 24,
 		sql: `
 CREATE INDEX IF NOT EXISTS idx_books_status_src_path ON books(status, src_path);
 `,

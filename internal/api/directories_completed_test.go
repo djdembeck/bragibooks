@@ -129,7 +129,7 @@ func TestListDirectoriesCompletedFlag(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(root, "frac", "a.mp3"), []byte("x"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		imported := time.Now().UTC().Add(-time.Hour)
+		imported := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
 		mtime := imported.Add(100 * time.Millisecond) // 12:00:00.100 vs 12:00:00
 		if err := os.Chtimes(filepath.Join(root, "frac"), mtime, mtime); err != nil {
 			t.Fatal(err)

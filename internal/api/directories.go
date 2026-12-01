@@ -306,19 +306,21 @@ func (h *Handler) ListDirectories(w http.ResponseWriter, r *http.Request) {
 // degrades to an empty set — the listing must never fail because the flag
 // is unavailable.
 //
-// completionChunkSize bounds one lookup's bind parameters below SQLite's
-// host-parameter limit (default 999): a directory large enough to exceed
-// the limit is looked up in several chunked queries whose results merge,
+// completionQueryMaxArgs caps one lookup's bind arguments at SQLite's
+// host-parameter limit (999): a directory large enough to exceed the
+// limit is looked up in several chunked queries whose results merge,
 // instead of one oversized query failing and degrading the whole listing
 // to no completion flags. The forms per canonical path are the lexical
 // forms (srcPathForms, ≤6) plus the "./"-inserted variants
 // (lexicalDotForms), which grow with the path's component count: a
-// path string of n components contributes ≤2n+3 of them (a "." and a
-// "//" form at each separator, plus the leading "./", trailing
-// "/." and trailing "/./" forms), and a path bounded to 256 bytes
-// has at most 128 components, so ≤265 forms per path in the worst
-// case. At the cap a chunk binds at most 3×265 < 999.
-const completionChunkSize = 3
+// path string of n components contributes 2(n-1)+3 of them on Linux
+// (a "./" and a double-separator form at each of the n-1 interior
+// separators, plus the leading "./", trailing "/." and trailing "/./"
+// forms) and 4(n-1)+3 on Windows (both separator spellings at each
+// interior separator); a path bounded to 256 bytes has at most 128
+// components, so at most 257 forms per path on Linux and 515 on
+// Windows in the worst case, far under the 999-arg query budget.
+const completionQueryMaxArgs = 999
 
 func (h *Handler) doneSourcePaths(paths []string) map[string]bool {
 	canonical := make([]string, 0, len(paths))
@@ -360,8 +362,8 @@ func (h *Handler) doneSourcePaths(paths []string) map[string]bool {
 		}
 	}
 	m := make(map[string]bool, len(canonical))
-	for start := 0; start < len(args); start += completionChunkSize {
-		end := start + completionChunkSize
+	for start := 0; start < len(args); start += completionQueryMaxArgs {
+		end := start + completionQueryMaxArgs
 		if end > len(args) {
 			end = len(args)
 		}
@@ -442,25 +444,36 @@ func srcPathForms(c string) []string {
 
 // lexicalDotForms returns the lexical-redundant variants of the clean
 // canonical path c that a VERBATIM-stored books.src_path could take and
-// that canonicalRoot (Clean) maps back to c: at each '/' separator, the
-// interior single-slash dot form (rest[:i]+"/./"+rest[i+1:], e.g.
-// /input/./book) and the double-slash form (rest[:i]+"//"+rest[i+1:]);
-// the trailing forms c+"/." and c+"/./"; and the leading "./" form
-// ("./"+c, which Clean maps back to c because "./" is a no-op prefix
-// before an absolute path). The count is bounded by the path's component
-// count, not the directory's — a stored value with lexical redundancy of
-// its OWN location is reachable, while a book stored under a DIFFERENT
-// location is not fetched.
+// that canonicalRoot (Clean) maps back to c: at each interior separator,
+// the dot-inserted form (e.g. /input/./book or C:\input\.\book) and the
+// double-separator form (e.g. /input//book or C:\input\\book), in BOTH
+// the '/' spelling and the '\\' spelling on Windows (a verbatim-stored
+// src_path may spell interior separators with either); on Linux the two
+// spellings coincide, so each position yields a single spelling and the
+// emitted forms are byte-for-byte unchanged; the trailing forms c+"/."
+// and c+"/./"; and the leading "./" form ("./"+c, which Clean maps back
+// to c because "./" is a no-op prefix before an absolute path). The
+// count is bounded by the path's component count, not the directory's —
+// a stored value with lexical redundancy of its OWN location is
+// reachable, while a book stored under a DIFFERENT location is not
+// fetched.
 func lexicalDotForms(c string) []string {
 	forms := []string{}
 	if c == "" || c == "/" {
 		return forms
 	}
 	rest := strings.TrimSuffix(c, "/")
+	windows := filepath.Separator != '/'
 	for i := range len(rest) {
-		if rest[i] == '/' {
+		if rest[i] == '/' || rest[i] == filepath.Separator {
 			forms = append(forms, rest[:i]+"/./"+rest[i+1:])
 			forms = append(forms, rest[:i]+"//"+rest[i+1:])
+			if windows {
+				forms = append(forms,
+					rest[:i]+string(filepath.Separator)+"."+string(filepath.Separator)+rest[i+1:])
+				forms = append(forms,
+					rest[:i]+string(filepath.Separator)+string(filepath.Separator)+rest[i+1:])
+			}
 		}
 	}
 	return append(forms, "./"+rest, rest+"/.", rest+"/./")
