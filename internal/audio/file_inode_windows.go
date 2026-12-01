@@ -9,6 +9,12 @@ import (
 	"unsafe"
 )
 
+// FileIdentityFor returns the native identity associated with fi.
+func FileIdentityFor(path string, fi os.FileInfo) (FileIdentity, bool) {
+	id, ok := fileIdentity(path, fi)
+	return FileIdentity{Low: id.lo, High: id.hi, Volume: id.volume}, ok
+}
+
 // fileID is a file's stable identity: the 128-bit FILE_ID plus the volume
 // serial it is unique on (a FILE_ID is unique per volume, so the volume
 // serial must be compared too — the Windows analog of the Unix device
@@ -17,6 +23,10 @@ type fileID struct {
 	lo     uint64
 	hi     uint64
 	volume int64
+}
+
+func persistedFileIdentity(id fileID) FileIdentity {
+	return FileIdentity{Low: id.lo, High: id.hi, Volume: id.volume}
 }
 
 // equal reports whether two identities name the same file on the same
@@ -103,12 +113,9 @@ func toLongPath(p string) string {
 }
 
 // fileIdentityFor opens the file at path and returns its 128-bit ID plus
-// volume serial. fi is unused on Windows (the ID requires a handle, not the
-// basic stat data); it is in the signature so the Unix and Windows callers
-// share one call. ok is false when the ID cannot be obtained (the caller
-// skips the comparison). noFollow opens the reparse point itself rather than
-// the file it points at — see the package comment for why the source opens
-// no-follow and the installed target follows.
+// volume serial. It also checks that the opened handle still names the same
+// entry described by fi, which binds the ID to the caller's no-follow stat.
+// noFollow opens the reparse point itself rather than the file it points at.
 func fileIdentityFor(path string, fi os.FileInfo, noFollow bool) (fileID, bool) {
 	p, err := syscall.UTF16FromString(toLongPath(path))
 	if err != nil {
@@ -123,12 +130,17 @@ func fileIdentityFor(path string, fi os.FileInfo, noFollow bool) (fileID, bool) 
 	if err != nil {
 		return fileID{}, false
 	}
-	defer syscall.CloseHandle(h)
+	f := os.NewFile(uintptr(h), path)
+	defer f.Close()
+	openedInfo, err := f.Stat()
+	if err != nil || fi != nil && !os.SameFile(fi, openedInfo) {
+		return fileID{}, false
+	}
 	// Confirm the handle is a regular file (not a directory) before
 	// trusting its ID — the same handle that yields the ID.
 	var std fileStandardInfo
 	if r, _, _ := getFileInformationByHandleEx.Call(
-		uintptr(h),
+		f.Fd(),
 		1, // FILE_INFO_BY_HANDLE_CLASS::FileStandardInfo
 		uintptr(unsafe.Pointer(&std)),
 		uintptr(unsafe.Sizeof(std)),
@@ -137,7 +149,7 @@ func fileIdentityFor(path string, fi os.FileInfo, noFollow bool) (fileID, bool) 
 	}
 	var info fileIDInfo
 	if r, _, _ := getFileInformationByHandleEx.Call(
-		uintptr(h),
+		f.Fd(),
 		18, // FILE_INFO_BY_HANDLE_CLASS::FileIdInfo
 		uintptr(unsafe.Pointer(&info)),
 		uintptr(unsafe.Sizeof(info)),

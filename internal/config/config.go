@@ -387,6 +387,18 @@ func (cm *ConfigManager) MetadataEnvManaged() (fields, chapters bool) {
 	return
 }
 
+// FileModeEnvManaged reports whether PROCESSING_FILE_MODE sets the live mode.
+func (cm *ConfigManager) FileModeEnvManaged() bool {
+	return os.Getenv("PROCESSING_FILE_MODE") != ""
+}
+
+// ReassertFileModePin keeps PROCESSING_FILE_MODE active after a settings save.
+func ReassertFileModePin(cfg *Config) {
+	if v := os.Getenv("PROCESSING_FILE_MODE"); v != "" {
+		cfg.Processing.FileMode = strings.TrimSpace(v)
+	}
+}
+
 // ReassertMetadataPins re-applies the PROCESSING_METADATA_* pins to a live
 // config. The full env priority runs at load time (applyEnvPriority), but
 // the settings save path stores a freshly merged config that would silently

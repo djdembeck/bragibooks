@@ -82,7 +82,7 @@ func apiAuthRouter(t *testing.T, dbh *sql.DB, cm *config.ConfigManager) http.Han
 	h := api.NewHandler(&api.Services{
 		DB:          dbh,
 		Config:      cm,
-		Processor:   audio.NewProcessor(cfg.M4bMerge.Binary, cfg.Directories.OutputDir, cfg.Directories.CompletedDir, cfg.Processing.NumCPUs, cfg.Processing.PathFormat, "info", ""),
+		Processor:   audio.NewProcessor(cfg.M4bMerge.Binary, cfg.Directories.OutputDir, cfg.Directories.CompletedDir, cfg.Processing.NumCPUs, cfg.Processing.PathFormat, "info", "", cfg.Directories.InputDir),
 		AudiobookDB: dbVal,
 	})
 	r := chi.NewRouter()

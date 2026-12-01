@@ -133,6 +133,7 @@ func main() {
 		cfg.Processing.PathFormat,
 		cfg.Processing.LogLevel,
 		cfg.Processing.FileMode,
+		cfg.Directories.InputDir,
 	)
 
 	// Verify m4b-merge version meets minimum requirement and store the

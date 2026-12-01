@@ -1,0 +1,53 @@
+name: Native file-mode tests
+
+on:
+  pull_request:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: macOS file-mode tests
+    runs-on: macos-latest
+    timeout-minutes: 20
+    env:
+      CGO_ENABLED: 0
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Run native macOS file-mode tests
+        run: go test ./internal/audio -run '^(TestFileModeNativeDirectoryMutations|TestDarwinSymlinkTrustACLPolicy|TestDarwinVolumeACLPolicy|TestFileModeSymlinkChecksCompletedDirSource|TestFileModeSidecarRestoreFailureStillFails|TestFileModeNoReplaceInstallRefusesClobber)$' -count=1
+
+  windows:
+    name: Windows file-mode tests
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      CGO_ENABLED: 0
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Run native Windows file-mode tests
+        run: go test ./internal/audio -run '^(TestFileModeNativeDirectoryMutations|TestWindowsACLTrustPolicy)$' -count=1
