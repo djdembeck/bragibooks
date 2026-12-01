@@ -1731,7 +1731,13 @@
 			.map((v) => trimSegment(v ?? ''))
 			.find((v) => v !== '');
 		if (subtitle) meta.subtitle = subtitle;
-		if (book.id) meta.book_id = book.id;
+		if (book.id) {
+			meta.book_id = book.id;
+			// The queued job forwards the same canonical id as the engine's
+			// supplied metadata_id; the preview payload must match, or a
+			// {metadata_id} format drops the segment here while the run writes it.
+			meta.metadata_id = book.id;
+		}
 		// The identifiers the save captures: the selection's external ASIN
 		// (the same extractAsin buildUpdate sends) and the selected release
 		// id. Included only when non-empty so the preview payload matches

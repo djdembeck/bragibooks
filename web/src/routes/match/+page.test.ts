@@ -267,6 +267,20 @@ describe('match engine-preview payload', () => {
 		wireApi({ subtitle: null }, { subtitle: '' });
 		await expectPreviewSubtitle('Disambig');
 	});
+
+	it('sends metadata_id alongside book_id from the canonical ADB id', async () => {
+		// The queued job forwards the canonical ADB id as book_id AND
+		// metadata_id; Match's preview must send both or a {metadata_id}
+		// format drops the segment here while the run writes it.
+		wireApi();
+		component = mount(MatchPage, { target });
+		flushSync();
+		await vi.waitFor(() => expect(postMock).toHaveBeenCalled(), { timeout: 4000 });
+		const body = postMock.mock.calls[0][1] as Record<string, unknown>;
+		const metadata = body.metadata as Record<string, unknown>;
+		expect(metadata.book_id, 'preview carries no book_id').toBeDefined();
+		expect(metadata.metadata_id).toBe(metadata.book_id);
+	});
 });
 
 describe('match ASIN fast path', () => {

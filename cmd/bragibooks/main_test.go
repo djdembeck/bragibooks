@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -28,7 +29,16 @@ import (
 func newStartupTestEnv(t *testing.T) (*sql.DB, *config.ConfigManager) {
 	t.Helper()
 	// Shared in-memory cache: file:memdb syntax, single logical DB.
-	dbh, err := sql.Open("sqlite", "file:startuptest?mode=memory&cache=shared")
+	// The name is per-test so tests in this package cannot observe
+	// each other's rows (the shared cache lives for the process).
+	name := "startuptest-" + t.Name()
+	name = strings.Map(func(r rune) rune {
+		if r == '/' || r == ' ' {
+			return '_'
+		}
+		return r
+	}, name)
+	dbh, err := sql.Open("sqlite", "file:"+name+"?mode=memory&cache=shared")
 	if err != nil {
 		t.Fatalf("open test db: %v", err)
 	}
@@ -72,7 +82,7 @@ func apiAuthRouter(t *testing.T, dbh *sql.DB, cm *config.ConfigManager) http.Han
 	h := api.NewHandler(&api.Services{
 		DB:          dbh,
 		Config:      cm,
-		Processor:   audio.NewProcessor(cfg.M4bMerge.Binary, cfg.Directories.OutputDir, cfg.Directories.CompletedDir, cfg.Processing.NumCPUs, cfg.Processing.PathFormat, "info"),
+		Processor:   audio.NewProcessor(cfg.M4bMerge.Binary, cfg.Directories.OutputDir, cfg.Directories.CompletedDir, cfg.Processing.NumCPUs, cfg.Processing.PathFormat, "info", "", cfg.Directories.InputDir),
 		AudiobookDB: dbVal,
 	})
 	r := chi.NewRouter()
@@ -725,4 +735,73 @@ func TestStartupSettingsRowRewritesPreserveIndexingEnabled(t *testing.T) {
 		}
 		assertEnabled(t, dbh)
 	})
+}
+
+// TestLoadSettingsFromFileMode pins the output file mode loader (#523):
+// the stored value is restored from the DB row when no deployment source
+// stands above it (the standard gate), and an invalid env value is
+// passed through verbatim — the boot validation in main() is the single
+// gate that refuses it, so the loader must not silently normalize. The
+// env var is read at ConfigManager construction (loadWith), so each env
+// case builds a fresh environment with the var already set.
+func TestLoadSettingsFromFileMode(t *testing.T) {
+	t.Run("db-restore", func(t *testing.T) {
+		dbh, cm := newStartupTestEnv(t)
+		if _, err := dbh.Exec("UPDATE settings SET file_mode = 'move' WHERE id = 1"); err != nil {
+			t.Fatal(err)
+		}
+		loadSettingsFromDB(dbh, cm)
+		if got := cm.Config().Processing.FileMode; got != "move" {
+			t.Fatalf("FileMode = %q, want the DB row's 'move'", got)
+		}
+	})
+
+	t.Run("env-pins-over-row", func(t *testing.T) {
+		t.Setenv("PROCESSING_FILE_MODE", "hardlink")
+		dbh, cm := newStartupTestEnv(t)
+		if _, err := dbh.Exec("UPDATE settings SET file_mode = 'move' WHERE id = 1"); err != nil {
+			t.Fatal(err)
+		}
+		loadSettingsFromDB(dbh, cm)
+		if got := cm.Config().Processing.FileMode; got != "hardlink" {
+			t.Fatalf("FileMode = %q, want the env pin's 'hardlink'", got)
+		}
+	})
+
+	t.Run("invalid-env-passes-through", func(t *testing.T) {
+		t.Setenv("PROCESSING_FILE_MODE", "bogus")
+		dbh, cm := newStartupTestEnv(t)
+		if _, err := dbh.Exec("UPDATE settings SET file_mode = 'move' WHERE id = 1"); err != nil {
+			t.Fatal(err)
+		}
+		loadSettingsFromDB(dbh, cm)
+		if got := cm.Config().Processing.FileMode; got != "bogus" {
+			t.Fatalf("FileMode = %q, want 'bogus' (pass-through — boot validation is the gate)", got)
+		}
+	})
+}
+
+// TestLoadSettingsFromFileModeYAMLOverride pins the YAML gate: a
+// processing.file_mode key in the config file outranks the DB row.
+func TestLoadSettingsFromFileModeYAMLOverride(t *testing.T) {
+	yamlPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(yamlPath, []byte("processing:\n  file_mode: symlink\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dbh, cm := newStartupTestEnv(t)
+	cm.SetConfigPath(yamlPath)
+	// Reload from the file so the YAML key lands in the live config and
+	// the yamlKeys set (the DB row is seeded AFTER the load, so the gate
+	// must come from the file, not the row).
+	if _, err := cm.LoadFrom(yamlPath); err != nil {
+		t.Fatalf("load YAML: %v", err)
+	}
+	if _, err := dbh.Exec("UPDATE settings SET file_mode = 'move' WHERE id = 1"); err != nil {
+		t.Fatal(err)
+	}
+
+	loadSettingsFromDB(dbh, cm)
+	if got := cm.Config().Processing.FileMode; got != "symlink" {
+		t.Fatalf("FileMode = %q, want the YAML key's 'symlink'", got)
+	}
 }

@@ -148,7 +148,7 @@ func seedSnapshot(t *testing.T, db *sql.DB, bookID int64) {
 // StoreCapabilities) produces. A job reports back the identity captured at
 // queue time, so a test that swaps the processor must re-store it.
 func testProcessor(p *audio.Processor) *audio.Processor {
-	p.StoreCapabilities(&audio.Capabilities{SchemaVersion: 1, ResolverVersion: "2"})
+	p.StoreCapabilities(&audio.Capabilities{SchemaVersion: 1, ResolverVersion: "3"})
 	return p
 }
 
@@ -176,7 +176,7 @@ func writeStreamingSleepBinary(t *testing.T, dir string) string {
 	// gate: the mock must report a version at or above the floor and the
 	// schema/resolver identity the test seeded into the processor, or
 	// RunJob refuses to start it.
-	script := "#!/bin/sh\ncase \"$*\" in *--version*) echo 'm4b-merge 2.3.0'; exit 0;; *--capabilities*) echo '{\"schema_version\":1,\"resolver_version\":\"2\",\"default_path_format\":\"{author}/{title}\",\"path_tokens\":[{\"name\":\"book_id\",\"value\":\"b\",\"example\":\"B\"},{\"name\":\"authors\",\"value\":\"a\",\"example\":\"A\"},{\"name\":\"narrators\",\"value\":\"n\",\"example\":\"N\"},{\"name\":\"asin\",\"value\":\"s\",\"example\":\"B08XYZ1234\"},{\"name\":\"release_id\",\"value\":\"r\",\"example\":\"rel123abc456\"},{\"name\":\"title\",\"value\":\"t\",\"example\":\"T\"}],\"field_policies\":{\"values\":[\"write\",\"preserve\",\"clear\"],\"scalar_fields\":[\"title\",\"subtitle\",\"authors\",\"narrators\",\"series\",\"description\",\"genres\",\"year\"]},\"cover_policies\":{\"constraint\":\"str\",\"variants\":[\"write_url\",\"preserve\",\"clear\"]},\"chapter_policies\":{\"constraint\":\"str\",\"variants\":[\"write\",\"preserve\",\"clear\"]}}'; exit 0;; esac\nprintf 'partial live line\\n' 1>&2\nexec sleep 300 1>&- 2>&-\n"
+	script := "#!/bin/sh\ncase \"$*\" in *--version*) echo 'm4b-merge 2.3.1'; exit 0;; *--capabilities*) echo '{\"schema_version\":1,\"resolver_version\":\"3\",\"default_path_format\":\"{author}/{title}\",\"path_tokens\":[{\"name\":\"metadata_id\",\"value\":\"m\",\"example\":\"M\"},{\"name\":\"book_id\",\"value\":\"b\",\"example\":\"B\"},{\"name\":\"authors\",\"value\":\"a\",\"example\":\"A\"},{\"name\":\"narrators\",\"value\":\"n\",\"example\":\"N\"},{\"name\":\"asin\",\"value\":\"s\",\"example\":\"B08XYZ1234\"},{\"name\":\"release_id\",\"value\":\"r\",\"example\":\"rel123abc456\"},{\"name\":\"title\",\"value\":\"t\",\"example\":\"T\"}],\"field_policies\":{\"values\":[\"write\",\"preserve\",\"clear\"],\"scalar_fields\":[\"title\",\"subtitle\",\"authors\",\"narrators\",\"series\",\"description\",\"genres\",\"year\"]},\"cover_policies\":{\"constraint\":\"str\",\"variants\":[\"write_url\",\"preserve\",\"clear\"]},\"chapter_policies\":{\"constraint\":\"str\",\"variants\":[\"write\",\"preserve\",\"clear\"]}}'; exit 0;; esac\nprintf 'partial live line\\n' 1>&2\nexec sleep 300 1>&- 2>&-\n"
 	if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
 		t.Fatalf("write streaming sleeping binary: %v", err)
 	}
@@ -2156,10 +2156,10 @@ func writeMergingBinary(t *testing.T, dir string) string {
 import json, os, sys
 
 if "--version" in sys.argv:
-    print("m4b-merge 2.3.0")
+    print("m4b-merge 2.3.1")
     sys.exit(0)
 if "--capabilities" in sys.argv:
-    print(json.dumps({"schema_version": 1, "resolver_version": "2",
+    print(json.dumps({"schema_version": 1, "resolver_version": "3",
         "default_path_format": "{author}/{title}",
         "path_tokens": [{"name": k, "value": k, "example": k} for k in
             ("author", "authors", "narrator", "narrators", "title", "subtitle",
@@ -2185,7 +2185,7 @@ with open(os.path.join(root, rel), "w") as f:
 sys.stderr.write("progress\n")
 print(json.dumps({
     "schema_version": 1,
-    "resolver_version": "2",
+    "resolver_version": "3",
     "status": "succeeded",
     "groups": [{
         "group": "main",
@@ -2213,10 +2213,10 @@ func writeDerivedTitleBinary(t *testing.T, dir string) string {
 import json, os, sys
 
 if "--version" in sys.argv:
-    print("m4b-merge 2.3.0")
+    print("m4b-merge 2.3.1")
     sys.exit(0)
 if "--capabilities" in sys.argv:
-    print(json.dumps({"schema_version": 1, "resolver_version": "2",
+    print(json.dumps({"schema_version": 1, "resolver_version": "3",
         "default_path_format": "{author}/{title}",
         "path_tokens": [{"name": k, "value": k, "example": k} for k in
             ("author", "authors", "narrator", "narrators", "title", "subtitle",
@@ -2261,7 +2261,7 @@ with open(os.path.join(root, rel + ".m4b"), "w") as f:
 sys.stderr.write("progress\n")
 print(json.dumps({
     "schema_version": 1,
-    "resolver_version": "2",
+    "resolver_version": "3",
     "status": "succeeded",
     "groups": [{
         "group": "main",
@@ -3591,5 +3591,274 @@ func TestQueueBatchRegistersStatesBeforeRowsClaimable(t *testing.T) {
 	}
 	if got := jobsMapSize(svc); got != 2 {
 		t.Errorf("service.jobs size = %d; want 2 (the first batch's states only — the failed batch's registrations must be rolled back)", got)
+	}
+}
+
+// TestWorkerDoesNotPublishOutputAfterSymlinkRollbackFailure injects the
+// processor's rollback-failure result into the normal worker path. The result
+// carries a deliberately tainted destination alongside the error so the test
+// proves the worker does not treat a failed finalization as success.
+func TestWorkerDoesNotPublishOutputAfterSymlinkRollbackFailure(t *testing.T) {
+	h, svc := newTestJobsHandler(t)
+	outputRoot := t.TempDir()
+	svc.proc = testProcessor(&audio.Processor{
+		Binary: writeMergingBinary(t, t.TempDir()), OutputDir: outputRoot,
+		PathFormat: "{title}", LogLevel: "info", FileMode: "symlink",
+	})
+
+	previousOutput := filepath.Join(t.TempDir(), "previous.m4b")
+	if _, err := h.svc.DB.Exec(
+		"INSERT INTO books (id, title, status, dest_path) VALUES (1, 'Book', 'matched', ?)", previousOutput,
+	); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+	seedSnapshot(t, h.svc.DB, 1)
+
+	srcDir := t.TempDir()
+	src := filepath.Join(srcDir, "source.m4a")
+	if err := os.WriteFile(src, []byte("source"), 0o600); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	recoveryRoot := t.TempDir()
+	recoveryPath := filepath.Join(recoveryRoot, "processed-copy.m4b")
+	if err := os.WriteFile(recoveryPath, []byte("processed bytes"), 0o600); err != nil {
+		t.Fatalf("write recovery copy: %v", err)
+	}
+	unverifiedOutput := filepath.Join(outputRoot, "Author", "Book.m4b")
+	runErr := errors.New("file mode symlink rollback failed; recovery copy retained at " + recoveryPath)
+	svc.runJobHook = func(context.Context, string, audio.JobFile, audio.JobRunOptions) (*audio.JobRunResult, error) {
+		return &audio.JobRunResult{
+			PrimaryOutput:    unverifiedOutput,
+			StagingPreserved: recoveryRoot,
+		}, runErr
+	}
+
+	ctx := t.Context()
+	svc.RunWorkers(ctx, 1)
+	id, err := svc.QueueJob(ctx, 1, []string{src}, queueDestination{InputRootOverride: srcDir}, "")
+	if err != nil {
+		t.Fatalf("queue job: %v", err)
+	}
+	waitJobStatus(t, h.svc.DB, id, "error")
+
+	var status, jobErr string
+	var outputFile sql.NullString
+	if err := h.svc.DB.QueryRow(
+		"SELECT status, error, output_file FROM processing_jobs WHERE id = ?", id,
+	).Scan(&status, &jobErr, &outputFile); err != nil {
+		t.Fatalf("read failed job: %v", err)
+	}
+	if status != "error" || !strings.Contains(jobErr, "symlink rollback failed") {
+		t.Fatalf("job status/error = %q / %q; want rollback failure", status, jobErr)
+	}
+	if outputFile.Valid {
+		t.Errorf("output_file = %q; failed finalization must not record an output", outputFile.String)
+	}
+	var destPath string
+	if err := h.svc.DB.QueryRow("SELECT dest_path FROM books WHERE id = 1").Scan(&destPath); err != nil {
+		t.Fatalf("read book destination: %v", err)
+	}
+	if destPath != previousOutput || destPath == unverifiedOutput {
+		t.Errorf("book dest_path = %q; want the prior destination %q, not the unverified output", destPath, previousOutput)
+	}
+	if got, err := os.ReadFile(recoveryPath); err != nil || string(got) != "processed bytes" {
+		t.Errorf("recovery copy = %q, %v; want it retained", got, err)
+	}
+}
+
+func TestMovedSourceRecoverySurvivesSuccessSaveFailure(t *testing.T) {
+	h, svc := newTestJobsHandler(t)
+	root := t.TempDir()
+	svc.proc = testProcessor(&audio.Processor{OutputDir: root, PathFormat: "{title}"})
+	sourceRoot := t.TempDir()
+	source := filepath.Join(sourceRoot, "source.m4a")
+	if err := os.WriteFile(source, []byte("source"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(root, "Book.m4b")
+	if err := os.WriteFile(moved, []byte("recovered"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(moved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, ok := audio.FileIdentityFor(moved, info)
+	if !ok {
+		t.Fatal("file identity unavailable")
+	}
+	if _, err := h.svc.DB.Exec("INSERT INTO books (id, title, status) VALUES (1, 'Book', 'matched')"); err != nil {
+		t.Fatal(err)
+	}
+	seedSnapshot(t, h.svc.DB, 1)
+	if _, err := h.svc.DB.Exec(`CREATE TRIGGER reject_success BEFORE UPDATE OF status ON processing_jobs WHEN NEW.status = 'done' BEGIN SELECT RAISE(FAIL, 'injected success-write failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	svc.runJobHook = func(context.Context, string, audio.JobFile, audio.JobRunOptions) (*audio.JobRunResult, error) {
+		return &audio.JobRunResult{PrimaryOutput: moved, MovedSourcePath: moved, MovedSourceRoot: root, MovedSourceRelative: filepath.Base(moved), MovedSourceIdentity: identity, MovedSourceIdentityOK: true}, nil
+	}
+	svc.RunWorkers(t.Context(), 1)
+	id, err := svc.QueueJob(t.Context(), 1, []string{source}, queueDestination{InputRootOverride: sourceRoot}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitJobStatus(t, h.svc.DB, id, "error")
+	var status, diagnostic string
+	var argsJSON string
+	var outputFile sql.NullString
+	if err := h.svc.DB.QueryRow("SELECT status, error, m4b_merge_args, output_file FROM processing_jobs WHERE id = ?", id).Scan(&status, &diagnostic, &argsJSON, &outputFile); err != nil {
+		t.Fatal(err)
+	}
+	var args jobArgs
+	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+		t.Fatalf("decode recovery args: %v", err)
+	}
+	if status != "error" || args.MovedSource == nil || !args.MovedSource.Identity.Equal(identity) || outputFile.Valid {
+		t.Fatalf("status=%q provenance=%+v output_file=%v", status, args.MovedSource, outputFile)
+	}
+	if !strings.Contains(diagnostic, moved) {
+		t.Errorf("failure diagnostic %q does not identify recovery path %q", diagnostic, moved)
+	}
+}
+
+// TestProcessJobMoveRemainsReprocessable proves the moved output path survives
+// job persistence and is used when the original input path no longer exists.
+func TestProcessJobMoveRemainsReprocessable(t *testing.T) {
+	h, svc := newTestJobsHandler(t)
+	bin := writeMergingBinary(t, t.TempDir())
+	outputDir, completedDir := t.TempDir(), t.TempDir()
+	cm := config.NewConfigManager()
+	cfg := cm.Config()
+	cfg.Directories.OutputDir = outputDir
+	cfg.Directories.CompletedDir = completedDir
+	cfg.Processing.PathFormat = "{title}"
+	cm.Store(cfg)
+	h.svc.Config = cm
+	svc.proc = testProcessor(&audio.Processor{
+		Binary: bin, OutputDir: outputDir, PathFormat: "{title}", LogLevel: "info", FileMode: "move",
+	})
+
+	srcDir := t.TempDir()
+	src := filepath.Join(srcDir, "a.m4a")
+	if err := os.WriteFile(src, []byte("source-bytes"), 0o644); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	if _, err := h.svc.DB.Exec("INSERT INTO books (id, title, status) VALUES (1, 'Book', 'matched')"); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+	seedSnapshot(t, h.svc.DB, 1)
+
+	ctx := t.Context()
+	svc.RunWorkers(ctx, 1)
+	id, err := svc.QueueJob(ctx, 1, []string{src}, queueDestination{InputRootOverride: srcDir}, "")
+	if err != nil {
+		t.Fatalf("queue job: %v", err)
+	}
+	waitJobStatus(t, h.svc.DB, id, "done")
+
+	var argsJSON string
+	if err := h.svc.DB.QueryRow("SELECT m4b_merge_args FROM processing_jobs WHERE id = ?", id).Scan(&argsJSON); err != nil {
+		t.Fatalf("read completed job args: %v", err)
+	}
+	var completedArgs jobArgs
+	if err := json.Unmarshal([]byte(argsJSON), &completedArgs); err != nil {
+		t.Fatalf("decode completed job args: %v", err)
+	}
+	if completedArgs.MovedSourcePath == "" {
+		t.Fatalf("completed job args did not retain the moved output path: %s", argsJSON)
+	}
+	if _, err := os.Stat(completedArgs.MovedSourcePath); err != nil {
+		t.Fatalf("moved output %q is unavailable: %v", completedArgs.MovedSourcePath, err)
+	}
+	if _, err := os.Stat(src); !os.IsNotExist(err) {
+		t.Fatalf("original source %q still exists after move (err %v)", src, err)
+	}
+	var movedPreview reprocessPreviewWire
+	if err := json.NewDecoder(getReprocess(t, h, 1).Body).Decode(&movedPreview); err != nil {
+		t.Fatalf("decode moved preview: %v", err)
+	}
+	if movedPreview.Inputs == nil || movedPreview.Inputs.FoundInMoved != 1 {
+		t.Fatalf("moved preview inputs = %+v; want one verified moved input", movedPreview.Inputs)
+	}
+
+	secondOutput := t.TempDir()
+	w := postReprocess(t, h, StartReprocessRequest{BookID: 1, OutputDir: secondOutput, PathFormat: "{title}"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("reprocess status = %d, want 200 (body %s)", w.Code, w.Body.String())
+	}
+	var reprocessCreated StartProcessingResponse
+	if err := json.NewDecoder(w.Body).Decode(&reprocessCreated); err != nil || len(reprocessCreated.Jobs) != 1 {
+		t.Fatalf("decode reprocess response: jobs=%+v err=%v", reprocessCreated.Jobs, err)
+	}
+	waitJobStatus(t, h.svc.DB, reprocessCreated.Jobs[0].ID, "done")
+	queuedArgs := newestJobArgs(t, h.svc.DB, 1)
+	if len(queuedArgs.SrcPaths) != 1 || queuedArgs.SrcPaths[0] != completedArgs.MovedSourcePath {
+		t.Fatalf("reprocess src_paths = %v; want [%s]", queuedArgs.SrcPaths, completedArgs.MovedSourcePath)
+	}
+	if queuedArgs.ReprocessInput == nil || queuedArgs.MovedSource == nil || queuedArgs.ReprocessInput.Root != completedArgs.MovedSource.Root ||
+		!queuedArgs.ReprocessInput.Identity.Equal(completedArgs.MovedSource.Identity) || queuedArgs.MovedSource.Root != secondOutput {
+		t.Fatalf("reprocess input provenance = %+v, new output provenance = %+v", queuedArgs.ReprocessInput, queuedArgs.MovedSource)
+	}
+	var reprocessOutput string
+	if err := h.svc.DB.QueryRow("SELECT output FROM processing_jobs WHERE id = ?", reprocessCreated.Jobs[0].ID).Scan(&reprocessOutput); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(reprocessOutput, "outside the authorized input roots") {
+		t.Fatalf("same-source move lost frozen-root eligibility: %s", reprocessOutput)
+	}
+	var detail string
+	if err := h.svc.DB.QueryRow("SELECT detail FROM processing_jobs WHERE book_id = 1 ORDER BY rowid DESC LIMIT 1").Scan(&detail); err != nil {
+		t.Fatalf("read reprocess detail: %v", err)
+	}
+	if detail != "reprocess: input from the moved output file" {
+		t.Errorf("reprocess detail = %q; want moved-output provenance", detail)
+	}
+}
+
+// TestProcessJobFileModeWarningInOutput pins the fallback visibility
+// (#523): a run whose file mode falls back to copy (a multi-input job
+// under "move") must carry the fallback notice into the job's output
+// log — the surface the operator reads in the job detail — while the
+// job itself reaches "done".
+func TestProcessJobFileModeWarningInOutput(t *testing.T) {
+	h, svc := newTestJobsHandler(t)
+	bin := writeMergingBinary(t, t.TempDir())
+	svc.proc = testProcessor(&audio.Processor{Binary: bin, OutputDir: t.TempDir(), PathFormat: "{title}", LogLevel: "info", FileMode: "move"})
+
+	srcDir := t.TempDir()
+	src1 := filepath.Join(srcDir, "a.m4a")
+	src2 := filepath.Join(srcDir, "b.m4a")
+	for _, s := range []string{src1, src2} {
+		if err := os.WriteFile(s, []byte("source-bytes"), 0o644); err != nil {
+			t.Fatalf("write source: %v", err)
+		}
+	}
+	if _, err := h.svc.DB.Exec(
+		"INSERT INTO books (id, title, status) VALUES (1, 'Book', 'matched')",
+	); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+	seedSnapshot(t, h.svc.DB, 1)
+
+	ctx := t.Context()
+	svc.RunWorkers(ctx, 1)
+
+	id, err := svc.QueueJob(ctx, 1, []string{src1, src2}, queueDestination{}, "")
+	if err != nil {
+		t.Fatalf("queue job: %v", err)
+	}
+	waitJobStatus(t, h.svc.DB, id, "done")
+
+	var output string
+	if err := h.svc.DB.QueryRow(
+		"SELECT output FROM processing_jobs WHERE id = ?", id,
+	).Scan(&output); err != nil {
+		t.Fatalf("read job output: %v", err)
+	}
+	if !strings.Contains(output, "kept the processed copy") {
+		t.Errorf("job output lacks the file-mode fallback warning:\n%s", output)
+	}
+	if !strings.Contains(output, "single") {
+		t.Errorf("job output lacks the single-input diagnosis:\n%s", output)
 	}
 }

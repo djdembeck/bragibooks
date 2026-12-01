@@ -218,6 +218,10 @@ export interface Settings {
 	metadata_fields_pinned?: boolean;
 	/** True while PROCESSING_METADATA_CHAPTERS pins the policy deployment-side. */
 	metadata_chapters_pinned?: boolean;
+	/** Output file mode (#523): copy | move | hardlink | symlink. */
+	file_mode?: string;
+	/** True while PROCESSING_FILE_MODE sets the deployment mode. */
+	file_mode_pinned?: boolean;
 	/** Stored profiles the current engine rejects (empty when clean). The
 	 *  Settings page renders this as a fixable list. */
 	invalid_output_profiles?: InvalidOutputProfile[];
@@ -381,6 +385,7 @@ export interface ReprocessPreview {
 	inputs?: {
 		total: number;
 		found: number;
+		found_in_moved_output: number;
 		found_in_completed: number;
 		found_in_original: number;
 		missing: string[];
@@ -393,6 +398,15 @@ export interface ReprocessRequest {
 	output_profile_id?: number;
 	output_dir?: string;
 	path_format?: string;
+}
+
+/** Wire shape of POST /api/process/reprocess: the queued single job plus the
+ *  effective destination pair. A reprocess is not a request batch (no
+ *  batch_id): the queue page groups it by queue-order adjacency. */
+export interface ReprocessResponse {
+	jobs: Array<{ id: string; book_id: number }>;
+	output_dir?: string;
+	output_scheme?: string;
 }
 
 /** Wire shape of GET /api/books/{id}/metadata (the manual editor state). */

@@ -179,6 +179,9 @@ The key environment variables are:
 | `PROCESSING_METADATA_CHAPTERS` | Chapter write policy: `write` or `preserve`. While set, the pin stays authoritative for processing jobs: the Settings UI renders the policy read-only, saves of it are ignored (unrelated settings in the same save still apply), and the pin never reaches the durable stores — it stops applying the moment it is removed | `write` |
 | `PROCESSING_REGION` | Accepted for compatibility with older setups; no effect | `us` |
 | `PROCESSING_LOG_LEVEL` | Processing log level | `info` |
+| `PROCESSING_FILE_MODE` | How the finished `.m4b` relates to the source file: `copy`, `move`, `hardlink`, or `symlink`. Non-copy modes apply to single native `.m4a`/`.m4b` runs only; other runs fall back to `copy` with a job-log warning. While set, the pin wins at startup over the saved/YAML preference | `copy` |
+
+On Linux and macOS, symlink mode requires every source path component to be owned by root or the Bragibooks service account. If not, Bragibooks keeps the processed copy in the output directory and logs a warning. To use symlink mode, store the source under a tree owned by root or the service account.
 
 For a YAML-based setup, create `config/config.yaml` in the mounted config directory:
 
@@ -198,6 +201,7 @@ processing:
   region: us
   # metadata_fields: [title, authors, cover]  # omit for all supported fields
   # metadata_chapters: write                  # or: preserve
+  # file_mode: copy                           # or: move, hardlink, symlink
 ```
 
 Output-directory validation (saved output profiles and queue output-directory overrides) is platform-appropriate: the directory must be absolute, and on the Windows build `C:\...` and UNC roots are accepted alongside the `/`-prefixed paths used on Unix.

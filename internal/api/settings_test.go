@@ -56,6 +56,7 @@ func newSettingsTestDB(t *testing.T) *sql.DB {
 			indexing_enabled BOOLEAN NOT NULL DEFAULT 0,
 			metadata_fields TEXT NOT NULL DEFAULT '',
 			metadata_chapters TEXT NOT NULL DEFAULT 'write',
+			file_mode TEXT NOT NULL DEFAULT 'copy',
 			created_at TEXT DEFAULT (datetime('now')),
 			updated_at TEXT DEFAULT (datetime('now'))
 		)`); err != nil {
@@ -79,7 +80,7 @@ func newSettingsTestService(t *testing.T, db *sql.DB) *Handler {
 	return NewHandler(&Services{
 		DB:          db,
 		Config:      cm,
-		Processor:   audio.NewProcessor(cfg.M4bMerge.Binary, cfg.Directories.OutputDir, cfg.Directories.CompletedDir, cfg.Processing.NumCPUs, cfg.Processing.PathFormat, "info"),
+		Processor:   audio.NewProcessor(cfg.M4bMerge.Binary, cfg.Directories.OutputDir, cfg.Directories.CompletedDir, cfg.Processing.NumCPUs, cfg.Processing.PathFormat, "info", ""),
 		AudiobookDB: dbVal,
 	})
 }
@@ -712,7 +713,7 @@ func newTestSettingsHandler(t *testing.T) *Handler {
 	return &Handler{svc: &Services{
 		DB:          d,
 		Config:      cm,
-		Processor:   audio.NewProcessor("/bin/true", t.TempDir(), "", 1, "{author}/{title}", "info"),
+		Processor:   audio.NewProcessor("/bin/true", t.TempDir(), "", 1, "{author}/{title}", "info", ""),
 		AudiobookDB: av,
 	}}
 }
@@ -724,6 +725,103 @@ func doPutSettings(t *testing.T, h *Handler, body string) *httptest.ResponseReco
 	rec := httptest.NewRecorder()
 	h.UpdateSettings(rec, req)
 	return rec
+}
+
+func TestUpdateSettingsFileMode(t *testing.T) {
+	h := newTestSettingsHandler(t)
+	rec := doPutSettings(t, h, `{"file_mode":"move"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT file_mode=move: status = %d, want 200 (body %s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"file_mode":"move"`) {
+		t.Fatalf("PUT response %q lacks file_mode=move", rec.Body.String())
+	}
+	// DB persistence (saveSettingsToDB).
+	var stored string
+	if err := h.svc.DB.QueryRow("SELECT file_mode FROM settings WHERE id = 1").Scan(&stored); err != nil {
+		t.Fatalf("read settings file_mode: %v", err)
+	}
+	if stored != "move" {
+		t.Errorf("stored file_mode = %q, want move", stored)
+	}
+	// Live processor propagation (the run-time snapshot source).
+	if got := h.svc.Processor.FileMode; got != "move" {
+		t.Errorf("processor file mode = %q, want move", got)
+	}
+}
+
+func TestUpdateSettingsFileModeInvalid(t *testing.T) {
+	h := newTestSettingsHandler(t)
+	rec := doPutSettings(t, h, `{"file_mode":"bogus"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("PUT file_mode=bogus: status = %d, want 400 (body %s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "file mode must be") {
+		t.Fatalf("PUT response %q lacks the file-mode diagnosis", rec.Body.String())
+	}
+}
+
+func TestUpdateSettingsBlankFileModeUsesCopy(t *testing.T) {
+	t.Setenv("PROCESSING_FILE_MODE", "")
+	h := newTestSettingsHandler(t)
+	cfg := *h.svc.Config.Config()
+	cfg.Processing.FileMode = ""
+	h.svc.Config.Store(&cfg)
+
+	status, got := settingsRoundTrip(t, h, http.MethodGet, "/api/settings")
+	if status != http.StatusOK || got["file_mode"] != "copy" {
+		t.Fatalf("GET file_mode = %v, status %d; want copy and 200", got["file_mode"], status)
+	}
+
+	rec := doPutSettings(t, h, `{"region":"us","file_mode":""}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT blank file_mode: status = %d, want 200 (body %s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"file_mode":"copy"`) {
+		t.Errorf("PUT response %q does not normalize blank file_mode to copy", rec.Body.String())
+	}
+	var stored string
+	if err := h.svc.DB.QueryRow("SELECT file_mode FROM settings WHERE id = 1").Scan(&stored); err != nil {
+		t.Fatalf("read settings file_mode: %v", err)
+	}
+	if stored != "copy" {
+		t.Errorf("stored file_mode = %q, want copy", stored)
+	}
+}
+
+func TestUpdateSettingsDoesNotPersistFileModeEnvironmentOverride(t *testing.T) {
+	t.Setenv("PROCESSING_FILE_MODE", "move")
+	h := newTestSettingsHandler(t)
+	if _, err := h.svc.DB.Exec("INSERT INTO settings (id, file_mode) VALUES (1, 'copy')"); err != nil {
+		t.Fatalf("seed settings row: %v", err)
+	}
+	cfg := *h.svc.Config.Config()
+	cfg.Processing.FileMode = "move"
+	h.svc.Config.Store(&cfg)
+
+	status, settings := settingsRoundTrip(t, h, http.MethodGet, "/api/settings")
+	if status != http.StatusOK || settings["file_mode"] != "move" || settings["file_mode_pinned"] != true {
+		t.Fatalf("GET mode pin = %v, status %d; want move pinned", settings, status)
+	}
+	rec := doPutSettings(t, h, `{"region":"ca","file_mode":"move"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT unrelated setting: status = %d, want 200 (body %s)", rec.Code, rec.Body.String())
+	}
+	var stored string
+	if err := h.svc.DB.QueryRow("SELECT file_mode FROM settings WHERE id = 1").Scan(&stored); err != nil {
+		t.Fatalf("read settings file_mode: %v", err)
+	}
+	if stored != "copy" {
+		t.Errorf("stored file_mode = %q, want the saved copy preference", stored)
+	}
+	if got := h.svc.Config.Config().Processing.FileMode; got != "move" {
+		t.Errorf("live file_mode = %q, want the environment override", got)
+	}
+	if data, err := os.ReadFile(h.svc.Config.ConfigPath()); err != nil {
+		t.Fatalf("read saved config: %v", err)
+	} else if strings.Contains(string(data), "file_mode") {
+		t.Errorf("saved YAML contains an environment-managed file_mode: %s", data)
+	}
 }
 
 func TestUpdateSettingsOutputSchemeValidation(t *testing.T) {
@@ -1029,9 +1127,9 @@ func TestSettingsBinarySwapRevalidatesSchemesAgainstCandidate(t *testing.T) {
 	// {series_position}, which the stored profile scheme uses.
 	candidate := filepath.Join(t.TempDir(), "candidate-engine")
 	script := `#!/bin/sh
-if [ "$1" = "--version" ]; then echo "m4b-merge 2.3.0"; exit 0; fi
+if [ "$1" = "--version" ]; then echo "m4b-merge 2.3.1"; exit 0; fi
 if [ "$1" = "--capabilities" ]; then
-  echo '{"schema_version":1,"resolver_version":"2","default_path_format":"{title}","path_tokens":[{"name":"book_id","value":"b","example":"B"},{"name":"authors","value":"a","example":"A"},{"name":"narrators","value":"n","example":"N"},{"name":"author","value":"a","example":"A"},{"name":"asin","value":"s","example":"B08XYZ1234"},{"name":"release_id","value":"r","example":"rel123abc456"},{"name":"title","value":"t","example":"T"}],"field_policies":{"values":["write","preserve","clear"],"scalar_fields":["title","subtitle","authors","narrators","series","description","genres","year"]},"cover_policies":{"constraint":"str","variants":["write_url","preserve","clear"]},"chapter_policies":{"constraint":"str","variants":["write","preserve","clear"]}}'
+  echo '{"schema_version":1,"resolver_version":"3","default_path_format":"{title}","path_tokens":[{"name":"book_id","value":"b","example":"B"},{"name":"metadata_id","value":"m","example":"M"},{"name":"authors","value":"a","example":"A"},{"name":"narrators","value":"n","example":"N"},{"name":"author","value":"a","example":"A"},{"name":"asin","value":"s","example":"B08XYZ1234"},{"name":"release_id","value":"r","example":"rel123abc456"},{"name":"title","value":"t","example":"T"}],"field_policies":{"values":["write","preserve","clear"],"scalar_fields":["title","subtitle","authors","narrators","series","description","genres","year"]},"cover_policies":{"constraint":"str","variants":["write_url","preserve","clear"]},"chapter_policies":{"constraint":"str","variants":["write","preserve","clear"]}}'
   exit 0
 fi
 exit 0

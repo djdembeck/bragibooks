@@ -28,12 +28,13 @@ func writeJobProtocolBinary(t *testing.T, dir, resolverVersion string, exitCode 
 import json, os, sys
 
 if "--version" in sys.argv:
-    print("m4b-merge 2.3.0")
+    print("m4b-merge 2.3.1")
     sys.exit(0)
 if "--capabilities" in sys.argv:
     print(json.dumps({"schema_version": 1, "resolver_version": "` + resolverVersion + `",
         "default_path_format": "{author}/{title}",
-        "path_tokens": [{"name": "book_id", "value": "b", "example": "B"},
+        "path_tokens": [{"name": "metadata_id", "value": "m", "example": "M"},
+            {"name": "book_id", "value": "b", "example": "B"},
             {"name": "authors", "value": "a", "example": "A"},
             {"name": "narrators", "value": "n", "example": "N"},
             {"name": "asin", "value": "s", "example": "B08XYZ1234"},
@@ -60,6 +61,31 @@ rel = "Author/Title.m4b"
 os.makedirs(os.path.join(root, "Author"), exist_ok=True)
 with open(os.path.join(root, rel), "w") as f:
     f.write("book")
+m = os.environ.get("BRAGI_TEST_CHMOD_OUT")
+if m:
+    os.chmod(os.path.dirname(os.path.join(root, rel)), int(m, 8))
+artifacts = [{"relative_path": rel, "kind": "audio", "exists": True}]
+if os.environ.get("BRAGI_TEST_WRITE_CHAPTERS"):
+    sidecar = rel + ".chapters.txt"
+    with open(os.path.join(root, sidecar), "w") as f:
+        f.write("release chapters")
+    artifacts.append({"relative_path": sidecar, "kind": "chapters", "exists": True})
+if os.environ.get("BRAGI_TEST_DELETE_SOURCE") and jf.get("inputs"):
+    try:
+        os.remove(jf["inputs"][0])
+    except OSError:
+        pass
+if os.environ.get("BRAGI_TEST_MOVE_SOURCE") and jf.get("inputs") and jf.get("completed_directory"):
+    import shutil
+    dest = os.path.join(jf["completed_directory"], os.path.basename(jf["inputs"][0]))
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    try:
+        shutil.move(jf["inputs"][0], dest)
+    except OSError:
+        pass
+replacement = os.environ.get("BRAGI_TEST_REPLACE_SOURCE")
+if replacement and jf.get("inputs"):
+    os.replace(replacement, jf["inputs"][0])
 print(json.dumps({
     "schema_version": 1,
     "resolver_version": "` + resolverVersion + `",
@@ -67,7 +93,7 @@ print(json.dumps({
     "groups": [{
         "group": "main",
         "outcome": "succeeded",
-        "artifacts": [{"relative_path": rel, "kind": "audio", "exists": True}],
+        "artifacts": artifacts,
         "files_moved": True
     }]
 }))
@@ -95,8 +121,8 @@ func jobFileForRunTest() JobFile {
 // different schema/resolver pair BEFORE the mutating command ever runs.
 func TestRunJobRefusesIdentityMismatchBeforeLaunch(t *testing.T) {
 	dir := t.TempDir()
-	bin := writeJobProtocolBinary(t, dir, "2") // engine reports resolver 2
-	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info")
+	bin := writeJobProtocolBinary(t, dir, "2") // engine reports resolver 2, identity below is resolver 1: mismatch
+	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info", "")
 	root := t.TempDir()
 
 	argv := filepath.Join(dir, "argv.txt")
@@ -127,8 +153,8 @@ func TestRunJobRefusesIdentityMismatchBeforeLaunch(t *testing.T) {
 // be silently discarded by the structured-job cutover.
 func TestRunJobForwardsNumCPUs(t *testing.T) {
 	dir := t.TempDir()
-	bin := writeJobProtocolBinary(t, dir, "2")
-	proc := NewProcessor(bin, t.TempDir(), "", 4, "{author}/{title}", "info")
+	bin := writeJobProtocolBinary(t, dir, "3")
+	proc := NewProcessor(bin, t.TempDir(), "", 4, "{author}/{title}", "info", "")
 	root := t.TempDir()
 
 	argv := filepath.Join(dir, "argv.txt")
@@ -138,7 +164,7 @@ func TestRunJobForwardsNumCPUs(t *testing.T) {
 	jf.OutputRoot = root
 	res, err := proc.RunJob(context.Background(), "cpus1", jf, JobRunOptions{
 		OutputRoot: root,
-		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "2"},
+		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
 	})
 	if err != nil {
 		t.Fatalf("RunJob: %v", err)
@@ -159,8 +185,8 @@ func TestRunJobForwardsNumCPUs(t *testing.T) {
 // the engine applies its own available-parallelism default.
 func TestRunJobOmitsZeroNumCPUs(t *testing.T) {
 	dir := t.TempDir()
-	bin := writeJobProtocolBinary(t, dir, "2")
-	proc := NewProcessor(bin, t.TempDir(), "", 0, "{author}/{title}", "info")
+	bin := writeJobProtocolBinary(t, dir, "3")
+	proc := NewProcessor(bin, t.TempDir(), "", 0, "{author}/{title}", "info", "")
 	root := t.TempDir()
 
 	argv := filepath.Join(dir, "argv.txt")
@@ -170,7 +196,7 @@ func TestRunJobOmitsZeroNumCPUs(t *testing.T) {
 	jf.OutputRoot = root
 	if _, err := proc.RunJob(context.Background(), "cpus0", jf, JobRunOptions{
 		OutputRoot: root,
-		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "2"},
+		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
 	}); err != nil {
 		t.Fatalf("RunJob: %v", err)
 	}
@@ -192,7 +218,7 @@ func TestProbeCapabilitiesAppliesOwnTimeout(t *testing.T) {
 	if err := os.WriteFile(p, []byte("#!/bin/sh\nsleep 30\n"), 0o755); err != nil {
 		t.Fatalf("write hanging binary: %v", err)
 	}
-	proc := NewProcessor(p, "", "", 1, "{author}/{title}", "info")
+	proc := NewProcessor(p, "", "", 1, "{author}/{title}", "info", "")
 	// No deadline on the caller's context: only the probe's own timeout can
 	// bound this.
 	if _, err := proc.ProbeCapabilitiesFor(context.Background(), p); err == nil {
@@ -209,8 +235,8 @@ func TestProbeCapabilitiesAppliesOwnTimeout(t *testing.T) {
 // could).
 func TestRunJobRefusesPreexistingJobFileSymlink(t *testing.T) {
 	dir := t.TempDir()
-	bin := writeJobProtocolBinary(t, dir, "2")
-	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info")
+	bin := writeJobProtocolBinary(t, dir, "3")
+	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info", "")
 	root := t.TempDir()
 
 	// A pre-existing job dir holding a SYMLINK at the job-file path: the
@@ -234,7 +260,7 @@ func TestRunJobRefusesPreexistingJobFileSymlink(t *testing.T) {
 
 	res, err := proc.RunJob(context.Background(), "sym1", jobFileForRunTest(), JobRunOptions{
 		OutputRoot: root,
-		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "2"},
+		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
 	})
 	if res != nil {
 		t.Fatalf("RunJob returned result %v on a pre-existing job-file symlink", res)
@@ -260,15 +286,15 @@ func TestRunJobRefusesPreexistingJobFileSymlink(t *testing.T) {
 // stays recoverable, instead of validating and publishing it.
 func TestRunJobSucceededDocNonzeroExitIsFailure(t *testing.T) {
 	dir := t.TempDir()
-	bin := writeJobProtocolBinary(t, dir, "2", 3) // succeeded doc, exit 3
-	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info")
+	bin := writeJobProtocolBinary(t, dir, "3", 3) // succeeded doc, exit 3
+	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info", "")
 	root := t.TempDir()
 
 	jf := jobFileForRunTest()
 	jf.OutputRoot = root
 	res, err := proc.RunJob(context.Background(), "exit3", jf, JobRunOptions{
 		OutputRoot: root,
-		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "2"},
+		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
 	})
 	if err == nil {
 		t.Fatal("RunJob = nil error; want a failure for a succeeded document with a nonzero exit")

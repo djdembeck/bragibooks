@@ -49,6 +49,8 @@ func (h *Handler) GetSettings(w http.ResponseWriter, r *http.Request) {
 		// none checked (write nothing).
 		"metadata_fields":   cfg.Processing.MetadataFields,
 		"metadata_chapters": cfg.Processing.MetadataChapters,
+		"file_mode":         normalizedFileMode(cfg.Processing.FileMode),
+		"file_mode_pinned":  h.svc.Config.FileModeEnvManaged(),
 		"metadata_fields_pinned": func() bool {
 			f, _ := h.svc.Config.MetadataEnvManaged()
 			return f
@@ -144,6 +146,10 @@ func (h *Handler) persistAPIEndpointState(w http.ResponseWriter, enabled bool, k
 		writeError(w, http.StatusInternalServerError, ferr.Error())
 		return false
 	}
+	if ferr := h.freezePinnedFileMode(&snap); ferr != nil {
+		writeError(w, http.StatusInternalServerError, ferr.Error())
+		return false
+	}
 	snap.Server.APIEndpoint = config.APIEndpointConfig{
 		Enabled:   enabled,
 		KeyDigest: keyDigest,
@@ -169,6 +175,11 @@ func (h *Handler) persistAPIEndpointState(w http.ResponseWriter, enabled bool, k
 			// Rollback lost: the pin is unreadable, so the row cannot be
 			// restored without persisting the pin. Report both failures.
 			log.Printf("Warning: external API state file save failed and DB rollback also failed (pin freeze: %v; file error: %v)", ferr, err)
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("save external API state: %v", err))
+			return false
+		}
+		if ferr := h.freezePinnedFileMode(&rbSnap); ferr != nil {
+			log.Printf("Warning: external API state file save failed and DB rollback also failed (file-mode pin freeze: %v; file error: %v)", ferr, err)
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf("save external API state: %v", err))
 			return false
 		}
@@ -269,6 +280,9 @@ type UpdateSettingsRequest struct {
 	// embed the release's chapters + sidecar) or "preserve" (no chapter
 	// mutation; single natively-copyable input only).
 	MetadataChapters *string `json:"metadata_chapters"`
+	// FileMode is the output file mode (#523): "copy" (default), "move",
+	// "hardlink", or "symlink".
+	FileMode *string `json:"file_mode"`
 }
 
 // UpdateSettings handles PUT /api/settings.
@@ -336,6 +350,13 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	// pinned key cannot 400 unrelated settings in the same PUT; GET
 	// reports the pin so the UI renders those controls read-only. Same
 	// env-managed contract as the API endpoint.
+	// A deployment pin outranks the Settings form. Ignore a stale full-form
+	// value before validation, then preserve the saved DB preference on every
+	// full-row write. SaveKeys leaves an existing YAML preference untouched.
+	fileModePinned := h.svc.Config.FileModeEnvManaged()
+	if fileModePinned {
+		req.FileMode = nil
+	}
 	fieldsPinned, chaptersPinned := h.svc.Config.MetadataEnvManaged()
 	if fieldsPinned {
 		req.MetadataFields = nil
@@ -360,6 +381,19 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		c := strings.TrimSpace(*req.MetadataChapters)
 		if c != audio.ChaptersPolicyValueWrite && c != audio.ChaptersPolicyValuePreserve {
 			writeError(w, http.StatusBadRequest, "chapter write policy must be \"write\" or \"preserve\"")
+			return
+		}
+	}
+	if req.FileMode != nil {
+		mode := strings.TrimSpace(*req.FileMode)
+		if mode == "" {
+			mode = "copy"
+		}
+		*req.FileMode = mode
+		switch mode {
+		case "copy", "move", "hardlink", "symlink":
+		default:
+			writeError(w, http.StatusBadRequest, `file mode must be "copy", "move", "hardlink", or "symlink"`)
 			return
 		}
 	}
@@ -406,6 +440,10 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	// pin rides into the durable row and stops looking like a pin once
 	// it is removed.
 	if ferr := h.freezePinnedMetadata(&snap); ferr != nil {
+		writeError(w, http.StatusInternalServerError, ferr.Error())
+		return
+	}
+	if ferr := h.freezePinnedFileMode(&snap); ferr != nil {
 		writeError(w, http.StatusInternalServerError, ferr.Error())
 		return
 	}
@@ -563,6 +601,10 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		snap.Processing.MetadataChapters = strings.TrimSpace(*req.MetadataChapters)
 		changed["processing"] = mergeChangedMap(changed, "processing", "metadata_chapters", snap.Processing.MetadataChapters)
 	}
+	if req.FileMode != nil {
+		snap.Processing.FileMode = strings.TrimSpace(*req.FileMode)
+		changed["processing"] = mergeChangedMap(changed, "processing", "file_mode", snap.Processing.FileMode)
+	}
 
 	// 1. DB first.
 	if err := h.saveSettingsToDB(&snap); err != nil {
@@ -580,6 +622,8 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 			rbSnap := *prev
 			if ferr := h.freezePinnedMetadata(&rbSnap); ferr != nil {
 				log.Printf("Warning: settings file save failed and DB rollback also failed (pin freeze: %v)", ferr)
+			} else if ferr := h.freezePinnedFileMode(&rbSnap); ferr != nil {
+				log.Printf("Warning: settings file save failed and DB rollback also failed (file-mode pin freeze: %v)", ferr)
 			} else if rbErr := h.saveSettingsToDB(&rbSnap); rbErr != nil {
 				log.Printf("Warning: settings file save failed and DB rollback also failed: %v", rbErr)
 			}
@@ -612,6 +656,7 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	// for the rest of the process's lifetime (jobs would then run the
 	// saved value, not the deployment pin).
 	config.ReassertMetadataPins(&live)
+	config.ReassertFileModePin(&live)
 	h.svc.Config.Store(&live)
 	for _, k := range changedDottedKeys(changed) {
 		h.svc.Config.AddYAMLKeys(k)
@@ -689,6 +734,8 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		"m4b_merge_version":        m4bMergeVersion,
 		"metadata_fields":          live.Processing.MetadataFields,
 		"metadata_chapters":        live.Processing.MetadataChapters,
+		"file_mode":                normalizedFileMode(live.Processing.FileMode),
+		"file_mode_pinned":         fileModePinned,
 		"metadata_fields_pinned":   fieldsPinned,
 		"metadata_chapters_pinned": chaptersPinned,
 		// The invalid-profile list must reach the client from the PUT too:
@@ -738,6 +785,32 @@ func changedDottedKeys(changed map[string]any) []string {
 func validateAudiobookdbBaseURL(raw string) error {
 	_, err := audiobookdb.TrustedBaseURL(raw)
 	return err
+}
+
+func (h *Handler) freezePinnedFileMode(snap *config.Config) error {
+	if !h.svc.Config.FileModeEnvManaged() {
+		return nil
+	}
+	var stored string
+	err := h.svc.DB.QueryRow(
+		`SELECT COALESCE(file_mode, 'copy') FROM settings WHERE id = 1`,
+	).Scan(&stored)
+	if err != nil && err != sql.ErrNoRows {
+		return fmt.Errorf("cannot save while PROCESSING_FILE_MODE is set: the saved file mode is unreadable: %w", err)
+	}
+	if err == sql.ErrNoRows {
+		stored = "copy"
+	}
+	snap.Processing.FileMode = normalizedFileMode(stored)
+	return nil
+}
+
+func normalizedFileMode(mode string) string {
+	mode = strings.TrimSpace(mode)
+	if mode == "" {
+		return "copy"
+	}
+	return mode
 }
 
 // freezePinnedMetadata applies the durable-value freeze to a settings copy
@@ -929,6 +1002,10 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 	if metadataChaptersCol == "" {
 		metadataChaptersCol = "write"
 	}
+	fileModeCol := cfg.Processing.FileMode
+	if fileModeCol == "" {
+		fileModeCol = "copy"
+	}
 	var legacyMigrated int
 	if err := h.svc.DB.QueryRow(
 		`SELECT COALESCE(legacy_token_migrated, 0) FROM settings WHERE id = 1`,
@@ -936,8 +1013,8 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 		return err
 	}
 	_, err := h.svc.DB.Exec(`
-		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, metadata_fields, metadata_chapters, updated_at)
-		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, metadata_fields, metadata_chapters, file_mode, updated_at)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
 	`,
 		cfg.APIKey.APIKey,
 		cfg.APIKey.BaseURL,
@@ -954,6 +1031,7 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 		indexingEnabled,
 		metadataFieldsCol,
 		metadataChaptersCol,
+		fileModeCol,
 	)
 	return err
 }

@@ -132,6 +132,8 @@ func main() {
 		cfg.Processing.NumCPUs,
 		cfg.Processing.PathFormat,
 		cfg.Processing.LogLevel,
+		cfg.Processing.FileMode,
+		cfg.Directories.InputDir,
 	)
 
 	// Verify m4b-merge version meets minimum requirement and store the
@@ -166,6 +168,9 @@ func main() {
 	}
 	if c := cfg.Processing.MetadataChapters; c != "" && c != audio.ChaptersPolicyValueWrite && c != audio.ChaptersPolicyValuePreserve {
 		log.Fatalf("stored chapter write policy %q is not write/preserve — fix metadata_chapters in settings", c)
+	}
+	if fm := cfg.Processing.FileMode; fm != "" && fm != "copy" && fm != "move" && fm != "hardlink" && fm != "symlink" {
+		log.Fatalf("stored output file mode %q is not copy/move/hardlink/symlink — fix file_mode in settings", fm)
 	}
 	// The queue-time snapshot reads the selection from the processor, so
 	// the DB/YAML/env-loaded value must be published before the first job
@@ -428,13 +433,13 @@ func migrateLegacyAdminToken(database *sql.DB) (bool, string, error) {
 	var digest string
 	var markerVal int
 	var indexingEnabled int
-	var metadataFields, metadataChapters string
+	var metadataFields, metadataChapters, fileMode string
 	err := database.QueryRow(`
 		SELECT m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, audiobookdb_api_key, audiobookdb_base_url,
 		       api_enabled, api_key_digest, COALESCE(legacy_token_migrated, 0), COALESCE(indexing_enabled, 0),
-		       COALESCE(metadata_fields, ''), COALESCE(metadata_chapters, 'write')
+		       COALESCE(metadata_fields, ''), COALESCE(metadata_chapters, 'write'), COALESCE(file_mode, 'copy')
 		FROM settings WHERE id = 1
-	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &apiEnabled, &digest, &markerVal, &indexingEnabled, &metadataFields, &metadataChapters)
+	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &apiEnabled, &digest, &markerVal, &indexingEnabled, &metadataFields, &metadataChapters, &fileMode)
 	if err == sql.ErrNoRows {
 		// A new database with no settings row yet: nothing to migrate.
 		return false, "", nil
@@ -467,8 +472,8 @@ func migrateLegacyAdminToken(database *sql.DB) (bool, string, error) {
 	sum := sha256.Sum256([]byte(legacyToken))
 	migratedDigest := hex.EncodeToString(sum[:])
 	if _, err := database.Exec(`
-		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, metadata_fields, metadata_chapters, updated_at)
-		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 1, ?, ?, ?, datetime('now'))
+		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, metadata_fields, metadata_chapters, file_mode, updated_at)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 1, ?, ?, ?, ?, datetime('now'))
 	`,
 		apiKey,
 		baseURL,
@@ -483,6 +488,7 @@ func migrateLegacyAdminToken(database *sql.DB) (bool, string, error) {
 		indexingEnabled,
 		metadataFields,
 		metadataChapters,
+		fileMode,
 	); err != nil {
 		// Fail closed: the seed write is what makes the cutover a fact
 		// (row + marker persisted). Retrying on the next boot would
@@ -512,21 +518,21 @@ func consumeLegacyTokenMarkerOnObservation(database *sql.DB, reason string) erro
 	var numCPUs, apiEnabled int
 	var digest string
 	var marker, indexingEnabled int
-	var metadataFields, metadataChapters string
+	var metadataFields, metadataChapters, fileMode string
 	if err := database.QueryRow(`
 		SELECT m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, audiobookdb_api_key, audiobookdb_base_url,
 		       api_enabled, api_key_digest, COALESCE(legacy_token_migrated, 0), COALESCE(indexing_enabled, 0), created_at,
-		       COALESCE(metadata_fields, ''), COALESCE(metadata_chapters, 'write')
+		       COALESCE(metadata_fields, ''), COALESCE(metadata_chapters, 'write'), COALESCE(file_mode, 'copy')
 		FROM settings WHERE id = 1
-	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &apiEnabled, &digest, &marker, &indexingEnabled, &created, &metadataFields, &metadataChapters); err != nil {
+	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &apiEnabled, &digest, &marker, &indexingEnabled, &created, &metadataFields, &metadataChapters, &fileMode); err != nil {
 		return err
 	}
 	if marker != 0 {
 		return nil // already consumed: no write, no timestamp churn
 	}
 	_, err := database.Exec(`
-		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, created_at, updated_at, metadata_fields, metadata_chapters)
-		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, datetime('now'), ?, ?)
+		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, created_at, updated_at, metadata_fields, metadata_chapters, file_mode)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, datetime('now'), ?, ?, ?)
 	`,
 		apiKey,
 		baseURL,
@@ -543,6 +549,7 @@ func consumeLegacyTokenMarkerOnObservation(database *sql.DB, reason string) erro
 		created,
 		metadataFields,
 		metadataChapters,
+		fileMode,
 	)
 	if err != nil {
 		return err
@@ -693,13 +700,13 @@ func loadSettingsFromDB(database *sql.DB, cfgMgr *config.ConfigManager) {
 	var numCPUs int
 	var endpointEnabled int
 	var indexingEnabled int
-	var metadataFields, metadataChapters string
+	var metadataFields, metadataChapters, fileMode string
 
 	err := database.QueryRow(`
 		SELECT m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, audiobookdb_api_key, audiobookdb_base_url, api_enabled, api_key_digest, indexing_enabled,
-		       COALESCE(metadata_fields, ''), COALESCE(metadata_chapters, 'write')
+		       COALESCE(metadata_fields, ''), COALESCE(metadata_chapters, 'write'), COALESCE(file_mode, 'copy')
 		FROM settings WHERE id = 1
-	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &endpointEnabled, &endpointKeyDigest, &indexingEnabled, &metadataFields, &metadataChapters)
+	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &endpointEnabled, &endpointKeyDigest, &indexingEnabled, &metadataFields, &metadataChapters, &fileMode)
 	if err != nil {
 		log.Printf("Warning: could not load settings from DB: %v", err)
 		return
@@ -783,6 +790,9 @@ func loadSettingsFromDB(database *sql.DB, cfgMgr *config.ConfigManager) {
 	}
 	if !yamlKeys["processing.metadata_chapters"] && os.Getenv("PROCESSING_METADATA_CHAPTERS") == "" && metadataChapters != "" {
 		cfg.Processing.MetadataChapters = metadataChapters
+	}
+	if !yamlKeys["processing.file_mode"] && os.Getenv("PROCESSING_FILE_MODE") == "" && fileMode != "" {
+		cfg.Processing.FileMode = fileMode
 	}
 }
 

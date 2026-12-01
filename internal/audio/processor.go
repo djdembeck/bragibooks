@@ -23,11 +23,13 @@ import (
 type Processor struct {
 	mu           sync.RWMutex
 	Binary       string
+	InputDir     string
 	OutputDir    string
 	CompletedDir string
 	NumCPUs      int
 	PathFormat   string
 	LogLevel     string
+	FileMode     string
 	version      string
 	// capabilities is the engine's --capabilities document, verified at
 	// startup and refreshed after any settings change that swaps the binary.
@@ -64,10 +66,10 @@ func (p *Processor) StoreCapabilities(c *Capabilities) {
 
 // snapshot returns a consistent copy of the mutable CLI settings (see the
 // type comment for the locking contract).
-func (p *Processor) snapshot() (binary, outputDir, completedDir, pathFormat, logLevel string, numCPUs int) {
+func (p *Processor) snapshot() (binary, outputDir, completedDir, pathFormat, logLevel string, numCPUs int, fileMode string) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	return p.Binary, p.OutputDir, p.CompletedDir, p.PathFormat, p.LogLevel, p.NumCPUs
+	return p.Binary, p.OutputDir, p.CompletedDir, p.PathFormat, p.LogLevel, p.NumCPUs, p.FileMode
 }
 
 // WriteSelectionSnapshot returns a consistent copy of the saved per-field
@@ -95,7 +97,7 @@ func (p *Processor) WriteSelectionSnapshot() (fields *[]string, chapters string)
 // disabled), and the global relative path format. A blank override in the
 // caller's queue-time destination pair resolves to these live values.
 func (p *Processor) SettingsSnapshot() (outputDir, completedDir, pathFormat string) {
-	_, outputDir, completedDir, pathFormat, _, _ = p.snapshot()
+	_, outputDir, completedDir, pathFormat, _, _, _ = p.snapshot()
 	return
 }
 
@@ -112,6 +114,8 @@ type QueueSnapshot struct {
 	// Chapters is the chapter write policy ("" normalized to the
 	// documented "write" default).
 	Chapters string
+	// InputRoot is the configured source tree at the same settings instant.
+	InputRoot string
 	// OutputDir/CompletedDir/PathFormat are the effective destination
 	// globals (a blank override resolves against these).
 	OutputDir    string
@@ -138,6 +142,7 @@ func (p *Processor) QueueSnapshot() QueueSnapshot {
 	return QueueSnapshot{
 		Fields:       f,
 		Chapters:     c,
+		InputRoot:    p.InputDir,
 		OutputDir:    p.OutputDir,
 		CompletedDir: p.CompletedDir,
 		PathFormat:   p.PathFormat,
@@ -152,23 +157,30 @@ func (p *Processor) ApplyConfig(cfg *config.Config) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.Binary = cfg.M4bMerge.Binary
+	p.InputDir = cfg.Directories.InputDir
 	p.OutputDir = cfg.Directories.OutputDir
 	p.CompletedDir = cfg.Directories.CompletedDir
 	p.NumCPUs = cfg.Processing.NumCPUs
 	p.PathFormat = cfg.Processing.PathFormat
 	p.LogLevel = cfg.Processing.LogLevel
+	p.FileMode = cfg.Processing.FileMode
 }
 
 // NewProcessor creates a Processor with the given configuration.
-func NewProcessor(binary, outputDir, completedDir string, numCPUs int, pathFormat string, logLevel string) *Processor {
-	return &Processor{
+func NewProcessor(binary, outputDir, completedDir string, numCPUs int, pathFormat, logLevel, fileMode string, inputRoot ...string) *Processor {
+	p := &Processor{
 		Binary:       binary,
 		OutputDir:    outputDir,
 		CompletedDir: completedDir,
 		NumCPUs:      numCPUs,
 		PathFormat:   pathFormat,
 		LogLevel:     logLevel,
+		FileMode:     fileMode,
 	}
+	if len(inputRoot) > 0 {
+		p.InputDir = inputRoot[0]
+	}
+	return p
 }
 
 // ApplyWriteSelection refreshes the saved per-field metadata write selection
@@ -193,6 +205,7 @@ func (p *Processor) ApplyConfigAndSelection(cfg *config.Config) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.Binary = cfg.M4bMerge.Binary
+	p.InputDir = cfg.Directories.InputDir
 	p.OutputDir = cfg.Directories.OutputDir
 	p.CompletedDir = cfg.Directories.CompletedDir
 	p.NumCPUs = cfg.Processing.NumCPUs
@@ -200,6 +213,7 @@ func (p *Processor) ApplyConfigAndSelection(cfg *config.Config) {
 	p.LogLevel = cfg.Processing.LogLevel
 	p.metadataFields = cfg.Processing.MetadataFields
 	p.metadataChapters = cfg.Processing.MetadataChapters
+	p.FileMode = cfg.Processing.FileMode
 }
 
 // ApplyConfigAndSelectionWithCapabilities is ApplyConfigAndSelection plus
@@ -216,6 +230,7 @@ func (p *Processor) ApplyConfigAndSelectionWithCapabilities(cfg *config.Config, 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.Binary = cfg.M4bMerge.Binary
+	p.InputDir = cfg.Directories.InputDir
 	p.OutputDir = cfg.Directories.OutputDir
 	p.CompletedDir = cfg.Directories.CompletedDir
 	p.NumCPUs = cfg.Processing.NumCPUs
@@ -223,6 +238,7 @@ func (p *Processor) ApplyConfigAndSelectionWithCapabilities(cfg *config.Config, 
 	p.LogLevel = cfg.Processing.LogLevel
 	p.metadataFields = cfg.Processing.MetadataFields
 	p.metadataChapters = cfg.Processing.MetadataChapters
+	p.FileMode = cfg.Processing.FileMode
 	if caps != nil {
 		p.capabilities = caps
 	}
@@ -325,20 +341,21 @@ func (w *lineStreamWriter) emit(line []byte) {
 	}
 }
 
-// MinimumM4bMergeVersion is the minimum required m4b-merge version. 2.3.0 is
+// MinimumM4bMergeVersion is the minimum required m4b-merge version. 2.3.1 is
 // the first release with the full protocol Bragi's authoritative snapshot
 // cutover runs on: schema_version 1 jobs with the plural people tokens, a
 // supplied-mode canonical book id that feeds the {book_id} naming token
-// (#480), AND resolver_version "2" — the supplied-mode asin/release_id
-// identifiers that feed the restored {asin} token and the new
-// {release_id} token. The capabilities probe is the authoritative protocol
-// gate and this is the coarse floor reported in messages.
-const MinimumM4bMergeVersion = "2.3.0"
+// (#480), resolver_version "2" asin/release_id identifiers, AND
+// resolver_version "3" — the supplied-mode {metadata_id} that feeds the
+// {metadata_id} token plus the drop-of-token-only-empty-segments rule. The
+// capabilities probe is the authoritative protocol gate and this is the
+// coarse floor reported in messages.
+const MinimumM4bMergeVersion = "2.3.1"
 
 // Version runs the m4b-merge binary with --version and returns the last
 // whitespace-separated token of its output as the reported version.
 func (p *Processor) Version() (string, error) {
-	binary, _, _, _, _, _ := p.snapshot()
+	binary, _, _, _, _, _, _ := p.snapshot()
 	cmd := exec.Command(binary, "--version")
 	out, err := cmd.Output()
 	if err != nil {

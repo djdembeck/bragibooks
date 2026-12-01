@@ -93,6 +93,14 @@ type ProcessingConfig struct {
 	// "preserve" (no chapter mutation; the engine enforces the single
 	// natively-copyable input requirement with a diagnosed error).
 	MetadataChapters string `mapstructure:"metadata_chapters" yaml:"metadata_chapters" json:"metadata_chapters"`
+	// FileMode is the output file mode (#523): how the finished .m4b
+	// relates to the source file. "copy" (default) — fresh file, source
+	// kept; "move" — source consumed, no duplicate data; "hardlink" —
+	// output and source share one inode; "symlink" — output points at
+	// the source. Non-copy modes apply only to single native-copy runs
+	// (one .m4a/.m4b input); multi-input and transcoding runs fall back
+	// to copy.
+	FileMode string `mapstructure:"file_mode" yaml:"file_mode" json:"file_mode"`
 }
 
 // ConfigManager manages thread-safe config updates and persistence.
@@ -377,6 +385,18 @@ func (cm *ConfigManager) MetadataEnvManaged() (fields, chapters bool) {
 	fields = os.Getenv("PROCESSING_METADATA_FIELDS") != ""
 	chapters = os.Getenv("PROCESSING_METADATA_CHAPTERS") != ""
 	return
+}
+
+// FileModeEnvManaged reports whether PROCESSING_FILE_MODE sets the live mode.
+func (cm *ConfigManager) FileModeEnvManaged() bool {
+	return os.Getenv("PROCESSING_FILE_MODE") != ""
+}
+
+// ReassertFileModePin keeps PROCESSING_FILE_MODE active after a settings save.
+func ReassertFileModePin(cfg *Config) {
+	if v := os.Getenv("PROCESSING_FILE_MODE"); v != "" {
+		cfg.Processing.FileMode = strings.TrimSpace(v)
+	}
 }
 
 // ReassertMetadataPins re-applies the PROCESSING_METADATA_* pins to a live
@@ -766,6 +786,9 @@ func applyEnvPriority(cfg *Config) {
 	if v := envVal("processing.metadata_chapters"); v != "" {
 		cfg.Processing.MetadataChapters = strings.TrimSpace(v)
 	}
+	if v := envVal("processing.file_mode"); v != "" {
+		cfg.Processing.FileMode = strings.TrimSpace(v)
+	}
 }
 
 // parseYAMLMap unmarshals raw YAML bytes into a generic map (nil on error).
@@ -866,6 +889,8 @@ func overrideKey(target, yamlOnly *Config, key string) {
 		target.Processing.MetadataFields = yamlOnly.Processing.MetadataFields
 	case "processing.metadata_chapters":
 		target.Processing.MetadataChapters = yamlOnly.Processing.MetadataChapters
+	case "processing.file_mode":
+		target.Processing.FileMode = yamlOnly.Processing.FileMode
 	}
 }
 
@@ -899,6 +924,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("processing.path_format", "{author}/{title}")
 	v.SetDefault("processing.region", "us")
 	v.SetDefault("processing.log_level", "info")
+	v.SetDefault("processing.file_mode", "copy")
 	// processing.metadata_fields is intentionally NOT defaulted: nil (absent)
 	// is the documented all-supported-available behavior for existing installs,
 	// distinct from an explicit empty list (write nothing). Setting a default
@@ -928,6 +954,7 @@ func setDefaultsOnConfig(cfg *Config) {
 	cfg.Processing.PathFormat = "{author}/{title}"
 	cfg.Processing.Region = "us"
 	cfg.Processing.LogLevel = "info"
+	cfg.Processing.FileMode = "copy"
 }
 
 // atomicWriteFile writes data to path atomically using a temp file + rename.

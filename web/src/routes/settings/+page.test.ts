@@ -80,7 +80,8 @@ function settingsFixture(): Settings {
 		num_cpus: 1,
 		output_scheme: '{author}/{title}',
 		region: 'us',
-		indexing_enabled: true
+		indexing_enabled: true,
+		file_mode: 'copy'
 	};
 }
 
@@ -543,5 +544,116 @@ describe('settings invalid output profiles repair list', () => {
 		expect(delMock).toHaveBeenCalledWith('/output-profiles/8');
 		expect(invalidListRows()).toBe(0);
 		expect(target.textContent).not.toContain('Wide');
+	});
+});
+
+// The Save button closes a long form. Its result must land in the always-
+// mounted status region beside it (a top-of-page banner is out of view when
+// the user is at the save bar), and a new save must restart the success
+// message's countdown rather than let the previous timer cut it short.
+describe('settings save result at the save bar', () => {
+	let target: HTMLElement;
+	let component: Record<string, any>;
+
+	beforeEach(() => {
+		vi.useFakeTimers();
+		getMock.mockReset();
+		putMock.mockReset();
+		// Indexing off: no in-flight poller to advance past the save.
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), indexing_enabled: false };
+			if (path === '/output-profiles') return { profiles: [] };
+			return {};
+		});
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		unmount(component);
+		target.remove();
+		vi.useRealTimers();
+	});
+
+	async function mountPage() {
+		component = mount(SettingsPage, { target });
+		flushSync();
+		await vi.advanceTimersByTimeAsync(250); // delayedLoad
+	}
+
+	function status() {
+		const el = target.querySelector('.settings-save__status');
+		if (!el) throw new Error('save status region not rendered');
+		return el;
+	}
+
+	async function clickSave() {
+		const save = [...target.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+			b.textContent?.includes('Save settings')
+		);
+		if (!save) throw new Error('Save settings button not rendered');
+		save.click();
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+	}
+
+	it('shows a confirmed save beside the button', async () => {
+		putMock.mockResolvedValue(settingsFixture());
+		await mountPage();
+		await clickSave();
+		expect(status().textContent).toContain('Settings saved.');
+		expect(status().querySelector('.settings-save__result--ok')).not.toBeNull();
+	});
+
+	it('shows a server failure beside the button, with its detail below the bar', async () => {
+		putMock.mockRejectedValue(new Error('completed directory "/out" is not writable: permission denied'));
+		await mountPage();
+		await clickSave();
+		// The bar carries the verdict; the long server sentence must not
+		// stretch it.
+		expect(status().textContent).toContain('Settings not saved.');
+		expect(status().textContent).not.toContain('not writable');
+		const link = status().querySelector<HTMLAnchorElement>('.settings-save__error-link');
+		expect(link?.textContent).toBe('View error details');
+		if (!link) throw new Error('failure detail link not rendered');
+		const detail = target.querySelector('.settings-save__error');
+		if (!detail) throw new Error('failure detail not rendered');
+		expect(link.hash).toBe(`#${detail.id}`);
+		expect(detail.id).toBe('settings-save-error');
+		// Detail comes AFTER the bar, so the button cannot be pushed.
+		const bar = target.querySelector('.settings-save')!;
+		expect(bar.compareDocumentPosition(detail) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+	});
+
+	it('shows a validation block beside the button and never sends the save', async () => {
+		await mountPage();
+		const input = target.querySelector<HTMLInputElement>('#input_dir');
+		if (!input) throw new Error('input_dir not rendered');
+		input.value = '';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		await clickSave();
+		expect(putMock).not.toHaveBeenCalled();
+		expect(status().textContent).toContain(
+			'Settings not saved. Fix the highlighted fields above.'
+		);
+	});
+
+	it('restarts the success countdown on a second save', async () => {
+		putMock.mockResolvedValue(settingsFixture());
+		await mountPage();
+		await clickSave();
+		expect(status().textContent).toContain('Settings saved.');
+
+		// Second save inside the first message's 3 s window.
+		await vi.advanceTimersByTimeAsync(2000);
+		await clickSave();
+
+		// Past the FIRST timer's deadline (t=3000): the restarted timer
+		// keeps the new confirmation visible.
+		await vi.advanceTimersByTimeAsync(1500); // t=3500
+		expect(status().textContent).toContain('Settings saved.');
+
+		await vi.advanceTimersByTimeAsync(1600); // t=5100
+		expect(status().textContent).not.toContain('Settings saved.');
 	});
 });

@@ -22,12 +22,12 @@ func writeForeignPIDJobBinary(t *testing.T, dir string) string {
 import json, os, sys
 
 if "--version" in sys.argv:
-    print("m4b-merge 2.3.0")
+    print("m4b-merge 2.3.1")
     sys.exit(0)
 if "--capabilities" in sys.argv:
-    print(json.dumps({"schema_version": 1, "resolver_version": "2",
+    print(json.dumps({"schema_version": 1, "resolver_version": "3",
         "default_path_format": "{author}/{title}",
-        "path_tokens": [{"name": "book_id", "value": "b", "example": "B"},
+        "path_tokens": [{"name": "metadata_id", "value": "m", "example": "M"}, {"name": "book_id", "value": "b", "example": "B"},
             {"name": "authors", "value": "a", "example": "A"},
             {"name": "narrators", "value": "n", "example": "N"},
             {"name": "asin", "value": "s", "example": "B08XYZ1234"},
@@ -59,7 +59,7 @@ if foreign:
         f.write("staging")
 doc = {
     "schema_version": 1,
-    "resolver_version": "2",
+    "resolver_version": "3",
     "status": "succeeded",
     "groups": [{
         "group": "main",
@@ -126,7 +126,7 @@ func TestRunJobUnverifiableEnginePIDsFallBackToWrapper(t *testing.T) {
 	dir := t.TempDir()
 	bin := writeForeignPIDJobBinary(t, dir)
 	foreign := spawnForeignPIDHelper(t, dir)
-	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info")
+	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info", "")
 	root := t.TempDir()
 	t.Setenv("BRAGI_TEST_ENGINE_PID", strconv.Itoa(foreign))
 
@@ -134,7 +134,7 @@ func TestRunJobUnverifiableEnginePIDsFallBackToWrapper(t *testing.T) {
 	jf.OutputRoot = root
 	res, err := proc.RunJob(context.Background(), "foreignpid", jf, JobRunOptions{
 		OutputRoot: root,
-		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "2"},
+		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
 	})
 	if err != nil {
 		t.Fatalf("RunJob: %v", err)
