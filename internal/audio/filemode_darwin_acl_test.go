@@ -20,6 +20,7 @@ func TestDarwinSymlinkTrustACLPolicy(t *testing.T) {
 		{name: "no ACL", wantTrust: true},
 		{name: "deny-only write ACL", acl: "everyone deny write", wantTrust: true},
 		{name: "inheritance-only write ACL", acl: "everyone allow write,file_inherit,directory_inherit,only_inherit", aclOnDir: true, wantTrust: true},
+		{name: "untrusted parent write grant", acl: "everyone allow write", aclOnDir: true, wantTrust: false},
 		{name: "untrusted write grant", acl: "everyone allow write", wantTrust: false},
 	}
 	for _, tt := range tests {
