@@ -293,9 +293,12 @@ func (h *Handler) ListDirectories(w http.ResponseWriter, r *http.Request) {
 // (expandTilde + Clean + Abs via canonicalRoot), never symlink-resolving:
 // books.src_path stores the client string verbatim, so a resolved form
 // would miss its book — and the IN list carries EVERY lexical form a
-// stored alias could take (srcPathForms), so a book imported via a
-// relative or tilde path of the same location is found. A done book keeps
-// its original src_path after processing (the source move to the completed
+// stored alias could take: srcPathForms (tilde, relative, trailing
+// separator) plus lexicalDotForms (the "./"-inserted variants), so a
+// book imported via a relative or tilde path of the same location, or
+// stored with lexical redundancy ("/input/./book", which matches none
+// of the Clean'd forms), is found. A done book keeps its original
+// src_path after processing (the source move to the completed
 // directory is done by the engine, with no Go-side src_path write), so a
 // NEW source later arriving at that same path must not be marked completed
 // by the stale book: isImportedSource keeps completion bound to a source
@@ -307,9 +310,15 @@ func (h *Handler) ListDirectories(w http.ResponseWriter, r *http.Request) {
 // host-parameter limit (default 999): a directory large enough to exceed
 // the limit is looked up in several chunked queries whose results merge,
 // instead of one oversized query failing and degrading the whole listing
-// to no completion flags. Six is the maximum lexical forms per canonical
-// path (srcPathForms), so a chunk binds at most 6×completionChunkSize.
-const completionChunkSize = 120
+// to no completion flags. The forms per canonical path are the lexical
+// forms (srcPathForms, ≤6) plus the "./"-inserted variants
+// (lexicalDotForms), which grow with the path's component count: a
+// path string of n components contributes ≤2n+3 of them (a "." and a
+// "//" form at each separator, plus the leading "./", trailing
+// "/." and trailing "/./" forms), and a path bounded to 256 bytes
+// has at most 128 components, so ≤265 forms per path in the worst
+// case. At the cap a chunk binds at most 3×265 < 999.
+const completionChunkSize = 3
 
 func (h *Handler) doneSourcePaths(paths []string) map[string]bool {
 	canonical := make([]string, 0, len(paths))
@@ -326,14 +335,28 @@ func (h *Handler) doneSourcePaths(paths []string) map[string]bool {
 	}
 	// books.src_path stores the client string VERBATIM, so a stored row for
 	// a clean canonical path C carries C in any lexical form that
-	// canonicalRoot maps to C (srcPathForms). The IN lookup carries every
-	// form, O(entries), never the full table; the Go-side canonicalRoot
-	// membership check below makes the match EXACT, so the superset fetch
-	// can never mark a path that is not being listed.
+	// canonicalRoot maps to C (srcPathForms), and MAY carry lexical
+	// redundancy (a client-built "/input/./book" or a trailing "/.") that
+	// matches none of the Clean'd forms. lexicalDotForms emits the
+	// "./"-inserted variants of C that canonicalRoot also maps to C, so
+	// the IN list is a superset that reaches such aliases, O(entries);
+	// the Go-side canonicalRoot membership check below makes the match
+	// EXACT, so the superset can never mark a path that is not being
+	// listed.
 	var args []any
+	seenForm := make(map[string]struct{})
+	addForm := func(f string) {
+		if _, ok := seenForm[f]; !ok {
+			seenForm[f] = struct{}{}
+			args = append(args, f)
+		}
+	}
 	for _, c := range canonical {
 		for _, f := range srcPathForms(c) {
-			args = append(args, f)
+			addForm(f)
+		}
+		for _, f := range lexicalDotForms(c) {
+			addForm(f)
 		}
 	}
 	m := make(map[string]bool, len(canonical))
@@ -417,6 +440,32 @@ func srcPathForms(c string) []string {
 	return forms
 }
 
+// lexicalDotForms returns the lexical-redundant variants of the clean
+// canonical path c that a VERBATIM-stored books.src_path could take and
+// that canonicalRoot (Clean) maps back to c: at each '/' separator, the
+// interior single-slash dot form (rest[:i]+"/./"+rest[i+1:], e.g.
+// /input/./book) and the double-slash form (rest[:i]+"//"+rest[i+1:]);
+// the trailing forms c+"/." and c+"/./"; and the leading "./" form
+// ("./"+c, which Clean maps back to c because "./" is a no-op prefix
+// before an absolute path). The count is bounded by the path's component
+// count, not the directory's — a stored value with lexical redundancy of
+// its OWN location is reachable, while a book stored under a DIFFERENT
+// location is not fetched.
+func lexicalDotForms(c string) []string {
+	forms := []string{}
+	if c == "" || c == "/" {
+		return forms
+	}
+	rest := strings.TrimSuffix(c, "/")
+	for i := range len(rest) {
+		if rest[i] == '/' {
+			forms = append(forms, rest[:i]+"/./"+rest[i+1:])
+			forms = append(forms, rest[:i]+"//"+rest[i+1:])
+		}
+	}
+	return append(forms, "./"+rest, rest+"/.", rest+"/./")
+}
+
 // importTime parses books.created_at (SQLite datetime('now'): UTC, second
 // granularity). The parse is pinned to time.UTC: a location-less parse
 // yields a local-zone time, which would shift the mtime comparison by the
@@ -438,10 +487,12 @@ func importTime(s string) time.Time {
 // identity it carries — so the check is a heuristic with an explicit
 // direction: a source whose mtime is NEWER than the import record appeared
 // (or changed) after the import, so it is a REPLACEMENT and the path is
-// not completed; at or older is accepted. Residual limitation: the
-// second-granularity created_at cannot separate a replacement written in
-// the same second as the import, and a replacement with an artificially
-// aged mtime passes.
+// not completed; at or older is accepted. The comparison is made at the
+// database's second granularity: a source whose sub-second mtime falls
+// inside the import's own second is treated as the imported source.
+// Residual limitation: a replacement written in the same second as the
+// import (any sub-second offset) is indistinguishable from the imported
+// source, and a replacement with an artificially aged mtime passes.
 func isImportedSource(p string, importedAt time.Time) bool {
 	fi, err := os.Stat(p)
 	if err != nil {
@@ -450,7 +501,11 @@ func isImportedSource(p string, importedAt time.Time) bool {
 	if importedAt.IsZero() {
 		return true
 	}
-	return !fi.ModTime().After(importedAt)
+	// Compare at the precision the database records (created_at is
+	// second-granularity): a source written fractionally into the import's
+	// own second is treated as the imported source, not a later
+	// replacement.
+	return !fi.ModTime().Truncate(time.Second).After(importedAt)
 }
 
 // pathsOf extracts the entry paths for a scoped completion lookup.

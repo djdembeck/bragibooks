@@ -117,6 +117,88 @@ func TestListDirectoriesCompletedFlag(t *testing.T) {
 		}
 	})
 
+	t.Run("sub-second mtime inside the import's second", func(t *testing.T) {
+		// created_at is second-granularity (fractional discarded), so a
+		// source written FRACTIONALLY into the import's own second is the
+		// imported source, not a replacement. Pre-truncation, its full
+		// mtime compared as newer than the second-truncated created_at
+		// and the entry reappeared as a fresh import.
+		if err := os.MkdirAll(filepath.Join(root, "frac"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "frac", "a.mp3"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		imported := time.Now().UTC().Add(-time.Hour)
+		mtime := imported.Add(100 * time.Millisecond) // 12:00:00.100 vs 12:00:00
+		if err := os.Chtimes(filepath.Join(root, "frac"), mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(filepath.Join(root, "frac", "a.mp3"), mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec("INSERT INTO books (title, src_path, status, created_at) VALUES (?, ?, ?, ?)",
+			"Frac", filepath.Join(root, "frac"), "done", imported.Format("2006-01-02 15:04:05")); err != nil {
+			t.Fatal(err)
+		}
+		got := list(root)
+		if got["frac"] != true {
+			t.Fatalf("frac dir (mtime 100ms into import's second) completed = %v, want true", got["frac"])
+		}
+	})
+
+	t.Run("lexical redundancy alias", func(t *testing.T) {
+		// A stored src_path with lexical redundancy (a "." segment,
+		// stored verbatim from the client) matches none of the Clean'd
+		// forms srcPathForms emits; the lookup reaches it via the path's
+		// ancestor directories, with the Go-side canonicalRoot check
+		// making the match exact.
+		if err := os.MkdirAll(filepath.Join(root, "red"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		aged := time.Now().Add(-time.Hour)
+		if err := os.Chtimes(filepath.Join(root, "red"), aged, aged); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec("INSERT INTO books (title, src_path, status) VALUES (?, ?, ?)",
+			"Redundant", filepath.Join(root, "red")+"/./", "done"); err != nil {
+			t.Fatal(err)
+		}
+		got := list(root)
+		if got["red"] != true {
+			t.Fatalf("red dir (src_path with ./ segment) completed = %v, want true", got["red"])
+		}
+	})
+
+	t.Run("interior single-slash dot form", func(t *testing.T) {
+		// A stored src_path with an interior "." segment between two
+		// real components (root/a/./b) is the single-slash form that a
+		// client builds when it inserts "./" after an existing "/".
+		// Before the fix, lexicalDotForms emitted only the double-slash
+		// form (root/a/.//b), so the SQL IN pre-filter dropped the row
+		// before the Go-side canonicalRoot check could see it.
+		intRoot := filepath.Join(root, "int")
+		if err := os.MkdirAll(filepath.Join(intRoot, "a", "b"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		aged := time.Now().Add(-time.Hour)
+		if err := os.Chtimes(filepath.Join(intRoot, "a"), aged, aged); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(filepath.Join(intRoot, "a", "b"), aged, aged); err != nil {
+			t.Fatal(err)
+		}
+		stored := intRoot + "/a/./b"
+		if _, err := db.Exec("INSERT INTO books (title, src_path, status) VALUES (?, ?, ?)",
+			"Interior", stored, "done"); err != nil {
+			t.Fatal(err)
+		}
+		got := list(intRoot + "/a")
+		if got["b"] != true {
+			t.Fatalf("b dir (interior src_path %q) completed = %v, want true", stored, got["b"])
+		}
+	})
+
 	t.Run("stale path: moved, replaced, original restored", func(t *testing.T) {
 		// Deterministic import record: the ORIGINAL source (mtime two
 		// hours old) was present when the book was imported (one hour

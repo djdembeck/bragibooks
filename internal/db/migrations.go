@@ -421,6 +421,19 @@ UPDATE processing_jobs SET batch_closed = 1 WHERE batch_id IS NOT NULL;
 ALTER TABLE book_snapshots ADD COLUMN asin TEXT NOT NULL DEFAULT '';
 `,
 	},
+	{
+		// v23: the import-page completion lookup scans
+		// WHERE status = 'done' AND src_path IN (...). idx_books_status
+		// alone leaves every status='done' row to probe against the IN
+		// list; the composite (status, src_path) index serves that exact
+		// predicate in one seek per listed path. Single-column
+		// src_path would be wider without narrowing the status
+		// predicate, so the composite is the small, exact fit.
+		version: 23,
+		sql: `
+CREATE INDEX IF NOT EXISTS idx_books_status_src_path ON books(status, src_path);
+`,
+	},
 }
 
 // RunMigrations applies all pending schema migrations in order.
