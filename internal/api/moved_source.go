@@ -102,11 +102,15 @@ func verifyMovedSourceContent(p movedSourceProvenance, capture bool) (string, au
 // digestVerifiedInput streams SHA-256 from the verified entry's own handle and
 // binds it to the Lstat identity the caller just checked: the handle must name
 // that same inode before and after the read, and the size must match the bytes
-// streamed. os.Root confines any intra-root symlink and the identity
-// comparison rejects a swapped entry, so a pathname replacement cannot
-// substitute the digested content.
+// streamed. The open is rooted and, on Unix, nonblocking, and the regular-file
+// and identity verdicts come from the OPENED handle, not from the earlier
+// Lstat: a FIFO swapped in at the name opens without blocking the worker
+// (a blocking digest read would stall it — neither job cancellation nor the
+// engine timeout can interrupt an open) and is refused by the descriptor's
+// own type. The identity comparison rejects a swapped entry, so a pathname
+// replacement cannot substitute the digested content.
 func digestVerifiedInput(root *os.Root, absolute, rel string, expected audio.FileIdentity) (reprocessContentEvidence, error) {
-	f, err := root.Open(rel)
+	f, err := openVerifiedInput(root, rel)
 	if err != nil {
 		return reprocessContentEvidence{}, fmt.Errorf("open verified input: %w", err)
 	}

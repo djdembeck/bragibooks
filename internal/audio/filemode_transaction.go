@@ -51,21 +51,21 @@ func newFileModeTransaction(parent *os.Root, outputDir *os.File, parentPath, out
 	if err != nil {
 		return nil, err
 	}
-	backupDir, err := openDirectoryAt(outputDir, directory)
+	backupDir, err := openStagingDirectoryAt(outputDir, directory)
 	if err != nil {
-		_ = parent.Remove(directory)
 		return nil, fmt.Errorf("open audio recovery directory: %w", err)
 	}
 	openedInfo, err := backupDir.Stat()
 	if err != nil {
 		_ = backupDir.Close()
-		_ = parent.Remove(directory)
 		return nil, err
 	}
 	namedInfo, err := parent.Lstat(directory)
 	if err != nil || !namedInfo.IsDir() || !os.SameFile(openedInfo, namedInfo) {
+		// The path may have been replaced after creation. Only attempt cleanup
+		// through the opened expected handle, which refuses a different entry.
+		_ = removeDirectoryAt(outputDir, directory, backupDir)
 		_ = backupDir.Close()
-		_ = parent.Remove(directory)
 		if err != nil {
 			return nil, err
 		}
@@ -82,8 +82,8 @@ func newFileModeTransaction(parent *os.Root, outputDir *os.File, parentPath, out
 		trusted = hooks.stagingDirectoryTrusted(backupDir)
 	}
 	if !trusted {
+		_ = removeDirectoryAt(outputDir, directory, backupDir)
 		_ = backupDir.Close()
-		_ = parent.Remove(directory)
 		return nil, errors.New("audio recovery staging directory is not private")
 	}
 	recoveryDirPath := filepath.Join(parentPath, directory)

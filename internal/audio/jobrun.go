@@ -654,10 +654,13 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 
 	failFinal := func(err error) (*JobRunResult, error) {
 		if finalMode.transaction != nil {
-			if rollbackWarning, rollbackErr := finalMode.transaction.rollback(); rollbackErr != nil {
+			rollbackWarning, rollbackErr := finalMode.transaction.rollback()
+			if rollbackErr != nil {
 				err = fmt.Errorf("%w; %v", err, rollbackErr)
-			} else if rollbackWarning != "" {
+			}
+			if rollbackWarning != "" {
 				result.Warnings = append(result.Warnings, rollbackWarning)
+				err = fmt.Errorf("%w; %s", err, rollbackWarning)
 			}
 		}
 		result.PrimaryOutput = ""

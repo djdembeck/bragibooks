@@ -156,6 +156,16 @@ func createFileAt(dir *os.File, name string) (*os.File, error) {
 }
 
 func openDirectoryAt(dir *os.File, name string) (*os.File, error) {
+	return openDirectoryAtAccess(dir, name, uint32(windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE))
+}
+
+// openStagingDirectoryAt requests READ_CONTROL only for the recovery staging
+// handle used to inspect its owner and DACL.
+func openStagingDirectoryAt(dir *os.File, name string) (*os.File, error) {
+	return openDirectoryAtAccess(dir, name, uint32(windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL|windows.SYNCHRONIZE))
+}
+
+func openDirectoryAtAccess(dir *os.File, name string, access uint32) (*os.File, error) {
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\\`) {
 		return nil, errors.New("file-mode directory name must be a single path component")
 	}
@@ -177,7 +187,6 @@ func openDirectoryAt(dir *os.File, name string) (*os.File, error) {
 	}
 	var handle windows.Handle
 	var ioStatus windows.IO_STATUS_BLOCK
-	access := uint32(windows.FILE_LIST_DIRECTORY | windows.FILE_READ_ATTRIBUTES | windows.SYNCHRONIZE)
 	err = windows.NtCreateFile(&handle, access, &attributes, &ioStatus, nil,
 		windows.FILE_ATTRIBUTE_NORMAL, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
 		windows.FILE_OPEN, windows.FILE_SYNCHRONOUS_IO_NONALERT|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_DIRECTORY_FILE, 0, 0)

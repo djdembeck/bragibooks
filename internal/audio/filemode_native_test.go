@@ -3,6 +3,7 @@ package audio
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -23,6 +24,43 @@ func TestFileModeNativeDirectoryMutations(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer destDir.Close()
+
+	if err := os.Mkdir(filepath.Join(destDirPath, "staging"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	staging, err := openStagingDirectoryAt(destDir, "staging")
+	if err != nil {
+		t.Fatalf("openStagingDirectoryAt: %v", err)
+	}
+	if !stagingDirectoryTrusted(staging) {
+		_ = staging.Close()
+		t.Fatal("stagingDirectoryTrusted rejected a private native staging directory")
+	}
+	if err := os.Rename(filepath.Join(destDirPath, "staging"), filepath.Join(destDirPath, "staging-original")); err != nil {
+		_ = staging.Close()
+		t.Fatalf("rename staging directory: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(destDirPath, "staging"), 0o700); err != nil {
+		_ = staging.Close()
+		t.Fatalf("replace staging directory: %v", err)
+	}
+	if err := removeDirectoryAt(destDir, "staging", staging); err == nil || !strings.Contains(err.Error(), "changed before removal") {
+		_ = staging.Close()
+		t.Fatalf("removeDirectoryAt replacement error = %v; want identity-mismatch refusal", err)
+	}
+	if info, err := os.Stat(filepath.Join(destDirPath, "staging")); err != nil || !info.IsDir() {
+		_ = staging.Close()
+		t.Fatalf("replacement staging entry was removed: stat = %v, %v", info, err)
+	}
+	if err := staging.Close(); err != nil {
+		t.Fatalf("close staging directory handle: %v", err)
+	}
+	if err := os.Remove(filepath.Join(destDirPath, "staging-original")); err != nil {
+		t.Fatalf("remove original staging fixture: %v", err)
+	}
+	if err := os.Remove(filepath.Join(destDirPath, "staging")); err != nil {
+		t.Fatalf("remove replacement staging directory: %v", err)
+	}
 
 	if err := linkFileAt(sourceDir, "source.m4a", destDir, "linked.m4a"); err != nil {
 		t.Fatalf("linkFileAt: %v", err)

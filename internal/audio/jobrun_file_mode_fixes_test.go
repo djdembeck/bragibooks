@@ -12,6 +12,15 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func canonicalFileModeTestPath(t *testing.T, path string) string {
+	t.Helper()
+	canonical, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return canonical
+}
+
 // TestFileModeSymlinkChecksCompletedDirSource covers r4752338463: when the
 // engine moves its single input into the completed directory, the published
 // symlink targets that completed-dir entry, not the original input path.
@@ -71,7 +80,7 @@ func TestFileModeSymlinkChecksCompletedDirSource(t *testing.T) {
 	}
 	// The published link must resolve to the completed-dir entry, the
 	// location the engine actually left the source in.
-	if resolved, err := filepath.EvalSymlinks(res.PrimaryOutput); err != nil || resolved != moved {
+	if resolved, err := filepath.EvalSymlinks(res.PrimaryOutput); err != nil || resolved != canonicalFileModeTestPath(t, moved) {
 		t.Errorf("EvalSymlinks(out) = %q, %v; want the completed-dir source %q", resolved, err, moved)
 	}
 	if got := readBytes(t, res.PrimaryOutput); string(got) != "source-bytes" {
@@ -188,7 +197,7 @@ func TestFileModeSidecarRestoreFailureStillFails(t *testing.T) {
 	if err == nil {
 		t.Fatalf("RunJob succeeded; want the genuine sidecar restore failure (warnings = %v)", res.Warnings)
 	}
-	if res.PrimaryOutput != "" || res.StagingPreserved != root {
+	if res.PrimaryOutput != "" || res.StagingPreserved != canonicalFileModeTestPath(t, root) {
 		t.Errorf("result = %+v; want no published output and preserved staging", res)
 	}
 	const marker = "chapter sidecar recovery files retained at "
@@ -247,7 +256,7 @@ func TestFileModeNoReplaceInstallRefusesClobber(t *testing.T) {
 			if got := readBytes(t, output); string(got) != sentinel {
 				t.Errorf("output = %q; want the re-occupied sentinel left intact (no overwrite)", got)
 			}
-			if res.PrimaryOutput != "" || res.StagingPreserved != root {
+			if res.PrimaryOutput != "" || res.StagingPreserved != canonicalFileModeTestPath(t, root) {
 				t.Errorf("result = %+v; want no published output and preserved staging", res)
 			}
 		})

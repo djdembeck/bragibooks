@@ -30,7 +30,7 @@ jobs:
           go-version-file: go.mod
 
       - name: Run native macOS file-mode tests
-        run: go test ./internal/audio -run '^(TestFileModeNativeDirectoryMutations|TestDarwinSymlinkTrustACLPolicy|TestDarwinVolumeACLPolicy)$' -count=1
+        run: go test ./internal/audio -run '^(TestFileModeNativeDirectoryMutations|TestDarwinSymlinkTrustACLPolicy|TestDarwinVolumeACLPolicy|TestFileModeSymlinkChecksCompletedDirSource|TestFileModeSidecarRestoreFailureStillFails|TestFileModeNoReplaceInstallRefusesClobber)$' -count=1
 
   windows:
     name: Windows file-mode tests

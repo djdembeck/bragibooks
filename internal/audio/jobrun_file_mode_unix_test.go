@@ -135,6 +135,7 @@ func TestFileModeMoveGroupWritableOutputCleanupWarning(t *testing.T) {
 // the job (a genuine failure the group-writable condition must not mask). The
 // retained recovery file must be named and intact.
 func TestFileModeMoveOccupiedSourcePathRetainsRecovery(t *testing.T) {
+	t.Setenv("BRAGI_TEST_WRITE_CHAPTERS", "1")
 	proc, _ := newFileModeProcessor(t, "move")
 	srcDir := t.TempDir()
 	if err := os.Chmod(srcDir, 0o700); err != nil {
@@ -161,6 +162,7 @@ func TestFileModeMoveOccupiedSourcePathRetainsRecovery(t *testing.T) {
 		Identity:    EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
 		SourceRoots: []string{srcDir},
 		fileModeHooks: fileModeHooks{
+			sidecarCleanupRemove: func(*sidecarBackup) error { return unix.EACCES },
 			// Occupy the source path with a DIFFERENT file just after the
 			// move installs the source at the output. The rollback then
 			// cannot rename the staged source (which IS the original
@@ -181,6 +183,15 @@ func TestFileModeMoveOccupiedSourcePathRetainsRecovery(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatalf("RunJob succeeded; want the genuine rollback failure (warnings = %v)", res.Warnings)
+	}
+	var cleanupWarning string
+	for _, warning := range res.Warnings {
+		if strings.Contains(warning, "empty sidecar recovery directory remains") {
+			cleanupWarning = warning
+		}
+	}
+	if cleanupWarning == "" || !strings.Contains(err.Error(), cleanupWarning) {
+		t.Errorf("warnings = %v; error = %v; want the cleanup notice in failed job details", res.Warnings, err)
 	}
 	if res.PrimaryOutput != "" || res.StagingPreserved != root {
 		t.Errorf("result = %+v; want no published output and preserved staging", res)

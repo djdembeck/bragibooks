@@ -31,6 +31,10 @@ func stagingStat(staging *os.File) (unix.Stat_t, bool) {
 	return st, true
 }
 
+func openStagingDirectoryAt(dir *os.File, name string) (*os.File, error) {
+	return openDirectoryAt(dir, name)
+}
+
 func openDirectoryAt(dir *os.File, name string) (*os.File, error) {
 	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, os.PathSeparator) {
 		return nil, errors.New("directory entry name must be a single path component")

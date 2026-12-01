@@ -17,6 +17,10 @@ func linkSupportUnavailable(error) bool {
 	return false
 }
 
+func openStagingDirectoryAt(dir *os.File, name string) (*os.File, error) {
+	return openDirectoryAt(dir, name)
+}
+
 func openDirectoryAt(dir *os.File, name string) (*os.File, error) {
 	return nil, errors.New("rooted directory handles are unavailable on this platform")
 }
