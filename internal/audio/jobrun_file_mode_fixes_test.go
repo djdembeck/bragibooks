@@ -284,14 +284,21 @@ func TestFileModeStagingDirectoryNotPrivateFallsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	jf.OutputRoot = root
+	var rejectedDir string
 	res, err := proc.RunJob(context.Background(), "filemode-untrusted-staging", jf, JobRunOptions{
 		OutputRoot:  root,
 		Identity:    EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
 		SourceRoots: []string{srcDir},
 		fileModeHooks: fileModeHooks{
-			stagingDirectoryTrusted: func(*os.File) bool { return false },
+			stagingDirectoryTrusted: func(dir *os.File) bool {
+				rejectedDir = filepath.Join(root, "Author", dir.Name())
+				return false
+			},
 		},
 	})
+	if info, err := os.Stat(rejectedDir); err != nil || !info.IsDir() {
+		t.Fatalf("unverified staging directory %q was not left in place: %v", rejectedDir, err)
+	}
 	if err != nil {
 		t.Fatalf("RunJob: %v; an untrusted staging directory must fall back, not fail", err)
 	}

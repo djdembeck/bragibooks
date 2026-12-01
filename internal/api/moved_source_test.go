@@ -40,24 +40,24 @@ func TestVerifyMovedSourceContentFIFORefusedNonblocking(t *testing.T) {
 		t.Fatalf("mkfifo: %v", err)
 	}
 
+	rootHandle, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rootHandle.Close()
 	type result struct {
-		path  string
-		ident audio.FileIdentity
-		evid  reprocessContentEvidence
-		err   error
+		evidence reprocessContentEvidence
+		err      error
 	}
 	done := make(chan result, 1)
 	go func() {
-		p, id, e, err := verifyMovedSourceContent(movedSourceProvenance{Root: root, Relative: rel, Identity: identity}, true)
-		done <- result{p, id, e, err}
+		evidence, err := digestVerifiedInput(rootHandle, absolute, rel, identity)
+		done <- result{evidence, err}
 	}()
 	select {
 	case got := <-done:
-		if got.err == nil {
-			t.Fatalf("FIFO at the verified location was accepted: %q", got.path)
-		}
-		if got.evid.Valid {
-			t.Fatal("FIFO produced content evidence; want invalid")
+		if got.err == nil || got.evidence.Valid {
+			t.Fatal("digest accepted a FIFO instead of refusing it")
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("verification blocked on a FIFO; want a prompt nonblocking refusal")
