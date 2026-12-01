@@ -2,7 +2,7 @@ name: Native file-mode tests
 
 on:
   pull_request:
-    branches: [develop]
+    branches: [develop, main]
 
 permissions:
   contents: read
@@ -50,4 +50,4 @@ jobs:
           go-version-file: go.mod
 
       - name: Run native Windows file-mode tests
-        run: go test ./internal/audio -run '^(TestFileModeNativeDirectoryMutations|TestWindowsACLTrustPolicy)$' -count=1
+        run: go test ./internal/audio -run '^(TestFileModeNativeDirectoryMutations|TestWindowsACLTrustPolicy|TestWindowsFileModeFinalizesSymlink)$' -count=1
