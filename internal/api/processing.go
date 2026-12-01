@@ -39,7 +39,8 @@ type ProcessingService struct {
 	dispatchSig chan struct{}
 	// dispatchOnce ensures a single dispatcher goroutine even if
 	// RunWorkers is called more than once.
-	dispatchOnce sync.Once
+	dispatchOnce   sync.Once
+	jobRunDeadline time.Duration
 	// workerStartHook (test-only, production nil) runs after the worker
 	// dequeues its first job and before processing, pinning the
 	// enqueue-then-reconfigure window for snapshot tests.
@@ -147,13 +148,14 @@ type jobState struct {
 // error and their books reset to 'pending' so they can be re-queued.
 func NewProcessingService(db *sql.DB, proc *audio.Processor, numWorkers int) *ProcessingService {
 	s := &ProcessingService{
-		db:          db,
-		proc:        proc,
-		workers:     numWorkers,
-		jobs:        make(map[string]*jobState),
-		workerCh:    make(chan *models.ProcessingJob, 100),
-		dispatching: make(map[string]struct{}),
-		dispatchSig: make(chan struct{}, 1),
+		db:             db,
+		proc:           proc,
+		workers:        numWorkers,
+		jobs:           make(map[string]*jobState),
+		workerCh:       make(chan *models.ProcessingJob, 100),
+		dispatching:    make(map[string]struct{}),
+		dispatchSig:    make(chan struct{}, 1),
+		jobRunDeadline: 4 * time.Hour,
 	}
 	s.sweepOrphans()
 	return s
@@ -1466,7 +1468,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 	var runCtx context.Context
 	var runCancel context.CancelFunc
 	if state != nil && state.jobCtx != nil {
-		runCtx, runCancel = context.WithTimeout(state.jobCtx, 4*time.Hour)
+		runCtx, runCancel = context.WithTimeout(state.jobCtx, s.jobRunDeadline)
 		defer runCancel()
 	} else {
 		runCtx = ctx
@@ -1597,22 +1599,24 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 	// after enqueue cannot redirect, reformat, or re-complete a queued job.
 	// Re-validate the stored format as worker-side defense before authored
 	// data can steer file writes.
-	failInvalidStored := func(err error) {
-		invalidErr := fmt.Errorf("invalid stored output snapshot: %v", err)
+	failBeforeEngine := func(err error) {
 		if job.BookID.Valid {
 			s.db.Exec(
 				"UPDATE books SET status = 'error', status_message = ? WHERE id = ?",
-				invalidErr.Error(), job.BookID.Int64,
+				err.Error(), job.BookID.Int64,
 			)
 		}
 		s.db.Exec(
 			"UPDATE processing_jobs SET status = ?, error = ?, completed_at = datetime('now') WHERE id = ?",
-			jobStatusError, invalidErr.Error(), job.ID,
+			jobStatusError, err.Error(), job.ID,
 		)
 		if state != nil {
-			state.finalize(`{"status":"error","message":"`+escapeJSON(invalidErr.Error())+`"}`, invalidErr)
+			state.finalize(`{"status":"error","message":"`+escapeJSON(err.Error())+`"}`, err)
 		}
 		s.forgetJob(job.ID)
+	}
+	failInvalidStored := func(err error) {
+		failBeforeEngine(fmt.Errorf("invalid stored output snapshot: %w", err))
 	}
 	effRoot := strings.TrimSpace(args.OutputDir)
 	if effRoot == "" {
@@ -1649,13 +1653,14 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 			failInvalidStored(errors.New("reprocess input has no verified file identity"))
 			return
 		}
-		// The engine can copy an input into the completed directory even
-		// within one mount. Capture its content before it can be moved.
-		base := filepath.Base(filepath.Clean(args.SrcPaths[0]))
-		completedBefore = probeCompletedEntry(completedDir, base)
+		// Capture content before the engine can archive the input by copying it.
 		path, identity, evidence, err := verifyMovedSourceContent(runCtx, *args.ReprocessInput, completedDir != "")
-		if runCtx.Err() != nil {
-			s.finalizeCancelled(job, "")
+		if ctxErr := runCtx.Err(); ctxErr != nil {
+			if state != nil && state.jobCtx != nil && state.jobCtx.Err() != nil {
+				s.finalizeCancelled(job, "")
+			} else {
+				failBeforeEngine(fmt.Errorf("reprocess input verification interrupted: %w", ctxErr))
+			}
 			return
 		}
 		if err != nil || filepath.Clean(path) != filepath.Clean(args.SrcPaths[0]) {
@@ -1691,22 +1696,12 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 			s.finalizeCancelled(job, "")
 			return
 		}
-		buildErr := fmt.Errorf("build engine job: %v", err)
-		if job.BookID.Valid {
-			s.db.Exec(
-				"UPDATE books SET status = 'error', status_message = ? WHERE id = ?",
-				buildErr.Error(), job.BookID.Int64,
-			)
-		}
-		s.db.Exec(
-			"UPDATE processing_jobs SET status = ?, error = ?, completed_at = datetime('now') WHERE id = ?",
-			jobStatusError, buildErr.Error(), job.ID,
-		)
-		if state != nil {
-			state.finalize(`{"status":"error","message":"`+escapeJSON(buildErr.Error())+`"}`, buildErr)
-		}
-		s.forgetJob(job.ID)
+		failBeforeEngine(fmt.Errorf("build engine job: %v", err))
 		return
+	}
+
+	if reprocessEvidence.Valid {
+		completedBefore = probeCompletedEntry(completedDir, filepath.Base(args.SrcPaths[0]))
 	}
 
 	// A completed directory, when the job was captured with one, is passed to

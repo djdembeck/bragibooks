@@ -129,7 +129,7 @@ func TestDigestVerifiedInputHonorsCancellation(t *testing.T) {
 }
 
 func TestReconcileCopiedRelocationUsesDigest(t *testing.T) {
-	sourceDir, completedDir := t.TempDir(), t.TempDir()
+	sourceDir, completedDir := t.TempDir(), filepath.Join(t.TempDir(), "completed")
 	source := filepath.Join(sourceDir, "book.m4b")
 	candidate := filepath.Join(completedDir, "book.m4b")
 	content := []byte("copied source bytes")
@@ -146,6 +146,9 @@ func TestReconcileCopiedRelocationUsesDigest(t *testing.T) {
 	}
 	evidence := reprocessContentEvidence{Digest: sha256.Sum256(content), Size: int64(len(content)), Valid: true}
 	before := probeCompletedEntry(completedDir, filepath.Base(source))
+	if err := os.Mkdir(completedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(candidate, content, 0o600); err != nil {
 		t.Fatal(err)
 	}

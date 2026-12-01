@@ -63,6 +63,10 @@ func verifyMovedSourceContent(ctx context.Context, p movedSourceProvenance, capt
 		return "", audio.FileIdentity{}, reprocessContentEvidence{}, err
 	}
 	defer root.Close()
+	return verifyRootedMovedSource(ctx, root, canonical, rel, p.Identity, capture)
+}
+
+func verifyRootedMovedSource(ctx context.Context, root *os.Root, canonical, rel string, expected audio.FileIdentity, capture bool) (string, audio.FileIdentity, reprocessContentEvidence, error) {
 	parts := strings.Split(rel, string(filepath.Separator))
 	parent := ""
 	for _, part := range parts[:len(parts)-1] {
@@ -85,7 +89,7 @@ func verifyMovedSourceContent(ctx context.Context, p movedSourceProvenance, capt
 	if !ok {
 		return "", audio.FileIdentity{}, reprocessContentEvidence{}, errors.New("moved-source identity is unavailable")
 	}
-	if p.Identity != (audio.FileIdentity{}) && !p.Identity.Equal(identity) {
+	if expected != (audio.FileIdentity{}) && !expected.Equal(identity) {
 		return "", audio.FileIdentity{}, reprocessContentEvidence{}, errors.New("moved source changed since it was recorded")
 	}
 	var evidence reprocessContentEvidence
@@ -263,7 +267,18 @@ func reconcileReprocessInputAfterRun(in movedSourceProvenance, srcPaths []string
 	if !before.Known || !evidence.Valid {
 		return in, srcPaths, false
 	}
-	candidateParent, err := os.Stat(completedDir)
+	canonical, err := filepath.EvalSymlinks(completedDir)
+	if err != nil || !filepath.IsAbs(canonical) || filepath.Join(canonical, base) == filepath.Clean(srcPaths[0]) {
+		return in, srcPaths, false
+	}
+	root, err := os.OpenRoot(canonical)
+	if err != nil {
+		return in, srcPaths, false
+	}
+	defer root.Close()
+	// Compare the directory held open for readback, not a second lookup of
+	// the completed directory path.
+	candidateParent, err := root.Stat(".")
 	if err != nil {
 		return in, srcPaths, false
 	}
@@ -271,7 +286,7 @@ func reconcileReprocessInputAfterRun(in movedSourceProvenance, srcPaths []string
 	if err != nil || os.SameFile(sourceParent, candidateParent) {
 		return in, srcPaths, false
 	}
-	path, identity, readback, err := verifyMovedSourceContent(context.Background(), movedSourceProvenance{Root: completedDir, Relative: base}, true)
+	path, identity, readback, err := verifyRootedMovedSource(context.Background(), root, canonical, base, audio.FileIdentity{}, true)
 	if err != nil || !readback.Valid || readback.Size != evidence.Size || readback.Digest != evidence.Digest {
 		return in, srcPaths, false
 	}
