@@ -13,6 +13,9 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/text/language"
+	"golang.org/x/text/language/display"
+
 	"github.com/bragibooks/bragibooks/internal/audio"
 	"github.com/bragibooks/bragibooks/internal/audiobookdb"
 	"github.com/bragibooks/bragibooks/internal/models"
@@ -502,7 +505,11 @@ func compareTextField(
 	if selectedValue == "" {
 		return comparisonUnavailable(sourceValue, "", provenance, "The selected catalog record has no value for this field.")
 	}
-	if normalizeText(sourceValue) == normalizeText(selectedValue) {
+	sameValue := normalizeText(sourceValue) == normalizeText(selectedValue)
+	if !sameValue && key == audio.FieldLanguage {
+		sameValue = languageEquivalent(sourceValue, selectedValue)
+	}
+	if sameValue {
 		return comparisonMatch(sourceValue, selectedValue, provenance, sameValueReason(key))
 	}
 	return comparisonDifferent(sourceValue, selectedValue, provenance, differReason(key))
@@ -671,6 +678,58 @@ func creditSetsEqual(a, b map[string]bool) bool {
 
 func normalizeText(value string) string {
 	return strings.ToLower(strings.Join(strings.Fields(value), " "))
+}
+
+// languageNameNamer renders a base language as the English display name
+// AudiobookDB uses ("English", "French").
+var languageNameNamer = display.English.Languages()
+
+// languageEquivalent reports whether two language spellings name the same
+// language: a source tag (ffprobe writes "eng", "en", or "en-US") against
+// the catalog's expanded reference ("English", "French"). A tag's base
+// language and its CLDR English name bridge the two vocabularies.
+func languageEquivalent(source, selected string) bool {
+	sourceText, selectedText := normalizeText(source), normalizeText(selected)
+	if sourceText == selectedText {
+		return true
+	}
+	sourceBase, sourceIsTag := languageBase(sourceText)
+	selectedBase, selectedIsTag := languageBase(selectedText)
+	switch {
+	case sourceIsTag && selectedIsTag:
+		return sourceBase == selectedBase
+	case sourceIsTag:
+		return languageDisplayName(sourceBase) == selectedText
+	case selectedIsTag:
+		return languageDisplayName(selectedBase) == sourceText
+	}
+	return false
+}
+
+// languageBase canonicalizes an ISO 639 tag to its explicitly stated base
+// language, which drops region subtags ("en-US" -> "en") and folds ISO
+// 639-2/B and /T spellings onto the same language ("ger"/"deu" -> "de"). The
+// raw base is used, not Tag.Base: the latter infers a language from the
+// region, so "und-US" would claim "en". A non-tag (the catalog's expanded
+// names) and an undetermined base have no language.
+func languageBase(value string) (string, bool) {
+	tag, err := language.Parse(value)
+	if err != nil {
+		return "", false
+	}
+	base, _, _ := tag.Raw()
+	if base.String() == language.Und.String() {
+		return "", false
+	}
+	return base.String(), true
+}
+
+func languageDisplayName(base string) string {
+	tag, err := language.Parse(base)
+	if err != nil {
+		return ""
+	}
+	return normalizeText(languageNameNamer.Name(tag))
 }
 
 var datePrefix = regexp.MustCompile(`^(\d{4})(?:-(\d{1,2})(?:-(\d{1,2}))?)?`)

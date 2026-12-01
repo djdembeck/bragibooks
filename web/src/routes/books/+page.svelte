@@ -2,7 +2,7 @@
 	import { get, post, put, del } from '#lib/api.js';
 	import { goto } from '$app/navigation';
 	import { page as pageStore } from '$app/state';
-	import type { BooksListResponse, BookWithPeople, JobsListResponse, OutputProfile, OutputProfilesResponse } from '#lib/types.js';
+	import type { BooksListResponse, BookWithPeople, JobsListResponse, OutputProfile, OutputProfilesResponse, ProcessingResponse } from '#lib/types.js';
 	import { PageHeader, StatusBadge, Skeleton, EmptyState, Alert, ErrorDetail, Button, CoverArt, OutputProfileSelector, Modal } from '#lib/components/index.js';
 	import { formatRuntime } from '#lib/types.js';
 	import { delayedLoad, type DelayedLoadState } from '#lib/delayedLoad.svelte.js';
@@ -12,6 +12,7 @@
 	import { fetchInChunks } from '#lib/fetchInChunks.js';
 	import { criteriaChanged } from '#lib/bulkCriteria.js';
 	import { bulkErrorRetryDispatch, type BulkErrorAction } from '#lib/staleBulkError.js';
+	import { recordQueuedJobs } from '#lib/queueSession.js';
 
 	const limit = 20;
 	const filters: { value: string; label: string }[] = [
@@ -326,7 +327,10 @@
 				src_dirs: books.map((b) => b.src_path),
 			};
 			if (profileId !== null) payload.output_profile_id = profileId;
-			await post(`/process`, payload);
+			const response = await post<ProcessingResponse>('/process', payload);
+			// This tab session queued the batch: the queue page's banner
+			// may announce its result once the run finishes.
+			recordQueuedJobs(response.jobs.map((job) => job.id));
 			selectedProfileId = null; // Batch queued with this choice; back to Global settings.
 			await goto('/process');
 		} catch (e) {

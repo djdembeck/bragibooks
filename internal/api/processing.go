@@ -520,7 +520,10 @@ func (s *ProcessingService) loadSnapshotForQueue(bookID int64, que audio.QueueSn
 		// selection is the operator's per-field decision, and a none
 		// selection (empty list) means NO embedded tag/cover/chapter
 		// mutation — preserve on both non-scalar paths, no generated
-		// chapter sidecar. Naming is unaffected: the engine always
+		// chapter sidecar. The freeze records that INTENT; buildEngineJob
+		// degrades a preserve the engine cannot honor (any merge or
+		// transcode) to clear when the job is assembled.
+		// Naming is unaffected: the engine always
 		// resolves the effective metadata for the path.
 		noneSelected := len(frozen) == 0
 		cover := audio.WritePolicyValueWrite
@@ -1717,6 +1720,9 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 	output := result.Stderr
 	if result.MachineJSON != "" {
 		output = strings.TrimRight(output, "\n") + "\n\n" + result.MachineJSON
+	}
+	for _, w := range result.Warnings {
+		output = strings.TrimRight(output, "\n") + "\n\n⚠ " + w
 	}
 	s.db.Exec(
 		"UPDATE processing_jobs SET status = ?, output = ?, output_file = ?, completed_at = datetime('now') WHERE id = ?",

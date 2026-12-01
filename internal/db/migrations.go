@@ -422,6 +422,15 @@ ALTER TABLE book_snapshots ADD COLUMN asin TEXT NOT NULL DEFAULT '';
 `,
 	},
 	{
+		// v23: output file mode (#523). Settings choose how the finished
+		// .m4b relates to the source: copy (default), move, hardlink, or
+		// symlink. Non-copy modes apply only to single native-copy runs.
+		version: 23,
+		sql: `
+ALTER TABLE settings ADD COLUMN file_mode TEXT NOT NULL DEFAULT 'copy';
+`,
+	},
+	{
 		// v24: the import-page completion lookup scans
 		// WHERE status = 'done' AND src_path IN (...). idx_books_status
 		// alone leaves every status='done' row to probe against the IN

@@ -128,7 +128,7 @@ func TestValidateCapabilitiesRejectsMissingScalarFields(t *testing.T) {
 		SchemaVersion:   AcceptedEngineSchemaVersion,
 		ResolverVersion: PinnedEngineResolverVersion,
 		PathTokens: []PathToken{
-			{Name: "book_id"}, {Name: "authors"}, {Name: "narrators"},
+			{Name: "book_id"}, {Name: "metadata_id"}, {Name: "authors"}, {Name: "narrators"},
 			{Name: "asin"}, {Name: "release_id"},
 		},
 		FieldPolicies: FieldPolicies{
@@ -207,5 +207,13 @@ func TestValidateCapabilitiesRejectsMissingScalarFields(t *testing.T) {
 	noReleaseID.PathTokens = []PathToken{{Name: "book_id"}, {Name: "authors"}, {Name: "narrators"}, {Name: "asin"}}
 	if _, err := p.validateCapabilities(&noReleaseID); err == nil {
 		t.Fatal("engine without the {release_id} token accepted; a {release_id} path format would fail at job time")
+	}
+	// An engine that reports resolver "3" but dropped the {metadata_id}
+	// token would write that segment empty for every supplied-mode job: the
+	// gate must name it at startup, not only on the ASIN/release tokens.
+	noMetadataID := *good
+	noMetadataID.PathTokens = []PathToken{{Name: "book_id"}, {Name: "authors"}, {Name: "narrators"}, {Name: "asin"}, {Name: "release_id"}}
+	if _, err := p.validateCapabilities(&noMetadataID); err == nil {
+		t.Fatal("engine without the {metadata_id} token accepted; a {metadata_id} path format would write the segment empty")
 	}
 }

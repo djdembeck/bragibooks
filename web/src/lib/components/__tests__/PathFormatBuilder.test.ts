@@ -1,5 +1,5 @@
 import { flushSync, mount, unmount, type Component } from 'svelte';
-import { setEngineTokens } from '#lib/scheme.js';
+import { SAMPLE_BOOK_ID, SAMPLE_METADATA_ID, setEngineTokens } from '#lib/scheme.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import PFBProbe from './PFBProbe.svelte';
 
@@ -55,4 +55,41 @@ describe('PathFormatBuilder example root', () => {
 		unmount(comp);
 		target.remove();
 	});
+
+	it('previews with Bragi-shaped book_id and metadata_id samples, no omission warning', async () => {
+		// #555/#564: the sample payload used to copy the engine's catalog-id
+		// examples, so {book_id} rendered as a number and {metadata_id} was
+		// dropped (with an "omitted" warning). m4b-merge >= 2.3.1 accepts a
+		// supplied metadata_id, so the preview now sends the ADB-shaped sample
+		// for both id tokens and there is no omission warning.
+		vi.useFakeTimers();
+		setEngineTokens([
+			{ name: 'title', value: 'title', example: 'T' },
+			{ name: 'book_id', value: 'canonical ADB book id', example: '575' },
+			{ name: 'metadata_id', value: 'catalog lookup id', example: 'B08XYZ1234' }
+		]);
+		postMock.mockResolvedValue({ relative_path: `${SAMPLE_METADATA_ID}/${SAMPLE_BOOK_ID}/T.m4a` });
+		const target = document.createElement('div');
+		document.body.appendChild(target);
+		const comp = mount(PFBProbe as Component, {
+			target,
+			props: {
+				value: '{metadata_id}/{book_id}/{title}',
+				initialOutputDir: '/out',
+				onInit: () => {}
+			}
+		});
+		flushSync();
+		await vi.advanceTimersByTimeAsync(300);
+		flushSync();
+
+		const [, payload] = postMock.mock.calls[0];
+		expect(payload.metadata.book_id).toBe(SAMPLE_BOOK_ID);
+		expect(payload.metadata.metadata_id).toBe(SAMPLE_METADATA_ID);
+		expect(target.querySelector('.pbf-preview')!.textContent).toBe(`/out/${SAMPLE_METADATA_ID}/${SAMPLE_BOOK_ID}/T.m4a`);
+
+		unmount(comp);
+		target.remove();
+	});
+
 });
