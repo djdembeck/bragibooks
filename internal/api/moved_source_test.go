@@ -198,12 +198,22 @@ func TestReconcileDoesNotAdoptUnchangedPreexistingCandidate(t *testing.T) {
 	if adopted || got.Root != sourceDir || paths[0] != source {
 		t.Fatalf("unchanged candidate adopted=%v paths=%v provenance=%+v", adopted, paths, got)
 	}
-	got, paths, adopted = reconcileReprocessInputAfterRun(
-		movedSourceProvenance{Root: sourceDir, Relative: filepath.Base(source), Identity: identity},
-		[]string{source}, completedDir, evidence, completedEntryProbe{},
-	)
-	if adopted || got.Root != sourceDir || paths[0] != source {
-		t.Fatalf("uncertain candidate probe adopted=%v paths=%v provenance=%+v", adopted, paths, got)
+	for _, tc := range []struct {
+		name  string
+		probe completedEntryProbe
+	}{
+		{"unknown directory", completedEntryProbe{}},
+		{"different directory", probeCompletedEntry(t.TempDir(), filepath.Base(source))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, paths, adopted := reconcileReprocessInputAfterRun(
+				movedSourceProvenance{Root: sourceDir, Relative: filepath.Base(source), Identity: identity},
+				[]string{source}, completedDir, evidence, tc.probe,
+			)
+			if adopted || got.Root != sourceDir || paths[0] != source {
+				t.Fatalf("candidate adopted=%v paths=%v provenance=%+v", adopted, paths, got)
+			}
+		})
 	}
 }
 

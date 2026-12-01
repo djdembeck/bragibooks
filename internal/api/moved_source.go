@@ -208,9 +208,10 @@ func movedProvenanceForJob(args jobArgs) (*movedSourceProvenance, string, error)
 }
 
 type completedEntryProbe struct {
-	Known    bool
-	Present  bool
-	Identity audio.FileIdentity
+	Known     bool
+	Present   bool
+	Identity  audio.FileIdentity
+	Directory os.FileInfo // nil when the directory did not exist
 }
 
 // probeCompletedEntry records whether the candidate was absent or its rooted
@@ -228,10 +229,14 @@ func probeCompletedEntry(rootPath, relative string) completedEntryProbe {
 		return completedEntryProbe{}
 	}
 	defer root.Close()
+	directory, err := root.Stat(".")
+	if err != nil {
+		return completedEntryProbe{}
+	}
 	info, err := root.Lstat(filepath.Clean(relative))
 	if err != nil {
 		if os.IsNotExist(err) {
-			return completedEntryProbe{Known: true}
+			return completedEntryProbe{Known: true, Directory: directory}
 		}
 		return completedEntryProbe{}
 	}
@@ -243,7 +248,7 @@ func probeCompletedEntry(rootPath, relative string) completedEntryProbe {
 	if !ok {
 		return completedEntryProbe{}
 	}
-	return completedEntryProbe{Known: true, Present: true, Identity: identity}
+	return completedEntryProbe{Known: true, Present: true, Identity: identity, Directory: directory}
 }
 
 // reconcileReprocessInputAfterRun re-points a successful run's verified
@@ -279,7 +284,7 @@ func reconcileReprocessInputAfterRun(in movedSourceProvenance, srcPaths []string
 	// Compare the directory held open for readback, not a second lookup of
 	// the completed directory path.
 	candidateParent, err := root.Stat(".")
-	if err != nil {
+	if err != nil || (before.Directory != nil && !os.SameFile(before.Directory, candidateParent)) {
 		return in, srcPaths, false
 	}
 	sourceParent, err := os.Stat(filepath.Dir(srcPaths[0]))
