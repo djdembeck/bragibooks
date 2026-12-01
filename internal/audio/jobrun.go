@@ -218,7 +218,7 @@ func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts J
 	// names its staging siblings with its own process pid, which the OS
 	// recycles, so cleanup must not treat a recycled pid's name as this
 	// run's residue (see removeStagingSiblings).
-	preExisting := existingStagingSiblingsAt(outputRoot)
+	preExisting, preExistingComplete := existingStagingSiblingsAt(outputRoot)
 
 	var source *fileModeSource
 	var sourceWarning string
@@ -536,12 +536,12 @@ func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts J
 	if early := int(earlyPID.Load()); early > 0 {
 		engPID = early
 	}
-	return p.finishJobRun(result, doc, opts, canonicalRoot, outputRoot, engPID, preExisting, fileMode, source, sourceWarning)
+	return p.finishJobRun(result, doc, opts, canonicalRoot, outputRoot, engPID, preExisting, preExistingComplete, fileMode, source, sourceWarning)
 }
 
 // finishJobRun validates a parsed machine document and reports the outcome.
 // It never deletes recoverable staging on a non-success.
-func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts JobRunOptions, root string, outputRoot *os.Root, engPID int, preExisting map[string]bool, fileMode string, source *fileModeSource, sourceWarning string) (*JobRunResult, error) {
+func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts JobRunOptions, root string, outputRoot *os.Root, engPID int, preExisting map[string]bool, preExistingComplete bool, fileMode string, source *fileModeSource, sourceWarning string) (*JobRunResult, error) {
 	result.Status = doc.Status
 	for _, g := range doc.Groups {
 		if g.Error != nil && *g.Error != "" {
@@ -591,8 +591,8 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 				audioPath = final
 				audioRelative = relative
 				audioParentInfo = parentInfo
-				if info, err := outputRoot.Lstat(relative); err == nil {
-					audioIdentity, audioIdentityOK = fileIdentity(final, info)
+				if _, err := outputRoot.Lstat(relative); err == nil {
+					audioIdentity, audioIdentityOK = fileIdentityFromRoot(outputRoot, root, relative, parentInfo)
 				}
 			}
 			if strings.HasSuffix(strings.ToLower(a.RelativePath), ".chapters.txt") {
@@ -670,7 +670,7 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 		result.StagingPreserved = root
 		return result, errors.New("final audio entry changed to a symlink after validation")
 	}
-	actualID, actualIDOK := fileIdentity(audioPath, entryInfo)
+	actualID, actualIDOK := fileIdentityFromRoot(outputRoot, root, audioRelative, audioParentInfo)
 	expectedID, expectedIDOK := audioIdentity, audioIdentityOK
 	if finalMode.applied {
 		expectedID, expectedIDOK = finalMode.outputIdentity, finalMode.outputIDOK
@@ -688,7 +688,7 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 		result.StagingPreserved = root
 		return result, errors.New("output root changed after artifact validation; the job was not marked complete")
 	}
-	if err := removeStagingSiblingsAt(outputRoot, engPID, preExisting); err != nil {
+	if err := removeStagingSiblingsAt(outputRoot, engPID, preExisting, preExistingComplete); err != nil {
 		log.Printf("remove staging siblings under %s: %v", root, err)
 	}
 	return result, nil
@@ -865,49 +865,55 @@ func removeStagingSiblings(root string, engPID int, preExisting map[string]bool)
 func walkRootFiles(root *os.Root, dir string, visit func(string, os.FileInfo) error) error {
 	f, err := root.Open(dir)
 	if err != nil {
-		return err
+		return fmt.Errorf("open directory: %w", err)
 	}
 	entries, readErr := f.Readdir(-1)
 	closeErr := f.Close()
-	if readErr != nil {
-		return readErr
+	var failures []error
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		failures = append(failures, fmt.Errorf("read directory: %w", readErr))
 	}
 	if closeErr != nil {
-		return closeErr
+		failures = append(failures, fmt.Errorf("close directory: %w", closeErr))
 	}
 	for _, entry := range entries {
 		name := filepath.Join(dir, entry.Name())
 		if err := visit(name, entry); err != nil {
-			return err
+			failures = append(failures, fmt.Errorf("visit %q: %w", name, err))
 		}
 		if entry.IsDir() {
 			if err := walkRootFiles(root, name, visit); err != nil {
-				return err
+				failures = append(failures, fmt.Errorf("walk %q: %w", name, err))
 			}
 		}
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
-func existingStagingSiblingsAt(root *os.Root) map[string]bool {
+func existingStagingSiblingsAt(root *os.Root) (map[string]bool, bool) {
 	existing := make(map[string]bool)
-	if err := walkRootFiles(root, ".", func(path string, info os.FileInfo) error {
-		if strings.HasPrefix(info.Name(), stagingSiblingPrefix) {
+	err := walkRootFiles(root, ".", func(path string, info os.FileInfo) error {
+		if !info.IsDir() && strings.HasPrefix(info.Name(), stagingSiblingPrefix) {
 			existing[path] = true
 		}
 		return nil
-	}); err != nil {
+	})
+	if err != nil {
 		log.Printf("audio: staging baseline walk under %s: %v", root.Name(), err)
+		return existing, false
 	}
-	return existing
+	return existing, true
 }
 
-func removeStagingSiblingsAt(root *os.Root, engPID int, preExisting map[string]bool) error {
+func removeStagingSiblingsAt(root *os.Root, engPID int, preExisting map[string]bool, baselineComplete bool) error {
+	if !baselineComplete {
+		return errors.New("staging baseline was incomplete; cleanup skipped")
+	}
 	prefix := stagingSiblingPrefix + strconv.Itoa(engPID) + "-"
 	return walkRootFiles(root, ".", func(path string, info os.FileInfo) error {
-		if strings.HasPrefix(info.Name(), prefix) && !preExisting[path] {
-			return root.Remove(path)
+		if info.IsDir() || !strings.HasPrefix(info.Name(), prefix) || preExisting[path] {
+			return nil
 		}
-		return nil
+		return root.Remove(path)
 	})
 }

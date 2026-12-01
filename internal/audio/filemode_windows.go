@@ -33,6 +33,10 @@ type fileLinkInformation struct {
 	FileName        [1]uint16
 }
 
+type fileDispositionInformation struct {
+	DeleteFile byte
+}
+
 func rawPathByAudioHandle(f *os.File) (string, bool) {
 	n, err := windows.GetFinalPathNameByHandle(windows.Handle(f.Fd()), nil, 0, windowsFinalPathFlags)
 	if err != nil || n == 0 {
@@ -91,6 +95,87 @@ func openFileAt(dir *os.File, name string, access uint32) (*os.File, error) {
 	return f, nil
 }
 
+func openDirectoryAt(dir *os.File, name string) (*os.File, error) {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\\`) {
+		return nil, errors.New("file-mode directory name must be a single path component")
+	}
+	nameUTF16, err := windows.UTF16FromString(name)
+	if err != nil || len(nameUTF16) > 32766 {
+		return nil, errors.New("invalid file-mode directory name")
+	}
+	nameBytes := (len(nameUTF16) - 1) * 2
+	nameString := windows.NTUnicodeString{
+		Length:        uint16(nameBytes),
+		MaximumLength: uint16(nameBytes + 2),
+		Buffer:        &nameUTF16[0],
+	}
+	attributes := windows.OBJECT_ATTRIBUTES{
+		Length:        uint32(unsafe.Sizeof(windows.OBJECT_ATTRIBUTES{})),
+		RootDirectory: windows.Handle(dir.Fd()),
+		ObjectName:    &nameString,
+		Attributes:    windows.OBJ_CASE_INSENSITIVE | windows.OBJ_DONT_REPARSE,
+	}
+	var handle windows.Handle
+	var ioStatus windows.IO_STATUS_BLOCK
+	access := uint32(windows.FILE_LIST_DIRECTORY | windows.FILE_READ_ATTRIBUTES | windows.SYNCHRONIZE)
+	err = windows.NtCreateFile(&handle, access, &attributes, &ioStatus, nil,
+		windows.FILE_ATTRIBUTE_NORMAL, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
+		windows.FILE_OPEN, windows.FILE_SYNCHRONOUS_IO_NONALERT|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_DIRECTORY_FILE, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(handle), name)
+	info, err := f.Stat()
+	if err != nil || !info.IsDir() {
+		_ = f.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, errors.New("opened entry is not a directory")
+	}
+	return f, nil
+}
+
+func openTargetAt(dir *os.File, name string) (*os.File, error) {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\\`) {
+		return nil, errors.New("file-mode target name must be a single path component")
+	}
+	nameUTF16, err := windows.UTF16FromString(name)
+	if err != nil || len(nameUTF16) > 32766 {
+		return nil, errors.New("invalid file-mode target name")
+	}
+	nameBytes := (len(nameUTF16) - 1) * 2
+	nameString := windows.NTUnicodeString{
+		Length:        uint16(nameBytes),
+		MaximumLength: uint16(nameBytes + 2),
+		Buffer:        &nameUTF16[0],
+	}
+	attributes := windows.OBJECT_ATTRIBUTES{
+		Length:        uint32(unsafe.Sizeof(windows.OBJECT_ATTRIBUTES{})),
+		RootDirectory: windows.Handle(dir.Fd()),
+		ObjectName:    &nameString,
+		Attributes:    windows.OBJ_CASE_INSENSITIVE,
+	}
+	var handle windows.Handle
+	var ioStatus windows.IO_STATUS_BLOCK
+	err = windows.NtCreateFile(&handle, windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, &attributes, &ioStatus, nil,
+		windows.FILE_ATTRIBUTE_NORMAL, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
+		windows.FILE_OPEN, windows.FILE_SYNCHRONOUS_IO_NONALERT|windows.FILE_NON_DIRECTORY_FILE, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(handle), name)
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		_ = f.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, errors.New("opened symlink target is not a regular file")
+	}
+	return f, nil
+}
+
 func writableDirectoryHandle(dir *os.File, addFile, deleteChild bool) (*os.File, error) {
 	path, ok := rawPathByAudioHandle(dir)
 	if !ok {
@@ -131,18 +216,40 @@ func writableDirectoryHandle(dir *os.File, addFile, deleteChild bool) (*os.File,
 	return f, nil
 }
 
+func fileIDFromAudioHandle(f *os.File) (fileID, bool) {
+	var info fileIDInfo
+	if r, _, _ := getFileInformationByHandleEx.Call(
+		uintptr(f.Fd()), 18, uintptr(unsafe.Pointer(&info)), uintptr(unsafe.Sizeof(info)),
+	); r == 0 {
+		return fileID{}, false
+	}
+	return fileID{lo: info.Id, hi: info.IdHi, volume: info.VolumeSerialNumber}, true
+}
+
 func fileIdentityFromAudioHandle(f *os.File) (fileID, bool) {
 	info, err := f.Stat()
 	if err != nil || !info.IsDir() {
 		return fileID{}, false
 	}
-	var id fileIDInfo
-	if r, _, _ := getFileInformationByHandleEx.Call(
-		uintptr(f.Fd()), 18, uintptr(unsafe.Pointer(&id)), uintptr(unsafe.Sizeof(id)),
-	); r == 0 {
+	return fileIDFromAudioHandle(f)
+}
+
+func fileIdentityAt(dir *os.File, name string) (fileID, bool) {
+	f, err := openFileAt(dir, name, windows.FILE_READ_ATTRIBUTES)
+	if err != nil {
 		return fileID{}, false
 	}
-	return fileID{id.Id, id.IdHi, id.VolumeSerialNumber}, true
+	defer f.Close()
+	return fileIDFromAudioHandle(f)
+}
+
+func targetIdentityAt(dir *os.File, name string) (fileID, bool) {
+	f, err := openTargetAt(dir, name)
+	if err != nil {
+		return fileID{}, false
+	}
+	defer f.Close()
+	return fileIDFromAudioHandle(f)
 }
 
 func setHandleRename(f *os.File, destDir *os.File, name string, replace bool) error {
@@ -206,6 +313,17 @@ func renameFileAt(sourceDir *os.File, sourceName string, destDir *os.File, destN
 	}
 	defer mutationDir.Close()
 	return setHandleRename(f, mutationDir, destName, !noReplace)
+}
+
+func removeFileAt(dir *os.File, name string) error {
+	f, err := openFileAt(dir, name, windows.DELETE|windows.FILE_READ_ATTRIBUTES)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info := fileDispositionInformation{DeleteFile: 1}
+	var ioStatus windows.IO_STATUS_BLOCK
+	return windows.NtSetInformationFile(windows.Handle(f.Fd()), &ioStatus, (*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), windows.FileDispositionInformation)
 }
 
 func trustedSymlinkTarget(sourcePath string, expected fileID) bool {

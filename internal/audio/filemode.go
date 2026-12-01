@@ -310,6 +310,16 @@ func openOutputParent(root *os.Root, rootPath, relative string, expected os.File
 	return parent, dir, resolved, nil
 }
 
+func fileIdentityFromRoot(root *os.Root, rootPath, relative string, parentInfo os.FileInfo) (fileID, bool) {
+	parent, dir, _, err := openOutputParent(root, rootPath, relative, parentInfo)
+	if err != nil {
+		return fileID{}, false
+	}
+	defer parent.Close()
+	defer dir.Close()
+	return fileIdentityAt(dir, filepath.Base(relative))
+}
+
 func newFileModeTempName(root *os.Root, suffix string) (string, error) {
 	for range 8 {
 		var random [12]byte
@@ -345,9 +355,11 @@ func newFileModeTempDir(root *os.Root) (string, error) {
 type sidecarBackup struct {
 	parent     *os.Root
 	dir        *os.File
+	backupDir  *os.File
 	directory  string
 	original   string
 	backup     string
+	identity   fileID
 	recoveryAt string
 }
 
@@ -355,12 +367,33 @@ func (b *sidecarBackup) close() {
 	if b == nil {
 		return
 	}
+	if b.backupDir != nil {
+		_ = b.backupDir.Close()
+	}
 	if b.dir != nil {
 		_ = b.dir.Close()
 	}
 	if b.parent != nil {
 		_ = b.parent.Close()
 	}
+}
+
+func removeSidecarBackupDirectory(backup *sidecarBackup) error {
+	if backup.backupDir == nil {
+		return errors.New("chapter sidecar backup directory handle is unavailable")
+	}
+	openedInfo, err := backup.backupDir.Stat()
+	if err != nil {
+		return err
+	}
+	namedInfo, err := backup.parent.Lstat(backup.directory)
+	if err != nil {
+		return err
+	}
+	if !namedInfo.IsDir() || !os.SameFile(openedInfo, namedInfo) {
+		return errors.New("chapter sidecar backup directory changed")
+	}
+	return backup.parent.Remove(backup.directory)
 }
 
 func backupChapterSidecars(root *os.Root, rootPath string, sidecars []string) ([]sidecarBackup, error) {
@@ -416,7 +449,7 @@ func backupChapterSidecars(root *os.Root, rootPath string, sidecars []string) ([
 			}
 			return backups, errors.New("chapter sidecar is not a regular file")
 		}
-		identity, ok := fileIdentity(relative, info)
+		identity, ok := fileIdentityAt(dir, name)
 		if !ok {
 			_ = dir.Close()
 			_ = parent.Close()
@@ -428,38 +461,61 @@ func backupChapterSidecars(root *os.Root, rootPath string, sidecars []string) ([
 			_ = parent.Close()
 			return backups, err
 		}
-		backupName := filepath.Join(tmp, name)
-		if err := renameFileAt(dir, name, dir, backupName, true); err != nil {
-			_ = parent.RemoveAll(tmp)
+		backupDir, err := openDirectoryAt(dir, tmp)
+		if err != nil {
 			_ = dir.Close()
 			_ = parent.Close()
-			return backups, err
+			return backups, fmt.Errorf("open chapter sidecar recovery directory: %w", err)
 		}
-		movedInfo, err := parent.Lstat(backupName)
-		var movedID fileID
-		movedOK := false
-		if err == nil {
-			movedID, movedOK = fileIdentity(relative, movedInfo)
-		}
-		if err != nil || !movedOK || !identity.equal(movedID) {
-			if restoreErr := renameFileAt(dir, backupName, dir, name, true); restoreErr != nil {
-				backups = append(backups, sidecarBackup{
-					parent: parent, dir: dir, directory: tmp, original: name, backup: backupName,
-					recoveryAt: filepath.Join(parentPath, backupName),
-				})
-				return backups, fmt.Errorf("chapter sidecar changed during finalization; recovery file retained at %s (restore failed: %v)", filepath.Join(parentPath, backupName), restoreErr)
-			}
-			_ = parent.RemoveAll(tmp)
+		backupDirInfo, err := backupDir.Stat()
+		namedBackupInfo, namedErr := parent.Lstat(tmp)
+		if err != nil || namedErr != nil || !namedBackupInfo.IsDir() || !os.SameFile(backupDirInfo, namedBackupInfo) {
+			_ = backupDir.Close()
 			_ = dir.Close()
 			_ = parent.Close()
 			if err != nil {
 				return backups, err
 			}
+			if namedErr != nil {
+				return backups, namedErr
+			}
+			return backups, errors.New("chapter sidecar recovery directory changed")
+		}
+		recoveryAt := filepath.Join(parentPath, tmp, name)
+		if err := renameFileAt(dir, name, backupDir, name, true); err != nil {
+			backup := sidecarBackup{parent: parent, dir: dir, backupDir: backupDir, directory: tmp, original: name, backup: name, identity: identity, recoveryAt: recoveryAt}
+			_ = removeSidecarBackupDirectory(&backup)
+			backup.close()
+			return backups, err
+		}
+		movedID, movedOK := fileIdentityAt(backupDir, name)
+		if !movedOK || !identity.equal(movedID) {
+			restoreErr := error(nil)
+			if movedOK {
+				currentID, currentOK := fileIdentityAt(backupDir, name)
+				if !currentOK || !currentID.equal(movedID) {
+					restoreErr = errors.New("chapter sidecar recovery entry changed")
+				} else {
+					restoreErr = renameFileAt(backupDir, name, dir, name, true)
+				}
+			} else {
+				restoreErr = errors.New("chapter sidecar recovery identity is unavailable")
+			}
+			backup := sidecarBackup{parent: parent, dir: dir, backupDir: backupDir, directory: tmp, original: name, backup: name, identity: identity, recoveryAt: recoveryAt}
+			if restoreErr != nil {
+				backups = append(backups, backup)
+				return backups, fmt.Errorf("chapter sidecar changed during finalization; recovery file retained at %s (restore failed: %v)", recoveryAt, restoreErr)
+			}
+			if cleanupErr := removeSidecarBackupDirectory(&backup); cleanupErr != nil {
+				backup.close()
+				return backups, fmt.Errorf("chapter sidecar restored; recovery directory remains at %s (%v)", filepath.Dir(recoveryAt), cleanupErr)
+			}
+			backup.close()
 			return backups, errors.New("chapter sidecar changed during finalization")
 		}
 		backups = append(backups, sidecarBackup{
-			parent: parent, dir: dir, directory: tmp, original: name, backup: backupName,
-			recoveryAt: filepath.Join(parentPath, backupName),
+			parent: parent, dir: dir, backupDir: backupDir, directory: tmp, original: name, backup: name,
+			identity: identity, recoveryAt: recoveryAt,
 		})
 	}
 	return backups, nil
@@ -469,11 +525,18 @@ func restoreChapterSidecars(backups []sidecarBackup) error {
 	var failures []string
 	for i := len(backups) - 1; i >= 0; i-- {
 		backup := &backups[i]
-		if err := renameFileAt(backup.dir, backup.backup, backup.dir, backup.original, true); err != nil {
+		currentID, ok := fileIdentityAt(backup.backupDir, backup.backup)
+		if !ok || !backup.identity.equal(currentID) {
+			failures = append(failures, fmt.Sprintf("%s (backup identity changed)", backup.recoveryAt))
+			continue
+		}
+		if err := renameFileAt(backup.backupDir, backup.backup, backup.dir, backup.original, true); err != nil {
 			failures = append(failures, fmt.Sprintf("%s (%v)", backup.recoveryAt, err))
 			continue
 		}
-		_ = backup.parent.RemoveAll(backup.directory)
+		if err := removeSidecarBackupDirectory(backup); err != nil {
+			failures = append(failures, fmt.Sprintf("%s (empty recovery directory retained: %v)", filepath.Dir(backup.recoveryAt), err))
+		}
 	}
 	for i := range backups {
 		backups[i].close()
@@ -487,10 +550,16 @@ func restoreChapterSidecars(backups []sidecarBackup) error {
 func cleanupChapterSidecars(backups []sidecarBackup) string {
 	var retained []string
 	for i := range backups {
-		if err := backups[i].parent.RemoveAll(backups[i].directory); err != nil {
-			retained = append(retained, backups[i].recoveryAt)
+		backup := &backups[i]
+		currentID, ok := fileIdentityAt(backup.backupDir, backup.backup)
+		if !ok || !backup.identity.equal(currentID) {
+			retained = append(retained, backup.recoveryAt)
+		} else if err := removeFileAt(backup.backupDir, backup.backup); err != nil {
+			retained = append(retained, backup.recoveryAt)
+		} else if err := removeSidecarBackupDirectory(backup); err != nil {
+			retained = append(retained, filepath.Dir(backup.recoveryAt))
 		}
-		backups[i].close()
+		backup.close()
 	}
 	if len(retained) > 0 {
 		return "chapter sidecar recovery files remain at " + strings.Join(retained, ", ")
@@ -508,8 +577,9 @@ type fileModeOutcome struct {
 }
 
 type fileModeHooks struct {
-	afterSymlinkInstall func()
-	restoreSymlink      func(root *os.Root, backup, output string) error
+	afterSymlinkInstall  func()
+	restoreSymlink       func(root *os.Root, backup, output string) error
+	symlinkTargetTrusted func(path string, expected fileID) bool
 }
 
 func applyFileMode(root *os.Root, rootPath, relative string, outputID fileID, outputIDOK bool, outputParentInfo os.FileInfo, source *fileModeSource, sourceWarning string, mode string, chapterSidecars []string, hooks fileModeHooks) (fileModeOutcome, error) {
@@ -544,18 +614,22 @@ func applyFileMode(root *os.Root, rootPath, relative string, outputID fileID, ou
 	defer outputParent.Close()
 	defer outputDir.Close()
 	outputName := filepath.Base(relative)
-	outputInfo, err := outputParent.Lstat(outputName)
+	_, err = outputParent.Lstat(outputName)
 	if err != nil {
 		return fileModeOutcome{}, fmt.Errorf("file mode %q: validated output is no longer available: %w", mode, err)
 	}
-	currentOutputID, currentOutputOK := fileIdentity(relative, outputInfo)
+	currentOutputID, currentOutputOK := fileIdentityAt(outputDir, outputName)
 	if !currentOutputOK || !outputID.equal(currentOutputID) {
 		return fileModeOutcome{}, fmt.Errorf("file mode %q: validated output changed before replacement", mode)
 	}
 
 	var symlinkTarget, canonicalSource string
 	if mode == "symlink" {
-		if !trustedSymlinkTarget(current.location.absolute, source.identity) {
+		trustSource := hooks.symlinkTargetTrusted
+		if trustSource == nil {
+			trustSource = trustedSymlinkTarget
+		}
+		if !trustSource(current.location.absolute, source.identity) {
 			return fallback("file mode symlink: source path is not proven safe from less-trusted changes")
 		}
 		canonicalSource, err = filepath.EvalSymlinks(current.location.absolute)
@@ -597,13 +671,8 @@ func applyFileMode(root *os.Root, rootPath, relative string, outputID fileID, ou
 		if err := renameFileAt(current.dir, current.name, current.dir, claimName, true); err != nil {
 			return restoreSidecars(fmt.Sprintf("file mode move: source could not be claimed: %v", err))
 		}
-		claimedInfo, err := current.parent.Lstat(claimName)
-		var claimedID fileID
-		claimedOK := false
-		if err == nil {
-			claimedID, claimedOK = fileIdentity(recoveryPath, claimedInfo)
-		}
-		if err != nil || !claimedOK || !claimedID.equal(source.identity) {
+		claimedID, claimedOK := fileIdentityAt(current.dir, claimName)
+		if !claimedOK || !claimedID.equal(source.identity) {
 			restoreErr := renameFileAt(current.dir, claimName, current.dir, current.name, true)
 			if restoreErr == nil {
 				return restoreSidecars("file mode move: source changed before it could be claimed")
@@ -623,11 +692,11 @@ func applyFileMode(root *os.Root, rootPath, relative string, outputID fileID, ou
 			}
 			return fileModeOutcome{warning: fmt.Sprintf("file mode move failed (%v); source recovery is retained at %s (%v) — kept the processed copy", err, recoveryPath, restoreErr)}, nil
 		}
-		installedInfo, inspectErr := outputParent.Lstat(outputName)
+		_, inspectErr := outputParent.Lstat(outputName)
 		var installedID fileID
 		installedOK := false
 		if inspectErr == nil {
-			installedID, installedOK = fileIdentity(filepath.Join(rootPath, relative), installedInfo)
+			installedID, installedOK = fileIdentityAt(outputDir, outputName)
 		}
 		if inspectErr != nil || !installedOK || !installedID.equal(source.identity) {
 			if sidecarErr := restoreChapterSidecars(backups); sidecarErr != nil {
@@ -648,13 +717,9 @@ func applyFileMode(root *os.Root, rootPath, relative string, outputID fileID, ou
 		if err := linkFileAt(current.dir, current.name, outputDir, linkName); err != nil {
 			return restoreSidecars(fmt.Sprintf("file mode hardlink: %v", err))
 		}
-		linkInfo, err := outputParent.Lstat(linkName)
-		var linkID fileID
-		linkOK := false
-		if err == nil {
-			linkID, linkOK = fileIdentity(filepath.Join(outputParentPath, linkName), linkInfo)
-		}
-		if err != nil || !linkOK || !linkInfo.Mode().IsRegular() || !linkID.equal(source.identity) {
+		linkInfo, inspectErr := outputParent.Lstat(linkName)
+		linkID, linkOK := fileIdentityAt(outputDir, linkName)
+		if inspectErr != nil || !linkOK || !linkInfo.Mode().IsRegular() || !linkID.equal(source.identity) {
 			_ = outputParent.Remove(linkName)
 			return restoreSidecars("file mode hardlink: linked source identity changed")
 		}
@@ -666,7 +731,7 @@ func applyFileMode(root *os.Root, rootPath, relative string, outputID fileID, ou
 		var installedID fileID
 		installedOK := false
 		if inspectErr == nil {
-			installedID, installedOK = fileIdentity(filepath.Join(rootPath, relative), installedInfo)
+			installedID, installedOK = fileIdentityAt(outputDir, outputName)
 		}
 		if inspectErr != nil || !installedOK || !installedInfo.Mode().IsRegular() || !installedID.equal(source.identity) {
 			if sidecarErr := restoreChapterSidecars(backups); sidecarErr != nil {
@@ -731,7 +796,7 @@ func applyFileMode(root *os.Root, rootPath, relative string, outputID fileID, ou
 		var installedID fileID
 		installedOK := false
 		if installedErr == nil {
-			installedID, installedOK = fileIdentity(filepath.Join(rootPath, relative), installedInfo)
+			installedID, installedOK = fileIdentityAt(outputDir, outputName)
 		}
 		currentAgain, sourceOK := source.current()
 		if currentAgain != nil {

@@ -181,6 +181,8 @@ The key environment variables are:
 | `PROCESSING_LOG_LEVEL` | Processing log level | `info` |
 | `PROCESSING_FILE_MODE` | How the finished `.m4b` relates to the source file: `copy`, `move`, `hardlink`, or `symlink`. Non-copy modes apply to single native `.m4a`/`.m4b` runs only; other runs fall back to `copy` with a job-log warning. While set, the pin wins at startup over the saved/YAML preference | `copy` |
 
+On Linux and macOS, symlink mode requires every source path component to be owned by root or the Bragibooks service account. If not, Bragibooks keeps the processed copy in the output directory and logs a warning. To use symlink mode, store the source under a tree owned by root or the service account.
+
 For a YAML-based setup, create `config/config.yaml` in the mounted config directory:
 
 ```yaml

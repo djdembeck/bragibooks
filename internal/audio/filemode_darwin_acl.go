@@ -5,7 +5,6 @@ package audio
 import (
 	"bytes"
 	"encoding/binary"
-	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -110,7 +109,9 @@ func trustedDarwinSymlinkTargetCheck(sourcePath string, expected fileID) (bool, 
 		}
 		flags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW
 		last := index == len(parts)-1
-		if !last {
+		if last {
+			flags |= unix.O_NONBLOCK
+		} else {
 			flags |= unix.O_DIRECTORY
 		}
 		nextFD, err := unix.Openat(fd, part, flags, 0)
@@ -122,12 +123,12 @@ func trustedDarwinSymlinkTargetCheck(sourcePath string, expected fileID) (bool, 
 			_ = unix.Close(nextFD)
 			return false, "path component could not be inspected"
 		}
-		if ownerWriteIsUntrusted(os.FileMode(current.Mode), current.Uid, uid) || (current.Mode&0o022 != 0 && (current.Mode&unix.S_ISVTX == 0 || next.Uid != uid)) {
+		if ownerIsUntrusted(current.Uid, uid) || (current.Mode&0o022 != 0 && (current.Mode&unix.S_ISVTX == 0 || next.Uid != uid)) {
 			_ = unix.Close(nextFD)
 			return false, "path component has an untrusted writer"
 		}
 		if last {
-			if next.Mode&unix.S_IFMT != unix.S_IFREG || next.Mode&0o022 != 0 || ownerWriteIsUntrusted(os.FileMode(next.Mode), next.Uid, uid) || !darwinFileID(&next).equal(expected) {
+			if next.Mode&unix.S_IFMT != unix.S_IFREG || next.Mode&0o022 != 0 || ownerIsUntrusted(next.Uid, uid) || !darwinFileID(&next).equal(expected) {
 				_ = unix.Close(nextFD)
 				return false, "source file permissions or identity were not trusted"
 			}
@@ -186,11 +187,15 @@ func darwinNodeACLTrustCheck(fd int, api *darwinACLAPI, userUUID, rootUUID [16]b
 	if !state.supported {
 		return true, ""
 	}
-	hasACL, aclKnown := darwinExtendedACLExists(fd, api)
+	acl, aclKnown := darwinACLForFD(fd, api)
 	if !aclKnown {
 		return false, "extended ACL state was unavailable"
 	}
-	if hasACL && !darwinACLHasNoUntrustedMutation(fd, api, userUUID, rootUUID) {
+	if acl == nil {
+		return true, ""
+	}
+	defer api.aclFree(acl)
+	if !darwinACLHasNoUntrustedMutation(acl, api, userUUID, rootUUID) {
 		return false, "extended ACL grants untrusted mutation"
 	}
 	return true, ""
@@ -239,32 +244,26 @@ func darwinVolumeACLStateFromAttributes(buffer []byte, size uint32) (darwinVolum
 	return darwinVolumeACLState{supported: capabilities&darwinVolumeACLFlag != 0, known: true}, true
 }
 
-func darwinExtendedACLExists(fd int, api *darwinACLAPI) (bool, bool) {
-	attrs := darwinAttrList{
-		BitmapCount: unix.ATTR_BIT_MAP_COUNT,
-		Common:      uint32(unix.ATTR_CMN_RETURNED_ATTRS | unix.ATTR_CMN_EXTENDED_SECURITY),
+func darwinACLForFD(fd int, api *darwinACLAPI) (unsafe.Pointer, bool) {
+	var stat unix.Stat_t
+	if unix.Fstat(fd, &stat) != nil {
+		return nil, false
 	}
-	var buffer [8192]byte
-	size, ok := darwinCallGetattrlist(api, fd, &attrs, buffer[:], uintptr(unix.FSOPT_REPORT_FULLSIZE))
-	if !ok || size < 24 {
-		return false, false
+
+	// acl_get_fd_np reads FILESEC_ACL from this descriptor. On a known ACL-
+	// capable volume, ENOENT means the descriptor has no extended ACL; all
+	// other failures leave the ACL state unknown and fail closed.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	acl := api.aclGetFD(int32(fd), darwinACLTypeExtended)
+	if acl != nil {
+		return acl, true
 	}
-	common := binary.LittleEndian.Uint32(buffer[4:8])
-	hasACL := common&uint32(unix.ATTR_CMN_EXTENDED_SECURITY) != 0
-	if hasACL {
-		if size < 32 {
-			return false, false
-		}
-		offset := int32(binary.LittleEndian.Uint32(buffer[24:28]))
-		length := binary.LittleEndian.Uint32(buffer[28:32])
-		start := int64(24) + int64(offset)
-		if offset < 0 || length == 0 || start < 32 || start+int64(length) > int64(size) {
-			return false, false
-		}
-	} else if size != 24 {
-		return false, false
+	errno := api.errno()
+	if errno != nil && *errno == int32(unix.ENOENT) {
+		return nil, true
 	}
-	return hasACL, true
+	return nil, false
 }
 
 func darwinCallGetattrlist(api *darwinACLAPI, fd int, attrs *darwinAttrList, buffer []byte, options uintptr) (uint32, bool) {
@@ -284,13 +283,10 @@ func darwinCallGetattrlist(api *darwinACLAPI, fd int, attrs *darwinAttrList, buf
 	return size, true
 }
 
-func darwinACLHasNoUntrustedMutation(fd int, api *darwinACLAPI, userUUID, rootUUID [16]byte) bool {
-	acl := api.aclGetFD(int32(fd), darwinACLTypeExtended)
+func darwinACLHasNoUntrustedMutation(acl unsafe.Pointer, api *darwinACLAPI, userUUID, rootUUID [16]byte) bool {
 	if acl == nil {
 		return false
 	}
-	defer api.aclFree(acl)
-
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	entryID := int32(darwinACLFirstEntry)
