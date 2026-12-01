@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -986,9 +987,6 @@ func TestProcessJobReprocessReconcilesCompletedRelocation(t *testing.T) {
 	svc.proc = testProcessor(&audio.Processor{
 		OutputDir: outputDir, CompletedDir: completedDir, PathFormat: "{title}", LogLevel: "info",
 	})
-	// Pin the identity-only path: a same-domain completion is a rename, so no
-	// content digest is captured and a changed identity is refused.
-	svc.sameRenameDomainFn = func(string, string) bool { return true }
 
 	prior := filepath.Join(priorDir, "book.m4b")
 	if err := os.WriteFile(prior, []byte("source"), 0o600); err != nil {
@@ -1151,10 +1149,6 @@ func TestProcessJobReprocessAdoptsCrossDeviceCopy(t *testing.T) {
 	svc.proc = testProcessor(&audio.Processor{
 		OutputDir: outputDir, CompletedDir: completedDir, PathFormat: "{title}", LogLevel: "info",
 	})
-	// Force the cross-device decision a second filesystem would produce: the
-	// test media lives on one mount, so the real probe would call this same
-	// domain and skip the digest.
-	svc.sameRenameDomainFn = func(string, string) bool { return false }
 
 	prior := filepath.Join(priorDir, "book.m4b")
 	if err := os.WriteFile(prior, []byte("source bytes"), 0o600); err != nil {
@@ -1363,7 +1357,7 @@ func TestReprocessWorkerRejectsChangedMovedSourceBeforeEngine(t *testing.T) {
 		} `json:"jobs"`
 	}
 	if err := json.NewDecoder(response.Body).Decode(&queued); err != nil || len(queued.Jobs) != 1 {
-		t.Fatalf("decode queued job response: jobs=%+v err=%v", queued.Jobs, err)
+		t.Fatalf("decode queued job response: jobs=%+v err=%v", queued, err)
 	}
 	jobID := queued.Jobs[0].ID
 	var invoked bool
@@ -1382,6 +1376,64 @@ func TestReprocessWorkerRejectsChangedMovedSourceBeforeEngine(t *testing.T) {
 	waitJobStatus(t, h.svc.DB, jobID, "error")
 	if invoked {
 		t.Fatal("engine hook ran for a moved source whose identity changed after enqueue")
+	}
+}
+
+func TestProcessJobReprocessDeadlineBeforeEngineIsError(t *testing.T) {
+	root, output := t.TempDir(), t.TempDir()
+	h := newReprocessHandler(t, output, t.TempDir(), "{title}", "")
+	svc := h.svc.ProcessingSvc
+	svc.proc = testProcessor(&audio.Processor{OutputDir: output, PathFormat: "{title}"})
+	moved := filepath.Join(root, "moved.m4b")
+	if err := os.WriteFile(moved, []byte("captured"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(moved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, ok := audio.FileIdentityFor(moved, info)
+	if !ok {
+		t.Fatal("file identity unavailable")
+	}
+	seedReprocessBook(t, h, 1, "done", filepath.Join(root, "gone.m4b"))
+	argsJSON, _ := json.Marshal(jobArgs{SrcPaths: []string{filepath.Join(root, "gone.m4b")}, OutputDir: root,
+		MovedSource: &movedSourceProvenance{Root: root, Relative: filepath.Base(moved), Identity: identity}})
+	seedMergeRow(t, h, "verified-move", 1, string(argsJSON), "2026-07-03 10:00:00")
+	response := postReprocess(t, h, StartReprocessRequest{BookID: 1})
+	if response.Code != http.StatusOK {
+		t.Fatalf("queue reprocess status=%d body=%s", response.Code, response.Body.String())
+	}
+	var queued struct {
+		Jobs []struct {
+			ID string `json:"id"`
+		} `json:"jobs"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&queued); err != nil || len(queued.Jobs) != 1 {
+		t.Fatalf("decode queued job response: jobs=%+v err=%v", queued, err)
+	}
+	jobID := queued.Jobs[0].ID
+	var invoked bool
+	svc.runJobHook = func(context.Context, string, audio.JobFile, audio.JobRunOptions) (*audio.JobRunResult, error) {
+		invoked = true
+		return nil, nil
+	}
+	// Expire the run deadline without cancelling the job context.
+	svc.jobRunDeadline = -time.Second
+	svc.RunWorkers(t.Context(), 1)
+	waitJobStatus(t, h.svc.DB, jobID, "error")
+	if invoked {
+		t.Fatal("engine hook ran after the job deadline fired before the engine launched")
+	}
+	if got := bookStatusFromDB(t, h.svc.DB, 1); got != "error" {
+		t.Fatalf("book status = %q; want error (a deadline is a job error, not a cancel-restore)", got)
+	}
+	var jobErr string
+	if err := h.svc.DB.QueryRow("SELECT COALESCE(error,'') FROM processing_jobs WHERE id = ?", jobID).Scan(&jobErr); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(jobErr, "deadline") {
+		t.Fatalf("job error = %q; want a deadline classification, not a cancel", jobErr)
 	}
 }
 
