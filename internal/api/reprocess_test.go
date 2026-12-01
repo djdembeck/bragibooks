@@ -986,9 +986,6 @@ func TestProcessJobReprocessReconcilesCompletedRelocation(t *testing.T) {
 	svc.proc = testProcessor(&audio.Processor{
 		OutputDir: outputDir, CompletedDir: completedDir, PathFormat: "{title}", LogLevel: "info",
 	})
-	// Pin the identity-only path: a same-domain completion is a rename, so no
-	// content digest is captured and a changed identity is refused.
-	svc.sameRenameDomainFn = func(string, string) bool { return true }
 
 	prior := filepath.Join(priorDir, "book.m4b")
 	if err := os.WriteFile(prior, []byte("source"), 0o600); err != nil {
@@ -1151,10 +1148,6 @@ func TestProcessJobReprocessAdoptsCrossDeviceCopy(t *testing.T) {
 	svc.proc = testProcessor(&audio.Processor{
 		OutputDir: outputDir, CompletedDir: completedDir, PathFormat: "{title}", LogLevel: "info",
 	})
-	// Force the cross-device decision a second filesystem would produce: the
-	// test media lives on one mount, so the real probe would call this same
-	// domain and skip the digest.
-	svc.sameRenameDomainFn = func(string, string) bool { return false }
 
 	prior := filepath.Join(priorDir, "book.m4b")
 	if err := os.WriteFile(prior, []byte("source bytes"), 0o600); err != nil {

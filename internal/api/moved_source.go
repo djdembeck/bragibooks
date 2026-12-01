@@ -214,7 +214,9 @@ func reconcileReprocessInputAfterRun(in movedSourceProvenance, srcPaths []string
 		return in, srcPaths, false
 	}
 	path, identity, readback, err := verifyMovedSourceContent(movedSourceProvenance{Root: completedDir, Relative: base}, true)
-	if err != nil || !readback.Valid || readback.Size != evidence.Size || readback.Digest != evidence.Digest {
+	// If the input was already in CompletedDir, a different inode at
+	// the same path is not a relocation, even when its bytes match.
+	if err != nil || path == filepath.Clean(srcPaths[0]) || !readback.Valid || readback.Size != evidence.Size || readback.Digest != evidence.Digest {
 		return in, srcPaths, false
 	}
 	return adoptCompletedEntry(path, identity)
