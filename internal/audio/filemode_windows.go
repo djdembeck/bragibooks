@@ -19,6 +19,16 @@ const (
 	fileDeleteChildAccessMask = 0x00000040
 )
 
+func fileIdentitySupported() bool {
+	return true
+}
+
+// linkSupportUnavailable reports whether the native hard-link operation is
+// unsupported and a recovery copy can stand in for it.
+func linkSupportUnavailable(err error) bool {
+	return errors.Is(err, windows.STATUS_NOT_SUPPORTED) || errors.Is(err, windows.STATUS_INVALID_DEVICE_REQUEST)
+}
+
 type fileRenameInformation struct {
 	ReplaceIfExists uint32
 	RootDirectory   windows.Handle
@@ -91,6 +101,56 @@ func openFileAt(dir *os.File, name string, access uint32) (*os.File, error) {
 	if !info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
 		_ = f.Close()
 		return nil, errors.New("opened entry is not a regular file or symlink")
+	}
+	return f, nil
+}
+
+// openReadFileAt opens a regular file read-only, bound to the directory
+// handle so a same-path replacement cannot swap the file between open and
+// read.
+func openReadFileAt(dir *os.File, name string) (*os.File, error) {
+	return openFileAt(dir, name, windows.FILE_READ_DATA)
+}
+
+// createFileAt creates a new regular file in the directory, bound to the
+// directory handle.
+func createFileAt(dir *os.File, name string) (*os.File, error) {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\\`) {
+		return nil, errors.New("file-mode entry name must be a single path component")
+	}
+	nameUTF16, err := windows.UTF16FromString(name)
+	if err != nil || len(nameUTF16) > 32766 {
+		return nil, errors.New("invalid file-mode entry name")
+	}
+	nameBytes := (len(nameUTF16) - 1) * 2
+	nameString := windows.NTUnicodeString{
+		Length:        uint16(nameBytes),
+		MaximumLength: uint16(nameBytes + 2),
+		Buffer:        &nameUTF16[0],
+	}
+	attributes := windows.OBJECT_ATTRIBUTES{
+		Length:        uint32(unsafe.Sizeof(windows.OBJECT_ATTRIBUTES{})),
+		RootDirectory: windows.Handle(dir.Fd()),
+		ObjectName:    &nameString,
+		Attributes:    windows.OBJ_CASE_INSENSITIVE | windows.OBJ_DONT_REPARSE,
+	}
+	var handle windows.Handle
+	var ioStatus windows.IO_STATUS_BLOCK
+	err = windows.NtCreateFile(&handle, windows.FILE_READ_DATA|windows.FILE_WRITE_DATA|windows.SYNCHRONIZE, &attributes, &ioStatus, nil,
+		windows.FILE_ATTRIBUTE_NORMAL, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
+		windows.FILE_CREATE, windows.FILE_SYNCHRONOUS_IO_NONALERT|windows.FILE_NON_DIRECTORY_FILE, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(handle), name)
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, errors.New("created entry is not a regular file")
 	}
 	return f, nil
 }
@@ -234,6 +294,13 @@ func fileIdentityFromAudioHandle(f *os.File) (fileID, bool) {
 	return fileIDFromAudioHandle(f)
 }
 
+// fileIdentityOfHandle returns the identity bound to an open file handle via
+// GetFileInformationByHandleEx, so it names the same file the handle refers
+// to regardless of any concurrent same-path replacement.
+func fileIdentityOfHandle(f *os.File) (fileID, bool) {
+	return fileIDFromAudioHandle(f)
+}
+
 func fileIdentityAt(dir *os.File, name string) (fileID, bool) {
 	f, err := openFileAt(dir, name, windows.FILE_READ_ATTRIBUTES)
 	if err != nil {
@@ -323,6 +390,48 @@ func removeFileAt(dir *os.File, name string) error {
 	defer f.Close()
 	info := fileDispositionInformation{DeleteFile: 1}
 	var ioStatus windows.IO_STATUS_BLOCK
+	return windows.NtSetInformationFile(windows.Handle(f.Fd()), &ioStatus, (*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), windows.FileDispositionInformation)
+}
+
+func removeDirectoryAt(dir *os.File, name string, expected *os.File) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\\`) {
+		return errors.New("file-mode directory name must be a single path component")
+	}
+	nameUTF16, err := windows.UTF16FromString(name)
+	if err != nil || len(nameUTF16) > 32766 {
+		return errors.New("invalid file-mode directory name")
+	}
+	nameBytes := (len(nameUTF16) - 1) * 2
+	nameString := windows.NTUnicodeString{
+		Length:        uint16(nameBytes),
+		MaximumLength: uint16(nameBytes + 2),
+		Buffer:        &nameUTF16[0],
+	}
+	attributes := windows.OBJECT_ATTRIBUTES{
+		Length:        uint32(unsafe.Sizeof(windows.OBJECT_ATTRIBUTES{})),
+		RootDirectory: windows.Handle(dir.Fd()),
+		ObjectName:    &nameString,
+		Attributes:    windows.OBJ_CASE_INSENSITIVE | windows.OBJ_DONT_REPARSE,
+	}
+	var handle windows.Handle
+	var ioStatus windows.IO_STATUS_BLOCK
+	access := uint32(windows.DELETE | windows.FILE_LIST_DIRECTORY | windows.FILE_READ_ATTRIBUTES | windows.SYNCHRONIZE)
+	err = windows.NtCreateFile(&handle, access, &attributes, &ioStatus, nil,
+		windows.FILE_ATTRIBUTE_NORMAL, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
+		windows.FILE_OPEN, windows.FILE_SYNCHRONOUS_IO_NONALERT|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_DIRECTORY_FILE, 0, 0)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(handle), name)
+	defer f.Close()
+	if expected != nil {
+		want, wantOK := fileIdentityFromAudioHandle(expected)
+		got, gotOK := fileIdentityFromAudioHandle(f)
+		if !wantOK || !gotOK || !want.equal(got) {
+			return errors.New("file-mode directory entry changed before removal")
+		}
+	}
+	info := fileDispositionInformation{DeleteFile: 1}
 	return windows.NtSetInformationFile(windows.Handle(f.Fd()), &ioStatus, (*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), windows.FileDispositionInformation)
 }
 

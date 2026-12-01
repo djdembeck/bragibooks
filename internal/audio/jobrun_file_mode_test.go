@@ -39,6 +39,11 @@ func runFileModeJob(t *testing.T, proc *Processor, srcName, srcBytes string) (*J
 	jf := jobFileForRunTest()
 	jf.Inputs = []string{src}
 	root := t.TempDir()
+	// Keep the output parent private regardless of the engine's inherited
+	// umask, so these success cases also exercise recovery cleanup.
+	if err := os.Mkdir(filepath.Join(root, "Author"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	jf.OutputRoot = root
 	res, err := proc.RunJob(context.Background(), "filemode", jf, JobRunOptions{
 		OutputRoot:  root,
@@ -440,6 +445,102 @@ func TestFileModeRejectsOutputParentSwap(t *testing.T) {
 	}
 }
 
+func TestRunJobRejectsPostValidationArtifactReplacement(t *testing.T) {
+	proc, _ := newFileModeProcessor(t, "copy")
+	root := t.TempDir()
+	jf := jobFileForRunTest()
+	jf.OutputRoot = root
+	res, err := proc.RunJob(context.Background(), "artifact-replaced-after-validation", jf, JobRunOptions{
+		OutputRoot: root,
+		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		fileModeHooks: fileModeHooks{afterArtifactValidation: func() {
+			dir := filepath.Join(root, "Author")
+			output := filepath.Join(dir, "Title.m4b")
+			replacement := filepath.Join(dir, "replacement.m4b")
+			if err := os.WriteFile(replacement, []byte("replacement output"), 0o644); err != nil {
+				t.Errorf("write replacement artifact: %v", err)
+				return
+			}
+			if err := os.Rename(replacement, output); err != nil {
+				if removeErr := os.Remove(output); removeErr != nil {
+					t.Errorf("remove validated artifact: %v", removeErr)
+					return
+				}
+				if renameErr := os.Rename(replacement, output); renameErr != nil {
+					t.Errorf("replace validated artifact: %v (initial rename: %v)", renameErr, err)
+				}
+			}
+		}},
+	})
+	if err == nil {
+		t.Fatal("RunJob succeeded after the validated artifact was replaced")
+	}
+	if res.PrimaryOutput != "" || len(res.OutputFiles) != 0 || res.StagingPreserved != root {
+		t.Errorf("result = %+v; want no published output and preserved staging", res)
+	}
+	if got := string(readBytes(t, filepath.Join(root, "Author", "Title.m4b"))); got != "replacement output" {
+		t.Errorf("replacement artifact = %q; want the replacement left untouched", got)
+	}
+}
+
+func TestFileModeRejectsPostPublishSymlinkTargetReplacement(t *testing.T) {
+	proc, _ := newFileModeProcessor(t, "symlink")
+	sourceRoot := t.TempDir()
+	if err := os.Chmod(sourceRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(sourceRoot, "a.m4a")
+	replacement := filepath.Join(sourceRoot, "replacement.m4a")
+	if err := os.WriteFile(src, []byte("source bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(replacement, []byte("replacement bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	jf := jobFileForRunTest()
+	jf.Inputs = []string{src}
+	jf.OutputRoot = root
+	hookCalled := false
+	res, err := proc.RunJob(context.Background(), "filemode-postpublish-source-swap", jf, JobRunOptions{
+		OutputRoot:  root,
+		Identity:    EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		SourceRoots: []string{sourceRoot},
+		fileModeHooks: fileModeHooks{afterFileModeApply: func(string) {
+			hookCalled = true
+			if err := os.Remove(src); err != nil {
+				t.Errorf("remove source after publication: %v", err)
+				return
+			}
+			if err := os.Rename(replacement, src); err != nil {
+				t.Errorf("replace source after publication: %v", err)
+			}
+		}},
+	})
+	if !hookCalled {
+		t.Fatalf("post-publish hook did not run; RunJob error = %v, result = %+v", err, res)
+	}
+	if err == nil {
+		if len(res.Warnings) > 0 && !strings.Contains(res.Warnings[0], "applied") {
+			t.Skipf("symlink mode is unavailable in this test environment: %s", res.Warnings[0])
+		}
+		t.Fatal("RunJob succeeded after the published symlink source was replaced")
+	}
+	if res.PrimaryOutput != "" || res.StagingPreserved != root {
+		t.Errorf("result = %+v; want no published output and preserved staging", res)
+	}
+	output := filepath.Join(root, "Author", "Title.m4b")
+	if info, err := os.Lstat(output); err != nil || info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("output = %v, %v; want the restored processed copy", info, err)
+	}
+	if got := string(readBytes(t, output)); got != "book" {
+		t.Errorf("restored output = %q; want the processed engine bytes", got)
+	}
+	if got := string(readBytes(t, src)); got != "replacement bytes" {
+		t.Errorf("source = %q; want the replacement left untouched", got)
+	}
+}
+
 func TestFileModeSymlinkRollbackFailureReturnsRecoveryError(t *testing.T) {
 	proc, _ := newFileModeProcessor(t, "symlink")
 	sourceRoot := t.TempDir()
@@ -499,7 +600,13 @@ func TestFileModeDropsChapterSidecarWhenApplied(t *testing.T) {
 			res, _ := runFileModeJob(t, proc, "a.m4a", "source-bytes")
 
 			sidecar := res.PrimaryOutput + ".chapters.txt"
-			if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "applied") {
+			applied := false
+			for _, warning := range res.Warnings {
+				if strings.Contains(warning, "applied") {
+					applied = true
+				}
+			}
+			if !applied {
 				if mode != "symlink" || len(res.Warnings) != 1 {
 					t.Fatalf("warnings = %v; want the mode applied or a documented symlink fallback", res.Warnings)
 				}

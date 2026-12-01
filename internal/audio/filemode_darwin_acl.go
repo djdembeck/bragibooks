@@ -5,6 +5,7 @@ package audio
 import (
 	"bytes"
 	"encoding/binary"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -67,6 +68,35 @@ var darwinACLAPIReady bool
 
 func trustedDarwinSymlinkTarget(sourcePath string, expected fileID) bool {
 	trusted, _ := trustedDarwinSymlinkTargetCheck(sourcePath, expected)
+	return trusted
+}
+
+func fileModeDirectoryParentSafe(parent, target *os.File) bool {
+	var parentStat, targetStat unix.Stat_t
+	if unix.Fstat(int(parent.Fd()), &parentStat) != nil || unix.Fstat(int(target.Fd()), &targetStat) != nil {
+		return false
+	}
+	uid := uint32(unix.Geteuid())
+	if ownerIsUntrusted(parentStat.Uid, uid) {
+		return false
+	}
+	if parentStat.Mode&0o022 != 0 && (parentStat.Mode&unix.S_ISVTX == 0 || targetStat.Uid != uid) {
+		return false
+	}
+	api, ok := darwinACLAPIs()
+	if !ok {
+		return false
+	}
+	var userUUID, rootUUID [16]byte
+	if api.mbrUIDToUUID(uid, &userUUID) != 0 || api.mbrUIDToUUID(0, &rootUUID) != 0 {
+		return false
+	}
+	cache := make(map[darwinVolumeACLKey]darwinVolumeACLState)
+	trusted, _ := darwinNodeACLTrustCheck(int(parent.Fd()), api, userUUID, rootUUID, cache)
+	if !trusted {
+		return false
+	}
+	trusted, _ = darwinNodeACLTrustCheck(int(target.Fd()), api, userUUID, rootUUID, cache)
 	return trusted
 }
 

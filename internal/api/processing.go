@@ -413,6 +413,7 @@ type queueDestination struct {
 	OutputDirOverride  string
 	PathFormatOverride string
 	InputRootOverride  string
+	ReprocessInput     *movedSourceProvenance
 }
 
 // jobArgs is the typed payload stored in a job's m4b_merge_args. The
@@ -422,11 +423,15 @@ type queueDestination struct {
 // the globals at queue time) — no job runs on worker-time global settings.
 type jobArgs struct {
 	SrcPaths []string `json:"src_paths"`
+	// ReprocessInput records the verified moved output used as this job's input.
+	// It is separate from MovedSource, which records this job's new output.
+	ReprocessInput *movedSourceProvenance `json:"reprocess_input,omitempty"`
+	// MovedSource records this job's moved output for the next reprocess.
+	MovedSource *movedSourceProvenance `json:"moved_source,omitempty"`
 	// InputRoot freezes the configured source tree that authorizes non-copy
 	// finalization for this job.
 	InputRoot string `json:"input_root,omitempty"`
-	// MovedSourcePath records the output that now serves as the source for
-	// reprocessing after a successful move.
+	// MovedSourcePath is retained for path-only rows written by earlier branch builds.
 	MovedSourcePath string `json:"moved_source_path,omitempty"`
 	// OutputDir is the effective absolute output root FROZEN AT ENQUEUE
 	// TIME: the global value is resolved and serialized here for every
@@ -702,7 +707,7 @@ func (s *ProcessingService) buildQueueArgs(bookID int64, srcPaths []string, opts
 	// that is already in the queue. An empty effective destination is a
 	// misconfiguration the operator must fix, so it is refused here with a
 	// clear message instead of surfacing deep in a worker.
-	args := &jobArgs{SrcPaths: srcPaths, Snapshot: snap, InputRoot: strings.TrimSpace(bookQue.InputRoot)}
+	args := &jobArgs{SrcPaths: srcPaths, Snapshot: snap, InputRoot: strings.TrimSpace(bookQue.InputRoot), ReprocessInput: opts.ReprocessInput}
 	if override := strings.TrimSpace(opts.InputRootOverride); override != "" {
 		args.InputRoot = override
 	}
@@ -1633,6 +1638,26 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		return
 	}
 
+	if args.ReprocessInput != nil {
+		if len(args.SrcPaths) != 1 {
+			failInvalidStored(errors.New("moved-source provenance requires exactly one input"))
+			return
+		}
+		if args.ReprocessInput.Identity == (audio.FileIdentity{}) {
+			failInvalidStored(errors.New("reprocess input has no verified file identity"))
+			return
+		}
+		path, identity, err := verifyMovedSource(*args.ReprocessInput)
+		if err != nil || filepath.Clean(path) != filepath.Clean(args.SrcPaths[0]) {
+			if err == nil {
+				err = errors.New("moved-source path does not match the queued input")
+			}
+			failInvalidStored(fmt.Errorf("reprocess input is no longer valid: %w", err))
+			return
+		}
+		args.ReprocessInput.Identity = identity
+	}
+
 	// runCtx (the per-job cancellation context, not the worker's): the
 	// write_url cover fetch is the only network step in the build, and a
 	// cancel must stop it — the worker context outlives every job.
@@ -1685,10 +1710,14 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 	if s.runJobHook != nil {
 		runJob = s.runJobHook
 	}
+	sourceRoots := []string{args.InputRoot, completedDir}
+	if args.ReprocessInput != nil {
+		sourceRoots = append(sourceRoots, args.ReprocessInput.Root)
+	}
 	result, err := runJob(runCtx, job.ID, jf, audio.JobRunOptions{
 		OutputRoot:  effRoot,
 		Identity:    args.Snapshot.Engine,
-		SourceRoots: []string{args.InputRoot, completedDir},
+		SourceRoots: sourceRoots,
 		OnOutput:    appendOutputFn(state),
 	})
 	if err != nil {
@@ -1729,10 +1758,14 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 	// Success: the engine has published the validated artifacts under the
 	// output root. The audio artifact is the book's output file.
 	outputFile := result.PrimaryOutput
-	if result.MovedSourcePath != "" {
+	if result.MovedSourcePath != "" && result.MovedSourceRoot != "" && result.MovedSourceRelative != "" && result.MovedSourceIdentityOK {
 		args.MovedSourcePath = result.MovedSourcePath
+		args.MovedSource = &movedSourceProvenance{
+			Root: result.MovedSourceRoot, Relative: result.MovedSourceRelative, Identity: result.MovedSourceIdentity,
+		}
 	}
-	argsJSON, txErr := json.Marshal(args)
+	argsJSON, argsJSONErr := json.Marshal(args)
+	txErr := argsJSONErr
 	output := result.Stderr
 	if result.MachineJSON != "" {
 		output = strings.TrimRight(output, "\n") + "\n\n" + result.MachineJSON
@@ -1768,7 +1801,19 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 			_ = tx.Rollback()
 		}
 		persistErr := fmt.Errorf("persist completed job: %v", txErr)
+		recoveryPath := ""
+		if args.MovedSource != nil {
+			recoveryPath = filepath.Join(args.MovedSource.Root, args.MovedSource.Relative)
+			persistErr = fmt.Errorf("%w; moved source remains at %s", persistErr, recoveryPath)
+		}
 		log.Printf("%v", persistErr)
+		if argsJSONErr == nil {
+			if _, recoveryErr := s.db.Exec("UPDATE processing_jobs SET m4b_merge_args = ?, output = ? WHERE id = ?", string(argsJSON), output, job.ID); recoveryErr != nil {
+				log.Printf("persist recovery provenance for job %s at %s: %v", job.ID, recoveryPath, recoveryErr)
+			} else if recoveryPath != "" {
+				log.Printf("job %s failed its success transaction; moved source recovery location: %s", job.ID, recoveryPath)
+			}
+		}
 		if job.BookID.Valid {
 			s.db.Exec("UPDATE books SET status = 'error', status_message = ? WHERE id = ?", persistErr.Error(), job.BookID.Int64)
 		}
@@ -2204,12 +2249,18 @@ func locateInputs(srcPaths []string, completedDir string) (resolved []string, fo
 	return resolved, foundCompleted, foundOriginal, missing
 }
 
-func locateJobInputs(args jobArgs, completedDir string) (resolved []string, foundMoved, foundCompleted, foundOriginal int, missing []string) {
-	if moved := strings.TrimSpace(args.MovedSourcePath); len(args.SrcPaths) == 1 && moved != "" && isLocatedInput(moved) {
-		return []string{moved}, 1, 0, 0, nil
+func locateJobInputs(args jobArgs, completedDir string) (resolved []string, foundMoved, foundCompleted, foundOriginal int, missing []string, provenance *movedSourceProvenance, provenanceErr error) {
+	if len(args.SrcPaths) == 1 && (args.MovedSource != nil || args.ReprocessInput != nil || args.MovedSourcePath != "") {
+		provenance, movedPath, err := movedProvenanceForJob(args)
+		if err != nil && (args.MovedSource != nil || args.ReprocessInput != nil) {
+			return nil, 0, 0, 0, []string{filepath.Base(args.SrcPaths[0])}, nil, err
+		}
+		if err == nil && provenance != nil {
+			return []string{movedPath}, 1, 0, 0, nil, provenance, nil
+		}
 	}
 	resolved, foundCompleted, foundOriginal, missing = locateInputs(args.SrcPaths, completedDir)
-	return resolved, 0, foundCompleted, foundOriginal, missing
+	return resolved, 0, foundCompleted, foundOriginal, missing, nil, nil
 }
 
 // isLocatedInput reports whether path exists as a REGULAR FILE: a directory
@@ -2284,7 +2335,7 @@ func (h *Handler) GetBookReprocess(w http.ResponseWriter, r *http.Request) {
 	// operator to restore it in the live directory would not satisfy a
 	// lookup that keeps searching the frozen one.
 	resp["completed_dir"] = completedDir
-	resolved, foundMoved, foundCompleted, foundOriginal, missing := locateJobInputs(args, completedDir)
+	resolved, foundMoved, foundCompleted, foundOriginal, missing, _, _ := locateJobInputs(args, completedDir)
 	found := len(resolved)
 	// The wire contract is an array (possibly empty), never null: the dialog
 	// reads missing.length directly.
@@ -2380,7 +2431,11 @@ func (h *Handler) StartReprocess(w http.ResponseWriter, r *http.Request) {
 	if args.Snapshot == nil && completedDir == "" && h.svc.Config != nil {
 		completedDir = strings.TrimSpace(h.svc.Config.Config().Directories.CompletedDir)
 	}
-	resolved, foundMoved, foundCompleted, _, missing := locateJobInputs(args, completedDir)
+	resolved, foundMoved, foundCompleted, _, missing, movedProvenance, provenanceErr := locateJobInputs(args, completedDir)
+	if provenanceErr != nil {
+		writeError(w, http.StatusBadRequest, "Moved source could not be verified: "+provenanceErr.Error())
+		return
+	}
 	if len(missing) > 0 {
 		locations := "in the recorded source paths"
 		if completedDir != "" {
@@ -2394,6 +2449,9 @@ func (h *Handler) StartReprocess(w http.ResponseWriter, r *http.Request) {
 	runOpts, ok := h.resolveDestination(w, req.OutputProfileID, req.OutputDir, req.PathFormat)
 	if !ok {
 		return
+	}
+	if movedProvenance != nil {
+		runOpts.ReprocessInput = movedProvenance
 	}
 	if !h.probeDestinations(w, runOpts) {
 		return

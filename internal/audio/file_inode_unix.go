@@ -7,11 +7,21 @@ import (
 	"syscall"
 )
 
+// FileIdentityFor returns the native identity associated with fi.
+func FileIdentityFor(path string, fi os.FileInfo) (FileIdentity, bool) {
+	id, ok := fileIdentity(path, fi)
+	return FileIdentity{Low: id.lo, High: id.hi}, ok
+}
+
 // fileID is a file's stable identity: (inode, device) on Unix. The device
 // number is included because an inode is unique only within one filesystem.
 type fileID struct {
 	lo uint64
 	hi uint64
+}
+
+func persistedFileIdentity(id fileID) FileIdentity {
+	return FileIdentity{Low: id.lo, High: id.hi}
 }
 
 // equal reports whether two identities name the same file.
@@ -28,6 +38,17 @@ func (a fileID) equal(b fileID) bool {
 func fileIdentity(path string, fi os.FileInfo) (fileID, bool) {
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	if !ok {
+		return fileID{}, false
+	}
+	return fileID{st.Ino, uint64(st.Dev)}, true
+}
+
+// fileIdentityOfHandle returns the identity bound to an open file handle via
+// fstat, so it names the same file the handle refers to regardless of any
+// concurrent same-path replacement.
+func fileIdentityOfHandle(f *os.File) (fileID, bool) {
+	var st syscall.Stat_t
+	if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
 		return fileID{}, false
 	}
 	return fileID{st.Ino, uint64(st.Dev)}, true

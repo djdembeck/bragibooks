@@ -7,6 +7,16 @@ import (
 	"os"
 )
 
+func fileIdentitySupported() bool {
+	return false
+}
+
+// linkSupportUnavailable is false on platforms without rooted hard-link
+// support; the move never reaches a copy there.
+func linkSupportUnavailable(error) bool {
+	return false
+}
+
 func openDirectoryAt(dir *os.File, name string) (*os.File, error) {
 	return nil, errors.New("rooted directory handles are unavailable on this platform")
 }
@@ -21,6 +31,18 @@ func targetIdentityAt(dir *os.File, name string) (fileID, bool) {
 
 func removeFileAt(dir *os.File, name string) error {
 	return errors.New("rooted file removal is unavailable on this platform")
+}
+
+func openReadFileAt(dir *os.File, name string) (*os.File, error) {
+	return nil, errors.New("rooted file reads are unavailable on this platform")
+}
+
+func createFileAt(dir *os.File, name string) (*os.File, error) {
+	return nil, errors.New("rooted file creation is unavailable on this platform")
+}
+
+func removeDirectoryAt(dir *os.File, name string, expected *os.File) error {
+	return errors.New("rooted directory removal is unavailable on this platform")
 }
 
 func linkFileAt(sourceDir *os.File, sourceName string, destDir *os.File, destName string) error {

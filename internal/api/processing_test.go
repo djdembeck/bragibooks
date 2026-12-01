@@ -3666,6 +3666,61 @@ func TestWorkerDoesNotPublishOutputAfterSymlinkRollbackFailure(t *testing.T) {
 	}
 }
 
+func TestMovedSourceRecoverySurvivesSuccessSaveFailure(t *testing.T) {
+	h, svc := newTestJobsHandler(t)
+	root := t.TempDir()
+	svc.proc = testProcessor(&audio.Processor{OutputDir: root, PathFormat: "{title}"})
+	sourceRoot := t.TempDir()
+	source := filepath.Join(sourceRoot, "source.m4a")
+	if err := os.WriteFile(source, []byte("source"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(root, "Book.m4b")
+	if err := os.WriteFile(moved, []byte("recovered"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(moved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, ok := audio.FileIdentityFor(moved, info)
+	if !ok {
+		t.Fatal("file identity unavailable")
+	}
+	if _, err := h.svc.DB.Exec("INSERT INTO books (id, title, status) VALUES (1, 'Book', 'matched')"); err != nil {
+		t.Fatal(err)
+	}
+	seedSnapshot(t, h.svc.DB, 1)
+	if _, err := h.svc.DB.Exec(`CREATE TRIGGER reject_success BEFORE UPDATE OF status ON processing_jobs WHEN NEW.status = 'done' BEGIN SELECT RAISE(FAIL, 'injected success-write failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	svc.runJobHook = func(context.Context, string, audio.JobFile, audio.JobRunOptions) (*audio.JobRunResult, error) {
+		return &audio.JobRunResult{PrimaryOutput: moved, MovedSourcePath: moved, MovedSourceRoot: root, MovedSourceRelative: filepath.Base(moved), MovedSourceIdentity: identity, MovedSourceIdentityOK: true}, nil
+	}
+	svc.RunWorkers(t.Context(), 1)
+	id, err := svc.QueueJob(t.Context(), 1, []string{source}, queueDestination{InputRootOverride: sourceRoot}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitJobStatus(t, h.svc.DB, id, "error")
+	var status, diagnostic string
+	var argsJSON string
+	var outputFile sql.NullString
+	if err := h.svc.DB.QueryRow("SELECT status, error, m4b_merge_args, output_file FROM processing_jobs WHERE id = ?", id).Scan(&status, &diagnostic, &argsJSON, &outputFile); err != nil {
+		t.Fatal(err)
+	}
+	var args jobArgs
+	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+		t.Fatalf("decode recovery args: %v", err)
+	}
+	if status != "error" || args.MovedSource == nil || !args.MovedSource.Identity.Equal(identity) || outputFile.Valid {
+		t.Fatalf("status=%q provenance=%+v output_file=%v", status, args.MovedSource, outputFile)
+	}
+	if !strings.Contains(diagnostic, moved) {
+		t.Errorf("failure diagnostic %q does not identify recovery path %q", diagnostic, moved)
+	}
+}
+
 // TestProcessJobMoveRemainsReprocessable proves the moved output path survives
 // job persistence and is used when the original input path no longer exists.
 func TestProcessJobMoveRemainsReprocessable(t *testing.T) {
@@ -3718,14 +3773,38 @@ func TestProcessJobMoveRemainsReprocessable(t *testing.T) {
 	if _, err := os.Stat(src); !os.IsNotExist(err) {
 		t.Fatalf("original source %q still exists after move (err %v)", src, err)
 	}
+	var movedPreview reprocessPreviewWire
+	if err := json.NewDecoder(getReprocess(t, h, 1).Body).Decode(&movedPreview); err != nil {
+		t.Fatalf("decode moved preview: %v", err)
+	}
+	if movedPreview.Inputs == nil || movedPreview.Inputs.FoundInMoved != 1 {
+		t.Fatalf("moved preview inputs = %+v; want one verified moved input", movedPreview.Inputs)
+	}
 
-	w := postReprocess(t, h, StartReprocessRequest{BookID: 1})
+	secondOutput := t.TempDir()
+	w := postReprocess(t, h, StartReprocessRequest{BookID: 1, OutputDir: secondOutput, PathFormat: "{title}"})
 	if w.Code != http.StatusOK {
 		t.Fatalf("reprocess status = %d, want 200 (body %s)", w.Code, w.Body.String())
 	}
+	var reprocessCreated StartProcessingResponse
+	if err := json.NewDecoder(w.Body).Decode(&reprocessCreated); err != nil || len(reprocessCreated.Jobs) != 1 {
+		t.Fatalf("decode reprocess response: jobs=%+v err=%v", reprocessCreated.Jobs, err)
+	}
+	waitJobStatus(t, h.svc.DB, reprocessCreated.Jobs[0].ID, "done")
 	queuedArgs := newestJobArgs(t, h.svc.DB, 1)
 	if len(queuedArgs.SrcPaths) != 1 || queuedArgs.SrcPaths[0] != completedArgs.MovedSourcePath {
 		t.Fatalf("reprocess src_paths = %v; want [%s]", queuedArgs.SrcPaths, completedArgs.MovedSourcePath)
+	}
+	if queuedArgs.ReprocessInput == nil || queuedArgs.MovedSource == nil || queuedArgs.ReprocessInput.Root != completedArgs.MovedSource.Root ||
+		!queuedArgs.ReprocessInput.Identity.Equal(completedArgs.MovedSource.Identity) || queuedArgs.MovedSource.Root != secondOutput {
+		t.Fatalf("reprocess input provenance = %+v, new output provenance = %+v", queuedArgs.ReprocessInput, queuedArgs.MovedSource)
+	}
+	var reprocessOutput string
+	if err := h.svc.DB.QueryRow("SELECT output FROM processing_jobs WHERE id = ?", reprocessCreated.Jobs[0].ID).Scan(&reprocessOutput); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(reprocessOutput, "outside the authorized input roots") {
+		t.Fatalf("same-source move lost frozen-root eligibility: %s", reprocessOutput)
 	}
 	var detail string
 	if err := h.svc.DB.QueryRow("SELECT detail FROM processing_jobs WHERE book_id = 1 ORDER BY rowid DESC LIMIT 1").Scan(&detail); err != nil {

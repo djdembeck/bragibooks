@@ -101,9 +101,14 @@ type JobRunResult struct {
 	// PrimaryOutput is the audio artifact's final path ("" if none), for the
 	// book's output_file column.
 	PrimaryOutput string
-	// MovedSourcePath is set when move mode consumed its input. Reprocessing
-	// can use this published file as the next input.
+	// MovedSourcePath is set when move mode consumed its input.
 	MovedSourcePath string
+	// MovedSourceRoot and MovedSourceRelative identify the canonical output
+	// root and entry that were verified during move finalization.
+	MovedSourceRoot       string
+	MovedSourceRelative   string
+	MovedSourceIdentity   FileIdentity
+	MovedSourceIdentityOK bool
 	// GroupErrors carries the engine's diagnosed per-group error(s).
 	GroupErrors []string
 	// MachineJSON is the raw stdout document, persisted to the job log.
@@ -580,7 +585,8 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 	var chapterSidecars []string
 	for _, g := range doc.Groups {
 		for _, a := range g.Artifacts {
-			final, parentInfo, verr := validatePublishedArtifactAt(a, outputRoot, root)
+			var entryInfo os.FileInfo
+			final, parentInfo, verr := validatePublishedArtifactAtEntry(a, outputRoot, root, &entryInfo)
 			if verr != nil {
 				result.StagingPreserved = root
 				return result, fmt.Errorf("validate artifact %q: %w", a.RelativePath, verr)
@@ -591,8 +597,10 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 				audioPath = final
 				audioRelative = relative
 				audioParentInfo = parentInfo
-				if _, err := outputRoot.Lstat(relative); err == nil {
-					audioIdentity, audioIdentityOK = fileIdentityFromRoot(outputRoot, root, relative, parentInfo)
+				audioIdentity, audioIdentityOK = fileIdentity(final, entryInfo)
+				if !audioIdentityOK && fileIdentitySupported() {
+					result.StagingPreserved = root
+					return result, errors.New("validated audio entry identity could not be established")
 				}
 			}
 			if strings.HasSuffix(strings.ToLower(a.RelativePath), ".chapters.txt") {
@@ -605,6 +613,9 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 		return result, errors.New("engine succeeded but enumerated no audio artifact")
 	}
 	result.PrimaryOutput = audioPath
+	if hooks := opts.fileModeHooks; hooks.afterArtifactValidation != nil {
+		hooks.afterArtifactValidation()
+	}
 
 	var finalMode fileModeOutcome
 	if fileMode != "copy" && fileMode != "" {
@@ -637,12 +648,30 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 		}
 	}
 
-	entryInfo, err := outputRoot.Lstat(audioRelative)
-	if err != nil {
+	if hooks := opts.fileModeHooks; hooks.afterFileModeApply != nil {
+		hooks.afterFileModeApply(audioPath)
+	}
+
+	failFinal := func(err error) (*JobRunResult, error) {
+		if finalMode.transaction != nil {
+			if rollbackErr := finalMode.transaction.rollback(); rollbackErr != nil {
+				err = fmt.Errorf("%w; %v", err, rollbackErr)
+			}
+		}
 		result.PrimaryOutput = ""
 		result.OutputFiles = nil
+		result.MovedSourcePath = ""
+		result.MovedSourceRoot = ""
+		result.MovedSourceRelative = ""
+		result.MovedSourceIdentity = FileIdentity{}
+		result.MovedSourceIdentityOK = false
 		result.StagingPreserved = root
-		return result, fmt.Errorf("final audio entry changed after validation: %w", err)
+		return result, err
+	}
+
+	entryInfo, err := outputRoot.Lstat(audioRelative)
+	if err != nil {
+		return failFinal(fmt.Errorf("final audio entry changed after validation: %w", err))
 	}
 	symlinkMode := finalMode.applied && fileMode == "symlink"
 	regularInfo := entryInfo
@@ -650,43 +679,70 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 		regularInfo, err = outputRoot.Stat(audioRelative)
 	}
 	if !symlinkMode && (err != nil || !regularInfo.Mode().IsRegular()) {
-		result.PrimaryOutput = ""
-		result.OutputFiles = nil
-		result.StagingPreserved = root
 		if err != nil {
-			return result, fmt.Errorf("final audio target is not contained in OutputRoot: %w", err)
+			return failFinal(fmt.Errorf("final audio target is not contained in OutputRoot: %w", err))
 		}
-		return result, errors.New("final audio target is not a regular file")
+		return failFinal(errors.New("final audio target is not a regular file"))
 	}
 	if symlinkMode && entryInfo.Mode()&os.ModeSymlink == 0 {
-		result.PrimaryOutput = ""
-		result.OutputFiles = nil
-		result.StagingPreserved = root
-		return result, errors.New("published symlink changed after verification")
+		return failFinal(errors.New("published symlink changed after verification"))
 	}
 	if finalMode.applied && !symlinkMode && entryInfo.Mode()&os.ModeSymlink != 0 {
-		result.PrimaryOutput = ""
-		result.OutputFiles = nil
-		result.StagingPreserved = root
-		return result, errors.New("final audio entry changed to a symlink after validation")
+		return failFinal(errors.New("final audio entry changed to a symlink after validation"))
 	}
-	actualID, actualIDOK := fileIdentityFromRoot(outputRoot, root, audioRelative, audioParentInfo)
+	actualID, actualIDOK, identityErr := fileIdentityFromRoot(outputRoot, root, audioRelative, audioParentInfo)
+	if identityErr != nil {
+		return failFinal(fmt.Errorf("final audio directory changed after validation: %w", identityErr))
+	}
 	expectedID, expectedIDOK := audioIdentity, audioIdentityOK
 	if finalMode.applied {
 		expectedID, expectedIDOK = finalMode.outputIdentity, finalMode.outputIDOK
 	}
-	if expectedIDOK && (!actualIDOK || !actualID.equal(expectedID)) || finalMode.applied && !expectedIDOK {
-		result.PrimaryOutput = ""
-		result.OutputFiles = nil
-		result.StagingPreserved = root
-		return result, errors.New("final audio entry changed after file-mode verification")
+	if fileIdentitySupported() && (!expectedIDOK || !actualIDOK || !actualID.equal(expectedID)) {
+		return failFinal(errors.New("final audio entry changed after file-mode verification"))
+	}
+	if symlinkMode {
+		if source == nil {
+			return failFinal(errors.New("published symlink has no validated source"))
+		}
+		trustSource := opts.fileModeHooks.symlinkTargetTrusted
+		if trustSource == nil {
+			trustSource = trustedSymlinkTarget
+		}
+		if !trustSource(source.input.absolute, source.identity) {
+			return failFinal(errors.New("published symlink source is no longer trusted"))
+		}
+		canonicalRoot, rootErr := filepath.EvalSymlinks(source.input.rootPath)
+		canonicalSource, sourceErr := filepath.EvalSymlinks(source.input.absolute)
+		publishedTarget, targetErr := filepath.EvalSymlinks(audioPath)
+		if rootErr != nil || sourceErr != nil || targetErr != nil ||
+			!filepath.IsAbs(canonicalRoot) || !withinRoot(canonicalRoot, canonicalSource) ||
+			!filepath.IsAbs(publishedTarget) || !withinRoot(canonicalRoot, publishedTarget) {
+			return failFinal(errors.New("published symlink no longer resolves to its authorized source"))
+		}
+		targetInfo, statErr := os.Stat(audioPath)
+		if statErr != nil {
+			return failFinal(errors.New("published symlink target changed after verification"))
+		}
+		targetID, targetIDOK := fileIdentity(audioPath, targetInfo)
+		if !targetIDOK || !targetID.equal(source.identity) {
+			return failFinal(errors.New("published symlink target changed after verification"))
+		}
 	}
 
 	if !rootPathMatchesHandle(root, outputRoot) {
-		result.PrimaryOutput = ""
-		result.OutputFiles = nil
-		result.StagingPreserved = root
-		return result, errors.New("output root changed after artifact validation; the job was not marked complete")
+		return failFinal(errors.New("output root changed after artifact validation; the job was not marked complete"))
+	}
+	if finalMode.transaction != nil {
+		if warning := finalMode.transaction.commit(); warning != "" {
+			result.Warnings = append(result.Warnings, warning)
+		}
+	}
+	if finalMode.applied && fileMode == "move" {
+		result.MovedSourceRoot = root
+		result.MovedSourceRelative = audioRelative
+		result.MovedSourceIdentity = persistedFileIdentity(actualID)
+		result.MovedSourceIdentityOK = actualIDOK
 	}
 	if err := removeStagingSiblingsAt(outputRoot, engPID, preExisting, preExistingComplete); err != nil {
 		log.Printf("remove staging siblings under %s: %v", root, err)
@@ -743,6 +799,10 @@ func validatePublishedArtifact(a mArtifact, rootPath string) (string, error) {
 }
 
 func validatePublishedArtifactAt(a mArtifact, root *os.Root, canonicalRoot string) (string, os.FileInfo, error) {
+	return validatePublishedArtifactAtEntry(a, root, canonicalRoot, nil)
+}
+
+func validatePublishedArtifactAtEntry(a mArtifact, root *os.Root, canonicalRoot string, entryInfoOut *os.FileInfo) (string, os.FileInfo, error) {
 	if a.RelativePath == "" {
 		return "", nil, errors.New("empty relative path")
 	}
@@ -776,6 +836,7 @@ func validatePublishedArtifactAt(a mArtifact, root *os.Root, canonicalRoot strin
 	if err != nil {
 		return "", nil, fmt.Errorf("published path missing or escaped output root: %w", err)
 	}
+	entryInfo := info
 	if info.Mode()&os.ModeSymlink != 0 {
 		info, err = root.Stat(relative)
 		if err != nil {
@@ -792,6 +853,9 @@ func validatePublishedArtifactAt(a mArtifact, root *os.Root, canonicalRoot strin
 			return "", nil, fmt.Errorf("published output directory missing or escaped output root: %w", err)
 		}
 		return "", nil, errors.New("published output parent is not a directory")
+	}
+	if entryInfoOut != nil {
+		*entryInfoOut = entryInfo
 	}
 	return filepath.Join(canonicalRoot, relative), parentInfo, nil
 }

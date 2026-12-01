@@ -36,6 +36,7 @@ type reprocessPreviewWire struct {
 		Total            int      `json:"total"`
 		Found            int      `json:"found"`
 		FoundInCompleted int      `json:"found_in_completed"`
+		FoundInMoved     int      `json:"found_in_moved_output"`
 		FoundInOriginal  int      `json:"found_in_original"`
 		Missing          []string `json:"missing"`
 	} `json:"inputs"`
@@ -827,10 +828,223 @@ func TestReprocessPreview(t *testing.T) {
 	}
 }
 
-// TestReprocessLatestJobTieBreak pins the rowid tie-break: two merge rows
-// with the SAME created_at string resolve to the later insert, not arbitrary
-// order. The first row's only input is missing (a 400 if it were picked), so
-// a 200 with the second row's resolved path is the proof.
+func TestReprocessRejectsStaleMoveAndCapturesLegacyIdentity(t *testing.T) {
+	root, completed := t.TempDir(), t.TempDir()
+	h := newReprocessHandler(t, t.TempDir(), completed, "{title}", "")
+	moved := filepath.Join(root, "moved.m4b")
+	if err := os.WriteFile(moved, []byte("first"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	firstInfo, err := os.Lstat(moved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstID, ok := audio.FileIdentityFor(moved, firstInfo)
+	if !ok {
+		t.Fatal("file identity unavailable")
+	}
+	replacement := filepath.Join(root, "replacement.m4b")
+	if err := os.WriteFile(replacement, []byte("replacement"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, moved); err != nil {
+		t.Fatal(err)
+	}
+	seedReprocessBook(t, h, 1, "done", filepath.Join(root, "gone.m4b"))
+	staleArgs, _ := json.Marshal(jobArgs{SrcPaths: []string{filepath.Join(root, "gone.m4b")}, OutputDir: root,
+		MovedSource: &movedSourceProvenance{Root: root, Relative: filepath.Base(moved), Identity: firstID}})
+	seedMergeRow(t, h, "stale-move", 1, string(staleArgs), "2026-07-03 10:00:00")
+	var preview reprocessPreviewWire
+	if err := json.NewDecoder(getReprocess(t, h, 1).Body).Decode(&preview); err != nil {
+		t.Fatal(err)
+	}
+	if preview.Inputs == nil || preview.Inputs.Found != 0 || len(preview.Inputs.Missing) != 1 {
+		t.Fatalf("stale preview = %+v; want no trusted input", preview.Inputs)
+	}
+	before := jobCountForBook(t, h.svc.DB, 1)
+	if response := postReprocess(t, h, StartReprocessRequest{BookID: 1}); response.Code != http.StatusBadRequest {
+		t.Fatalf("stale enqueue status=%d body=%s; want 400", response.Code, response.Body.String())
+	}
+	if got := jobCountForBook(t, h.svc.DB, 1); got != before {
+		t.Fatalf("stale enqueue created job: count %d -> %d", before, got)
+	}
+
+	legacyRoot := t.TempDir()
+	legacyMoved := filepath.Join(legacyRoot, "legacy.m4b")
+	if err := os.WriteFile(legacyMoved, []byte("legacy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	seedReprocessBook(t, h, 2, "done", filepath.Join(legacyRoot, "gone.m4b"))
+	legacyArgs, _ := json.Marshal(jobArgs{SrcPaths: []string{filepath.Join(legacyRoot, "gone.m4b")}, OutputDir: legacyRoot, MovedSourcePath: legacyMoved})
+	seedMergeRow(t, h, "legacy-move", 2, string(legacyArgs), "2026-07-03 10:00:00")
+	response := postReprocess(t, h, StartReprocessRequest{BookID: 2})
+	if response.Code != http.StatusOK {
+		t.Fatalf("legacy path-only enqueue status=%d body=%s", response.Code, response.Body.String())
+	}
+	legacyQueued := newestJobArgs(t, h.svc.DB, 2)
+	if legacyQueued.ReprocessInput == nil || legacyQueued.ReprocessInput.Identity == (audio.FileIdentity{}) || legacyQueued.SrcPaths[0] != legacyMoved {
+		t.Fatalf("legacy moved provenance was not captured: %+v", legacyQueued)
+	}
+
+	ordinary := filepath.Join(t.TempDir(), "ordinary.m4b")
+	if err := os.WriteFile(ordinary, []byte("ordinary"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	seedReprocessBook(t, h, 3, "done", ordinary)
+	ordinaryArgs, _ := json.Marshal(jobArgs{SrcPaths: []string{ordinary}})
+	seedMergeRow(t, h, "ordinary-source", 3, string(ordinaryArgs), "2026-07-03 10:00:00")
+	response = postReprocess(t, h, StartReprocessRequest{BookID: 3})
+	if response.Code != http.StatusOK || newestJobArgs(t, h.svc.DB, 3).ReprocessInput != nil {
+		t.Fatalf("ordinary fallback status=%d args=%+v body=%s", response.Code, newestJobArgs(t, h.svc.DB, 3), response.Body.String())
+	}
+}
+
+func TestRepeatedCopyReprocessRetainsMovedInputIdentity(t *testing.T) {
+	output := t.TempDir()
+	h := newReprocessHandler(t, output, t.TempDir(), "{title}", "")
+	root := t.TempDir()
+	moved := filepath.Join(root, "moved.m4b")
+	if err := os.WriteFile(moved, []byte("source"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(moved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, ok := audio.FileIdentityFor(moved, info)
+	if !ok {
+		t.Fatal("file identity unavailable")
+	}
+	seedReprocessBook(t, h, 1, "done", moved)
+	originalArgs, _ := json.Marshal(jobArgs{SrcPaths: []string{moved}, OutputDir: output,
+		ReprocessInput: &movedSourceProvenance{Root: root, Relative: filepath.Base(moved), Identity: identity}})
+	seedMergeRow(t, h, "copy-reprocess-history", 1, string(originalArgs), "2026-07-03 10:00:00")
+	response := postReprocess(t, h, StartReprocessRequest{BookID: 1})
+	if response.Code != http.StatusOK {
+		t.Fatalf("first reprocess status=%d body=%s", response.Code, response.Body.String())
+	}
+	var queued struct {
+		Jobs []struct {
+			ID string `json:"id"`
+		} `json:"jobs"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&queued); err != nil || len(queued.Jobs) != 1 {
+		t.Fatalf("decode reprocess response: jobs=%+v err=%v", queued.Jobs, err)
+	}
+	if _, err := h.svc.DB.Exec("UPDATE processing_jobs SET status = 'done' WHERE id = ?", queued.Jobs[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	copyArgs := newestJobArgs(t, h.svc.DB, 1)
+	if copyArgs.MovedSource != nil || copyArgs.ReprocessInput == nil || !copyArgs.ReprocessInput.Identity.Equal(identity) {
+		t.Fatalf("copy reprocess args lost input provenance: %+v", copyArgs)
+	}
+	preview := getReprocess(t, h, 1)
+	var wire reprocessPreviewWire
+	if err := json.NewDecoder(preview.Body).Decode(&wire); err != nil {
+		t.Fatal(err)
+	}
+	if wire.Inputs == nil || wire.Inputs.FoundInMoved != 1 {
+		t.Fatalf("repeated-copy preview = %+v; want same identity-bound input", wire.Inputs)
+	}
+
+	replacement := filepath.Join(root, "replacement.m4b")
+	if err := os.WriteFile(replacement, []byte("replacement"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, moved); err != nil {
+		t.Fatal(err)
+	}
+	preview = getReprocess(t, h, 1)
+	if err := json.NewDecoder(preview.Body).Decode(&wire); err != nil {
+		t.Fatal(err)
+	}
+	if wire.Inputs == nil || wire.Inputs.Found != 0 {
+		t.Fatalf("replacement preview = %+v; want identity mismatch refused", wire.Inputs)
+	}
+	response = postReprocess(t, h, StartReprocessRequest{BookID: 1})
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("replacement enqueue status=%d body=%s; want 400", response.Code, response.Body.String())
+	}
+}
+
+func TestMovedProvenancePreservesWhitespacePaths(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "output ")
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	relative := "moved.m4b "
+	path := filepath.Join(root, relative)
+	if err := os.WriteFile(path, []byte("audio"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, ok := audio.FileIdentityFor(path, info)
+	if !ok {
+		t.Fatal("file identity unavailable")
+	}
+	got, gotIdentity, err := verifyMovedSource(movedSourceProvenance{Root: root, Relative: relative, Identity: identity})
+	if err != nil || got != path || !gotIdentity.Equal(identity) {
+		t.Fatalf("verified path=%q identity=%+v err=%v; want exact path %q", got, gotIdentity, err, path)
+	}
+}
+
+func TestReprocessWorkerRejectsChangedMovedSourceBeforeEngine(t *testing.T) {
+	root := t.TempDir()
+	output := t.TempDir()
+	h := newReprocessHandler(t, output, t.TempDir(), "{title}", "")
+	h.svc.ProcessingSvc.proc = testProcessor(&audio.Processor{OutputDir: output, PathFormat: "{title}"})
+	moved := filepath.Join(root, "moved.m4b")
+	if err := os.WriteFile(moved, []byte("captured"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(moved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, ok := audio.FileIdentityFor(moved, info)
+	if !ok {
+		t.Fatal("file identity unavailable")
+	}
+	seedReprocessBook(t, h, 1, "done", filepath.Join(root, "gone.m4b"))
+	argsJSON, _ := json.Marshal(jobArgs{SrcPaths: []string{filepath.Join(root, "gone.m4b")}, OutputDir: root,
+		MovedSource: &movedSourceProvenance{Root: root, Relative: filepath.Base(moved), Identity: identity}})
+	seedMergeRow(t, h, "verified-move", 1, string(argsJSON), "2026-07-03 10:00:00")
+	response := postReprocess(t, h, StartReprocessRequest{BookID: 1})
+	if response.Code != http.StatusOK {
+		t.Fatalf("queue reprocess status=%d body=%s", response.Code, response.Body.String())
+	}
+	var queued struct {
+		Jobs []struct {
+			ID string `json:"id"`
+		} `json:"jobs"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&queued); err != nil || len(queued.Jobs) != 1 {
+		t.Fatalf("decode queued job response: jobs=%+v err=%v", queued.Jobs, err)
+	}
+	jobID := queued.Jobs[0].ID
+	var invoked bool
+	h.svc.ProcessingSvc.runJobHook = func(context.Context, string, audio.JobFile, audio.JobRunOptions) (*audio.JobRunResult, error) {
+		invoked = true
+		return nil, nil
+	}
+	replacement := filepath.Join(root, "replacement.m4b")
+	if err := os.WriteFile(replacement, []byte("replacement"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, moved); err != nil {
+		t.Fatal(err)
+	}
+	h.svc.ProcessingSvc.RunWorkers(t.Context(), 1)
+	waitJobStatus(t, h.svc.DB, jobID, "error")
+	if invoked {
+		t.Fatal("engine hook ran for a moved source whose identity changed after enqueue")
+	}
+}
+
 func TestReprocessLatestJobTieBreak(t *testing.T) {
 	h := newReprocessHandler(t, t.TempDir(), t.TempDir(), "{author}/{title}", "")
 	completed := t.TempDir()

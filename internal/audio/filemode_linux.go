@@ -31,7 +31,7 @@ func trustedSymlinkTarget(sourcePath string, expected fileID) bool {
 		return false
 	}
 	info, err := os.Stat(canonical)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o022 != 0 || hasUntrustedOwner(info) || hasAccessACL(canonical) {
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o022 != 0 || hasUntrustedOwner(info) {
 		return false
 	}
 	id, ok := fileIdentity(canonical, info)
@@ -57,10 +57,6 @@ func trustedSymlinkTarget(sourcePath string, expected fileID) bool {
 				return false
 			}
 		}
-		// An ACL can grant write access even when the mode bits do not.
-		if hasAccessACL(dir) {
-			return false
-		}
 		if dir == filepath.Dir(dir) {
 			return true
 		}
@@ -73,7 +69,23 @@ func ownedByCurrentUser(info os.FileInfo) bool {
 	return ok && st.Uid == uint32(unix.Geteuid())
 }
 
-func hasAccessACL(path string) bool {
-	_, err := unix.Getxattr(path, "system.posix_acl_access", nil)
-	return err == nil || (err != unix.ENODATA && err != unix.ENOTSUP && err != unix.EOPNOTSUPP)
+func fileModeDirectoryParentSafe(parent, target *os.File) bool {
+	parentInfo, err := parent.Stat()
+	if err != nil {
+		return false
+	}
+	targetInfo, err := target.Stat()
+	if err != nil {
+		return false
+	}
+	parentStat, parentOK := parentInfo.Sys().(*syscall.Stat_t)
+	targetStat, targetOK := targetInfo.Sys().(*syscall.Stat_t)
+	if !parentOK || !targetOK || ownerIsUntrusted(parentStat.Uid, uint32(unix.Geteuid())) {
+		return false
+	}
+	mode := parentInfo.Mode()
+	if mode.Perm()&0o022 != 0 && (mode&os.ModeSticky == 0 || targetStat.Uid != uint32(unix.Geteuid())) {
+		return false
+	}
+	return true
 }

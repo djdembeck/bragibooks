@@ -310,14 +310,15 @@ func openOutputParent(root *os.Root, rootPath, relative string, expected os.File
 	return parent, dir, resolved, nil
 }
 
-func fileIdentityFromRoot(root *os.Root, rootPath, relative string, parentInfo os.FileInfo) (fileID, bool) {
+func fileIdentityFromRoot(root *os.Root, rootPath, relative string, parentInfo os.FileInfo) (fileID, bool, error) {
 	parent, dir, _, err := openOutputParent(root, rootPath, relative, parentInfo)
 	if err != nil {
-		return fileID{}, false
+		return fileID{}, false, err
 	}
 	defer parent.Close()
 	defer dir.Close()
-	return fileIdentityAt(dir, filepath.Base(relative))
+	id, ok := fileIdentityAt(dir, filepath.Base(relative))
+	return id, ok, nil
 }
 
 func newFileModeTempName(root *os.Root, suffix string) (string, error) {
@@ -382,21 +383,10 @@ func removeSidecarBackupDirectory(backup *sidecarBackup) error {
 	if backup.backupDir == nil {
 		return errors.New("chapter sidecar backup directory handle is unavailable")
 	}
-	openedInfo, err := backup.backupDir.Stat()
-	if err != nil {
-		return err
-	}
-	namedInfo, err := backup.parent.Lstat(backup.directory)
-	if err != nil {
-		return err
-	}
-	if !namedInfo.IsDir() || !os.SameFile(openedInfo, namedInfo) {
-		return errors.New("chapter sidecar backup directory changed")
-	}
-	return backup.parent.Remove(backup.directory)
+	return removeDirectoryAt(backup.dir, backup.directory, backup.backupDir)
 }
 
-func backupChapterSidecars(root *os.Root, rootPath string, sidecars []string) ([]sidecarBackup, error) {
+func backupChapterSidecars(root *os.Root, rootPath string, sidecars []string, hooks fileModeHooks) ([]sidecarBackup, error) {
 	var backups []sidecarBackup
 	for _, relative := range sidecars {
 		parentName := filepath.Dir(relative)
@@ -449,7 +439,10 @@ func backupChapterSidecars(root *os.Root, rootPath string, sidecars []string) ([
 			}
 			return backups, errors.New("chapter sidecar is not a regular file")
 		}
-		identity, ok := fileIdentityAt(dir, name)
+		if hooks.afterSidecarLstat != nil {
+			hooks.afterSidecarLstat(filepath.Join(parentPath, name))
+		}
+		identity, ok := fileIdentity(filepath.Join(parentPath, name), info)
 		if !ok {
 			_ = dir.Close()
 			_ = parent.Close()
@@ -574,12 +567,30 @@ type fileModeOutcome struct {
 	removedSidecars []string
 	outputIdentity  fileID
 	outputIDOK      bool
+	transaction     *fileModeTransaction
 }
 
 type fileModeHooks struct {
-	afterSymlinkInstall  func()
-	restoreSymlink       func(root *os.Root, backup, output string) error
-	symlinkTargetTrusted func(path string, expected fileID) bool
+	afterSymlinkInstall     func()
+	restoreSymlink          func(root *os.Root, backup, output string) error
+	symlinkTargetTrusted    func(path string, expected fileID) bool
+	afterSidecarLstat       func(path string)
+	afterArtifactValidation func()
+	afterFileModeApply      func(path string)
+	// moveRecoveryLink, when set, performs the move's recovery hard link in
+	// place of linkFileAt. Tests use it to inject a deterministic link
+	// denial (a filesystem without hard-link support).
+	moveRecoveryLink func(sourceDir, destDir *os.File, name string) error
+	// movePostInstall, when set, runs after the move has installed the
+	// source at the output and verified it. Tests use it to arrange a late,
+	// genuine failure (for example removing the source) so the rollback must
+	// recover from the secured recovery entry.
+	movePostInstall func(tx *fileModeTransaction)
+	// recoveryDirRemove, when set, removes the (now empty) recovery
+	// directory in place of the platform call. Tests use it to inject a
+	// deterministic directory-removal refusal, modeling a group-writable
+	// output directory without the sticky bit.
+	recoveryDirRemove func(dir *os.File, name string) error
 }
 
 func applyFileMode(root *os.Root, rootPath, relative string, outputID fileID, outputIDOK bool, outputParentInfo os.FileInfo, source *fileModeSource, sourceWarning string, mode string, chapterSidecars []string, hooks fileModeHooks) (fileModeOutcome, error) {
@@ -602,7 +613,12 @@ func applyFileMode(root *os.Root, rootPath, relative string, outputID fileID, ou
 	if !ok {
 		return fallback(fmt.Sprintf("file mode %q: source changed or moved after the engine started", mode))
 	}
-	defer current.close()
+	handlesTransferred := false
+	defer func() {
+		if !handlesTransferred {
+			current.close()
+		}
+	}()
 
 	if !outputIDOK || outputParentInfo == nil {
 		return fallback(fmt.Sprintf("file mode %q: output identity could not be established", mode))
@@ -611,8 +627,12 @@ func applyFileMode(root *os.Root, rootPath, relative string, outputID fileID, ou
 	if err != nil {
 		return fileModeOutcome{}, fmt.Errorf("file mode %q: output directory changed after validation: %w", mode, err)
 	}
-	defer outputParent.Close()
-	defer outputDir.Close()
+	defer func() {
+		if !handlesTransferred {
+			_ = outputParent.Close()
+			_ = outputDir.Close()
+		}
+	}()
 	outputName := filepath.Base(relative)
 	_, err = outputParent.Lstat(outputName)
 	if err != nil {
@@ -646,7 +666,7 @@ func applyFileMode(root *os.Root, rootPath, relative string, outputID fileID, ou
 		}
 	}
 
-	backups, err := backupChapterSidecars(root, rootPath, chapterSidecars)
+	backups, err := backupChapterSidecars(root, rootPath, chapterSidecars, hooks)
 	if err != nil {
 		if restoreErr := restoreChapterSidecars(backups); restoreErr != nil {
 			return fileModeOutcome{}, fmt.Errorf("file mode %q: %v; %w", mode, err, restoreErr)
@@ -661,177 +681,192 @@ func applyFileMode(root *os.Root, rootPath, relative string, outputID fileID, ou
 	}
 	removedSidecars := append([]string(nil), chapterSidecars...)
 
+	tx, err := newFileModeTransaction(outputParent, outputDir, outputParentPath, outputName, outputID, source.identity, current, mode, backups)
+	if err != nil {
+		return restoreSidecars(fmt.Sprintf("file mode %q: could not secure recovery data: %v", mode, err))
+	}
+	tx.restoreSymlink = hooks.restoreSymlink
+	tx.recoveryDirRemove = hooks.recoveryDirRemove
+	handlesTransferred = true
+	rollback := func(reason string, allowFallback bool) (fileModeOutcome, error) {
+		if err := tx.rollback(); err != nil {
+			return fileModeOutcome{}, fmt.Errorf("%s; %w", reason, err)
+		}
+		if allowFallback {
+			return fallback(reason)
+		}
+		return fileModeOutcome{}, errors.New(reason)
+	}
+
 	switch mode {
 	case "move":
+		// Secure a recovery entry for the source before the rename-based
+		// move. A hard link keeps the source's own inode (rollback restores
+		// the original identity); when the filesystem refuses links
+		// (link(2) EPERM: unsupported filesystem, protected_hardlinks) a
+		// descriptor-bound copy preserves the source's bytes instead.
+		link := hooks.moveRecoveryLink
+		if link == nil {
+			link = func(sourceDir, destDir *os.File, name string) error {
+				return linkFileAt(sourceDir, name, destDir, tx.movedSourceName)
+			}
+		}
+		switch err := link(current.dir, tx.backupDir, current.name); {
+		case err == nil:
+			tx.movedSourceLinked = true
+		case linkSupportUnavailable(err):
+			if err := tx.recoverMoveSourceByCopy(); err != nil {
+				return rollback(fmt.Sprintf("file mode move: source recovery could not be secured: %v", err), true)
+			}
+			tx.movedSourceCopied = true
+		default:
+			return rollback(fmt.Sprintf("file mode move: source recovery could not be secured: %v", err), true)
+		}
+		movedID, movedOK := fileIdentityAt(tx.backupDir, tx.movedSourceName)
+		if !movedOK || (tx.movedSourceLinked && !movedID.equal(source.identity)) {
+			return rollback("file mode move: source changed before it could be claimed", true)
+		}
 		claimName, err := newFileModeTempName(current.parent, "claimed")
 		if err != nil {
-			return restoreSidecars(fmt.Sprintf("file mode move: %v", err))
+			return rollback(fmt.Sprintf("file mode move: %v", err), true)
 		}
-		recoveryPath := filepath.Join(current.location.rootPath, filepath.Dir(current.location.relative), claimName)
+		tx.sourceClaim = claimName
 		if err := renameFileAt(current.dir, current.name, current.dir, claimName, true); err != nil {
-			return restoreSidecars(fmt.Sprintf("file mode move: source could not be claimed: %v", err))
+			return rollback(fmt.Sprintf("file mode move: source could not be claimed: %v", err), true)
 		}
-		claimedID, claimedOK := fileIdentityAt(current.dir, claimName)
-		if !claimedOK || !claimedID.equal(source.identity) {
-			restoreErr := renameFileAt(current.dir, claimName, current.dir, current.name, true)
-			if restoreErr == nil {
-				return restoreSidecars("file mode move: source changed before it could be claimed")
-			}
-			if sidecarErr := restoreChapterSidecars(backups); sidecarErr != nil {
-				return fileModeOutcome{}, fmt.Errorf("file mode move: source changed; source recovery is retained at %s (%v); %w", recoveryPath, restoreErr, sidecarErr)
-			}
-			return fileModeOutcome{warning: fmt.Sprintf("file mode move: source changed; recovery file retained at %s (%v) — kept the processed copy", recoveryPath, restoreErr)}, nil
+		tx.sourceClaimed = true
+		tx.sourceClaimID, tx.sourceClaimIDOK = fileIdentityAt(current.dir, claimName)
+		if !tx.sourceClaimIDOK || !tx.sourceClaimID.equal(source.identity) {
+			return rollback("file mode move: source changed before it could be claimed", true)
 		}
-		if err := renameFileAt(current.dir, claimName, outputDir, outputName, false); err != nil {
-			restoreErr := renameFileAt(current.dir, claimName, current.dir, current.name, true)
-			if restoreErr == nil {
-				return restoreSidecars(fmt.Sprintf("file mode move: %v", err))
-			}
-			if sidecarErr := restoreChapterSidecars(backups); sidecarErr != nil {
-				return fileModeOutcome{}, fmt.Errorf("file mode move failed (%v); source recovery is retained at %s (%v); %w", err, recoveryPath, restoreErr, sidecarErr)
-			}
-			return fileModeOutcome{warning: fmt.Sprintf("file mode move failed (%v); source recovery is retained at %s (%v) — kept the processed copy", err, recoveryPath, restoreErr)}, nil
+		if err := tx.claimOutput(); err != nil {
+			return rollback(fmt.Sprintf("file mode move: %v", err), false)
 		}
-		_, inspectErr := outputParent.Lstat(outputName)
-		var installedID fileID
-		installedOK := false
-		if inspectErr == nil {
-			installedID, installedOK = fileIdentityAt(outputDir, outputName)
+		if err := renameFileAt(current.dir, claimName, tx.backupDir, tx.installedName, true); err != nil {
+			return rollback(fmt.Sprintf("file mode move: source could not be staged: %v", err), true)
 		}
-		if inspectErr != nil || !installedOK || !installedID.equal(source.identity) {
-			if sidecarErr := restoreChapterSidecars(backups); sidecarErr != nil {
-				return fileModeOutcome{}, fmt.Errorf("file mode move: final output identity could not be verified; %w", sidecarErr)
-			}
-			return fileModeOutcome{}, errors.New("file mode move: final output identity could not be verified")
+		tx.sourceClaimed = false
+		tx.stagedInstalled = true
+		tx.installedID = source.identity
+		tx.installedIDOK = true
+		if err := renameFileAt(tx.backupDir, tx.installedName, outputDir, outputName, false); err != nil {
+			return rollback(fmt.Sprintf("file mode move: %v", err), true)
 		}
-		if err := cleanupChapterSidecars(backups); err != "" {
-			return fileModeOutcome{warning: fmt.Sprintf("file mode move applied; %s", err), applied: true, movedSourcePath: filepath.Join(rootPath, relative), removedSidecars: removedSidecars, outputIdentity: installedID, outputIDOK: true}, nil
+		tx.stagedInstalled = false
+		tx.outputInstalled = true
+		installedID, installedOK := fileIdentityAt(outputDir, outputName)
+		if !installedOK || !installedID.equal(source.identity) {
+			return rollback("file mode move: final output identity could not be verified", false)
 		}
-		return fileModeOutcome{warning: "file mode move applied — the output carries the source's own bytes; fetched metadata was not applied", applied: true, movedSourcePath: filepath.Join(rootPath, relative), removedSidecars: removedSidecars, outputIdentity: installedID, outputIDOK: true}, nil
+		if hooks.movePostInstall != nil {
+			hooks.movePostInstall(tx)
+		}
+		return fileModeOutcome{
+			warning: "file mode move applied — the output carries the source's own bytes; fetched metadata was not applied",
+			applied: true, movedSourcePath: filepath.Join(rootPath, relative), removedSidecars: removedSidecars,
+			outputIdentity: installedID, outputIDOK: true, transaction: tx,
+		}, nil
 
 	case "hardlink":
-		linkName, err := newFileModeTempName(outputParent, "link")
-		if err != nil {
-			return restoreSidecars(fmt.Sprintf("file mode hardlink: %v", err))
+		if err := linkFileAt(current.dir, current.name, tx.backupDir, tx.installedName); err != nil {
+			return rollback(fmt.Sprintf("file mode hardlink: %v", err), true)
 		}
-		if err := linkFileAt(current.dir, current.name, outputDir, linkName); err != nil {
-			return restoreSidecars(fmt.Sprintf("file mode hardlink: %v", err))
+		tx.stagedInstalled = true
+		tx.installedID = source.identity
+		tx.installedIDOK = true
+		stagedID, stagedOK := fileIdentityAt(tx.backupDir, tx.installedName)
+		if !stagedOK || !stagedID.equal(source.identity) {
+			return rollback("file mode hardlink: linked source identity changed", false)
 		}
-		linkInfo, inspectErr := outputParent.Lstat(linkName)
-		linkID, linkOK := fileIdentityAt(outputDir, linkName)
-		if inspectErr != nil || !linkOK || !linkInfo.Mode().IsRegular() || !linkID.equal(source.identity) {
-			_ = outputParent.Remove(linkName)
-			return restoreSidecars("file mode hardlink: linked source identity changed")
+		if err := tx.claimOutput(); err != nil {
+			return rollback(fmt.Sprintf("file mode hardlink: %v", err), false)
 		}
-		if err := renameFileAt(outputDir, linkName, outputDir, outputName, false); err != nil {
-			_ = outputParent.Remove(linkName)
-			return restoreSidecars(fmt.Sprintf("file mode hardlink: %v", err))
+		if err := renameFileAt(tx.backupDir, tx.installedName, outputDir, outputName, false); err != nil {
+			return rollback(fmt.Sprintf("file mode hardlink: %v", err), true)
 		}
-		installedInfo, inspectErr := outputParent.Lstat(outputName)
-		var installedID fileID
-		installedOK := false
-		if inspectErr == nil {
-			installedID, installedOK = fileIdentityAt(outputDir, outputName)
+		tx.stagedInstalled = false
+		tx.outputInstalled = true
+		installedID, installedOK := fileIdentityAt(outputDir, outputName)
+		if !installedOK || !installedID.equal(source.identity) {
+			return rollback("file mode hardlink: final output identity could not be verified", false)
 		}
-		if inspectErr != nil || !installedOK || !installedInfo.Mode().IsRegular() || !installedID.equal(source.identity) {
-			if sidecarErr := restoreChapterSidecars(backups); sidecarErr != nil {
-				return fileModeOutcome{}, fmt.Errorf("file mode hardlink: final output identity could not be verified; %w", sidecarErr)
-			}
-			return fileModeOutcome{}, errors.New("file mode hardlink: final output identity could not be verified")
-		}
-		cleanupWarning := cleanupChapterSidecars(backups)
-		warning := "file mode hardlink applied — the output carries the source's own bytes; fetched metadata was not applied"
-		if cleanupWarning != "" {
-			warning += "; " + cleanupWarning
-		}
-		return fileModeOutcome{warning: warning, applied: true, removedSidecars: removedSidecars, outputIdentity: installedID, outputIDOK: true}, nil
+		return fileModeOutcome{
+			warning: "file mode hardlink applied — the output carries the source's own bytes; fetched metadata was not applied",
+			applied: true, removedSidecars: removedSidecars,
+			outputIdentity: installedID, outputIDOK: true, transaction: tx,
+		}, nil
 
 	case "symlink":
-		tmp, err := newFileModeTempDir(outputParent)
-		if err != nil {
-			return restoreSidecars(fmt.Sprintf("file mode symlink: %v", err))
+		stagedTarget := symlinkTarget
+		stagedPath := filepath.Join(tx.backupDirectory, tx.installedName)
+		if err := tx.outputParent.Symlink(stagedTarget, stagedPath); err != nil {
+			return rollback(fmt.Sprintf("file mode symlink: %v", err), true)
 		}
-		keepTmp := false
-		defer func() {
-			if !keepTmp {
-				_ = outputParent.RemoveAll(tmp)
-			}
-		}()
-		backupName := filepath.Join(tmp, "backup")
-		if err := outputParent.Link(outputName, backupName); err != nil {
-			return restoreSidecars(fmt.Sprintf("file mode symlink: cannot keep a recovery copy: %v", err))
+		tx.stagedInstalled = true
+		tx.installedID, tx.installedIDOK = fileIdentityAt(tx.backupDir, tx.installedName)
+		if !tx.installedIDOK {
+			return rollback("file mode symlink: staged link identity is unavailable", false)
 		}
-		linkName := filepath.Join(tmp, "link")
-		if err := outputParent.Symlink(symlinkTarget, linkName); err != nil {
-			return restoreSidecars(fmt.Sprintf("file mode symlink: %v", err))
+		stagedLink, readErr := tx.outputParent.Readlink(stagedPath)
+		if readErr != nil || stagedLink != stagedTarget {
+			return rollback("file mode symlink: staged target changed before install", true)
 		}
-		resolved, err := filepath.EvalSymlinks(filepath.Join(outputParentPath, symlinkTarget))
-		if err != nil || resolved != canonicalSource {
-			return restoreSidecars("file mode symlink: target does not resolve to the authorized source")
+		resolved, resolveErr := filepath.EvalSymlinks(filepath.Join(outputParentPath, stagedLink))
+		if resolveErr != nil || resolved != canonicalSource {
+			return rollback("file mode symlink: target does not resolve to the authorized source", true)
 		}
-		targetInfo, err := os.Stat(resolved)
+		targetInfo, statErr := os.Stat(resolved)
 		var targetID fileID
 		targetOK := false
-		if err == nil {
-			targetID, targetOK = fileIdentity(resolved, targetInfo)
-		}
-		if err != nil || !targetOK || !targetID.equal(source.identity) {
-			return restoreSidecars("file mode symlink: target identity changed before install")
-		}
-		if err := outputParent.Rename(linkName, outputName); err != nil {
-			return restoreSidecars(fmt.Sprintf("file mode symlink: %v", err))
-		}
-		if hooks.afterSymlinkInstall != nil {
-			hooks.afterSymlinkInstall()
-		}
-		installedTarget, readErr := outputParent.Readlink(outputName)
-		resolved, resolveErr := filepath.EvalSymlinks(filepath.Join(outputParentPath, installedTarget))
-		targetInfo, statErr := os.Stat(resolved)
-		targetID = fileID{}
-		targetOK = false
 		if statErr == nil {
 			targetID, targetOK = fileIdentity(resolved, targetInfo)
 		}
-		installedInfo, installedErr := outputParent.Lstat(outputName)
-		var installedID fileID
-		installedOK := false
-		if installedErr == nil {
-			installedID, installedOK = fileIdentityAt(outputDir, outputName)
+		if statErr != nil || !targetOK || !targetID.equal(source.identity) {
+			return rollback("file mode symlink: target identity changed before install", true)
 		}
 		currentAgain, sourceOK := source.current()
 		if currentAgain != nil {
 			currentAgain.close()
 		}
+		if !sourceOK {
+			return rollback("file mode symlink: source changed before install", true)
+		}
+		if err := tx.claimOutput(); err != nil {
+			return rollback(fmt.Sprintf("file mode symlink: %v", err), false)
+		}
+		if err := renameFileAt(tx.backupDir, tx.installedName, outputDir, outputName, false); err != nil {
+			return rollback(fmt.Sprintf("file mode symlink: %v", err), true)
+		}
+		tx.stagedInstalled = false
+		tx.outputInstalled = true
+		if hooks.afterSymlinkInstall != nil {
+			hooks.afterSymlinkInstall()
+		}
+		installedTarget, readErr := outputParent.Readlink(outputName)
+		installedInfo, installedErr := outputParent.Lstat(outputName)
+		installedID, installedOK := fileIdentityAt(outputDir, outputName)
+		resolved, resolveErr = filepath.EvalSymlinks(filepath.Join(outputParentPath, installedTarget))
+		targetInfo, statErr = os.Stat(resolved)
+		targetID = fileID{}
+		targetOK = false
+		if statErr == nil {
+			targetID, targetOK = fileIdentity(resolved, targetInfo)
+		}
+		currentAgain, sourceOK = source.current()
+		if currentAgain != nil {
+			currentAgain.close()
+		}
 		invalid := readErr != nil || installedTarget != symlinkTarget || resolveErr != nil || resolved != canonicalSource ||
-			statErr != nil || !targetOK || !targetID.equal(source.identity) || installedErr != nil || !installedOK || installedInfo.Mode()&os.ModeSymlink == 0 || !sourceOK
+			statErr != nil || !targetOK || !targetID.equal(source.identity) || installedErr != nil || !installedOK ||
+			installedInfo.Mode()&os.ModeSymlink == 0 || !installedID.equal(tx.installedID) || !sourceOK
 		if invalid {
-			restore := hooks.restoreSymlink
-			if restore == nil {
-				restore = func(root *os.Root, backup, output string) error { return root.Rename(backup, output) }
-			}
-			if rerr := restore(outputParent, backupName, outputName); rerr != nil {
-				keepTmp = true
-				sidecarPaths := make([]string, len(backups))
-				for i := range backups {
-					sidecarPaths[i] = backups[i].recoveryAt
-				}
-				for i := range backups {
-					backups[i].close()
-				}
-				return fileModeOutcome{}, fmt.Errorf("file mode symlink: installed link failed verification; processed output could not be restored (%v), recovery copy retained at %s; chapter recovery files retained at %s", rerr, filepath.Join(outputParentPath, backupName), strings.Join(sidecarPaths, ", "))
-			}
-			if sidecarErr := restoreChapterSidecars(backups); sidecarErr != nil {
-				return fileModeOutcome{}, fmt.Errorf("file mode symlink: installed link failed verification; processed copy was restored; %w", sidecarErr)
-			}
-			return fallback("file mode symlink: installed link failed verification and the processed copy was restored")
+			return rollback("file mode symlink: installed link failed verification and the processed copy was restored", true)
 		}
-		_ = outputParent.Remove(backupName)
-		cleanupWarning := cleanupChapterSidecars(backups)
-		warning := "file mode symlink applied — the output carries the source's own bytes; fetched metadata was not applied"
-		if cleanupWarning != "" {
-			warning += "; " + cleanupWarning
-		}
-		return fileModeOutcome{warning: warning, applied: true, removedSidecars: removedSidecars, outputIdentity: installedID, outputIDOK: true}, nil
+		return fileModeOutcome{
+			warning: "file mode symlink applied — the output carries the source's own bytes; fetched metadata was not applied",
+			applied: true, removedSidecars: removedSidecars,
+			outputIdentity: installedID, outputIDOK: true, transaction: tx,
+		}, nil
 	}
 	return fallback(fmt.Sprintf("file mode %q is unsupported", mode))
 }
