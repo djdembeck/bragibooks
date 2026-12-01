@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -33,7 +34,7 @@ type reprocessContentEvidence struct {
 
 // verifyMovedSource validates the rooted, no-follow path and its saved identity.
 func verifyMovedSource(p movedSourceProvenance) (string, audio.FileIdentity, error) {
-	path, identity, _, err := verifyMovedSourceContent(p, false)
+	path, identity, _, err := verifyMovedSourceContent(context.Background(), p, false)
 	return path, identity, err
 }
 
@@ -43,7 +44,7 @@ func verifyMovedSource(p movedSourceProvenance) (string, audio.FileIdentity, err
 // before and after the read, so the digest describes the file the engine is
 // authorized to consume. A capture failure is logged and leaves the evidence
 // invalid (the run still proceeds); verification itself still fails closed.
-func verifyMovedSourceContent(p movedSourceProvenance, capture bool) (string, audio.FileIdentity, reprocessContentEvidence, error) {
+func verifyMovedSourceContent(ctx context.Context, p movedSourceProvenance, capture bool) (string, audio.FileIdentity, reprocessContentEvidence, error) {
 	rootPath := p.Root
 	rawRelative := p.Relative
 	if rootPath == "" || rawRelative == "" || !filepath.IsLocal(rawRelative) {
@@ -89,7 +90,7 @@ func verifyMovedSourceContent(p movedSourceProvenance, capture bool) (string, au
 	}
 	var evidence reprocessContentEvidence
 	if capture {
-		captured, captureErr := digestVerifiedInput(root, absolute, rel, identity)
+		captured, captureErr := digestVerifiedInput(ctx, root, absolute, rel, identity)
 		if captureErr != nil {
 			log.Printf("capture reprocess input digest for completion reconciliation: %v", captureErr)
 		} else {
@@ -109,7 +110,7 @@ func verifyMovedSourceContent(p movedSourceProvenance, capture bool) (string, au
 // engine timeout can interrupt an open) and is refused by the descriptor's
 // own type. The identity comparison rejects a swapped entry, so a pathname
 // replacement cannot substitute the digested content.
-func digestVerifiedInput(root *os.Root, absolute, rel string, expected audio.FileIdentity) (reprocessContentEvidence, error) {
+func digestVerifiedInput(ctx context.Context, root *os.Root, absolute, rel string, expected audio.FileIdentity) (reprocessContentEvidence, error) {
 	f, err := openVerifiedInput(root, rel)
 	if err != nil {
 		return reprocessContentEvidence{}, fmt.Errorf("open verified input: %w", err)
@@ -124,8 +125,28 @@ func digestVerifiedInput(root *os.Root, absolute, rel string, expected audio.Fil
 		return reprocessContentEvidence{}, errors.New("verified input handle does not match its recorded identity")
 	}
 	h := sha256.New()
-	n, err := io.Copy(h, f)
-	if err != nil {
+	buf := make([]byte, 64*1024)
+	var n int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return reprocessContentEvidence{}, err
+		}
+		read, readErr := f.Read(buf)
+		if read > 0 {
+			written, writeErr := h.Write(buf[:read])
+			n += int64(written)
+			if writeErr != nil {
+				return reprocessContentEvidence{}, writeErr
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return reprocessContentEvidence{}, readErr
+		}
+	}
+	if err := ctx.Err(); err != nil {
 		return reprocessContentEvidence{}, err
 	}
 	after, err := f.Stat()
@@ -182,22 +203,51 @@ func movedProvenanceForJob(args jobArgs) (*movedSourceProvenance, string, error)
 	return nil, "", nil
 }
 
+type completedEntryProbe struct {
+	Known    bool
+	Present  bool
+	Identity audio.FileIdentity
+}
+
+// probeCompletedEntry records whether the candidate was absent or its rooted
+// identity before the engine runs. An uncertain probe cannot authorize digest
+// adoption because the engine may leave a preexisting entry untouched.
+func probeCompletedEntry(rootPath, relative string) completedEntryProbe {
+	if rootPath == "" || relative == "" || !filepath.IsLocal(relative) {
+		return completedEntryProbe{}
+	}
+	root, err := os.OpenRoot(rootPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return completedEntryProbe{Known: true}
+		}
+		return completedEntryProbe{}
+	}
+	defer root.Close()
+	info, err := root.Lstat(filepath.Clean(relative))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return completedEntryProbe{Known: true}
+		}
+		return completedEntryProbe{}
+	}
+	if !info.Mode().IsRegular() {
+		return completedEntryProbe{}
+	}
+	absolute := filepath.Join(rootPath, filepath.Clean(relative))
+	identity, ok := audio.FileIdentityFor(absolute, info)
+	if !ok {
+		return completedEntryProbe{}
+	}
+	return completedEntryProbe{Known: true, Present: true, Identity: identity}
+}
+
 // reconcileReprocessInputAfterRun re-points a successful run's verified
-// reprocess input at the engine's completed-directory entry. The engine moves
-// a successful input into the job's frozen CompletedDir; copy mode records no
-// file-mode MovedSource at all, so without this the stored ReprocessInput (and
-// the src path it is bound to) keeps naming the old location and the next
-// reprocess is refused as missing before the completed lookup can run.
-//
-// The fast path is an identity match: a completion in the same rename domain
-// is a rename, so the completed entry is the same file. When the engine had to
-// fall back to a cross-device copy the entry carries a different identity; it
-// is accepted only when the transient digest captured from the input handle
-// before the run matches the entry's digest read back from its own verified
-// handle. Anything else (original still present, missing entry, unreadable
-// evidence, different content) leaves the record untouched so the next
-// reprocess fails closed instead of trusting a replacement at the new path.
-func reconcileReprocessInputAfterRun(in movedSourceProvenance, srcPaths []string, completedDir string, evidence reprocessContentEvidence) (movedSourceProvenance, []string, bool) {
+// reprocess input at the engine's completed-directory entry. It keeps an
+// identity-matched rename and adopts a copied relocation only when the
+// candidate's digest matches the input and the candidate was not already
+// present with the same identity before the run.
+func reconcileReprocessInputAfterRun(in movedSourceProvenance, srcPaths []string, completedDir string, evidence reprocessContentEvidence, before completedEntryProbe) (movedSourceProvenance, []string, bool) {
 	if completedDir == "" || len(srcPaths) != 1 || in.Identity == (audio.FileIdentity{}) {
 		return in, srcPaths, false
 	}
@@ -210,13 +260,22 @@ func reconcileReprocessInputAfterRun(in movedSourceProvenance, srcPaths []string
 	if path, identity, err := verifyMovedSource(movedSourceProvenance{Root: completedDir, Relative: base, Identity: in.Identity}); err == nil {
 		return adoptCompletedEntry(path, identity)
 	}
-	if !evidence.Valid {
+	if !before.Known || !evidence.Valid {
 		return in, srcPaths, false
 	}
-	path, identity, readback, err := verifyMovedSourceContent(movedSourceProvenance{Root: completedDir, Relative: base}, true)
-	// If the input was already in CompletedDir, a different inode at
-	// the same path is not a relocation, even when its bytes match.
-	if err != nil || path == filepath.Clean(srcPaths[0]) || !readback.Valid || readback.Size != evidence.Size || readback.Digest != evidence.Digest {
+	candidateParent, err := os.Stat(completedDir)
+	if err != nil {
+		return in, srcPaths, false
+	}
+	sourceParent, err := os.Stat(filepath.Dir(srcPaths[0]))
+	if err != nil || os.SameFile(sourceParent, candidateParent) {
+		return in, srcPaths, false
+	}
+	path, identity, readback, err := verifyMovedSourceContent(context.Background(), movedSourceProvenance{Root: completedDir, Relative: base}, true)
+	if err != nil || !readback.Valid || readback.Size != evidence.Size || readback.Digest != evidence.Digest {
+		return in, srcPaths, false
+	}
+	if before.Present && before.Identity.Equal(identity) {
 		return in, srcPaths, false
 	}
 	return adoptCompletedEntry(path, identity)

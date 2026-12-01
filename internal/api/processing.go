@@ -1639,6 +1639,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 	}
 
 	var reprocessEvidence reprocessContentEvidence
+	var completedBefore completedEntryProbe
 	if args.ReprocessInput != nil {
 		if len(args.SrcPaths) != 1 {
 			failInvalidStored(errors.New("moved-source provenance requires exactly one input"))
@@ -1650,7 +1651,13 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		}
 		// The engine can copy an input into the completed directory even
 		// within one mount. Capture its content before it can be moved.
-		path, identity, evidence, err := verifyMovedSourceContent(*args.ReprocessInput, completedDir != "")
+		base := filepath.Base(filepath.Clean(args.SrcPaths[0]))
+		completedBefore = probeCompletedEntry(completedDir, base)
+		path, identity, evidence, err := verifyMovedSourceContent(runCtx, *args.ReprocessInput, completedDir != "")
+		if runCtx.Err() != nil {
+			s.finalizeCancelled(job, "")
+			return
+		}
 		if err != nil || filepath.Clean(path) != filepath.Clean(args.SrcPaths[0]) {
 			if err == nil {
 				err = errors.New("moved-source path does not match the queued input")
@@ -1778,7 +1785,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 	// missing, unreadable, or changed entry leaves the record untouched and
 	// the next reprocess fails closed.
 	if args.ReprocessInput != nil {
-		if reconciled, paths, ok := reconcileReprocessInputAfterRun(*args.ReprocessInput, args.SrcPaths, completedDir, reprocessEvidence); ok {
+		if reconciled, paths, ok := reconcileReprocessInputAfterRun(*args.ReprocessInput, args.SrcPaths, completedDir, reprocessEvidence, completedBefore); ok {
 			args.ReprocessInput = &reconciled
 			args.SrcPaths = paths
 		}

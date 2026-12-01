@@ -3,7 +3,9 @@
 package api
 
 import (
+	"context"
 	"crypto/sha256"
+	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -51,7 +53,7 @@ func TestVerifyMovedSourceContentFIFORefusedNonblocking(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		evidence, err := digestVerifiedInput(rootHandle, absolute, rel, identity)
+		evidence, err := digestVerifiedInput(context.Background(), rootHandle, absolute, rel, identity)
 		done <- result{evidence, err}
 	}()
 	select {
@@ -84,7 +86,7 @@ func TestVerifyMovedSourceContentRegularFileCaptures(t *testing.T) {
 	if !ok {
 		t.Fatal("file identity unavailable")
 	}
-	path, id, evidence, err := verifyMovedSourceContent(movedSourceProvenance{Root: root, Relative: rel, Identity: identity}, true)
+	path, id, evidence, err := verifyMovedSourceContent(context.Background(), movedSourceProvenance{Root: root, Relative: rel, Identity: identity}, true)
 	if err != nil {
 		t.Fatalf("regular file refused: %v", err)
 	}
@@ -97,5 +99,144 @@ func TestVerifyMovedSourceContentRegularFileCaptures(t *testing.T) {
 	sum := sha256.Sum256(content)
 	if evidence.Digest != sum {
 		t.Fatalf("digest = %x; want %x", evidence.Digest, sum)
+	}
+}
+
+func TestDigestVerifiedInputHonorsCancellation(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "book.m4b")
+	if err := os.WriteFile(path, []byte("source"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, ok := audio.FileIdentityFor(path, info)
+	if !ok {
+		t.Fatal("file identity unavailable")
+	}
+	rootHandle, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rootHandle.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := digestVerifiedInput(ctx, rootHandle, path, "book.m4b", identity); !errors.Is(err, context.Canceled) {
+		t.Fatalf("digest error = %v; want context.Canceled", err)
+	}
+}
+
+func TestReconcileCopiedRelocationUsesDigest(t *testing.T) {
+	sourceDir, completedDir := t.TempDir(), t.TempDir()
+	source := filepath.Join(sourceDir, "book.m4b")
+	candidate := filepath.Join(completedDir, "book.m4b")
+	content := []byte("copied source bytes")
+	if err := os.WriteFile(source, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, ok := audio.FileIdentityFor(source, info)
+	if !ok {
+		t.Fatal("file identity unavailable")
+	}
+	evidence := reprocessContentEvidence{Digest: sha256.Sum256(content), Size: int64(len(content)), Valid: true}
+	before := probeCompletedEntry(completedDir, filepath.Base(source))
+	if err := os.WriteFile(candidate, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(source); err != nil {
+		t.Fatal(err)
+	}
+	got, paths, adopted := reconcileReprocessInputAfterRun(
+		movedSourceProvenance{Root: sourceDir, Relative: filepath.Base(source), Identity: identity},
+		[]string{source}, completedDir, evidence, before,
+	)
+	if !adopted || paths[0] != candidate || got.Root != completedDir {
+		t.Fatalf("adoption = %v, paths=%v provenance=%+v; want copied candidate %q", adopted, paths, got, candidate)
+	}
+}
+
+func TestReconcileDoesNotAdoptUnchangedPreexistingCandidate(t *testing.T) {
+	sourceDir, completedDir := t.TempDir(), t.TempDir()
+	source := filepath.Join(sourceDir, "book.m4b")
+	candidate := filepath.Join(completedDir, "book.m4b")
+	content := []byte("same bytes")
+	if err := os.WriteFile(source, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(candidate, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, ok := audio.FileIdentityFor(source, info)
+	if !ok {
+		t.Fatal("source identity unavailable")
+	}
+	before := probeCompletedEntry(completedDir, filepath.Base(source))
+	if !before.Known || !before.Present {
+		t.Fatalf("pre-run candidate probe = %+v; want existing identity", before)
+	}
+	if err := os.Remove(source); err != nil {
+		t.Fatal(err)
+	}
+	evidence := reprocessContentEvidence{Digest: sha256.Sum256(content), Size: int64(len(content)), Valid: true}
+	got, paths, adopted := reconcileReprocessInputAfterRun(
+		movedSourceProvenance{Root: sourceDir, Relative: filepath.Base(source), Identity: identity},
+		[]string{source}, completedDir, evidence, before,
+	)
+	if adopted || got.Root != sourceDir || paths[0] != source {
+		t.Fatalf("unchanged candidate adopted=%v paths=%v provenance=%+v", adopted, paths, got)
+	}
+	got, paths, adopted = reconcileReprocessInputAfterRun(
+		movedSourceProvenance{Root: sourceDir, Relative: filepath.Base(source), Identity: identity},
+		[]string{source}, completedDir, evidence, completedEntryProbe{},
+	)
+	if adopted || got.Root != sourceDir || paths[0] != source {
+		t.Fatalf("uncertain candidate probe adopted=%v paths=%v provenance=%+v", adopted, paths, got)
+	}
+}
+
+func TestReconcileRejectsPhysicalParentAlias(t *testing.T) {
+	root := t.TempDir()
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(root, alias); err != nil {
+		t.Skipf("directory symlinks unavailable: %v", err)
+	}
+	source := filepath.Join(root, "book.m4b")
+	content := []byte("source bytes")
+	if err := os.WriteFile(source, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, ok := audio.FileIdentityFor(source, info)
+	if !ok {
+		t.Fatal("source identity unavailable")
+	}
+	before := probeCompletedEntry(alias, filepath.Base(source))
+	if err := os.Remove(source); err != nil {
+		t.Fatal(err)
+	}
+	candidate := filepath.Join(alias, filepath.Base(source))
+	if err := os.WriteFile(candidate, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	evidence := reprocessContentEvidence{Digest: sha256.Sum256(content), Size: int64(len(content)), Valid: true}
+	got, paths, adopted := reconcileReprocessInputAfterRun(
+		movedSourceProvenance{Root: root, Relative: filepath.Base(source), Identity: identity},
+		[]string{source}, alias, evidence, before,
+	)
+	if adopted || got.Root != root || paths[0] != source {
+		t.Fatalf("physical alias adopted=%v paths=%v provenance=%+v", adopted, paths, got)
 	}
 }
