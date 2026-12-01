@@ -47,3 +47,15 @@ func targetIdentity(path string) (fileID, bool) {
 	}
 	return fileID{st.Ino, uint64(st.Dev)}, true
 }
+
+func ownerWriteIsUntrusted(mode os.FileMode, ownerUID, currentUID uint32) bool {
+	return mode.Perm()&0o200 != 0 && ownerUID != 0 && ownerUID != currentUID
+}
+
+func hasUntrustedOwnerWrite(info os.FileInfo) bool {
+	if info.Mode().Perm()&0o200 == 0 {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return !ok || ownerWriteIsUntrusted(info.Mode(), st.Uid, uint32(syscall.Geteuid()))
+}

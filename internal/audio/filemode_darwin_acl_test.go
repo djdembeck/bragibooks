@@ -51,8 +51,9 @@ func TestDarwinSymlinkTrustACLPolicy(t *testing.T) {
 			if !ok {
 				t.Fatal("source file identity is unavailable")
 			}
-			if got := trustedDarwinSymlinkTarget(source, expected); got != tt.wantTrust {
-				t.Errorf("trustedDarwinSymlinkTarget() = %v, want %v", got, tt.wantTrust)
+			got, reason := trustedDarwinSymlinkTargetCheck(source, expected)
+			if got != tt.wantTrust {
+				t.Errorf("trustedDarwinSymlinkTarget() = %v, want %v (reason: %s)", got, tt.wantTrust, reason)
 			}
 		})
 	}

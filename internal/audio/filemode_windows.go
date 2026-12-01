@@ -132,20 +132,17 @@ func writableDirectoryHandle(dir *os.File, addFile, deleteChild bool) (*os.File,
 }
 
 func fileIdentityFromAudioHandle(f *os.File) (fileID, bool) {
-	h := uintptr(f.Fd())
-	var standard fileStandardInfo
-	if r, _, _ := getFileInformationByHandleEx.Call(
-		h, 1, uintptr(unsafe.Pointer(&standard)), uintptr(unsafe.Sizeof(standard)),
-	); r == 0 || standard.Directory != 0 {
+	info, err := f.Stat()
+	if err != nil || !info.IsDir() {
 		return fileID{}, false
 	}
-	var info fileIDInfo
+	var id fileIDInfo
 	if r, _, _ := getFileInformationByHandleEx.Call(
-		h, 18, uintptr(unsafe.Pointer(&info)), uintptr(unsafe.Sizeof(info)),
+		uintptr(f.Fd()), 18, uintptr(unsafe.Pointer(&id)), uintptr(unsafe.Sizeof(id)),
 	); r == 0 {
 		return fileID{}, false
 	}
-	return fileID{lo: info.Id, hi: info.IdHi, volume: info.VolumeSerialNumber}, true
+	return fileID{id.Id, id.IdHi, id.VolumeSerialNumber}, true
 }
 
 func setHandleRename(f *os.File, destDir *os.File, name string, replace bool) error {

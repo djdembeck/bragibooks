@@ -31,7 +31,7 @@ func trustedSymlinkTarget(sourcePath string, expected fileID) bool {
 		return false
 	}
 	info, err := os.Stat(canonical)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o022 != 0 || hasAccessACL(canonical) {
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o022 != 0 || hasUntrustedOwnerWrite(info) || hasAccessACL(canonical) {
 		return false
 	}
 	id, ok := fileIdentity(canonical, info)
@@ -45,6 +45,9 @@ func trustedSymlinkTarget(sourcePath string, expected fileID) bool {
 			return false
 		}
 		mode := info.Mode()
+		if hasUntrustedOwnerWrite(info) {
+			return false
+		}
 		if mode.Perm()&0o022 != 0 {
 			if mode&os.ModeSticky == 0 {
 				return false

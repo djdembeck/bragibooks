@@ -5,6 +5,7 @@ package audio
 import (
 	"bytes"
 	"encoding/binary"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -66,23 +67,28 @@ var darwinACLAPIValue *darwinACLAPI
 var darwinACLAPIReady bool
 
 func trustedDarwinSymlinkTarget(sourcePath string, expected fileID) bool {
+	trusted, _ := trustedDarwinSymlinkTargetCheck(sourcePath, expected)
+	return trusted
+}
+
+func trustedDarwinSymlinkTargetCheck(sourcePath string, expected fileID) (bool, string) {
 	canonical, err := filepath.EvalSymlinks(sourcePath)
 	if err != nil || !filepath.IsAbs(canonical) || canonical == string(filepath.Separator) {
-		return false
+		return false, "source path could not be canonicalized"
 	}
 	api, ok := darwinACLAPIs()
 	if !ok {
-		return false
+		return false, "Darwin ACL APIs are unavailable"
 	}
 	uid := uint32(unix.Geteuid())
 	var userUUID, rootUUID [16]byte
 	if api.mbrUIDToUUID(uid, &userUUID) != 0 || api.mbrUIDToUUID(0, &rootUUID) != 0 {
-		return false
+		return false, "trusted owner identities are unavailable"
 	}
 
 	rootFD, err := unix.Open(string(filepath.Separator), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return false
+		return false, "root directory could not be opened"
 	}
 	fd := rootFD
 	defer func() {
@@ -90,17 +96,17 @@ func trustedDarwinSymlinkTarget(sourcePath string, expected fileID) bool {
 	}()
 	var current unix.Stat_t
 	if unix.Fstat(fd, &current) != nil {
-		return false
+		return false, "root directory could not be inspected"
 	}
 	volumeCache := make(map[darwinVolumeACLKey]darwinVolumeACLState)
-	if !darwinDirectoryACLIsTrusted(fd, api, userUUID, rootUUID, volumeCache) {
-		return false
+	if trusted, reason := darwinNodeACLTrustCheck(fd, api, userUUID, rootUUID, volumeCache); !trusted {
+		return false, "root directory " + reason
 	}
 
 	parts := strings.Split(strings.TrimPrefix(canonical, string(filepath.Separator)), string(filepath.Separator))
 	for index, part := range parts {
 		if part == "" || part == "." || part == ".." {
-			return false
+			return false, "canonical path has an invalid component"
 		}
 		flags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW
 		last := index == len(parts)-1
@@ -109,36 +115,40 @@ func trustedDarwinSymlinkTarget(sourcePath string, expected fileID) bool {
 		}
 		nextFD, err := unix.Openat(fd, part, flags, 0)
 		if err != nil {
-			return false
+			return false, "path component could not be opened without following links"
 		}
 		var next unix.Stat_t
 		if err := unix.Fstat(nextFD, &next); err != nil {
 			_ = unix.Close(nextFD)
-			return false
+			return false, "path component could not be inspected"
 		}
-		if current.Mode&0o022 != 0 && (current.Mode&unix.S_ISVTX == 0 || next.Uid != uid) {
+		if ownerWriteIsUntrusted(os.FileMode(current.Mode), current.Uid, uid) || (current.Mode&0o022 != 0 && (current.Mode&unix.S_ISVTX == 0 || next.Uid != uid)) {
 			_ = unix.Close(nextFD)
-			return false
+			return false, "path component has an untrusted writer"
 		}
 		if last {
-			if next.Mode&unix.S_IFMT != unix.S_IFREG || next.Mode&0o022 != 0 || !darwinFileID(&next).equal(expected) {
+			if next.Mode&unix.S_IFMT != unix.S_IFREG || next.Mode&0o022 != 0 || ownerWriteIsUntrusted(os.FileMode(next.Mode), next.Uid, uid) || !darwinFileID(&next).equal(expected) {
 				_ = unix.Close(nextFD)
-				return false
+				return false, "source file permissions or identity were not trusted"
 			}
-			if !darwinNodeACLIsTrusted(nextFD, api, userUUID, rootUUID, volumeCache) {
+			if trusted, reason := darwinNodeACLTrustCheck(nextFD, api, userUUID, rootUUID, volumeCache); !trusted {
 				_ = unix.Close(nextFD)
-				return false
+				return false, "source file " + reason
 			}
 		} else {
-			if next.Mode&unix.S_IFMT != unix.S_IFDIR || !darwinDirectoryACLIsTrusted(nextFD, api, userUUID, rootUUID, volumeCache) {
+			if next.Mode&unix.S_IFMT != unix.S_IFDIR {
 				_ = unix.Close(nextFD)
-				return false
+				return false, "path component is not a directory"
+			}
+			if trusted, reason := darwinNodeACLTrustCheck(nextFD, api, userUUID, rootUUID, volumeCache); !trusted {
+				_ = unix.Close(nextFD)
+				return false, "directory " + reason
 			}
 		}
 		_ = unix.Close(fd)
 		fd, current = nextFD, next
 	}
-	return true
+	return true, ""
 }
 
 type darwinVolumeACLKey struct {
@@ -151,18 +161,14 @@ type darwinVolumeACLState struct {
 	known     bool
 }
 
-func darwinDirectoryACLIsTrusted(fd int, api *darwinACLAPI, userUUID, rootUUID [16]byte, cache map[darwinVolumeACLKey]darwinVolumeACLState) bool {
-	return darwinNodeACLIsTrusted(fd, api, userUUID, rootUUID, cache)
-}
-
-func darwinNodeACLIsTrusted(fd int, api *darwinACLAPI, userUUID, rootUUID [16]byte, cache map[darwinVolumeACLKey]darwinVolumeACLState) bool {
+func darwinNodeACLTrustCheck(fd int, api *darwinACLAPI, userUUID, rootUUID [16]byte, cache map[darwinVolumeACLKey]darwinVolumeACLState) (bool, string) {
 	var sourceFS unix.Statfs_t
 	if unix.Fstatfs(fd, &sourceFS) != nil {
-		return false
+		return false, "filesystem metadata was unavailable"
 	}
 	mount := unix.ByteSliceToString(sourceFS.Mntonname[:])
 	if mount == "" {
-		return false
+		return false, "volume mount point was unavailable"
 	}
 	key := darwinVolumeACLKey{fsid: sourceFS.Fsid, mount: mount}
 	state, cached := cache[key]
@@ -170,16 +176,24 @@ func darwinNodeACLIsTrusted(fd int, api *darwinACLAPI, userUUID, rootUUID [16]by
 		var ok bool
 		state, ok = darwinVolumeACLSupport(mount, &sourceFS, api)
 		if !ok {
-			return false
+			return false, "volume ACL capability query failed"
 		}
 		cache[key] = state
 	}
+	if !state.known {
+		return false, "volume ACL capability was not reported"
+	}
 	if !state.supported {
-		return darwinVolumeACLAllows(state, false, false, false)
+		return true, ""
 	}
 	hasACL, aclKnown := darwinExtendedACLExists(fd, api)
-	aclTrusted := aclKnown && (!hasACL || darwinACLHasNoUntrustedMutation(fd, api, userUUID, rootUUID))
-	return darwinVolumeACLAllows(state, hasACL, aclKnown, aclTrusted)
+	if !aclKnown {
+		return false, "extended ACL state was unavailable"
+	}
+	if hasACL && !darwinACLHasNoUntrustedMutation(fd, api, userUUID, rootUUID) {
+		return false, "extended ACL grants untrusted mutation"
+	}
+	return true, ""
 }
 
 func darwinVolumeACLAllows(state darwinVolumeACLState, hasACL, aclKnown, aclTrusted bool) bool {
