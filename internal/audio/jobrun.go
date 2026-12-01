@@ -734,11 +734,7 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 			!filepath.IsAbs(publishedTarget) || !withinRoot(canonicalRoot, publishedTarget) {
 			return failFinal(errors.New("published symlink no longer resolves to its authorized source"))
 		}
-		targetInfo, statErr := os.Stat(audioPath)
-		if statErr != nil {
-			return failFinal(errors.New("published symlink target changed after verification"))
-		}
-		targetID, targetIDOK := fileIdentity(audioPath, targetInfo)
+		targetID, targetIDOK := targetIdentity(audioPath)
 		if !targetIDOK || !targetID.equal(source.identity) {
 			return failFinal(errors.New("published symlink target changed after verification"))
 		}
