@@ -33,6 +33,10 @@ func TestWindowsFileModeFinalizesSymlink(t *testing.T) {
 	if err := os.Mkdir(rootPath, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	rootPath, err := filepath.EvalSymlinks(rootPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	outputDir := filepath.Join(rootPath, "Author")
 	if err := os.Mkdir(outputDir, 0o700); err != nil {
 		t.Fatal(err)
