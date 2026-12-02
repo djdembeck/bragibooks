@@ -38,7 +38,7 @@ type keyStatusTracker struct {
 	status *APIKeyStatus
 }
 
-func (s *keyStatusTracker) record(code int) {
+func (s *keyStatusTracker) record(code int, observed time.Time) {
 	outcome := ""
 	switch {
 	case code >= 200 && code < 300:
@@ -50,15 +50,15 @@ func (s *keyStatusTracker) record(code int) {
 	default:
 		return
 	}
-	// Assign the timestamp under the lock and keep the newer of the two so a
-	// request paused before its write cannot record an older result over a
-	// newer one (timestamp order stays monotonic).
+	// observed is the response-completion time (captured by the caller before
+	// this write), so it reflects observation order. Keep only the newest: a
+	// request that received its response first (e.g. a 401) cannot record an
+	// older outcome over a newer one (a 200) even if it pauses before the
+	// write and resumes later.
 	s.mu.Lock()
-	now := time.Now().UTC()
-	if s.status != nil && s.status.Timestamp.After(now) {
-		now = s.status.Timestamp
+	if s.status == nil || !s.status.Timestamp.After(observed) {
+		s.status = &APIKeyStatus{Outcome: outcome, Timestamp: observed}
 	}
-	s.status = &APIKeyStatus{Outcome: outcome, Timestamp: now}
 	s.mu.Unlock()
 }
 
@@ -205,7 +205,9 @@ func (c *Client) do(ctx context.Context, req *http.Request, v interface{}) error
 		return fmt.Errorf("audiobookdb read response: %w", err)
 	}
 	if sentAPIKey {
-		c.status.record(resp.StatusCode)
+		// Observation order: timestamp the moment the response is complete,
+		// before any later work, so a slow response cannot claim a newer time.
+		c.status.record(resp.StatusCode, time.Now().UTC())
 	}
 
 	if resp.StatusCode >= 400 {

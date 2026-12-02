@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // TestValidateTargetPolicy covers the trusted-origin policy (finding: SSRF
@@ -323,6 +324,25 @@ func TestAPIKeyStatusOutcomesAndIgnoredResponses(t *testing.T) {
 	request(networkFailure, "http://127.0.0.1:0")
 	if got := networkFailure.APIKeyStatus(); got != nil {
 		t.Errorf("network error recorded status %#v", got)
+	}
+}
+
+func TestAPIKeyStatusKeepsNewestObservation(t *testing.T) {
+	// A stale response (earlier observation) that is written after a newer
+	// one must not overwrite it: the tracker keeps the newest observation.
+	s := &keyStatusTracker{}
+	newer := time.Now().UTC()
+	older := newer.Add(-time.Second)
+	s.record(http.StatusOK, newer)           // accepted at `newer`
+	s.record(http.StatusUnauthorized, older) // stale 401 observed earlier
+	if got := s.snapshot(); got == nil || got.Outcome != "accepted" || !got.Timestamp.Equal(newer) {
+		t.Fatalf("stale observation overwrote newer status: %#v", got)
+	}
+	// A genuinely newer observation replaces the status.
+	latest := newer.Add(time.Second)
+	s.record(http.StatusForbidden, latest)
+	if got := s.snapshot(); got == nil || got.Outcome != "rejected" || !got.Timestamp.Equal(latest) {
+		t.Fatalf("newer observation not applied: %#v", got)
 	}
 }
 
