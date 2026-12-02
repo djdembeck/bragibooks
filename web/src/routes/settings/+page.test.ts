@@ -698,16 +698,43 @@ describe('settings AudiobookDB API key status', () => {
 	it('shows anonymous-rate-limit guidance when no key is saved', async () => {
 		await mountPage();
 		expect(target.textContent).toContain('No key saved. Requests use anonymous rate limits.');
+		expect(target.querySelector('#audiobookdb-key-presence')).toBeNull();
 		expect(target.querySelector('[data-testid="audiobookdb-api-key-status"]')).toBeNull();
 	});
 
-	it('locks an environment-managed key and shows its exact source message', async () => {
+	it('marks a saved key next to the label before an upstream response', async () => {
+		await mountPage({ audiobookdb_api_key_set: true });
+		const input = target.querySelector<HTMLInputElement>('#audiobookdb_api_key');
+		const label = target.querySelector('label[for="audiobookdb_api_key"]');
+		expect(label?.parentElement?.textContent).toContain('Key saved');
+		expect(input?.disabled).toBe(false);
+		expect(input?.value).toBe('');
+		expect(target.querySelector('[data-testid="audiobookdb-api-key-status"]')?.textContent).toContain('Not used yet');
+	});
+
+	it.each([undefined, 'https://audiobookdb.org/api', 'https://api.audiobookdb.org/api/'])(
+		'hides the endpoint readout for a standard URL (%s)', async (url) => {
+			await mountPage({ audiobookdb_base_url: url });
+			expect(target.textContent).not.toContain('API base URL');
+		}
+	);
+
+	it('shows a configured nonstandard endpoint as read-only', async () => {
+		const url = 'https://staging.audiobookdb.org/api';
+		await mountPage({ audiobookdb_base_url: url });
+		expect(target.textContent).toContain('Custom API base URL');
+		expect(target.textContent).toContain(url);
+		expect([...target.querySelectorAll('input')].some((input) => input.value === url)).toBe(false);
+	});
+
+	it('locks an environment-managed key and names both supported variables', async () => {
 		await mountPage({ audiobookdb_api_key_set: true, audiobookdb_api_key_env_managed: true });
 		const input = target.querySelector<HTMLInputElement>('#audiobookdb_api_key');
 		expect(input?.disabled).toBe(true);
-		expect(target.textContent).toContain(
-			'Set by the API_KEY_API_KEY environment variable, which overrides any key saved here.'
-		);
+		expect(target.querySelector('#audiobookdb-key-presence')?.textContent).toContain('Environment key');
+		const help = target.querySelector('#audiobookdb-key-help')?.textContent;
+		expect(help).toContain('AUDIOBOOKDB_API_KEY');
+		expect(help).toContain('API_KEY_API_KEY');
 		expect(target.textContent).toContain('Not used yet since the server started or the key changed.');
 	});
 
@@ -722,11 +749,25 @@ describe('settings AudiobookDB API key status', () => {
 			target.replaceChildren();
 			await mountPage({ audiobookdb_api_key_set: true, audiobookdb_api_key_status: { outcome, timestamp } });
 			const status = target.querySelector('[data-testid="audiobookdb-api-key-status"]');
-			expect(target.textContent).toContain('A key is saved.');
+			expect(target.querySelector('#audiobookdb-key-presence')?.textContent).toContain('Key saved');
 			expect(status?.textContent).toContain(label);
 			expect(status?.querySelector('time')?.getAttribute('datetime')).toBe(timestamp);
 			expect(status?.textContent).toContain(new Date(timestamp).toLocaleString());
+			expect(target.textContent).not.toContain('Daily quota');
 		}
+	});
+
+	it('shows an upstream daily quota of zero as an observed balance', async () => {
+		await mountPage({
+			audiobookdb_api_key_set: true,
+			audiobookdb_api_key_status: {
+				outcome: 'accepted',
+				timestamp: '2026-11-30T15:42:07.123Z',
+				daily_units_remaining: 0
+			}
+		});
+		expect(target.textContent).toContain('Daily quota at last response:');
+		expect(target.textContent).toContain('0 cost units left');
 	});
 
 	it('applies null status from PUT immediately without reloading', async () => {

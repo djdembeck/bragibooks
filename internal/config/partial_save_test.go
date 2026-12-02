@@ -540,10 +540,58 @@ func TestStoredMetadataSelectionShapes(t *testing.T) {
 
 func TestAPIKeyEnvManaged(t *testing.T) {
 	cm := NewConfigManager()
-	for _, value := range []string{"", "   ", "key"} {
-		t.Setenv("API_KEY_API_KEY", value)
-		if got, want := cm.APIKeyEnvManaged(), value != ""; got != want {
-			t.Errorf("APIKeyEnvManaged() with %q = %v, want %v", value, got, want)
-		}
+	t.Setenv("API_KEY_API_KEY", "")
+	t.Setenv("AUDIOBOOKDB_API_KEY", "")
+	for _, tc := range []struct {
+		newEnv, legacyEnv string
+		want              bool
+	}{
+		{"", "", false},
+		{"   ", "", true}, // legacy-only: literal whitespace is a non-empty pin
+		{"key", "", true},
+		{"", "legacy-key", true}, // new empty: the legacy fallback wins
+		{"new-key", "legacy-key", true},
+	} {
+		t.Run("new="+tc.newEnv+",legacy="+tc.legacyEnv, func(t *testing.T) {
+			t.Setenv("API_KEY_API_KEY", tc.legacyEnv)
+			t.Setenv("AUDIOBOOKDB_API_KEY", tc.newEnv)
+			if got, want := cm.APIKeyEnvManaged(), tc.want; got != want {
+				t.Errorf("APIKeyEnvManaged() with AUDIOBOOKDB_API_KEY=%q, API_KEY_API_KEY=%q = %v, want %v", tc.newEnv, tc.legacyEnv, got, want)
+			}
+		})
+	}
+}
+
+// TestLoadAudiobookdbKeyEnvPrecedence pins the load-time precedence for the
+// AudiobookDB key pin: the preferred AUDIOBOOKDB_API_KEY wins when both are
+// set, the legacy API_KEY_API_KEY stands alone when the preferred one is
+// empty, and a pin (either var) outranks the YAML key so a saved file copy
+// never freezes over the deployment value.
+func TestLoadAudiobookdbKeyEnvPrecedence(t *testing.T) {
+	const yamlSeed = "api_key:\n  api_key: yaml-saved-key\n"
+	for _, tc := range []struct {
+		name    string
+		newEnv  string
+		legacy  string
+		want    string
+		managed bool
+	}{
+		{"new-only", "new-env-key", "", "new-env-key", true},
+		{"legacy-only", "", "legacy-env-key", "legacy-env-key", true},
+		{"both-set-new-wins", "new-env-key", "legacy-env-key", "new-env-key", true},
+		{"new-empty-falls-back-to-legacy", "", "legacy-env-key", "legacy-env-key", true},
+		{"no-env", "", "", "yaml-saved-key", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AUDIOBOOKDB_API_KEY", tc.newEnv)
+			t.Setenv("API_KEY_API_KEY", tc.legacy)
+			m, _ := newTestManager(t, yamlSeed)
+			if got := m.Config().APIKey.APIKey; got != tc.want {
+				t.Errorf("loaded API key = %q, want %q", got, tc.want)
+			}
+			if got := m.APIKeyEnvManaged(); got != tc.managed {
+				t.Errorf("APIKeyEnvManaged() = %v, want %v", got, tc.managed)
+			}
+		})
 	}
 }

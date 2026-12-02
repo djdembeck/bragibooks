@@ -815,6 +815,7 @@ func TestLoadAudiobookDBKeyPrecedenceAfterPinnedWrite(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("API_KEY_API_KEY", "")
+			t.Setenv("AUDIOBOOKDB_API_KEY", "")
 			dbh, cm := newStartupTestEnv(t)
 			yamlPath := filepath.Join(t.TempDir(), "config.yaml")
 			if err := os.WriteFile(yamlPath, []byte(tc.yamlContent), 0o600); err != nil {
@@ -831,5 +832,62 @@ func TestLoadAudiobookDBKeyPrecedenceAfterPinnedWrite(t *testing.T) {
 				t.Fatalf("startup API key = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestLoadAudiobookDBKeyEnvPrecedence pins the startup precedence for the
+// deployment key pin across both env names: the preferred
+// AUDIOBOOKDB_API_KEY wins when both are set, the legacy API_KEY_API_KEY
+// stands alone, and ANY pin suppresses the DB row (the gate reads
+// APIKeyEnvManaged, so the legacy name pins too).
+func TestLoadAudiobookDBKeyEnvPrecedence(t *testing.T) {
+	for _, tc := range []struct {
+		name, newEnv, legacyEnv, want string
+	}{
+		{"new-only", "new-env-key", "", "new-env-key"},
+		{"legacy-only", "", "legacy-env-key", "legacy-env-key"},
+		{"both-set-new-wins", "new-env-key", "legacy-env-key", "new-env-key"},
+		{"new-empty-falls-back-to-legacy", "", "legacy-env-key", "legacy-env-key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AUDIOBOOKDB_API_KEY", tc.newEnv)
+			t.Setenv("API_KEY_API_KEY", tc.legacyEnv)
+			dbh, cm := newStartupTestEnv(t)
+			if _, err := dbh.Exec("UPDATE settings SET audiobookdb_api_key = ? WHERE id = 1", "db-saved-key"); err != nil {
+				t.Fatal(err)
+			}
+			loadSettingsFromDB(dbh, cm)
+			if got := cm.Config().APIKey.APIKey; got != tc.want {
+				t.Fatalf("startup API key = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestLoadAudiobookDBKeyDBRecoveryOnRestart pins the pin-less restart
+// recovery: a key saved to the settings row (the durable store) is
+// restored into the live config at the next startup when no deployment pin
+// stands above it and the YAML file does not manage the key — a lost
+// recovery would kill a user-saved key on every restart.
+func TestLoadAudiobookDBKeyDBRecoveryOnRestart(t *testing.T) {
+	t.Setenv("API_KEY_API_KEY", "")
+	t.Setenv("AUDIOBOOKDB_API_KEY", "")
+	dbh, cm := newStartupTestEnv(t)
+	// The user-saved key in the durable store.
+	if _, err := dbh.Exec("UPDATE settings SET audiobookdb_api_key = ? WHERE id = 1", "user-saved-key"); err != nil {
+		t.Fatal(err)
+	}
+	// A config file that does NOT manage the key: its other settings must
+	// not shadow the saved key.
+	yamlPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(yamlPath, []byte("processing:\n  num_cpus: 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cm.LoadFrom(yamlPath); err != nil {
+		t.Fatalf("load YAML: %v", err)
+	}
+	loadSettingsFromDB(dbh, cm)
+	if got := cm.Config().APIKey.APIKey; got != "user-saved-key" {
+		t.Fatalf("restart recovery API key = %q, want user-saved-key", got)
 	}
 }

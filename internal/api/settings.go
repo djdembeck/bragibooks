@@ -353,8 +353,10 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// A deployment pin (API_KEY_API_KEY) outranks the settings stores: it
-	// stays authoritative for the live AudiobookDB client while present
+	// A deployment pin (AUDIOBOOKDB_API_KEY, with the legacy
+	// API_KEY_API_KEY as the fallback — one effective value per
+	// APIKeyEnvManaged) outranks the settings stores: it stays
+	// authoritative for the live AudiobookDB client while present
 	// (applyEnvPriority re-asserts it), so a submitted key is dropped from
 	// this save BEFORE validation — a stale client posting a malformed key
 	// cannot 400 unrelated settings in the same PUT — and the saved DB/YAML

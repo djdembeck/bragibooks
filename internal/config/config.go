@@ -366,10 +366,26 @@ func (cm *ConfigManager) Store(cfg *Config) {
 	cm.cfg.Store(cfg)
 }
 
-// APIKeyEnvManaged reports whether API_KEY_API_KEY is set to a non-empty value.
-// When true, the key is deployment-managed and settings saves cannot replace it.
+// audiobookdbKeyEnv returns the effective deployment pin for the AudiobookDB
+// API key: AUDIOBOOKDB_API_KEY (preferred) wins when set to a non-empty
+// value, and the legacy API_KEY_API_KEY is the fallback. An empty string
+// means no pin. This is the single source for the pin's presence and
+// value: the load overlays (hasEnv, applyEnvPriority), APIKeyEnvManaged,
+// and the DB hydration gate in cmd/bragibooks/main.go all derive from it.
+func audiobookdbKeyEnv() string {
+	if v := os.Getenv("AUDIOBOOKDB_API_KEY"); v != "" {
+		return v
+	}
+	return os.Getenv("API_KEY_API_KEY")
+}
+
+// APIKeyEnvManaged reports whether the AudiobookDB API key is
+// deployment-managed by environment: AUDIOBOOKDB_API_KEY (preferred) or,
+// when it is empty, the legacy API_KEY_API_KEY — a non-empty value,
+// literal whitespace included, counts as a pin. When true, the key is
+// deployment-managed and settings saves cannot replace it.
 func (cm *ConfigManager) APIKeyEnvManaged() bool {
-	return os.Getenv("API_KEY_API_KEY") != ""
+	return audiobookdbKeyEnv() != ""
 }
 
 // APIEndpointEnvManaged reports whether the SERVER_API_ENDPOINT_ENABLED
@@ -701,6 +717,9 @@ func hasEnv(key string) bool {
 	if key == "processing.region" {
 		return os.Getenv("REGION") != "" || os.Getenv("PROCESSING_REGION") != ""
 	}
+	if key == "api_key.api_key" {
+		return audiobookdbKeyEnv() != ""
+	}
 	return os.Getenv(strings.ReplaceAll(strings.ToUpper(key), ".", "_")) != ""
 }
 
@@ -774,7 +793,10 @@ func applyEnvPriority(cfg *Config) {
 	if v := envVal("m4b_merge.binary"); v != "" {
 		cfg.M4bMerge.Binary = v
 	}
-	if v := envVal("api_key.api_key"); v != "" {
+	// The AudiobookDB key pin resolves through audiobookdbKeyEnv (preferred
+	// var first, legacy fallback) so this overlay and the YAML override
+	// guard above it apply the same effective value.
+	if v := audiobookdbKeyEnv(); v != "" {
 		cfg.APIKey.APIKey = v
 	}
 	if v := envVal("api_key.base_url"); v != "" {
@@ -868,7 +890,8 @@ func overrideKey(target, yamlOnly *Config, key string) {
 	case "m4b_merge.binary":
 		target.M4bMerge.Binary = yamlOnly.M4bMerge.Binary
 	// APIKey — the API key persists to the YAML file via settings saves,
-	// so it is honored here (env BRAGI_API_KEY_API_KEY keeps priority).
+	// so it is honored here (the deployment pin, resolved by
+	// audiobookdbKeyEnv, keeps priority via hasEnv).
 	case "api_key.api_key":
 		target.APIKey.APIKey = yamlOnly.APIKey.APIKey
 	case "api_key.base_url":

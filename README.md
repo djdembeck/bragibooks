@@ -85,7 +85,7 @@ docker run --rm -d --name bragibooks \
   ghcr.io/djdembeck/bragibooks:develop
 ```
 
-The equivalent Docker Hub image is `djdembeck/bragibooks:develop`. The container listens on port `8000` — the same port the Python image used, so an existing `-p 8000:8000` mapping keeps working — and the command above publishes it as `http://localhost:8888`. The mounted `/config` directory holds the SQLite database (by default `bragibooks.db`) and any runtime configuration; it is declared a volume in the image so the database persists across container recreation. `API_KEY_API_KEY` is optional, but setting it enables AudiobookDB requests that require an API key.
+The equivalent Docker Hub image is `djdembeck/bragibooks:develop`. The container listens on port `8000` — the same port the Python image used, so an existing `-p 8000:8000` mapping keeps working — and the command above publishes it as `http://localhost:8888`. The mounted `/config` directory holds the SQLite database (by default `bragibooks.db`) and any runtime configuration; it is declared a volume in the image so the database persists across container recreation. `AUDIOBOOKDB_API_KEY` is optional. Set it to enable AudiobookDB requests that require an API key.
 
 The repository's [production compose file](docker/docker-compose.yml) uses the locally built `bragibooks:local` image and reads `BRAGIBOOKS_INPUT_DIR` / `BRAGIBOOKS_OUTPUT_DIR` for host paths (defaults: `docker/books/input` and `docker/books/output`). Completed files default to `/input/done` inside the input volume; mount a separate host directory there if you want them stored elsewhere. Reverse proxies, host allowlisting, and forwarding-header behavior are covered in [docs/reverse-proxy.md](docs/reverse-proxy.md).
 
@@ -167,7 +167,7 @@ The key environment variables are:
 | `SERVER_PORT` | HTTP port | `8000` |
 | `DATABASE_PATH` | SQLite database path | `config/bragibooks.db` |
 | `M4B_MERGE_BINARY` | `m4b-merge` executable name or path | `m4b-merge` |
-| `API_KEY_API_KEY` | Optional AudiobookDB API key. A non-empty value pins the live key and overrides keys saved in Settings, YAML, or the database until unset | empty |
+| `AUDIOBOOKDB_API_KEY` | Optional AudiobookDB API key. A non-empty value overrides keys saved in Settings, YAML, or the database. If empty or unset, Bragibooks checks `API_KEY_API_KEY` before using the saved key | empty |
 | `API_KEY_BASE_URL` | AudiobookDB API base URL | `https://audiobookdb.org/api` |
 | `DIRECTORIES_INPUT_DIR` | Source audiobook directory | unset |
 | `DIRECTORIES_OUTPUT_DIR` | Destination directory for processed books | unset |
@@ -209,7 +209,7 @@ Output-directory validation (saved output profiles and queue output-directory ov
 <details>
 <summary>All configuration keys and precedence details</summary>
 
-Environment variables use the uppercase, prefixed form of the YAML path: `server.port` becomes `SERVER_PORT`, `directories.input_dir` becomes `DIRECTORIES_INPUT_DIR`, and so on. The remaining supported keys are `database.path`, `m4b_merge.binary`, `api_key.api_key`, `api_key.base_url`, `processing.log_level`, `processing.path_format`, and `processing.region` (`region` also accepts the legacy `REGION` alias).
+Most environment variables use the uppercase form of the YAML path: `server.port` becomes `SERVER_PORT` and `directories.input_dir` becomes `DIRECTORIES_INPUT_DIR`. The AudiobookDB key still uses `api_key.api_key` in YAML. The remaining supported YAML keys are `database.path`, `m4b_merge.binary`, `api_key.base_url`, `processing.log_level`, `processing.path_format`, and `processing.region` (`region` also accepts the legacy `REGION` alias).
 
 Precedence is **environment variable > YAML > default**. The configuration file is normally `config/config.yaml`; the loader also searches the working directory, `/app/data`, and `/config`. If no YAML file exists, environment variables and defaults are used.
 

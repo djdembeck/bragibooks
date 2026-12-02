@@ -12,6 +12,11 @@
 	type PathField = 'input_dir' | 'output_dir' | 'completed_dir';
 
 	let settings = $state<Settings | null>(null);
+	const customAudiobookDBURL = $derived.by(() => {
+		const url = settings?.audiobookdb_base_url?.trim();
+		const base = url?.replace(/\/+$/, '');
+		return base === 'https://api.audiobookdb.org/api' || base === 'https://audiobookdb.org/api' ? undefined : url;
+	});
 	let pickerOpen = $state(false);
 	let pickerField = $state<PathField>('input_dir');
 	// Source index status (GET /api/index). `indexStatus` mirrors the last
@@ -1218,28 +1223,46 @@
 		<section class="settings-section" aria-labelledby="settings-audiobookdb">
 			<h2 class="settings-section__title" id="settings-audiobookdb">AudiobookDB</h2>
 			<div class="settings-field">
-				<label for="audiobookdb_api_key" class="settings-label">API key</label>
-				<input id="audiobookdb_api_key" type="password" bind:value={settings.audiobookdb_api_key} placeholder="Optional" disabled={settings.audiobookdb_api_key_env_managed === true} />
-				<p class="settings-help">
-					{#if settings.audiobookdb_api_key_env_managed}
-						Set by the API_KEY_API_KEY environment variable, which overrides any key saved here.
-					{:else if settings.audiobookdb_api_key_set}
-						A key is saved.
-					{:else}
-						No key saved. Requests use anonymous rate limits.
+				<div class="credential-heading">
+					<label for="audiobookdb_api_key" class="settings-label">API key</label>
+					{#if settings.audiobookdb_api_key_env_managed || settings.audiobookdb_api_key_set}
+						<span class="badge status-done" id="audiobookdb-key-presence">
+							<Check size={12} aria-hidden="true" />
+							{settings.audiobookdb_api_key_env_managed ? 'Environment key' : 'Key saved'}
+						</span>
 					{/if}
-				</p>
+				</div>
+				<input
+					id="audiobookdb_api_key"
+					type="password"
+					bind:value={settings.audiobookdb_api_key}
+					placeholder={settings.audiobookdb_api_key_env_managed ? undefined : settings.audiobookdb_api_key_set ? 'Enter a replacement key' : 'Optional'}
+					disabled={settings.audiobookdb_api_key_env_managed === true}
+					aria-describedby={settings.audiobookdb_api_key_env_managed ? 'audiobookdb-key-presence audiobookdb-key-help' : settings.audiobookdb_api_key_set ? 'audiobookdb-key-presence' : 'audiobookdb-key-help'}
+				/>
+				{#if settings.audiobookdb_api_key_env_managed}
+					<p class="settings-help" id="audiobookdb-key-help">
+						<code>AUDIOBOOKDB_API_KEY</code> or its legacy fallback, <code>API_KEY_API_KEY</code>, overrides any saved key.
+					</p>
+				{:else if !settings.audiobookdb_api_key_set}
+					<p class="settings-help" id="audiobookdb-key-help">No key saved. Requests use anonymous rate limits.</p>
+				{/if}
 				{#if settings.audiobookdb_api_key_set}
-					<p class="settings-help" data-testid="audiobookdb-api-key-status">
-						{#if settings.audiobookdb_api_key_status}
-							{#if settings.audiobookdb_api_key_status.outcome === 'accepted'}Accepted (2xx){:else if settings.audiobookdb_api_key_status.outcome === 'rejected'}Rejected (401/403){:else}Rate limited (429){/if}
-							· <time datetime={settings.audiobookdb_api_key_status.timestamp}>{new Date(settings.audiobookdb_api_key_status.timestamp).toLocaleString()}</time>
+					{@const status = settings.audiobookdb_api_key_status}
+					<p class="credential-response" data-testid="audiobookdb-api-key-status">
+						{#if status}
+							<span class="credential-outcome" data-outcome={status.outcome}>
+								{status.outcome === 'accepted' ? 'Accepted (2xx)' : status.outcome === 'rejected' ? 'Rejected (401/403)' : 'Rate limited (429)'}
+							</span>
+							<time datetime={status.timestamp}>{new Date(status.timestamp).toLocaleString()}</time>
 						{:else}
-							Not used yet since the server started or the key changed.
+							<span>Not used yet since the server started or the key changed.</span>
 						{/if}
 					</p>
+					{#if status?.daily_units_remaining != null}
+						<p class="settings-help">Daily quota at last response: <strong>{status.daily_units_remaining.toLocaleString()} cost units left</strong>.</p>
+					{/if}
 				{/if}
-				<p class="settings-help">Optional key for better rate limits on audiobookdb.org.</p>
 				<details class="apikey-help">
 					<summary class="apikey-help__summary">How to get an API key</summary>
 					<ol class="apikey-help__steps">
@@ -1253,32 +1276,23 @@
 						<li>Paste it into the field above and save.</li>
 					</ol>
 					<p class="apikey-help__note">
-						Anonymous access (no key) is limited to about 5 requests/second and 500/day;
-						a free key raises this 20×. If matching suddenly fails with “rate limit
-						exceeded”, this is why.
+						AudiobookDB has separate short-term request limits and a daily cost-unit budget.
+						Searches use more units than detail lookups. The daily budget resets at midnight UTC.
+						See <a href="https://audiobookdb.org/docs#rate-limit-headers" target="_blank" rel="noopener noreferrer">AudiobookDB's rate limit guide</a>.
 					</p>
 				</details>
 			</div>
-			<div class="settings-field">
-				<dl class="version-pair">
-					<dt class="settings-label">API base URL</dt>
-					<dd class="settings-value font-mono">
-						{settings.audiobookdb_base_url || 'https://audiobookdb.org/api'}
-					</dd>
-				</dl>
-				<p class="settings-help">
-					Read-only here: set it with <code>API_KEY_BASE_URL</code> or
-					<code>api_key.base_url</code> in the config file.
-				</p>
-				<p class="settings-help">
-					Every catalog lookup uses this URL, but Match's “Add to AudiobookDB”
-					handoff always opens the canonical
-					<a href="https://audiobookdb.org/add" target="_blank" rel="noopener noreferrer">audiobookdb.org/add</a>
-					page. That is deliberate: the public site, not this app, stays the
-					authority for new catalog entries, so a custom base URL never invents an
-					add endpoint it cannot verify.
-				</p>
-			</div>
+			{#if customAudiobookDBURL}
+				<div class="settings-field">
+					<dl class="version-pair">
+						<dt class="settings-label">Custom API base URL</dt>
+						<dd class="settings-value font-mono">{customAudiobookDBURL}</dd>
+					</dl>
+					<p class="settings-help">
+						Set outside Settings through <code>API_KEY_BASE_URL</code> or <code>api_key.base_url</code>.
+					</p>
+				</div>
+			{/if}
 		</section>
 
 		<!-- External API -->
@@ -1813,6 +1827,40 @@
 		font-size: 0.8rem;
 		font-weight: 600;
 		color: var(--text-secondary);
+	}
+
+	.credential-heading {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.25rem 0.625rem;
+		margin-bottom: 0.375rem;
+	}
+
+	.credential-heading .settings-label {
+		margin-bottom: 0;
+	}
+
+	.credential-response {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		gap: 0.125rem 0.625rem;
+		margin-top: 0.5rem;
+		font-size: 0.8125rem;
+		color: var(--text-secondary);
+	}
+
+	.credential-outcome {
+		font-weight: 600;
+	}
+
+	.credential-outcome[data-outcome='rejected'] {
+		color: var(--state-red);
+	}
+
+	.credential-outcome[data-outcome='rate_limited'] {
+		color: var(--state-amber);
 	}
 
 	/* Checkbox row: the toggle reads as a setting, not a form field. */

@@ -77,14 +77,12 @@ func newSettingsTestService(t *testing.T, db *sql.DB) *Handler {
 	cm.SetConfigPath(filepath.Join(dir, "config.yaml"))
 	// Production constructs the client from the effective config (env >
 	// YAML > default), so the test client must start from the same key:
-	// with API_KEY_API_KEY set, that is the deployment pin.
+	// with the deployment pin set, that is the pin (preferred
+	// AUDIOBOOKDB_API_KEY, legacy API_KEY_API_KEY fallback — the live
+	// config already carries it, so no manual override here).
 	cfg := cm.Config()
-	effectiveKey := cfg.APIKey.APIKey
-	if envKey := os.Getenv("API_KEY_API_KEY"); envKey != "" {
-		effectiveKey = envKey
-	}
 	dbVal := new(atomic.Value)
-	dbVal.Store(audiobookdb.NewClient(effectiveKey, cfg.APIKey.BaseURL))
+	dbVal.Store(audiobookdb.NewClient(cfg.APIKey.APIKey, cfg.APIKey.BaseURL))
 	return NewHandler(&Services{
 		DB:          db,
 		Config:      cm,
@@ -1180,7 +1178,7 @@ exit 0
 func TestSavedAudiobookDBKeySurvivesEnvPinnedWrites(t *testing.T) {
 	// Set before the service is built: the client must start from the
 	// deployment pin (env > YAML > default), as in production startup.
-	t.Setenv("API_KEY_API_KEY", "deployment-key-secret")
+	t.Setenv("AUDIOBOOKDB_API_KEY", "deployment-key-secret")
 	db := newSettingsTestDB(t)
 	h := newSettingsTestService(t, db)
 	if _, err := db.Exec("INSERT INTO settings (id, audiobookdb_api_key) VALUES (1, 'saved-db-key-secret')"); err != nil {
@@ -1260,7 +1258,7 @@ func TestSavedAudiobookDBKeySurvivesEnvPinnedWrites(t *testing.T) {
 func TestSavedAudiobookDBKeySurvivesEnvPinnedRollback(t *testing.T) {
 	// Set before the service is built: the client must start from the
 	// deployment pin (env > YAML > default), as in production startup.
-	t.Setenv("API_KEY_API_KEY", "deployment-key")
+	t.Setenv("AUDIOBOOKDB_API_KEY", "deployment-key")
 	db := newSettingsTestDB(t)
 	h := newSettingsTestService(t, db)
 	if _, err := db.Exec("INSERT INTO settings (id, audiobookdb_api_key) VALUES (1, 'saved-key')"); err != nil {
@@ -1293,12 +1291,105 @@ func TestSavedAudiobookDBKeySurvivesEnvPinnedRollback(t *testing.T) {
 	}
 }
 
+// TestSavedAudiobookDBKeySurvivesLegacyEnvPinnedWrites pins the legacy
+// name's behavior at the API layer: with ONLY API_KEY_API_KEY set, the
+// key is deployment-managed (GET reports it, the pin's value serves the
+// client), and a pinned settings save drops the submitted key while
+// preserving the saved DB/YAML keys — the legacy fallback is a pin, not a
+// different tier.
+func TestSavedAudiobookDBKeySurvivesLegacyEnvPinnedWrites(t *testing.T) {
+	// Set before the service is built: the client must start from the
+	// deployment pin (env > YAML > default), as in production startup.
+	t.Setenv("API_KEY_API_KEY", "legacy-pin-key")
+	db := newSettingsTestDB(t)
+	h := newSettingsTestService(t, db)
+	if _, err := db.Exec("INSERT INTO settings (id, audiobookdb_api_key) VALUES (1, 'saved-db-key-secret')"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(h.svc.Config.ConfigPath(), []byte("api_key:\n  api_key: saved-yaml-key-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	code, got := settingsRoundTrip(t, h, http.MethodGet, "/api/settings")
+	if code != http.StatusOK || got["audiobookdb_api_key_set"] != true || got["audiobookdb_api_key_env_managed"] != true || got["audiobookdb_api_key_status"] != nil {
+		t.Fatalf("GET key status = (%d, %#v)", code, got)
+	}
+	for _, secret := range []string{"legacy-pin-key", "saved-db-key-secret", "saved-yaml-key-secret"} {
+		if strings.Contains(fmt.Sprint(got), secret) {
+			t.Errorf("GET response contains secret %q", secret)
+		}
+	}
+	request := httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(`{"audiobookdb_api_key":"request-key-secret","region":"ca"}`))
+	request.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.UpdateSettings(rec, request)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT settings = %d (%s)", rec.Code, rec.Body.String())
+	}
+	var saved string
+	if err := db.QueryRow("SELECT audiobookdb_api_key FROM settings WHERE id = 1").Scan(&saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved != "saved-db-key-secret" {
+		t.Errorf("pinned settings PUT stored DB key %q, want prior saved key", saved)
+	}
+	yaml, err := os.ReadFile(h.svc.Config.ConfigPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(yaml), "legacy-pin-key") || strings.Contains(string(yaml), "request-key-secret") {
+		t.Errorf("pinned save rewrote YAML key: %s", yaml)
+	}
+	if !strings.Contains(string(yaml), "saved-yaml-key-secret") {
+		t.Errorf("unrelated save removed the saved YAML key: %s", yaml)
+	}
+	// The pin's live half: the client must keep authenticating with the
+	// legacy pin, not the preserved saved value, after the pinned save.
+	if got := h.svc.Config.Config().APIKey.APIKey; got != "legacy-pin-key" {
+		t.Errorf("pinned save changed the live config key to %q, want the legacy env key", got)
+	}
+	if got := h.getAudiobookDB().APIKey; got != "legacy-pin-key" {
+		t.Errorf("pinned save changed the live client key to %q, want the legacy env key", got)
+	}
+}
+
+// TestSavedAudiobookDBKeySurvivesLegacyEnvPinnedRollback pins the legacy
+// name's rollback path: with ONLY API_KEY_API_KEY set, a failed save
+// (YAML write denied) rolls the DB row back to the saved key.
+func TestSavedAudiobookDBKeySurvivesLegacyEnvPinnedRollback(t *testing.T) {
+	t.Setenv("API_KEY_API_KEY", "legacy-pin-key")
+	db := newSettingsTestDB(t)
+	h := newSettingsTestService(t, db)
+	if _, err := db.Exec("INSERT INTO settings (id, audiobookdb_api_key) VALUES (1, 'saved-key')"); err != nil {
+		t.Fatal(err)
+	}
+	h.svc.Config.SetConfigPath(t.TempDir())
+	request := httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(`{"region":"ca"}`))
+	request.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.UpdateSettings(rec, request)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("PUT with YAML failure = %d, want 500 (%s)", rec.Code, rec.Body.String())
+	}
+	var saved string
+	if err := db.QueryRow("SELECT audiobookdb_api_key FROM settings WHERE id = 1").Scan(&saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved != "saved-key" {
+		t.Fatalf("PUT rollback DB key = %q, want saved-key", saved)
+	}
+}
+
 func TestAudiobookDBKeyStatusResponseShapeParity(t *testing.T) {
 	t.Setenv("API_KEY_API_KEY", "")
 	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
 	db := newSettingsTestDB(t)
 	h := newSettingsTestService(t, db)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`[]`)) }))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-RateLimit-Period", "daily")
+		w.Header().Set("X-RateLimit-Budget", "17")
+		_, _ = w.Write([]byte(`[]`))
+	}))
 	defer server.Close()
 	cfg := *h.svc.Config.Config()
 	cfg.APIKey.APIKey = "request-secret"
@@ -1315,7 +1406,8 @@ func TestAudiobookDBKeyStatusResponseShapeParity(t *testing.T) {
 
 	_, get := settingsRoundTrip(t, h, http.MethodGet, "/api/settings")
 	getStatus, ok := get["audiobookdb_api_key_status"].(map[string]any)
-	if !ok || getStatus["outcome"] != "accepted" || getStatus["timestamp"] == nil || len(getStatus) != 2 {
+	if !ok || getStatus["outcome"] != "accepted" || getStatus["timestamp"] == nil ||
+		getStatus["daily_units_remaining"] != float64(17) || len(getStatus) != 3 {
 		t.Fatalf("GET key status = %#v", get["audiobookdb_api_key_status"])
 	}
 	if _, exists := get["audiobookdb_api_key"]; exists || strings.Contains(fmt.Sprint(get), "request-secret") {
@@ -1334,7 +1426,8 @@ func TestAudiobookDBKeyStatusResponseShapeParity(t *testing.T) {
 		t.Fatal(err)
 	}
 	putStatus, ok := put["audiobookdb_api_key_status"].(map[string]any)
-	if !ok || putStatus["outcome"] != "accepted" || putStatus["timestamp"] != getStatus["timestamp"] || len(putStatus) != 2 {
+	if !ok || putStatus["outcome"] != "accepted" || putStatus["timestamp"] != getStatus["timestamp"] ||
+		putStatus["daily_units_remaining"] != float64(17) || len(putStatus) != 3 {
 		t.Fatalf("PUT key status = %#v, GET status = %#v", put["audiobookdb_api_key_status"], getStatus)
 	}
 	if strings.Contains(rec.Body.String(), "request-secret") {

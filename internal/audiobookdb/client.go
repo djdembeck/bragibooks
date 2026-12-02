@@ -11,6 +11,7 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,9 +29,13 @@ type Client struct {
 }
 
 // APIKeyStatus reports the latest response outcome for a request that sent a key.
+// DailyUnitsRemaining is set only when an accepted response carried the daily
+// rate-limit headers, so a rejected or unkeyed request cannot show a stale
+// balance.
 type APIKeyStatus struct {
-	Outcome   string    `json:"outcome"`
-	Timestamp time.Time `json:"timestamp"`
+	Outcome             string    `json:"outcome"`
+	Timestamp           time.Time `json:"timestamp"`
+	DailyUnitsRemaining *int64    `json:"daily_units_remaining,omitempty"`
 }
 
 type keyStatusTracker struct {
@@ -38,7 +43,33 @@ type keyStatusTracker struct {
 	status *APIKeyStatus
 }
 
-func (s *keyStatusTracker) record(code int, observed time.Time) {
+// maxSafeJSInt caps daily_units_remaining so JSON decoders in the browser do
+// not lose precision on a very large reported budget.
+const maxSafeJSInt = 1<<53 - 1
+
+// dailyUnitsRemaining reads the remaining daily cost units from the response
+// headers. Both headers must be present and describe the daily budget.
+// RateLimit-* headers belong to the short-term bucket, which has no daily
+// total. Zero is a real value. A malformed or negative budget yields nil.
+func dailyUnitsRemaining(header http.Header) *int64 {
+	if !strings.EqualFold(strings.TrimSpace(header.Get("X-RateLimit-Period")), "daily") {
+		return nil
+	}
+	raw := strings.TrimSpace(header.Get("X-RateLimit-Budget"))
+	if raw == "" {
+		return nil
+	}
+	units, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || units < 0 {
+		return nil
+	}
+	if units > maxSafeJSInt {
+		units = maxSafeJSInt
+	}
+	return &units
+}
+
+func (s *keyStatusTracker) record(code int, observed time.Time, dailyUnits *int64) {
 	outcome := ""
 	switch {
 	case code >= 200 && code < 300:
@@ -59,7 +90,14 @@ func (s *keyStatusTracker) record(code int, observed time.Time) {
 	// comparisons; JSON serialization strips it for display.
 	s.mu.Lock()
 	if s.status == nil || !s.status.Timestamp.After(observed) {
-		s.status = &APIKeyStatus{Outcome: outcome, Timestamp: observed}
+		// Only an accepted response reports the daily budget: the 429 secondary
+		// balance is contextual to that request, so it is not a quota reading.
+		next := &APIKeyStatus{Outcome: outcome, Timestamp: observed}
+		if outcome == "accepted" && dailyUnits != nil {
+			units := *dailyUnits
+			next.DailyUnitsRemaining = &units
+		}
+		s.status = next
 	}
 	s.mu.Unlock()
 }
@@ -71,6 +109,10 @@ func (s *keyStatusTracker) snapshot() *APIKeyStatus {
 		return nil
 	}
 	copy := *s.status
+	if copy.DailyUnitsRemaining != nil {
+		units := *copy.DailyUnitsRemaining
+		copy.DailyUnitsRemaining = &units
+	}
 	return &copy
 }
 
@@ -211,7 +253,11 @@ func (c *Client) do(ctx context.Context, req *http.Request, v interface{}) error
 		// before any later work, so a slow response cannot claim a newer time.
 		// time.Now() keeps Go's monotonic reading for the ordering comparison;
 		// .UTC() would strip it and fall back to wall-clock ordering.
-		c.status.record(resp.StatusCode, time.Now())
+		var dailyUnits *int64
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			dailyUnits = dailyUnitsRemaining(resp.Header)
+		}
+		c.status.record(resp.StatusCode, time.Now(), dailyUnits)
 	}
 
 	if resp.StatusCode >= 400 {

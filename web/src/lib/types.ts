@@ -199,6 +199,7 @@ export interface StatusCounts {
 export interface AudiobookDBAPIKeyStatus {
 	outcome: 'accepted' | 'rejected' | 'rate_limited';
 	timestamp: string;
+	daily_units_remaining?: number;
 }
 
 export interface Settings {

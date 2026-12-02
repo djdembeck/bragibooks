@@ -297,7 +297,7 @@ func TestAPIKeyStatusOutcomesAndIgnoredResponses(t *testing.T) {
 		previous := *status
 		responseCode.Store(http.StatusBadGateway)
 		request(client, server.URL)
-		if got := client.APIKeyStatus(); got == nil || *got != previous {
+		if got := client.APIKeyStatus(); !sameAPIKeyStatus(got, &previous) {
 			t.Fatalf("status changed after 502: got %#v, want %#v", got, previous)
 		}
 	}
@@ -327,22 +327,196 @@ func TestAPIKeyStatusOutcomesAndIgnoredResponses(t *testing.T) {
 	}
 }
 
+func TestAPIKeyStatusDailyUnitsRemaining(t *testing.T) {
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+	for _, tc := range []struct {
+		name    string
+		headers map[string]string
+		want    *int64
+	}{
+		{
+			name:    "daily budget",
+			headers: map[string]string{"X-RateLimit-Period": "daily", "X-RateLimit-Budget": "42"},
+			want:    new(int64(42)),
+		},
+		{
+			name:    "period is case and space insensitive",
+			headers: map[string]string{"X-RateLimit-Period": " Daily ", "X-RateLimit-Budget": "42"},
+			want:    new(int64(42)),
+		},
+		{
+			name:    "zero remaining is a value",
+			headers: map[string]string{"X-RateLimit-Period": "daily", "X-RateLimit-Budget": "0"},
+			want:    new(int64(0)),
+		},
+		{name: "missing headers"},
+		{name: "short-term bucket only", headers: map[string]string{"RateLimit-Remaining": "3"}},
+		{name: "budget without period", headers: map[string]string{"X-RateLimit-Budget": "42"}},
+		{name: "period without budget", headers: map[string]string{"X-RateLimit-Period": "daily"}},
+		{
+			name:    "wrong period",
+			headers: map[string]string{"X-RateLimit-Period": "hourly", "X-RateLimit-Budget": "42"},
+		},
+		{
+			name:    "negative budget",
+			headers: map[string]string{"X-RateLimit-Period": "daily", "X-RateLimit-Budget": "-1"},
+		},
+		{
+			name:    "malformed budget",
+			headers: map[string]string{"X-RateLimit-Period": "daily", "X-RateLimit-Budget": "12x"},
+		},
+		{
+			name:    "cap to safe JS integer",
+			headers: map[string]string{"X-RateLimit-Period": "daily", "X-RateLimit-Budget": "9007199254740993"},
+			want:    new(int64(maxSafeJSInt)),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				for key, value := range tc.headers {
+					w.Header().Set(key, value)
+				}
+				_, _ = w.Write([]byte(`{}`))
+			}))
+			defer server.Close()
+			client := NewClient("secret", server.URL)
+			request(t, client, server.URL)
+			status := client.APIKeyStatus()
+			if status == nil || status.Outcome != "accepted" || status.Timestamp.IsZero() {
+				t.Fatalf("status = %#v, want accepted with timestamp", status)
+			}
+			if !sameDailyUnits(status.DailyUnitsRemaining, tc.want) {
+				t.Fatalf("daily units = %v, want %v", status.DailyUnitsRemaining, tc.want)
+			}
+			encoded, err := json.Marshal(status)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if present := strings.Contains(string(encoded), `"daily_units_remaining"`); present != (tc.want != nil) {
+				t.Fatalf("status JSON = %s, want daily_units_remaining present=%v", encoded, tc.want != nil)
+			}
+		})
+	}
+}
+
+// TestAPIKeyStatusDailyUnitsTrackNewestResponse covers the balance living on
+// the same newest-wins record as the outcome: a valid reading is cleared by a
+// newer accepted response without the headers, and cannot leak into a newer
+// rejected or rate-limited outcome.
+func TestAPIKeyStatusDailyUnitsTrackNewestResponse(t *testing.T) {
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+	var responseCode atomic.Int32
+	responseCode.Store(http.StatusOK)
+	var budget atomic.Value
+	budget.Store("9")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if raw := budget.Load().(string); raw != "" {
+			w.Header().Set("X-RateLimit-Period", "daily")
+			w.Header().Set("X-RateLimit-Budget", raw)
+		}
+		w.WriteHeader(int(responseCode.Load()))
+	}))
+	defer server.Close()
+	client := NewClient("secret", server.URL)
+
+	request(t, client, server.URL)
+	status := client.APIKeyStatus()
+	if status == nil || status.DailyUnitsRemaining == nil || *status.DailyUnitsRemaining != 9 {
+		t.Fatalf("initial daily units = %#v, want 9", status)
+	}
+
+	budget.Store("")
+	request(t, client, server.URL)
+	status = client.APIKeyStatus()
+	if status == nil || status.Outcome != "accepted" || status.DailyUnitsRemaining != nil {
+		t.Fatalf("accepted response without headers kept a stale balance: %#v", status)
+	}
+
+	// A 429's secondary daily balance is contextual to that request. It must
+	// not replace the daily quota reading.
+	budget.Store("9")
+	responseCode.Store(http.StatusTooManyRequests)
+	request(t, client, server.URL)
+	status = client.APIKeyStatus()
+	if status == nil || status.Outcome != "rate_limited" || status.DailyUnitsRemaining != nil {
+		t.Fatalf("429 status = %#v, want rate_limited without a balance", status)
+	}
+
+	responseCode.Store(http.StatusUnauthorized)
+	request(t, client, server.URL)
+	status = client.APIKeyStatus()
+	if status == nil || status.Outcome != "rejected" || status.DailyUnitsRemaining != nil {
+		t.Fatalf("401 status = %#v, want rejected without a balance", status)
+	}
+}
+
+// TestAPIKeyStatusDailyUnitsOnlyForKeyedRequests keeps anonymous requests out
+// of the tracker even when the response carries a valid daily budget.
+func TestAPIKeyStatusDailyUnitsOnlyForKeyedRequests(t *testing.T) {
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-RateLimit-Period", "daily")
+		w.Header().Set("X-RateLimit-Budget", "5")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+	keyless := NewClient("", server.URL)
+	request(t, keyless, server.URL)
+	if got := keyless.APIKeyStatus(); got != nil {
+		t.Fatalf("keyless request recorded status %#v", got)
+	}
+}
+
+func sameDailyUnits(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+// sameAPIKeyStatus compares snapshots by value: DailyUnitsRemaining is a
+// pointer, so a struct comparison would compare addresses.
+func sameAPIKeyStatus(a, b *APIKeyStatus) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Outcome == b.Outcome && a.Timestamp.Equal(b.Timestamp) &&
+		sameDailyUnits(a.DailyUnitsRemaining, b.DailyUnitsRemaining)
+}
+
+func request(t *testing.T, c *Client, target string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, target, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c.do(req.Context(), req, nil)
+}
+
 func TestAPIKeyStatusKeepsNewestObservation(t *testing.T) {
 	// A stale response (earlier observation) that is written after a newer
 	// one must not overwrite it: the tracker keeps the newest observation.
 	s := &keyStatusTracker{}
 	newer := time.Now().UTC()
 	older := newer.Add(-time.Second)
-	s.record(http.StatusOK, newer)           // accepted at `newer`
-	s.record(http.StatusUnauthorized, older) // stale 401 observed earlier
-	if got := s.snapshot(); got == nil || got.Outcome != "accepted" || !got.Timestamp.Equal(newer) {
+	units := int64(12)
+	s.record(http.StatusOK, newer, &units)        // accepted at `newer`
+	s.record(http.StatusUnauthorized, older, nil) // stale 401 observed earlier
+	if got := s.snapshot(); got == nil || got.Outcome != "accepted" || !got.Timestamp.Equal(newer) ||
+		got.DailyUnitsRemaining == nil || *got.DailyUnitsRemaining != units {
 		t.Fatalf("stale observation overwrote newer status: %#v", got)
 	}
-	// A genuinely newer observation replaces the status.
+	// A genuinely newer observation replaces the status, and an accepted
+	// response without the daily headers clears the previous balance instead
+	// of inheriting it.
 	latest := newer.Add(time.Second)
-	s.record(http.StatusForbidden, latest)
-	if got := s.snapshot(); got == nil || got.Outcome != "rejected" || !got.Timestamp.Equal(latest) {
+	s.record(http.StatusForbidden, latest, nil)
+	if got := s.snapshot(); got == nil || got.Outcome != "rejected" || !got.Timestamp.Equal(latest) || got.DailyUnitsRemaining != nil {
 		t.Fatalf("newer observation not applied: %#v", got)
+	}
+	s.record(http.StatusOK, latest.Add(time.Second), nil)
+	if got := s.snapshot(); got == nil || got.Outcome != "accepted" || got.DailyUnitsRemaining != nil {
+		t.Fatalf("accepted response without headers inherited a balance: %#v", got)
 	}
 }
 
@@ -352,6 +526,8 @@ func TestAPIKeyStatusTracksLateSameKeyRequestOnly(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		close(started)
 		<-release
+		w.Header().Set("X-RateLimit-Period", "daily")
+		w.Header().Set("X-RateLimit-Budget", "11")
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer server.Close()
@@ -371,7 +547,8 @@ func TestAPIKeyStatusTracksLateSameKeyRequestOnly(t *testing.T) {
 	changedURL.ShareStatusFrom(old)
 	close(release)
 	<-done
-	if got := sameKey.APIKeyStatus(); got == nil || got.Outcome != "accepted" {
+	if got := sameKey.APIKeyStatus(); got == nil || got.Outcome != "accepted" ||
+		got.DailyUnitsRemaining == nil || *got.DailyUnitsRemaining != 11 {
 		t.Fatalf("same-key replacement missed late response: %#v", got)
 	}
 	if got := changedKey.APIKeyStatus(); got != nil {
