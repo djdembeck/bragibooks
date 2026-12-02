@@ -45,18 +45,30 @@ export const SAMPLE_METADATA_ID = SAMPLE_BOOK_ID;
  * Build the example metadata the engine's non-mutating preview endpoint
  * decodes (audio.SuppliedMetadata): arrays for people and genres, a numeric
  * year, plus the Bragi-shaped id samples (`metadata_id` and `book_id`).
- * People tokens are selected from the capability
- * vocabulary — plural preferred, singular only if the engine reports no
- * plural token — so the example matches what a real job sends (#479 ordered
- * people; #480 canonical {book_id}). `book_id` is a Bragi-shaped sample
+ * People samples are selected from the capability vocabulary — plural
+ * preferred, singular only if the engine reports no plural token — so the
+ * example matches what a real job sends (#479 ordered people; #480 canonical
+ * {book_id}). A plural sample is a joined string, but the wire field is the
+ * ordered people array: splitting at the documented ", " join keeps the
+ * first-person tokens ({author}, {narrator}) previewing one person (#585).
+ * `book_id` is a Bragi-shaped sample
  * rather than the engine's catalog-id example: the preview must show the
  * 12-character AudiobookDB id a job actually supplies.
  */
 export function buildSuppliedMetadata(tokens: EngineToken[]): Record<string, unknown> {
 	const value = (name: string) => tokens.find((t) => t.name === name)?.example ?? '';
 	const has = (name: string) => tokens.some((t) => t.name === name);
-	const people = (plural: string, singular: string) =>
-		[has(plural) ? value(plural) : value(singular)].filter(Boolean);
+	const people = (plural: string, singular: string): string[] => {
+		// The plural capability documents its example as the ordered names
+		// joined by ", " (the engine's own join), so splitting recovers the
+		// people array a job supplies. Sending the joined sample as a single
+		// entry makes the engine resolve the first-person token to every
+		// author (#585).
+		const joined = value(plural);
+		if (joined) return joined.split(', ').filter(Boolean);
+		const single = value(singular);
+		return single ? [single] : [];
+	};
 	const meta: Record<string, unknown> = {
 		title: value('title'),
 		authors: people('authors', 'author'),
