@@ -63,9 +63,11 @@ export function buildSuppliedMetadata(tokens: EngineToken[]): Record<string, unk
 		// joined by ", " (the engine's own join), so splitting recovers the
 		// people array a job supplies. Sending the joined sample as a single
 		// entry makes the engine resolve the first-person token to every
-		// author (#585).
-		const joined = value(plural);
-		if (joined) return joined.split(', ').filter(Boolean);
+		// author (#585). Presence, not a nonempty example, decides whether
+		// the plural token is sampled: an advertised token with a blank
+		// example yields no people, and the singular sample is only a
+		// fallback for a missing plural token.
+		if (has(plural)) return value(plural).split(', ').filter(Boolean);
 		const single = value(singular);
 		return single ? [single] : [];
 	};

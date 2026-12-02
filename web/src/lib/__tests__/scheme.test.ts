@@ -150,6 +150,17 @@ describe('buildSuppliedMetadata', () => {
 		expect(meta.narrators).toEqual(['The Narrator', 'Second Narrator']);
 	});
 
+	it('does not fall back to the singular sample when a plural token is advertised with a blank example', () => {
+		const meta = buildSuppliedMetadata([
+			{ name: 'author', value: 'first ordered author name', example: 'A. Author' },
+			{ name: 'authors', value: 'all ordered authors joined by ", "', example: '' }
+		]);
+		// The plural token is advertised, so its blank sample is the sample.
+		// Substituting the singular name would make {authors} preview a person
+		// the capability's own example does not carry.
+		expect(meta.authors).toEqual([]);
+	});
+
 	it('falls back to singular people tokens only when no plural token exists, and keeps arrays present even when empty', () => {
 		const meta = buildSuppliedMetadata(tokens); // only `author`, no `authors`/`narrator`
 		expect(meta.authors).toEqual(['A. Author']);
