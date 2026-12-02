@@ -740,6 +740,9 @@ describe('settings AudiobookDB API key status', () => {
 			audiobookdb_api_key_env_managed: false,
 			audiobookdb_api_key_status: null
 		});
+		// Mount already issues the /settings reads (the settings load plus the
+		// profile-load invalid-profile refresh); the save must add NONE.
+		const settingsCallsBefore = getMock.mock.calls.filter((call) => call[0] === '/settings').length;
 		const save = [...target.querySelectorAll<HTMLButtonElement>('button')].find((button) =>
 			button.textContent?.includes('Save settings')
 		);
@@ -750,7 +753,7 @@ describe('settings AudiobookDB API key status', () => {
 		expect(target.querySelector('[data-testid="audiobookdb-api-key-status"]')?.textContent).toContain(
 			'Not used yet since the server started or the key changed.'
 		);
-		expect(getMock.mock.calls.filter((call) => call[0] === '/settings')).toHaveLength(1);
+		expect(getMock.mock.calls.filter((call) => call[0] === '/settings')).toHaveLength(settingsCallsBefore);
 	});
 });
 
