@@ -899,11 +899,12 @@
 		<section class="settings-section" aria-labelledby="settings-index">
 			<h2 class="settings-section__title" id="settings-index">Source index</h2>
 			<div class="settings-grid">
-				<!-- Single-field section: span the 2-column grid (≥640px) so
-				     the row (label + status + Refresh) gets the full
-				     width. On the mobile single column, spanning the
-				     only track is a no-op. -->
-				<div class="settings-field col-span-2">
+				<!-- Single-field section: span every track so the row (label
+				     + status + Refresh) gets the full width. `col-span-full`
+				     (grid-column: 1 / -1) is required over a fixed span:
+				     the mobile grid has one explicit track, and `span 2`
+				     would create an implicit second track. -->
+				<div class="settings-field col-span-full">
 					<label class="settings-checkbox-row" for="indexing_enabled">
 						<input
 							id="indexing_enabled"
@@ -1092,7 +1093,7 @@
 					{/if}
 				</div>
 
-				<div class="settings-field col-span-2">
+				<div class="settings-field col-span-full">
 					<label for="file_mode" class="settings-label">Output file mode</label>
 					<select id="file_mode" bind:value={settings.file_mode} disabled={fileModePinned}>
 						<option value="copy">Copy — fresh file, source kept (default)</option>
@@ -1121,7 +1122,7 @@
 		<section class="settings-section" aria-labelledby="settings-metadata-writes">
 			<h2 class="settings-section__title" id="settings-metadata-writes">Metadata writes</h2>
 			<div class="settings-grid">
-				<div class="settings-field col-span-2">
+				<div class="settings-field col-span-full">
 					<p class="settings-help">
 						Choose which embedded metadata fields processing is allowed to write
 						into the finished m4b. Checked fields are updated from the matched
