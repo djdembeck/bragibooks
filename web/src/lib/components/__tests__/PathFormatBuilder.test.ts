@@ -1,4 +1,4 @@
-import { flushSync, mount, unmount, type Component } from 'svelte';
+import { flushSync, mount, tick, unmount, type Component } from 'svelte';
 import { SAMPLE_BOOK_ID, SAMPLE_METADATA_ID, setEngineTokens } from '#lib/scheme.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import PFBProbe from './PFBProbe.svelte';
@@ -178,6 +178,75 @@ describe('PathFormatBuilder pointer reorder and removal', () => {
 		x!.click();
 		flushSync();
 		expect(value()).toBe('{title}');
+
+		unmount(comp);
+		target.remove();
+	});
+
+	it('keeps the selected literal text marked after focus moves to the action row', () => {
+		const { target, comp } = mountProbe('PREFIX-{title}');
+		const text = target.querySelector<HTMLInputElement>('.pbf-text')!;
+		text.focus();
+		flushSync();
+		expect(text.getAttribute('data-selected')).toBe('true');
+
+		const remove = [...target.querySelectorAll<HTMLButtonElement>('.pbf-action')].find(
+			(b) => b.textContent === 'Remove'
+		)!;
+		remove.focus();
+		flushSync();
+		expect(document.activeElement).toBe(remove);
+		expect(text.getAttribute('data-selected')).toBe('true');
+
+		// The marker follows `sel`, not focus: selecting another part clears it.
+		target.querySelector<HTMLElement>('.pbf-strip .pbf-part')!.click();
+		flushSync();
+		expect(text.getAttribute('data-selected')).toBe('false');
+
+		unmount(comp);
+		target.remove();
+	});
+
+	it('moves keyboard focus to the live Move button when the activated one disables', async () => {
+		const { target, comp, value } = mountProbe('{author}{title}');
+		target.querySelector<HTMLElement>('.pbf-strip .pbf-part')!.click();
+		flushSync();
+		const [moveLeft, moveRight] = target.querySelectorAll<HTMLButtonElement>('.pbf-action');
+
+		moveRight.focus();
+		flushSync();
+		expect(document.activeElement).toBe(moveRight);
+		moveRight.click();
+		await tick();
+		flushSync();
+
+		expect(value()).toBe('{title}{author}');
+		expect(moveRight.disabled).toBe(true);
+		expect(moveLeft.disabled).toBe(false);
+		expect(document.activeElement).toBe(moveLeft);
+
+		unmount(comp);
+		target.remove();
+	});
+
+	it('parks keyboard focus on the palette when Remove deletes the final part', () => {
+		const { target, comp, value } = mountProbe('{title}');
+		target.querySelector<HTMLElement>('.pbf-strip .pbf-part')!.click();
+		flushSync();
+		const remove = [...target.querySelectorAll<HTMLButtonElement>('.pbf-action')].find(
+			(b) => b.textContent === 'Remove'
+		)!;
+		remove.focus();
+		flushSync();
+		expect(document.activeElement).toBe(remove);
+
+		remove.click();
+		flushSync();
+		expect(value()).toBe('');
+		expect(target.querySelector('.pbf-actions')).toBeNull();
+		const firstChip = target.querySelector<HTMLButtonElement>('.pbf-chip');
+		expect(firstChip).not.toBeNull();
+		expect(document.activeElement).toBe(firstChip);
 
 		unmount(comp);
 		target.remove();

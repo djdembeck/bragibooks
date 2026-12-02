@@ -173,17 +173,37 @@
 	// Pointer path for the same move the Alt/Meta+Arrow handler performs.
 	// Focus stays on the tapped control: a touch user moves several
 	// positions in a row, and yanking focus to the part would drop the
-	// button out from under the next tap.
+	// button out from under the next tap (and raise the on-screen keyboard
+	// for a literal text part).
 	function moveSelected(dir: -1 | 1) {
 		if (sel === null) return;
-		movePart(sel, dir);
+		const keyboard = document.activeElement?.classList.contains('pbf-action') ?? false;
+		if (!movePart(sel, dir)) return;
+		// At a boundary the activated button disables itself, which would
+		// drop keyboard focus to the document. Hand it to the move control
+		// that stays live on the other side. Deferred: the enabled state
+		// only reaches the DOM after the update, and a disabled button
+		// cannot take focus.
+		if (keyboard && (dir === 1 ? sel === parts.length - 1 : sel === 0)) {
+			const next = dir === 1 ? moveLeftEl : moveRightEl;
+			void tick().then(() => next?.focus());
+		}
 	}
 
 	// Selected-part removal also covers literal text parts, which have no
 	// inline × control (they are inputs, not chips).
 	function removeSelected() {
 		if (sel === null) return;
+		const keyboard = document.activeElement?.classList.contains('pbf-action') ?? false;
 		removeAt(sel);
+		// Removing the final part unmounts the row, and with it the focused
+		// Remove button. Park focus on the palette so the builder keeps a
+		// reachable target instead of falling back to the document.
+		if (keyboard && parts.length === 0) focusPalette();
+	}
+
+	function focusPalette() {
+		paletteEl?.querySelector<HTMLButtonElement>('.pbf-chip')?.focus();
 	}
 
 	function textInput(i: number) {
@@ -244,10 +264,13 @@
 	}
 
 	let stripEl: HTMLDivElement | undefined = $state();
+	let paletteEl: HTMLDivElement | undefined = $state();
+	let moveLeftEl: HTMLButtonElement | undefined = $state();
+	let moveRightEl: HTMLButtonElement | undefined = $state();
 </script>
 
 <div class="pbf">
-	<div class="pbf-palette" role="group" aria-label="Insert path parts">
+	<div class="pbf-palette" role="group" aria-label="Insert path parts" bind:this={paletteEl}>
 		{#each $engineTokens as token (token.name)}
 			<button type="button" class="pbf-chip pbf-chip--token" title={token.value} aria-label={`Insert ${token.name}`} onclick={() => insertToken(token.name)}>
 				{token.name}
@@ -280,6 +303,7 @@
 					class="pbf-text"
 					type="text"
 					data-idx={i}
+					data-selected={sel === i ? 'true' : 'false'}
 					value={p.value}
 					aria-label={`Path text ${i + 1} of ${parts.length}`}
 					oninput={textInput(i)}
@@ -298,8 +322,8 @@
 	     including literal text inputs that carry no inline ×. -->
 	{#if sel !== null && parts.length > 0}
 		<div class="pbf-actions" role="group" aria-label={`Selected part ${sel + 1} of ${parts.length}`}>
-			<button type="button" class="pbf-action" disabled={sel === 0} onclick={() => moveSelected(-1)}>Move left</button>
-			<button type="button" class="pbf-action" disabled={sel === parts.length - 1} onclick={() => moveSelected(1)}>Move right</button>
+			<button type="button" class="pbf-action" bind:this={moveLeftEl} disabled={sel === 0} onclick={() => moveSelected(-1)}>Move left</button>
+			<button type="button" class="pbf-action" bind:this={moveRightEl} disabled={sel === parts.length - 1} onclick={() => moveSelected(1)}>Move right</button>
 			<button type="button" class="pbf-action" onclick={removeSelected}>Remove</button>
 		</div>
 	{/if}
@@ -517,6 +541,14 @@
 		min-width: 3ch;
 		min-height: 1.75rem;
 		color: var(--text);
+	}
+
+	/* The action row targets `sel`, so a literal text part must keep a
+	   visible mark after focus moves to the row (tokens and separators get
+	   this from aria-pressed). */
+	.pbf-text[data-selected='true'] {
+		border-color: var(--workspace-action);
+		box-shadow: inset 0 0 0 1px var(--workspace-action);
 	}
 
 	.pbf-text:focus {
