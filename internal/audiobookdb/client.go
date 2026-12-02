@@ -50,11 +50,13 @@ func (s *keyStatusTracker) record(code int, observed time.Time) {
 	default:
 		return
 	}
-	// observed is the response-completion time (captured by the caller before
-	// this write), so it reflects observation order. Keep only the newest: a
-	// request that received its response first (e.g. a 401) cannot record an
-	// older outcome over a newer one (a 200) even if it pauses before the
-	// write and resumes later.
+	// observed is the response-completion time, captured by the caller with
+	// Go's monotonic clock reading intact, so the ordering below is immune to
+	// a host wall-clock rollback. Keep only the newest: a request that
+	// received its response first (e.g. a 401) cannot record an older outcome
+	// over a newer one (a 200) even if it pauses before the write and resumes
+	// later. The stored time keeps its monotonic reading for these
+	// comparisons; JSON serialization strips it for display.
 	s.mu.Lock()
 	if s.status == nil || !s.status.Timestamp.After(observed) {
 		s.status = &APIKeyStatus{Outcome: outcome, Timestamp: observed}
@@ -207,7 +209,9 @@ func (c *Client) do(ctx context.Context, req *http.Request, v interface{}) error
 	if sentAPIKey {
 		// Observation order: timestamp the moment the response is complete,
 		// before any later work, so a slow response cannot claim a newer time.
-		c.status.record(resp.StatusCode, time.Now().UTC())
+		// time.Now() keeps Go's monotonic reading for the ordering comparison;
+		// .UTC() would strip it and fall back to wall-clock ordering.
+		c.status.record(resp.StatusCode, time.Now())
 	}
 
 	if resp.StatusCode >= 400 {
