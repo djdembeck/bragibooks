@@ -353,15 +353,14 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// A deployment pin (PROCESSING_METADATA_FIELDS /
-	// PROCESSING_METADATA_CHAPTERS) outranks the settings stores: it stays
-	// authoritative for jobs while present (applyEnvPriority re-asserts it),
-	// so a save of the pinned value must not be persisted as if it had
-	// taken effect. The pinned key is dropped from this save BEFORE
-	// validation, so a stale client that posts a malformed value for the
-	// pinned key cannot 400 unrelated settings in the same PUT; GET
-	// reports the pin so the UI renders those controls read-only. Same
-	// env-managed contract as the API endpoint.
+	// A deployment pin (API_KEY_API_KEY) outranks the settings stores: it
+	// stays authoritative for the live AudiobookDB client while present
+	// (applyEnvPriority re-asserts it), so a submitted key is dropped from
+	// this save BEFORE validation — a stale client posting a malformed key
+	// cannot 400 unrelated settings in the same PUT — and the saved DB/YAML
+	// keys are preserved on the full-row write. GET reports the pin so the
+	// UI renders the field read-only. Same env-managed contract as the API
+	// endpoint.
 	if h.svc.Config.APIKeyEnvManaged() {
 		req.AudiobookdbAPIKey = nil
 	}
@@ -372,6 +371,15 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if fileModePinned {
 		req.FileMode = nil
 	}
+	// A deployment pin (PROCESSING_METADATA_FIELDS /
+	// PROCESSING_METADATA_CHAPTERS) outranks the settings stores: it stays
+	// authoritative for jobs while present (applyEnvPriority re-asserts it),
+	// so a save of the pinned value must not be persisted as if it had
+	// taken effect. The pinned key is dropped from this save BEFORE
+	// validation, so a stale client that posts a malformed value for the
+	// pinned key cannot 400 unrelated settings in the same PUT; GET
+	// reports the pin so the UI renders those controls read-only. Same
+	// env-managed contract as the API endpoint.
 	fieldsPinned, chaptersPinned := h.svc.Config.MetadataEnvManaged()
 	if fieldsPinned {
 		req.MetadataFields = nil
