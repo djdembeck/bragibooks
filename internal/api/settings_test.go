@@ -1234,6 +1234,14 @@ func TestSavedAudiobookDBKeySurvivesEnvPinnedWrites(t *testing.T) {
 	if !strings.Contains(string(yaml), "saved-yaml-key-secret") {
 		t.Errorf("unrelated save removed the saved YAML key: %s", yaml)
 	}
+	// The pin's live half: requests must keep authenticating with the
+	// deployment key, not the preserved saved value, after the pinned save.
+	if got := h.svc.Config.Config().APIKey.APIKey; got != "deployment-key-secret" {
+		t.Errorf("pinned save changed the live config key to %q, want the env key", got)
+	}
+	if got := h.getAudiobookDB().APIKey; got != "deployment-key-secret" {
+		t.Errorf("pinned save changed the live client key to %q, want the env key", got)
+	}
 
 	for _, endpoint := range []string{"enable", "disable", "enable", "regenerate"} {
 		code, got = settingsRoundTrip(t, h, http.MethodPost, "/api/settings/api-endpoint/"+endpoint)

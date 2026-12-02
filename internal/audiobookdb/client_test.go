@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -259,7 +260,14 @@ func (t responseTransport) RoundTrip(*http.Request) (*http.Response, error) { re
 
 func TestAPIKeyStatusOutcomesAndIgnoredResponses(t *testing.T) {
 	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusAccepted) }))
+	// The response code is swapped per case through an atomic: the server's
+	// connection goroutine reads the handler per request, so reassigning
+	// server.Config.Handler after start would race with it under -race.
+	var responseCode atomic.Int32
+	responseCode.Store(http.StatusAccepted)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(int(responseCode.Load()))
+	}))
 	defer server.Close()
 	client := NewClient("secret", server.URL)
 	request := func(c *Client, target string) {
@@ -279,14 +287,14 @@ func TestAPIKeyStatusOutcomesAndIgnoredResponses(t *testing.T) {
 		{http.StatusForbidden, "rejected"},
 		{http.StatusTooManyRequests, "rate_limited"},
 	} {
-		server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(tc.code) })
+		responseCode.Store(int32(tc.code))
 		request(client, server.URL)
 		status := client.APIKeyStatus()
 		if status == nil || status.Outcome != tc.want || status.Timestamp.IsZero() {
 			t.Fatalf("status after %d = %#v, want %q with timestamp", tc.code, status, tc.want)
 		}
 		previous := *status
-		server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) })
+		responseCode.Store(http.StatusBadGateway)
 		request(client, server.URL)
 		if got := client.APIKeyStatus(); got == nil || *got != previous {
 			t.Fatalf("status changed after 502: got %#v, want %#v", got, previous)
