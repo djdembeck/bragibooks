@@ -24,6 +24,65 @@ type Client struct {
 
 	csrfMu  sync.Mutex
 	csrfTok string
+	status  *keyStatusTracker
+}
+
+// APIKeyStatus reports the latest response outcome for a request that sent a key.
+type APIKeyStatus struct {
+	Outcome   string    `json:"outcome"`
+	Timestamp time.Time `json:"timestamp"`
+}
+
+type keyStatusTracker struct {
+	mu     sync.RWMutex
+	status *APIKeyStatus
+}
+
+func (s *keyStatusTracker) record(code int) {
+	outcome := ""
+	switch {
+	case code >= 200 && code < 300:
+		outcome = "accepted"
+	case code == http.StatusUnauthorized || code == http.StatusForbidden:
+		outcome = "rejected"
+	case code == http.StatusTooManyRequests:
+		outcome = "rate_limited"
+	default:
+		return
+	}
+	status := &APIKeyStatus{Outcome: outcome, Timestamp: time.Now().UTC()}
+	s.mu.Lock()
+	s.status = status
+	s.mu.Unlock()
+}
+
+func (s *keyStatusTracker) snapshot() *APIKeyStatus {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.status == nil {
+		return nil
+	}
+	copy := *s.status
+	return &copy
+}
+
+// APIKeySet reports whether this client sends an API key.
+func (c *Client) APIKeySet() bool { return c != nil && c.APIKey != "" }
+
+// APIKeyStatus returns a copy of the latest tracked keyed-request outcome.
+func (c *Client) APIKeyStatus() *APIKeyStatus {
+	if c == nil || c.status == nil {
+		return nil
+	}
+	return c.status.snapshot()
+}
+
+// ShareStatusFrom reuses previous's tracker when both clients use the same key.
+// In-flight requests on previous then update the status seen by this client.
+func (c *Client) ShareStatusFrom(previous *Client) {
+	if c != nil && previous != nil && c.APIKey == previous.APIKey {
+		c.status = previous.status
+	}
 }
 
 // StatusError carries an upstream HTTP status code and response body.
@@ -64,6 +123,7 @@ func NewClient(apiKey string, baseURL string) *Client {
 	c := &Client{
 		APIKey:  apiKey,
 		baseURL: baseURL,
+		status:  &keyStatusTracker{},
 	}
 	c.http = &http.Client{
 		Timeout: 30 * time.Second,
@@ -121,6 +181,7 @@ func (c *Client) do(ctx context.Context, req *http.Request, v interface{}) error
 		}
 		req.Header.Set("X-CSRF-Token", token)
 	}
+	sentAPIKey := req.Header.Get("X-API-Key") != ""
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "Bragibooks/1.0 (+https://github.com/djdembeck/bragibooks)")
 
@@ -133,6 +194,9 @@ func (c *Client) do(ctx context.Context, req *http.Request, v interface{}) error
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return fmt.Errorf("audiobookdb read response: %w", err)
+	}
+	if sentAPIKey {
+		c.status.record(resp.StatusCode)
 	}
 
 	if resp.StatusCode >= 400 {

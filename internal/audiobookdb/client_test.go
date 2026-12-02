@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -245,4 +246,114 @@ func TestGetBookByASINRejectsInvalidASIN(t *testing.T) {
 			t.Errorf("GetBookByASIN(%q) err = %v; want ErrInvalidASIN", asin, err)
 		}
 	}
+}
+
+type failingBody struct{}
+
+func (failingBody) Read([]byte) (int, error) { return 0, errors.New("read failed") }
+func (failingBody) Close() error             { return nil }
+
+type responseTransport struct{ response *http.Response }
+
+func (t responseTransport) RoundTrip(*http.Request) (*http.Response, error) { return t.response, nil }
+
+func TestAPIKeyStatusOutcomesAndIgnoredResponses(t *testing.T) {
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusAccepted) }))
+	defer server.Close()
+	client := NewClient("secret", server.URL)
+	request := func(c *Client, target string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, target, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.do(req.Context(), req, nil)
+	}
+	for _, tc := range []struct {
+		code int
+		want string
+	}{
+		{http.StatusAccepted, "accepted"},
+		{http.StatusUnauthorized, "rejected"},
+		{http.StatusForbidden, "rejected"},
+		{http.StatusTooManyRequests, "rate_limited"},
+	} {
+		server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(tc.code) })
+		request(client, server.URL)
+		status := client.APIKeyStatus()
+		if status == nil || status.Outcome != tc.want || status.Timestamp.IsZero() {
+			t.Fatalf("status after %d = %#v, want %q with timestamp", tc.code, status, tc.want)
+		}
+		previous := *status
+		server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) })
+		request(client, server.URL)
+		if got := client.APIKeyStatus(); got == nil || *got != previous {
+			t.Fatalf("status changed after 502: got %#v, want %#v", got, previous)
+		}
+	}
+
+	keyless := NewClient("", server.URL)
+	request(keyless, server.URL)
+	if got := keyless.APIKeyStatus(); got != nil {
+		t.Errorf("keyless request recorded status %#v", got)
+	}
+
+	readFailure := NewClient("secret", server.URL)
+	readFailure.http.Transport = responseTransport{response: &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       failingBody{},
+		Header:     make(http.Header),
+		Request:    &http.Request{URL: mustURL(t, server.URL)},
+	}}
+	request(readFailure, server.URL)
+	if got := readFailure.APIKeyStatus(); got != nil {
+		t.Errorf("response-read error recorded status %#v", got)
+	}
+
+	networkFailure := NewClient("secret", "http://127.0.0.1:0")
+	request(networkFailure, "http://127.0.0.1:0")
+	if got := networkFailure.APIKeyStatus(); got != nil {
+		t.Errorf("network error recorded status %#v", got)
+	}
+}
+
+func TestAPIKeyStatusTracksLateSameKeyRequestOnly(t *testing.T) {
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+	started, release := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(started)
+		<-release
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	old := NewClient("same-key", server.URL)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		req, _ := http.NewRequest(http.MethodGet, server.URL, nil)
+		_ = old.do(req.Context(), req, nil)
+	}()
+	<-started
+	sameKey := NewClient("same-key", server.URL)
+	sameKey.ShareStatusFrom(old)
+	changedKey := NewClient("new-key", server.URL)
+	changedKey.ShareStatusFrom(old)
+	close(release)
+	<-done
+	if got := sameKey.APIKeyStatus(); got == nil || got.Outcome != "accepted" {
+		t.Fatalf("same-key replacement missed late response: %#v", got)
+	}
+	if got := changedKey.APIKeyStatus(); got != nil {
+		t.Fatalf("changed-key replacement inherited old status: %#v", got)
+	}
+}
+
+func mustURL(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u
 }

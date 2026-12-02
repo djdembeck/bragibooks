@@ -805,3 +805,31 @@ func TestLoadSettingsFromFileModeYAMLOverride(t *testing.T) {
 		t.Fatalf("FileMode = %q, want the YAML key's 'symlink'", got)
 	}
 }
+
+func TestLoadAudiobookDBKeyPrecedenceAfterPinnedWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name, yamlContent, dbKey, want string
+	}{
+		{name: "preserved YAML key", yamlContent: "api_key:\n  api_key: yaml-saved-key\n", dbKey: "db-saved-key", want: "yaml-saved-key"},
+		{name: "preserved DB key without YAML key", yamlContent: "processing:\n  num_cpus: 1\n", dbKey: "db-saved-key", want: "db-saved-key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("API_KEY_API_KEY", "")
+			dbh, cm := newStartupTestEnv(t)
+			yamlPath := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(yamlPath, []byte(tc.yamlContent), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := cm.LoadFrom(yamlPath); err != nil {
+				t.Fatalf("load YAML: %v", err)
+			}
+			if _, err := dbh.Exec("UPDATE settings SET audiobookdb_api_key = ? WHERE id = 1", tc.dbKey); err != nil {
+				t.Fatal(err)
+			}
+			loadSettingsFromDB(dbh, cm)
+			if got := cm.Config().APIKey.APIKey; got != tc.want {
+				t.Fatalf("startup API key = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

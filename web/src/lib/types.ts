@@ -196,8 +196,16 @@ export interface StatusCounts {
 	};
 }
 
+export interface AudiobookDBAPIKeyStatus {
+	outcome: 'accepted' | 'rejected' | 'rate_limited';
+	timestamp: string;
+}
+
 export interface Settings {
 	audiobookdb_api_key?: string;
+	audiobookdb_api_key_set?: boolean;
+	audiobookdb_api_key_env_managed?: boolean;
+	audiobookdb_api_key_status?: AudiobookDBAPIKeyStatus | null;
 	audiobookdb_base_url?: string;
 	m4b_merge_binary: string;
 	input_dir: string;

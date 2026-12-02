@@ -360,6 +360,9 @@
 				settings.m4b_merge_version = updated.m4b_merge_version;
 				settings.file_mode = updated.file_mode ?? settings.file_mode;
 				settings.file_mode_pinned = updated.file_mode_pinned ?? settings.file_mode_pinned;
+				settings.audiobookdb_api_key_set = updated.audiobookdb_api_key_set;
+				settings.audiobookdb_api_key_env_managed = updated.audiobookdb_api_key_env_managed;
+				settings.audiobookdb_api_key_status = updated.audiobookdb_api_key_status ?? null;
 				// An engine-binary swap in this save re-derives the
 				// invalid-profile list server-side; copy it so the repair
 				// list tracks the live engine (the PUT response carries it
@@ -1216,7 +1219,26 @@
 			<h2 class="settings-section__title" id="settings-audiobookdb">AudiobookDB</h2>
 			<div class="settings-field">
 				<label for="audiobookdb_api_key" class="settings-label">API key</label>
-				<input id="audiobookdb_api_key" type="password" bind:value={settings.audiobookdb_api_key} placeholder="Optional" />
+				<input id="audiobookdb_api_key" type="password" bind:value={settings.audiobookdb_api_key} placeholder="Optional" disabled={settings.audiobookdb_api_key_env_managed === true} />
+				<p class="settings-help">
+					{#if settings.audiobookdb_api_key_env_managed}
+						Set by the API_KEY_API_KEY environment variable, which overrides any key saved here.
+					{:else if settings.audiobookdb_api_key_set}
+						A key is saved.
+					{:else}
+						No key saved. Requests use anonymous rate limits.
+					{/if}
+				</p>
+				{#if settings.audiobookdb_api_key_set}
+					<p class="settings-help" data-testid="audiobookdb-api-key-status">
+						{#if settings.audiobookdb_api_key_status}
+							{#if settings.audiobookdb_api_key_status.outcome === 'accepted'}Accepted (2xx){:else if settings.audiobookdb_api_key_status.outcome === 'rejected'}Rejected (401/403){:else}Rate limited (429){/if}
+							· <time datetime={settings.audiobookdb_api_key_status.timestamp}>{new Date(settings.audiobookdb_api_key_status.timestamp).toLocaleString()}</time>
+						{:else}
+							Not used yet since the server started or the key changed.
+						{/if}
+					</p>
+				{/if}
 				<p class="settings-help">Optional key for better rate limits on audiobookdb.org.</p>
 				<details class="apikey-help">
 					<summary class="apikey-help__summary">How to get an API key</summary>

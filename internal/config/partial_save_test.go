@@ -537,3 +537,13 @@ func TestStoredMetadataSelectionShapes(t *testing.T) {
 		})
 	}
 }
+
+func TestAPIKeyEnvManaged(t *testing.T) {
+	cm := NewConfigManager()
+	for _, value := range []string{"", "   ", "key"} {
+		t.Setenv("API_KEY_API_KEY", value)
+		if got, want := cm.APIKeyEnvManaged(), value != ""; got != want {
+			t.Errorf("APIKeyEnvManaged() with %q = %v, want %v", value, got, want)
+		}
+	}
+}

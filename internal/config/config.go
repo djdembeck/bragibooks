@@ -366,6 +366,12 @@ func (cm *ConfigManager) Store(cfg *Config) {
 	cm.cfg.Store(cfg)
 }
 
+// APIKeyEnvManaged reports whether API_KEY_API_KEY is set to a non-empty value.
+// When true, the key is deployment-managed and settings saves cannot replace it.
+func (cm *ConfigManager) APIKeyEnvManaged() bool {
+	return os.Getenv("API_KEY_API_KEY") != ""
+}
+
 // APIEndpointEnvManaged reports whether the SERVER_API_ENDPOINT_ENABLED
 // env var is set (to any non-empty value). When true the enabled flag is
 // deployment-managed: the UI enable/disable endpoints must refuse and the

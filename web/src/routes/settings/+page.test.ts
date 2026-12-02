@@ -81,7 +81,10 @@ function settingsFixture(): Settings {
 		output_scheme: '{author}/{title}',
 		region: 'us',
 		indexing_enabled: true,
-		file_mode: 'copy'
+		file_mode: 'copy',
+		audiobookdb_api_key_set: false,
+		audiobookdb_api_key_env_managed: false,
+		audiobookdb_api_key_status: null
 	};
 }
 
@@ -657,3 +660,97 @@ describe('settings save result at the save bar', () => {
 		expect(status().textContent).not.toContain('Settings saved.');
 	});
 });
+
+describe('settings AudiobookDB API key status', () => {
+		let target: HTMLElement;
+		let component: Record<string, any> | undefined;
+
+	beforeEach(() => {
+		vi.useFakeTimers();
+		getMock.mockReset();
+		putMock.mockReset();
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return settingsFixture();
+			if (path === '/output-profiles') return { profiles: [] };
+			return {};
+		});
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		if (component) unmount(component);
+		target.remove();
+		vi.useRealTimers();
+	});
+
+	async function mountPage(overrides: Partial<Settings> = {}) {
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), ...overrides };
+			if (path === '/output-profiles') return { profiles: [] };
+			return {};
+		});
+		component = mount(SettingsPage, { target });
+		flushSync();
+		await vi.advanceTimersByTimeAsync(250);
+	}
+
+	it('shows anonymous-rate-limit guidance when no key is saved', async () => {
+		await mountPage();
+		expect(target.textContent).toContain('No key saved. Requests use anonymous rate limits.');
+		expect(target.querySelector('[data-testid="audiobookdb-api-key-status"]')).toBeNull();
+	});
+
+	it('locks an environment-managed key and shows its exact source message', async () => {
+		await mountPage({ audiobookdb_api_key_set: true, audiobookdb_api_key_env_managed: true });
+		const input = target.querySelector<HTMLInputElement>('#audiobookdb_api_key');
+		expect(input?.disabled).toBe(true);
+		expect(target.textContent).toContain(
+			'Set by the API_KEY_API_KEY environment variable, which overrides any key saved here.'
+		);
+		expect(target.textContent).toContain('Not used yet since the server started or the key changed.');
+	});
+
+	it('shows a saved key outcome and timestamp for each response class', async () => {
+		const timestamp = '2026-11-30T15:42:07.123Z';
+		for (const [outcome, label] of [
+			['accepted', 'Accepted (2xx)'],
+			['rejected', 'Rejected (401/403)'],
+			['rate_limited', 'Rate limited (429)']
+		] as const) {
+			if (component) unmount(component);
+			target.replaceChildren();
+			await mountPage({ audiobookdb_api_key_set: true, audiobookdb_api_key_status: { outcome, timestamp } });
+			const status = target.querySelector('[data-testid="audiobookdb-api-key-status"]');
+			expect(target.textContent).toContain('A key is saved.');
+			expect(status?.textContent).toContain(label);
+			expect(status?.querySelector('time')?.getAttribute('datetime')).toBe(timestamp);
+			expect(status?.textContent).toContain(new Date(timestamp).toLocaleString());
+		}
+	});
+
+	it('applies null status from PUT immediately without reloading', async () => {
+		await mountPage({
+			audiobookdb_api_key_set: true,
+			audiobookdb_api_key_status: { outcome: 'accepted', timestamp: '2026-11-30T15:42:07.123Z' }
+		});
+		putMock.mockResolvedValue({
+			...settingsFixture(),
+			audiobookdb_api_key_set: true,
+			audiobookdb_api_key_env_managed: false,
+			audiobookdb_api_key_status: null
+		});
+		const save = [...target.querySelectorAll<HTMLButtonElement>('button')].find((button) =>
+			button.textContent?.includes('Save settings')
+		);
+		if (!save) throw new Error('Save settings button not rendered');
+		save.click();
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(target.querySelector('[data-testid="audiobookdb-api-key-status"]')?.textContent).toContain(
+			'Not used yet since the server started or the key changed.'
+		);
+		expect(getMock.mock.calls.filter((call) => call[0] === '/settings')).toHaveLength(1);
+	});
+});
+
