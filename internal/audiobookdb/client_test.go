@@ -347,6 +347,8 @@ func TestAPIKeyStatusTracksLateSameKeyRequestOnly(t *testing.T) {
 	sameKey.ShareStatusFrom(old)
 	changedKey := NewClient("new-key", server.URL)
 	changedKey.ShareStatusFrom(old)
+	changedURL := NewClient("same-key", server.URL+"/other")
+	changedURL.ShareStatusFrom(old)
 	close(release)
 	<-done
 	if got := sameKey.APIKeyStatus(); got == nil || got.Outcome != "accepted" {
@@ -354,6 +356,9 @@ func TestAPIKeyStatusTracksLateSameKeyRequestOnly(t *testing.T) {
 	}
 	if got := changedKey.APIKeyStatus(); got != nil {
 		t.Fatalf("changed-key replacement inherited old status: %#v", got)
+	}
+	if got := changedURL.APIKeyStatus(); got != nil {
+		t.Fatalf("base-URL-only change inherited old endpoint's status: %#v", got)
 	}
 }
 

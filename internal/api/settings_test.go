@@ -1302,6 +1302,10 @@ func TestAudiobookDBKeyStatusResponseShapeParity(t *testing.T) {
 	defer server.Close()
 	cfg := *h.svc.Config.Config()
 	cfg.APIKey.APIKey = "request-secret"
+	// The replacement client is built from the config base URL on save; point
+	// it at the same endpoint as the live client so the save shares the
+	// recorded status (a base-URL change would reset it, which is intended).
+	cfg.APIKey.BaseURL = server.URL
 	h.svc.Config.Store(&cfg)
 	client := audiobookdb.NewClient("request-secret", server.URL)
 	h.svc.AudiobookDB.Store(client)

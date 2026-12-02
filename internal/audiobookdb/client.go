@@ -50,9 +50,15 @@ func (s *keyStatusTracker) record(code int) {
 	default:
 		return
 	}
-	status := &APIKeyStatus{Outcome: outcome, Timestamp: time.Now().UTC()}
+	// Assign the timestamp under the lock and keep the newer of the two so a
+	// request paused before its write cannot record an older result over a
+	// newer one (timestamp order stays monotonic).
 	s.mu.Lock()
-	s.status = status
+	now := time.Now().UTC()
+	if s.status != nil && s.status.Timestamp.After(now) {
+		now = s.status.Timestamp
+	}
+	s.status = &APIKeyStatus{Outcome: outcome, Timestamp: now}
 	s.mu.Unlock()
 }
 
@@ -77,10 +83,13 @@ func (c *Client) APIKeyStatus() *APIKeyStatus {
 	return c.status.snapshot()
 }
 
-// ShareStatusFrom reuses previous's tracker when both clients use the same key.
-// In-flight requests on previous then update the status seen by this client.
+// ShareStatusFrom reuses previous's tracker when both clients use the same key
+// against the same endpoint. In-flight requests on previous then update the
+// status seen by this client. A base-URL-only change keeps the previous host's
+// outcome from showing up next to a new, untested endpoint: the trackers are
+// only shared when the endpoint matches too.
 func (c *Client) ShareStatusFrom(previous *Client) {
-	if c != nil && previous != nil && c.APIKey == previous.APIKey {
+	if c != nil && previous != nil && c.APIKey == previous.APIKey && c.baseURL == previous.baseURL {
 		c.status = previous.status
 	}
 }
