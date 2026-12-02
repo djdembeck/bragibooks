@@ -1,6 +1,6 @@
 import { flushSync, mount, unmount, type Component } from 'svelte';
 import { SAMPLE_BOOK_ID, SAMPLE_METADATA_ID, setEngineTokens } from '#lib/scheme.js';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import PFBProbe from './PFBProbe.svelte';
 
 const { postMock } = vi.hoisted(() => ({ postMock: vi.fn() }));
@@ -92,4 +92,94 @@ describe('PathFormatBuilder example root', () => {
 		target.remove();
 	});
 
+});
+
+describe('PathFormatBuilder pointer reorder and removal', () => {
+	beforeEach(() => {
+		setEngineTokens([
+			{ name: 'title', value: 'title', example: 'T' },
+			{ name: 'author', value: 'author', example: 'A' }
+		]);
+		postMock.mockResolvedValue({ relative_path: 'x' });
+	});
+
+	function mountProbe(initial: string) {
+		let seen = initial;
+		const target = document.createElement('div');
+		document.body.appendChild(target);
+		const comp = mount(PFBProbe as Component, {
+			target,
+			props: {
+				value: initial,
+				initialOutputDir: '/out',
+				onInit: () => {},
+				onValue: (v: string) => (seen = v)
+			}
+		});
+		flushSync();
+		return { target, comp, value: () => seen };
+	}
+
+	/** The action row only exists once a part is selected. */
+	it('reorders a selected part with the Move buttons, with boundary buttons disabled', () => {
+		const { target, comp, value } = mountProbe('{author}/{title}');
+		const chips = target.querySelectorAll<HTMLElement>('.pbf-strip .pbf-part');
+		// author, separator, title — the separator is a movable part too.
+		expect(chips.length).toBe(3);
+
+		chips[0].click();
+		flushSync();
+		const actions = target.querySelectorAll<HTMLButtonElement>('.pbf-actions .pbf-action');
+		expect([...actions].map((b) => b.textContent)).toEqual(['Move left', 'Move right', 'Remove']);
+		expect(actions[0].disabled).toBe(true); // first part cannot move left
+		expect(actions[1].disabled).toBe(false);
+
+		// Two moves carry the selected token past the separator and past the
+		// other token, i.e. a real reorder, not just a selection change.
+		actions[1].click();
+		flushSync();
+		expect(value()).toBe('/{author}{title}');
+		actions[1].click();
+		flushSync();
+		expect(value()).toBe('/{title}{author}');
+		expect(actions[1].disabled).toBe(true); // now last part
+
+		actions[0].click();
+		flushSync();
+		expect(value()).toBe('/{author}{title}'); // moving left reverses the swap
+		unmount(comp);
+		target.remove();
+	});
+
+	it('removes a literal text part, which has no inline ×', () => {
+		const { target, comp, value } = mountProbe('PREFIX-{title}');
+		const text = target.querySelector<HTMLInputElement>('.pbf-text');
+		expect(text).not.toBeNull();
+		text!.focus();
+		flushSync();
+
+		const remove = [...target.querySelectorAll<HTMLButtonElement>('.pbf-actions .pbf-action')].find(
+			(b) => b.textContent === 'Remove'
+		);
+		expect(remove).toBeDefined();
+		remove!.click();
+		flushSync();
+		expect(value()).toBe('{title}');
+
+		unmount(comp);
+		target.remove();
+	});
+
+	it('removes the tapped part through the inline × without selecting it', () => {
+		const { target, comp, value } = mountProbe('{author}{title}');
+		const chips = target.querySelectorAll<HTMLElement>('.pbf-strip .pbf-part');
+		const x = chips[0].querySelector<HTMLElement>('.pbf-x');
+		expect(x).not.toBeNull();
+		x!.click();
+		flushSync();
+		expect(value()).toBe('{title}');
+
+		unmount(comp);
+		target.remove();
+	});
 });
