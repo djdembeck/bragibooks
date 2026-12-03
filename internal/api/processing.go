@@ -1709,19 +1709,28 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 	// the job no longer names as its destination. Re-verify every recorded
 	// identity before the engine consumes the files (a changed or substituted
 	// archive entry fails closed), and authorize their roots for file-mode
-	// finalization — the same rooted guarantees as reprocess provenance.
+	// finalization — the same rooted guarantees as reprocess provenance. The
+	// digest and destination probe are captured from the SAME verified
+	// handle, so a successful relocation can be reconciled afterwards.
+	type archivedRunInput struct {
+		in       movedSourceProvenance
+		evidence reprocessContentEvidence
+		before   completedEntryProbe
+	}
 	archiveRoots := make([]string, 0, 1)
+	var archivedRun []archivedRunInput
 	if args.ArchivedInputs != nil {
 		if len(args.ArchivedInputs.Inputs) != len(args.SrcPaths) {
 			failInvalidStored(errors.New("archived inputs do not match the queued inputs"))
 			return
 		}
+		archivedRun = make([]archivedRunInput, 0, len(args.ArchivedInputs.Inputs))
 		for i, in := range args.ArchivedInputs.Inputs {
 			if in.Identity == (audio.FileIdentity{}) {
 				failInvalidStored(errors.New("archived input has no verified file identity"))
 				return
 			}
-			path, _, _, err := verifyMovedSourceContent(runCtx, in, false)
+			path, _, evidence, err := verifyMovedSourceContent(runCtx, in, completedDir != "")
 			if err != nil {
 				failInvalidStored(fmt.Errorf("archived input is no longer valid: %w", err))
 				return
@@ -1730,6 +1739,11 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 				failInvalidStored(errors.New("archived input path does not match the queued input"))
 				return
 			}
+			archivedRun = append(archivedRun, archivedRunInput{
+				in:       in,
+				evidence: evidence,
+				before:   probeCompletedEntry(completedDir, filepath.Base(args.SrcPaths[i])),
+			})
 			archiveRoots = append(archiveRoots, in.Root)
 		}
 	}
@@ -1845,6 +1859,26 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 			args.ReprocessInput = &reconciled
 			args.SrcPaths = paths
 		}
+	}
+	// A successful run may have moved an archived input into THIS job's
+	// completed directory. Re-point the archive record at the verified new
+	// location (an identity-matched rename, or a copy whose digest matches the
+	// bytes captured from the verified handle) so the next queue or reprocess
+	// attempt re-verifies the same file instead of failing closed. A changed,
+	// unreadable, or ambiguous entry leaves the record untouched.
+	if args.ArchivedInputs != nil && completedDir != "" && len(archivedRun) == len(args.SrcPaths) {
+		inputs := append([]movedSourceProvenance(nil), args.ArchivedInputs.Inputs...)
+		paths := append([]string(nil), args.SrcPaths...)
+		for i, run := range archivedRun {
+			reconciled, moved, ok := reconcileReprocessInputAfterRun(run.in, []string{paths[i]}, completedDir, run.evidence, run.before)
+			if !ok || len(moved) != 1 {
+				continue
+			}
+			inputs[i] = reconciled
+			paths[i] = moved[0]
+		}
+		args.ArchivedInputs = &archivedInputs{SourcePath: args.ArchivedInputs.SourcePath, Inputs: inputs}
+		args.SrcPaths = paths
 	}
 	argsJSON, argsJSONErr := json.Marshal(args)
 	txErr := argsJSONErr
@@ -2415,6 +2449,22 @@ func verifyArchivedInputs(ctx context.Context, record *archivedInputs, srcPaths 
 	return true
 }
 
+// archivedJobInputs resolves a recorded run's frozen archive association.
+// present reports that the row was queued by the queue fallback; verified
+// reports that every recorded input still matches its root and identity. A
+// present-but-unverified record must be refused by the caller: falling back
+// to a basename match could accept a substituted file.
+func archivedJobInputs(ctx context.Context, args jobArgs) (paths []string, record *archivedInputs, present, verified bool) {
+	record = args.ArchivedInputs
+	if record == nil {
+		return nil, nil, false, false
+	}
+	if len(record.Inputs) != len(args.SrcPaths) || !verifyArchivedInputs(ctx, record, args.SrcPaths) {
+		return nil, record, true, false
+	}
+	return args.SrcPaths, record, true, true
+}
+
 // verifiedCompletedInput records a completed-directory entry as an archived
 // input: it resolves the entry under a rooted, no-follow handle, refuses a
 // symlink or non-regular file, and binds the CURRENT identity so the worker
@@ -2465,16 +2515,18 @@ func (h *Handler) queuedFallbackInputs(ctx context.Context, bookID int64, srcDir
 	if prior := args.ArchivedInputs; prior != nil {
 		// A run this fallback queued already carries its verified archive
 		// association. Reuse it only for the same source and while every
-		// recorded identity still matches; otherwise re-resolve below (the
-		// run's engine may have moved the files into its own completed
-		// directory).
+		// recorded identity still matches. A failed check fails CLOSED: the
+		// worker persists a verified relocation after a successful run, and a
+		// fresh basename match here could re-pin a substituted file.
 		if filepath.Clean(prior.SourcePath) != filepath.Clean(srcDir) {
 			return nil, nil, false
 		}
 		if verifyArchivedInputs(ctx, prior, args.SrcPaths) {
 			return args.SrcPaths, prior, true
 		}
-	} else if !sourceInputsBelongTo(args.SrcPaths, srcDir) {
+		return nil, nil, false
+	}
+	if !sourceInputsBelongTo(args.SrcPaths, srcDir) {
 		return nil, nil, false
 	}
 
@@ -2573,7 +2625,25 @@ func (h *Handler) GetBookReprocess(w http.ResponseWriter, r *http.Request) {
 	// operator to restore it in the live directory would not satisfy a
 	// lookup that keeps searching the frozen one.
 	resp["completed_dir"] = completedDir
-	resolved, foundMoved, foundCompleted, foundOriginal, missing, _, _ := locateJobInputs(args, completedDir)
+	var resolved []string
+	var foundMoved, foundCompleted, foundOriginal int
+	var missing []string
+	if archivedPaths, _, present, verified := archivedJobInputs(r.Context(), args); present {
+		// A queue-fallback run's archived record is the authoritative
+		// association. A failed verification reports every recorded input
+		// missing; re-resolving the same names could accept a substituted
+		// file.
+		if verified {
+			resolved = archivedPaths
+			foundCompleted = len(archivedPaths)
+		} else {
+			for _, p := range args.SrcPaths {
+				missing = append(missing, filepath.Base(p))
+			}
+		}
+	} else {
+		resolved, foundMoved, foundCompleted, foundOriginal, missing, _, _ = locateJobInputs(args, completedDir)
+	}
 	found := len(resolved)
 	// The wire contract is an array (possibly empty), never null: the dialog
 	// reads missing.length directly.
@@ -2669,19 +2739,37 @@ func (h *Handler) StartReprocess(w http.ResponseWriter, r *http.Request) {
 	if args.Snapshot == nil && completedDir == "" && h.svc.Config != nil {
 		completedDir = strings.TrimSpace(h.svc.Config.Config().Directories.CompletedDir)
 	}
-	resolved, foundMoved, foundCompleted, _, missing, movedProvenance, provenanceErr := locateJobInputs(args, completedDir)
-	if provenanceErr != nil {
-		writeError(w, http.StatusBadRequest, "Moved source could not be verified: "+provenanceErr.Error())
-		return
-	}
-	if len(missing) > 0 {
-		locations := "in the recorded source paths"
-		if completedDir != "" {
-			locations = fmt.Sprintf("looked in %s and the recorded source paths", completedDir)
+	var resolved []string
+	var foundMoved, foundCompleted int
+	var missing []string
+	var movedProvenance *movedSourceProvenance
+	var archivedRecord *archivedInputs
+	if archivedPaths, record, present, verified := archivedJobInputs(r.Context(), args); present {
+		// A queue-fallback run's archived record is the authoritative
+		// association; carry it so the worker re-verifies the same files
+		// instead of consuming a basename match.
+		if !verified {
+			writeError(w, http.StatusBadRequest, "Archived input files could not be verified: the recorded files changed or are missing.")
+			return
 		}
-		writeError(w, http.StatusBadRequest, "Original input files not found: "+strings.Join(missing, ", ")+
-			" ("+locations+")")
-		return
+		resolved, archivedRecord = archivedPaths, record
+		foundCompleted = len(resolved)
+	} else {
+		var provenanceErr error
+		resolved, foundMoved, foundCompleted, _, missing, movedProvenance, provenanceErr = locateJobInputs(args, completedDir)
+		if provenanceErr != nil {
+			writeError(w, http.StatusBadRequest, "Moved source could not be verified: "+provenanceErr.Error())
+			return
+		}
+		if len(missing) > 0 {
+			locations := "in the recorded source paths"
+			if completedDir != "" {
+				locations = fmt.Sprintf("looked in %s and the recorded source paths", completedDir)
+			}
+			writeError(w, http.StatusBadRequest, "Original input files not found: "+strings.Join(missing, ", ")+
+				" ("+locations+")")
+			return
+		}
 	}
 
 	runOpts, ok := h.resolveDestination(w, req.OutputProfileID, req.OutputDir, req.PathFormat)
@@ -2691,6 +2779,7 @@ func (h *Handler) StartReprocess(w http.ResponseWriter, r *http.Request) {
 	if movedProvenance != nil {
 		runOpts.ReprocessInput = movedProvenance
 	}
+	runOpts.ArchivedInputs = archivedRecord
 	if !h.probeDestinations(w, runOpts) {
 		return
 	}
