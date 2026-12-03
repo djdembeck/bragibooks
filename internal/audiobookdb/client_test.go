@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -676,4 +678,92 @@ func mustURL(t *testing.T, raw string) *url.URL {
 		t.Fatal(err)
 	}
 	return u
+}
+
+type cancelOnRead struct{ cancel context.CancelFunc }
+
+func (b cancelOnRead) Read([]byte) (int, error) {
+	b.cancel()
+	return 0, context.Canceled
+}
+func (cancelOnRead) Close() error { return nil }
+
+func TestAPIKeyStatusCancelledReadPreservesPrevious(t *testing.T) {
+	client := NewClient("test-key", "")
+	const endpoint = "https://audiobookdb.org/search"
+	client.http.Transport = responseTransport{&http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"X-Ratelimit-Period": {"daily"}, "X-Ratelimit-Budget": {"42"}},
+		Body:       io.NopCloser(strings.NewReader("[]")),
+	}}
+	request(t, client, endpoint)
+	before := client.APIKeyStatus()
+	if before == nil || before.Outcome != acceptedOutcome || before.DailyUnitsRemaining == nil || *before.DailyUnitsRemaining != 42 {
+		t.Fatalf("initial status = %#v, want accepted with a balance of 42", before)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	client.http.Transport = responseTransport{&http.Response{
+		StatusCode: http.StatusOK,
+		Body:       cancelOnRead{cancel},
+	}}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err := client.do(ctx, req, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("read error = %v, want context cancellation", err)
+	}
+	if got := client.APIKeyStatus(); !sameAPIKeyStatus(got, before) {
+		t.Errorf("cancelled read changed the observation: got %#v, want %#v", got, before)
+	}
+}
+
+type blockingUnmarshaler struct {
+	started, release chan struct{}
+	err              error
+}
+
+func (b *blockingUnmarshaler) UnmarshalJSON([]byte) error {
+	close(b.started)
+	<-b.release
+	return b.err
+}
+
+func TestAPIKeyStatusInterleavingDecode(t *testing.T) {
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-RateLimit-Period", "daily")
+		w.Header().Set("X-RateLimit-Budget", "42")
+		_, _ = w.Write([]byte("[]"))
+	}))
+	t.Cleanup(server.Close)
+	client := NewClient("test-key", server.URL)
+	decodeErr := errors.New("decode failed")
+	slow := &blockingUnmarshaler{make(chan struct{}), make(chan struct{}), decodeErr}
+	release := sync.OnceFunc(func() { close(slow.release) })
+	defer release()
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL, nil)
+	done := make(chan error, 1)
+	go func() { done <- client.do(req.Context(), req, slow) }()
+
+	select {
+	case <-slow.started:
+	case err := <-done:
+		t.Fatalf("lookup returned before decode: %v", err)
+	}
+	if got := client.APIKeyStatus(); got != nil {
+		t.Errorf("incomplete decode published an observation: %#v", got)
+	}
+	request(t, client, server.URL)
+	newer := client.APIKeyStatus()
+	if newer == nil || newer.Outcome != acceptedOutcome || newer.DailyUnitsRemaining == nil || *newer.DailyUnitsRemaining != 42 {
+		t.Fatalf("newer status = %#v, want accepted with a balance of 42", newer)
+	}
+
+	release()
+	if err := <-done; !errors.Is(err, decodeErr) {
+		t.Errorf("slow lookup error = %v, want %v", err, decodeErr)
+	}
+	if got := client.APIKeyStatus(); !sameAPIKeyStatus(got, newer) {
+		t.Errorf("older decode changed the newest observation: got %#v, want %#v", got, newer)
+	}
 }

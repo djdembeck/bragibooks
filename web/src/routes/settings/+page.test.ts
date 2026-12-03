@@ -688,9 +688,13 @@ describe('settings AudiobookDB API key status', () => {
 
 	async function mountPage(overrides: Partial<Settings> = {}) {
 		quotaMock.mockReset();
+		postMock.mockReset();
+		postMock.mockImplementation(async (path: string) => {
+			if (path === quotaPath) return quotaMock();
+			throw new Error(`Unexpected POST: ${path}`);
+		});
 		getMock.mockImplementation(async (path: string) => {
 			if (path === '/settings') return { ...settingsFixture(), ...overrides };
-			if (path === quotaPath) return quotaMock();
 			if (path === '/output-profiles') return { profiles: [] };
 			return {};
 		});
@@ -714,7 +718,7 @@ describe('settings AudiobookDB API key status', () => {
 		expect(input?.disabled).toBe(false);
 		expect(input?.value).toBe('');
 		expect(button('Check key and quota').disabled).toBe(false);
-		expect(getMock.mock.calls.some(([path]) => path === quotaPath)).toBe(false);
+		expect(postMock.mock.calls.some(([path]) => path === quotaPath)).toBe(false);
 		expect(target.querySelector('[data-testid="audiobookdb-api-key-status"]')?.textContent).toContain('Not used yet');
 	});
 
@@ -803,7 +807,7 @@ describe('settings AudiobookDB API key status', () => {
 		expect(target.textContent).toContain('Catalog read and search');
 		expect(target.querySelector('a[href="https://audiobookdb.org/settings/api-key"]')).not.toBeNull();
 		expect(quotaStatus()).toBeNull();
-		expect(getMock.mock.calls.some(([path]) => path === quotaPath)).toBe(false);
+		expect(postMock.mock.calls.some(([path]) => path === quotaPath)).toBe(false);
 	});
 
 	it('shows the actual limit and reset time even at zero, without hiding a catalog failure', async () => {

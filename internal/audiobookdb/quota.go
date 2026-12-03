@@ -75,7 +75,11 @@ func (c *Client) GetQuota(ctx context.Context) *Quota {
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "Bragibooks/1.0 (+https://github.com/djdembeck/bragibooks)")
 
-	resp, err := c.http.Do(req)
+	// The quota endpoint is checked only at the configured URL. Do not
+	// forward credentials or follow a redirect to a quota-charging route.
+	client := *c.http
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
 	if err != nil {
 		// Transport failure, refused untrusted target, or the lookup
 		// deadline: none of these classify the credential.
@@ -83,12 +87,12 @@ func (c *Client) GetQuota(ctx context.Context) *Quota {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return &Quota{State: QuotaUnavailable}
-	}
 	switch resp.StatusCode {
 	case http.StatusOK:
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if err != nil {
+			return &Quota{State: QuotaUnavailable}
+		}
 		return quotaFromPayload(body)
 	case http.StatusNotFound:
 		// A deployment that predates the quota endpoint.

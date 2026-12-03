@@ -4,7 +4,7 @@ import (
 	"net/http"
 )
 
-// GetAudiobookdbQuota handles GET /api/settings/audiobookdb/quota: a
+// GetAudiobookdbQuota handles POST /api/settings/audiobookdb/quota: a
 // read-only, on-demand check of the active AudiobookDB key's daily quota.
 //
 // It asks the ACTIVE client (the saved/environment key, exactly what the

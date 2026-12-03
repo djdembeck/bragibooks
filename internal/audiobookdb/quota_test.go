@@ -133,6 +133,57 @@ func TestGetQuotaCredentialAndControlCodes(t *testing.T) {
 	}
 }
 
+func TestGetQuotaClassifiesErrorsWithUnreadableBodies(t *testing.T) {
+	client := NewClient("secret-key", "")
+	for _, tc := range []struct {
+		code int
+		want string
+	}{
+		{http.StatusNotFound, QuotaUnsupported},
+		{http.StatusUnauthorized, QuotaRejected},
+		{http.StatusForbidden, QuotaRejected},
+		{http.StatusTooManyRequests, QuotaRateLimited},
+		{http.StatusOK, QuotaUnavailable},
+	} {
+		client.http.Transport = responseTransport{&http.Response{StatusCode: tc.code, Body: failingBody{}}}
+		if q := client.GetQuota(t.Context()); q.State != tc.want {
+			t.Errorf("quota with unreadable HTTP %d body = %s, want %s", tc.code, q.State, tc.want)
+		}
+	}
+}
+
+func TestGetQuotaDoesNotFollowRedirects(t *testing.T) {
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+	var redirectHits atomic.Int32
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirectHits.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(destination.Close)
+	for _, target := range []string{"/search", destination.URL + "/search"} {
+		var initialHits atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/auth/quota" {
+				redirectHits.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			initialHits.Add(1)
+			http.Redirect(w, r, target, http.StatusTemporaryRedirect)
+		}))
+		t.Cleanup(upstream.Close)
+		if q := NewClient("secret-key", upstream.URL).GetQuota(t.Context()); q.State != QuotaUnavailable {
+			t.Errorf("quota after redirect to %s = %s, want unavailable", target, q.State)
+		}
+		if got := initialHits.Load(); got != 1 {
+			t.Errorf("quota endpoint received %d requests, want one", got)
+		}
+	}
+	if got := redirectHits.Load(); got != 0 {
+		t.Errorf("redirect destination received %d requests, want none", got)
+	}
+}
+
 func TestGetQuotaServiceDown(t *testing.T) {
 	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
 	client := NewClient("secret-key", "http://127.0.0.1:0")

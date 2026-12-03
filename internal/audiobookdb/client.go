@@ -300,67 +300,59 @@ func (c *Client) do(ctx context.Context, req *http.Request, v interface{}) error
 		}
 		req.Header.Set("X-CSRF-Token", token)
 	}
-	sentAPIKey := req.Header.Get("X-API-Key") != ""
+	trackStatus := c.status != nil && req.Header.Get("X-API-Key") != ""
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "Bragibooks/1.0 (+https://github.com/djdembeck/bragibooks)")
 
-	// recordOutcome stores a keyed request's status observation. The
-	// timestamp is the moment the observation becomes known, so a slow
-	// response cannot claim a newer time than a faster one that finished
-	// earlier; time.Now() keeps Go's monotonic reading for the ordering
-	// comparison; .UTC() would strip it and fall back to wall-clock ordering.
-	recordOutcome := func(outcome string) {
-		if sentAPIKey && c.status != nil {
-			c.status.record(outcome, time.Now(), nil)
-		}
-	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		// Transport failure: no status line, so there is nothing to
 		// classify the credential with. A caller-cancellation is not a
 		// statement about the credential either, so it records nothing.
-		if ctx.Err() == nil {
-			recordOutcome(connectionErrorOutcome)
+		if trackStatus && ctx.Err() == nil {
+			c.status.record(connectionErrorOutcome, time.Now(), nil)
 		}
 		return fmt.Errorf("audiobookdb request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
+	var observed time.Time
+	if trackStatus {
+		// Capture response order before decoding, using the monotonic clock.
+		observed = time.Now()
+	}
 	if err != nil {
-		// The status line is authoritative even when the body cannot be
-		// read; only when there is no status (a raw transport response)
-		// does the failure stand on its own.
-		if resp.StatusCode >= 400 {
-			// The body failed to read, so a 403's scope code cannot be
-			// inspected; the status code alone is authoritative.
-			recordOutcome(classifyOutcome(resp.StatusCode, nil))
-		} else {
-			recordOutcome(unexpectedResponseOutcome)
+		// A caller cancellation does not replace the last observation.
+		if trackStatus && ctx.Err() == nil {
+			outcome := unexpectedResponseOutcome
+			if resp.StatusCode >= 400 {
+				// Only the status code is reliable without a readable body.
+				outcome = classifyOutcome(resp.StatusCode, nil)
+			}
+			c.status.record(outcome, observed, nil)
 		}
 		return fmt.Errorf("audiobookdb read response: %w", err)
 	}
-	if sentAPIKey {
-		// Observation order: timestamp the moment the response is complete,
-		// before any later work, so a slow response cannot claim a newer time.
+
+	if resp.StatusCode < 400 && v != nil {
+		if err := json.Unmarshal(body, v); err != nil {
+			if trackStatus {
+				c.status.record(unexpectedResponseOutcome, observed, nil)
+			}
+			return fmt.Errorf("audiobookdb unmarshal %s: %w", resp.Request.URL.Path, err)
+		}
+	}
+	if trackStatus {
+		outcome := classifyOutcome(resp.StatusCode, body)
 		var dailyUnits *int64
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if outcome == acceptedOutcome {
 			dailyUnits = dailyUnitsRemaining(resp.Header)
 		}
-		c.status.record(classifyOutcome(resp.StatusCode, body), time.Now(), dailyUnits)
+		c.status.record(outcome, observed, dailyUnits)
 	}
-
 	if resp.StatusCode >= 400 {
 		return &StatusError{Code: resp.StatusCode, Body: string(body)}
-	}
-
-	if v == nil {
-		return nil
-	}
-
-	if err := json.Unmarshal(body, v); err != nil {
-		recordOutcome(unexpectedResponseOutcome)
-		return fmt.Errorf("audiobookdb unmarshal %s: %w", resp.Request.URL.Path, err)
 	}
 	return nil
 }

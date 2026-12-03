@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/go-chi/chi/v5"
+
 	"github.com/bragibooks/bragibooks/internal/audiobookdb"
 )
 
@@ -22,11 +24,11 @@ func newQuotaTestService(t *testing.T, upstream string) *Handler {
 	return h
 }
 
-// quotaRoundTrip hits GET /api/settings/audiobookdb/quota and returns the
+// quotaRoundTrip hits POST /api/settings/audiobookdb/quota and returns the
 // recorder plus the decoded body.
 func quotaRoundTrip(t *testing.T, h *Handler) (*httptest.ResponseRecorder, map[string]any) {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodGet, "/api/settings/audiobookdb/quota", nil)
+	req := httptest.NewRequest(http.MethodPost, "/api/settings/audiobookdb/quota", nil)
 	rec := httptest.NewRecorder()
 	h.GetAudiobookdbQuota(rec, req)
 	out := map[string]any{}
@@ -36,6 +38,39 @@ func quotaRoundTrip(t *testing.T, h *Handler) (*httptest.ResponseRecorder, map[s
 		}
 	}
 	return rec, out
+}
+
+func TestQuotaRequiresCSRFOnLAN(t *testing.T) {
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(server.Close)
+	h := newQuotaTestService(t, server.URL)
+	router := chi.NewRouter()
+	h.RegisterRoutes(router, RequireAdminWithState(h.svc.Config.AdminAuthState))
+	for _, tc := range []struct {
+		method, header string
+		code           int
+		hits           int32
+	}{
+		{http.MethodGet, "", http.StatusMethodNotAllowed, 0},
+		{http.MethodPost, "", http.StatusForbidden, 0},
+		{http.MethodPost, "mismatch", http.StatusForbidden, 0},
+		{http.MethodPost, "token", http.StatusOK, 1},
+	} {
+		req := httptest.NewRequest(tc.method, "/api/settings/audiobookdb/quota", nil)
+		req.RemoteAddr = "127.0.0.1:1234"
+		req.AddCookie(&http.Cookie{Name: csrfCookieName, Value: "token"})
+		req.Header.Set(csrfHeaderName, tc.header)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != tc.code || hits.Load() != tc.hits {
+			t.Fatalf("%s with token %q: HTTP %d, %d upstream calls; want %d, %d", tc.method, tc.header, rec.Code, hits.Load(), tc.code, tc.hits)
+		}
+	}
 }
 
 func TestQuotaAvailable(t *testing.T) {

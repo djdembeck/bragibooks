@@ -114,7 +114,7 @@
 		quotaResult = null;
 		quotaCheckedAt = null;
 		try {
-			const result = await get<AudiobookDBQuotaResult>('/settings/audiobookdb/quota', { signal: request.signal });
+			const result = await post<AudiobookDBQuotaResult>('/settings/audiobookdb/quota', null, { signal: request.signal });
 			if (request.signal.aborted) return;
 			quotaResult = result;
 			if (result.state === 'available') quotaCheckedAt = new Date();
