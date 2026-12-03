@@ -2574,6 +2574,7 @@ func TestStartProcessingLocatesMovedSourcesFromCompletedDir(t *testing.T) {
 		1: filepath.Join(completedDir, "a.m4a"),
 		2: filepath.Join(completedDir, "b.m4a"),
 	}
+	wantSource := map[int64]string{1: dirSource, 2: fileSource}
 	for _, job := range resp.Jobs {
 		args := newestJobArgs(t, h.svc.DB, job.BookID)
 		if len(args.SrcPaths) != 1 || args.SrcPaths[0] != want[job.BookID] {
@@ -2582,8 +2583,14 @@ func TestStartProcessingLocatesMovedSourcesFromCompletedDir(t *testing.T) {
 		if args.CompletedDir != "" {
 			t.Errorf("book %d queued completed_dir = %q; want the live (cleared) value", job.BookID, args.CompletedDir)
 		}
-		if args.ReprocessInput != nil {
-			t.Errorf("book %d: basename completed-dir lookup must not claim moved-source provenance", job.BookID)
+		if args.ArchivedInputs == nil || filepath.Clean(args.ArchivedInputs.SourcePath) != filepath.Clean(wantSource[job.BookID]) {
+			t.Errorf("book %d archived record = %+v; want source %s", job.BookID, args.ArchivedInputs, wantSource[job.BookID])
+			continue
+		}
+		if len(args.ArchivedInputs.Inputs) != 1 ||
+			filepath.Clean(args.ArchivedInputs.Inputs[0].Root) != filepath.Clean(completedDir) ||
+			args.ArchivedInputs.Inputs[0].Identity == (audio.FileIdentity{}) {
+			t.Errorf("book %d archived inputs = %+v; want one verified completed-dir entry", job.BookID, args.ArchivedInputs.Inputs)
 		}
 	}
 }
@@ -2623,12 +2630,12 @@ func TestStartProcessingDoesNotFallBackForAnotherSourcePath(t *testing.T) {
 	}
 }
 
-// TestStartProcessingCarriesMovedSourceProvenance: when the previous run's
+// TestStartProcessingCarriesArchivedInputProvenance: when the previous run's
 // verified moved source is the only surviving copy, the queue path must use
-// it AND carry its provenance into the new job, exactly like StartReprocess —
-// otherwise the worker would consume the file without the identity check the
-// reprocess design requires.
-func TestStartProcessingCarriesMovedSourceProvenance(t *testing.T) {
+// it AND carry its verified provenance into the new job — otherwise the
+// worker would consume the file without the identity check the reprocess
+// design requires.
+func TestStartProcessingCarriesArchivedInputProvenance(t *testing.T) {
 	h, _, outputDir := queueMoveFixture(t)
 	completedDir := t.TempDir()
 	srcDir := t.TempDir()
@@ -2682,9 +2689,168 @@ func TestStartProcessingCarriesMovedSourceProvenance(t *testing.T) {
 	if len(args.SrcPaths) != 1 || args.SrcPaths[0] != moved {
 		t.Fatalf("queued src_paths = %v; want [%s]", args.SrcPaths, moved)
 	}
-	if args.ReprocessInput == nil || args.ReprocessInput.Root != outputDir ||
-		args.ReprocessInput.Relative != filepath.Join("Author", "Title.m4b") {
-		t.Errorf("queued reprocess provenance = %+v; want the verified moved source", args.ReprocessInput)
+	if args.ArchivedInputs == nil || len(args.ArchivedInputs.Inputs) != 1 ||
+		filepath.Clean(args.ArchivedInputs.Inputs[0].Root) != filepath.Clean(outputDir) ||
+		args.ArchivedInputs.Inputs[0].Relative != filepath.Join("Author", "Title.m4b") ||
+		args.ArchivedInputs.Inputs[0].Identity != identity {
+		t.Errorf("queued archived provenance = %+v; want the verified moved source", args.ArchivedInputs)
+	}
+}
+
+// TestStartProcessingBindsHistoryToRequestedSource: a matching book row is
+// not enough — the merge run used for fallback must have consumed its inputs
+// from the requested source. A run from a different directory (the book row
+// was re-pointed after that run) must not supply the audio.
+func TestStartProcessingBindsHistoryToRequestedSource(t *testing.T) {
+	h, _, outputDir := queueMoveFixture(t)
+	completedDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(completedDir, "a.m4a"), []byte("a"), 0o644); err != nil {
+		t.Fatalf("seed completed entry: %v", err)
+	}
+	oldSource := t.TempDir()
+	requested := t.TempDir()
+	if _, err := h.svc.DB.Exec(
+		"INSERT INTO books (id, title, status, src_path) VALUES (1, 'Book', 'done', ?)", requested,
+	); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+	seedSnapshot(t, h.svc.DB, 1)
+	seedPriorMerge(t, h, "prior", 1, jobArgs{
+		SrcPaths:     []string{filepath.Join(oldSource, "a.m4a")},
+		OutputDir:    outputDir,
+		OutputScheme: "{title}",
+		CompletedDir: completedDir,
+		Snapshot:     &snapshotJSON{Version: snapshotVersionCurrent},
+	})
+
+	w := postStartProcessing(t, h, []int64{1}, []string{requested})
+	var n int
+	if err := h.svc.DB.QueryRow("SELECT COUNT(*) FROM processing_jobs WHERE action = 'merge' AND status = 'queued'").Scan(&n); err != nil {
+		t.Fatalf("count queued jobs: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("queued jobs = %d after a request bound to a different run source; want 0 (body %s)", n, w.Body.String())
+	}
+}
+
+// TestStartProcessingRepeatRetryReusesArchivedInputs: the first fallback job
+// freezes its verified archive record, so queuing the same book again (after
+// that job finishes) resolves the same files instead of rejecting them as
+// "original" paths.
+func TestStartProcessingRepeatRetryReusesArchivedInputs(t *testing.T) {
+	h, _, outputDir := queueMoveFixture(t)
+	completedDir := t.TempDir()
+	archived := filepath.Join(completedDir, "a.m4a")
+	if err := os.WriteFile(archived, []byte("a"), 0o644); err != nil {
+		t.Fatalf("seed completed entry: %v", err)
+	}
+	srcDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcDir, "cover.jpg"), []byte("img"), 0o644); err != nil {
+		t.Fatalf("seed sidecar: %v", err)
+	}
+	if _, err := h.svc.DB.Exec(
+		"INSERT INTO books (id, title, status, src_path) VALUES (1, 'Book', 'done', ?)", srcDir,
+	); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+	seedSnapshot(t, h.svc.DB, 1)
+	seedPriorMerge(t, h, "prior", 1, jobArgs{
+		SrcPaths:     []string{filepath.Join(srcDir, "a.m4a")},
+		OutputDir:    outputDir,
+		OutputScheme: "{title}",
+		CompletedDir: completedDir,
+		Snapshot:     &snapshotJSON{Version: snapshotVersionCurrent},
+	})
+
+	first := postStartProcessing(t, h, []int64{1}, []string{srcDir})
+	if first.Code != http.StatusOK {
+		t.Fatalf("first process status = %d; want 200 — body: %s", first.Code, first.Body.String())
+	}
+	var firstResp StartProcessingResponse
+	if err := json.NewDecoder(first.Body).Decode(&firstResp); err != nil {
+		t.Fatalf("decode first response: %v", err)
+	}
+	if len(firstResp.Jobs) != 1 {
+		t.Fatalf("first queued jobs = %d; want 1", len(firstResp.Jobs))
+	}
+	// The engine transition is out of scope here: mark the fallback job
+	// terminal so the retry's only obstacle is input resolution.
+	setJobStatus(t, h.svc.DB, firstResp.Jobs[0].ID, "done")
+
+	second := postStartProcessing(t, h, []int64{1}, []string{srcDir})
+	if second.Code != http.StatusOK {
+		t.Fatalf("retry status = %d; want 200 — body: %s", second.Code, second.Body.String())
+	}
+	var secondResp StartProcessingResponse
+	if err := json.NewDecoder(second.Body).Decode(&secondResp); err != nil {
+		t.Fatalf("decode retry response: %v", err)
+	}
+	if len(secondResp.Jobs) != 1 {
+		t.Fatalf("retry queued jobs = %d; want 1 (the archived inputs must stay queueable)", len(secondResp.Jobs))
+	}
+	args := newestJobArgs(t, h.svc.DB, 1)
+	if len(args.SrcPaths) != 1 || args.SrcPaths[0] != archived {
+		t.Errorf("retry src_paths = %v; want [%s]", args.SrcPaths, archived)
+	}
+	if args.ArchivedInputs == nil || filepath.Clean(args.ArchivedInputs.SourcePath) != filepath.Clean(srcDir) {
+		t.Errorf("retry archived record = %+v; want the original source path", args.ArchivedInputs)
+	}
+}
+
+// TestProcessJobRejectsChangedArchivedInput: the worker re-verifies every
+// archived input identity before the engine starts, so an archive entry
+// removed (or replaced) after queueing fails the job instead of consuming
+// different bytes.
+func TestProcessJobRejectsChangedArchivedInput(t *testing.T) {
+	h, svc, outputDir := queueMoveFixture(t)
+	bin := writeMergingBinary(t, t.TempDir())
+	svc.proc = testProcessor(&audio.Processor{Binary: bin, OutputDir: outputDir, PathFormat: "{title}", LogLevel: "info"})
+	completedDir := t.TempDir()
+	valid := filepath.Join(completedDir, "a.m4a")
+	doomed := filepath.Join(completedDir, "b.m4a")
+	for _, p := range []string{valid, doomed} {
+		if err := os.WriteFile(p, []byte(filepath.Base(p)), 0o644); err != nil {
+			t.Fatalf("seed completed entry: %v", err)
+		}
+	}
+	if _, err := h.svc.DB.Exec(
+		"INSERT INTO books (id, title, status, src_path) VALUES (1, 'A', 'done', ?), (2, 'B', 'done', ?)",
+		t.TempDir(), t.TempDir(),
+	); err != nil {
+		t.Fatalf("seed books: %v", err)
+	}
+	seedSnapshot(t, h.svc.DB, 1)
+	seedSnapshot(t, h.svc.DB, 2)
+
+	validIn, validPath, ok := verifiedCompletedInput(context.Background(), completedDir, "a.m4a")
+	if !ok {
+		t.Skip("file identity unavailable on this filesystem")
+	}
+	doomedIn, doomedPath, ok := verifiedCompletedInput(context.Background(), completedDir, "b.m4a")
+	if !ok {
+		t.Skip("file identity unavailable on this filesystem")
+	}
+
+	ids, err := svc.QueueBatch(context.Background(), "batch", queueDestination{}, svc.proc.QueueSnapshot(), []queueBatchItem{
+		{BookID: 1, SrcPaths: []string{validPath}, ArchivedInputs: &archivedInputs{SourcePath: "source-a", Inputs: []movedSourceProvenance{validIn}}},
+		{BookID: 2, SrcPaths: []string{doomedPath}, ArchivedInputs: &archivedInputs{SourcePath: "source-b", Inputs: []movedSourceProvenance{doomedIn}}},
+	})
+	if err != nil {
+		t.Fatalf("queue batch: %v", err)
+	}
+	if err := os.Remove(doomedPath); err != nil {
+		t.Fatalf("remove archived entry: %v", err)
+	}
+
+	svc.RunWorkers(t.Context(), 2)
+	waitJobStatus(t, h.svc.DB, ids[0], "done")
+	waitJobStatus(t, h.svc.DB, ids[1], "error")
+	var diagnostic string
+	if err := h.svc.DB.QueryRow("SELECT error FROM processing_jobs WHERE id = ?", ids[1]).Scan(&diagnostic); err != nil {
+		t.Fatalf("read error: %v", err)
+	}
+	if !strings.Contains(diagnostic, "archived input") {
+		t.Errorf("error = %q; want an archived-input verification failure", diagnostic)
 	}
 }
 
