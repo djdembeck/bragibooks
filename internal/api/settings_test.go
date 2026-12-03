@@ -1220,17 +1220,17 @@ func TestSavedAudiobookDBKeySurvivesEnvPinnedWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	if saved != "saved-db-key-secret" {
-		t.Errorf("pinned settings PUT stored DB key %q, want prior saved key", saved)
+		t.Error("pinned settings PUT changed the saved DB key")
 	}
 	yaml, err := os.ReadFile(h.svc.Config.ConfigPath())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(yaml), "deployment-key-secret") || strings.Contains(string(yaml), "request-key-secret") {
-		t.Errorf("pinned save rewrote YAML key: %s", yaml)
+		t.Error("pinned save rewrote the saved YAML key")
 	}
 	if !strings.Contains(string(yaml), "saved-yaml-key-secret") {
-		t.Errorf("unrelated save removed the saved YAML key: %s", yaml)
+		t.Error("unrelated save removed the saved YAML key")
 	}
 	// The pin's live half: requests must keep authenticating with the
 	// deployment key, not the preserved saved value, after the pinned save.
@@ -1277,7 +1277,7 @@ func TestSavedAudiobookDBKeySurvivesEnvPinnedRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	if saved != "saved-key" {
-		t.Fatalf("PUT rollback DB key = %q, want saved-key", saved)
+		t.Fatal("PUT rollback did not restore the saved DB key")
 	}
 	code, _ := settingsRoundTrip(t, h, http.MethodPost, "/api/settings/api-endpoint/enable")
 	if code != http.StatusInternalServerError {
@@ -1300,6 +1300,7 @@ func TestSavedAudiobookDBKeySurvivesEnvPinnedRollback(t *testing.T) {
 func TestSavedAudiobookDBKeySurvivesLegacyEnvPinnedWrites(t *testing.T) {
 	// Set before the service is built: the client must start from the
 	// deployment pin (env > YAML > default), as in production startup.
+	t.Setenv("AUDIOBOOKDB_API_KEY", "")
 	t.Setenv("API_KEY_API_KEY", "legacy-pin-key")
 	db := newSettingsTestDB(t)
 	h := newSettingsTestService(t, db)
@@ -1331,25 +1332,25 @@ func TestSavedAudiobookDBKeySurvivesLegacyEnvPinnedWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	if saved != "saved-db-key-secret" {
-		t.Errorf("pinned settings PUT stored DB key %q, want prior saved key", saved)
+		t.Error("pinned settings PUT changed the saved DB key")
 	}
 	yaml, err := os.ReadFile(h.svc.Config.ConfigPath())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(yaml), "legacy-pin-key") || strings.Contains(string(yaml), "request-key-secret") {
-		t.Errorf("pinned save rewrote YAML key: %s", yaml)
+		t.Error("pinned save rewrote the saved YAML key")
 	}
 	if !strings.Contains(string(yaml), "saved-yaml-key-secret") {
-		t.Errorf("unrelated save removed the saved YAML key: %s", yaml)
+		t.Error("unrelated save removed the saved YAML key")
 	}
 	// The pin's live half: the client must keep authenticating with the
 	// legacy pin, not the preserved saved value, after the pinned save.
 	if got := h.svc.Config.Config().APIKey.APIKey; got != "legacy-pin-key" {
-		t.Errorf("pinned save changed the live config key to %q, want the legacy env key", got)
+		t.Error("live config does not use the legacy environment key after save")
 	}
 	if got := h.getAudiobookDB().APIKey; got != "legacy-pin-key" {
-		t.Errorf("pinned save changed the live client key to %q, want the legacy env key", got)
+		t.Error("live client does not use the legacy environment key after save")
 	}
 }
 
@@ -1357,6 +1358,7 @@ func TestSavedAudiobookDBKeySurvivesLegacyEnvPinnedWrites(t *testing.T) {
 // name's rollback path: with ONLY API_KEY_API_KEY set, a failed save
 // (YAML write denied) rolls the DB row back to the saved key.
 func TestSavedAudiobookDBKeySurvivesLegacyEnvPinnedRollback(t *testing.T) {
+	t.Setenv("AUDIOBOOKDB_API_KEY", "")
 	t.Setenv("API_KEY_API_KEY", "legacy-pin-key")
 	db := newSettingsTestDB(t)
 	h := newSettingsTestService(t, db)
@@ -1376,11 +1378,12 @@ func TestSavedAudiobookDBKeySurvivesLegacyEnvPinnedRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	if saved != "saved-key" {
-		t.Fatalf("PUT rollback DB key = %q, want saved-key", saved)
+		t.Fatal("PUT rollback did not restore the saved DB key")
 	}
 }
 
 func TestAudiobookDBKeyStatusResponseShapeParity(t *testing.T) {
+	t.Setenv("AUDIOBOOKDB_API_KEY", "")
 	t.Setenv("API_KEY_API_KEY", "")
 	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
 	db := newSettingsTestDB(t)
@@ -1454,6 +1457,7 @@ func TestAudiobookDBKeyStatusResponseShapeParity(t *testing.T) {
 }
 
 func TestAudiobookDBKeyCanChangeWithoutEnvironmentPin(t *testing.T) {
+	t.Setenv("AUDIOBOOKDB_API_KEY", "")
 	t.Setenv("API_KEY_API_KEY", "")
 	db := newSettingsTestDB(t)
 	h := newSettingsTestService(t, db)
@@ -1469,6 +1473,6 @@ func TestAudiobookDBKeyCanChangeWithoutEnvironmentPin(t *testing.T) {
 		t.Fatal(err)
 	}
 	if saved != "user-saved-key" || h.svc.Config.Config().APIKey.APIKey != "user-saved-key" {
-		t.Fatalf("saved DB/live keys = %q/%q, want user-saved-key", saved, h.svc.Config.Config().APIKey.APIKey)
+		t.Fatal("PUT did not store and apply the submitted key")
 	}
 }
