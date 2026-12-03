@@ -3019,6 +3019,127 @@ func TestStartProcessingReconcilesArchivedInputRelocation(t *testing.T) {
 	}
 }
 
+// TestStartProcessingArchiveSurvivesFileModeMove: a file_mode move consumes
+// the single archived input and installs those bytes at the output path even
+// with completion disabled. The run must re-point the archive record at the
+// verified moved output, so both a queue retry and an explicit reprocess keep
+// working instead of failing closed on the consumed path.
+func TestStartProcessingArchiveSurvivesFileModeMove(t *testing.T) {
+	h, svc := newTestJobsHandler(t)
+	outputDir, archiveDir := t.TempDir(), t.TempDir()
+	cm := config.NewConfigManager()
+	live := cm.Config()
+	live.Directories.OutputDir = outputDir
+	live.Directories.CompletedDir = ""
+	live.Processing.PathFormat = "{title}"
+	live.Processing.FileMode = "move"
+	cm.Store(live)
+	h.svc.Config = cm
+	svc.proc = testProcessor(&audio.Processor{OutputDir: outputDir, PathFormat: "{title}", LogLevel: "info", FileMode: "move"})
+
+	archived := filepath.Join(archiveDir, "a.m4a")
+	if err := os.WriteFile(archived, []byte("a"), 0o644); err != nil {
+		t.Fatalf("seed archive entry: %v", err)
+	}
+	srcDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcDir, "cover.jpg"), []byte("img"), 0o644); err != nil {
+		t.Fatalf("seed sidecar: %v", err)
+	}
+	if _, err := h.svc.DB.Exec(
+		"INSERT INTO books (id, title, status, src_path) VALUES (1, 'Book', 'done', ?)", srcDir,
+	); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+	seedSnapshot(t, h.svc.DB, 1)
+	seedPriorMerge(t, h, "prior", 1, jobArgs{
+		SrcPaths:     []string{filepath.Join(srcDir, "a.m4a")},
+		OutputDir:    outputDir,
+		OutputScheme: "{title}",
+		CompletedDir: archiveDir,
+		Snapshot:     &snapshotJSON{Version: snapshotVersionCurrent},
+	})
+
+	outRel := filepath.Join("Author", "Title.m4b")
+	canonicalOutput, err := filepath.EvalSymlinks(outputDir)
+	if err != nil {
+		t.Fatalf("resolve output dir: %v", err)
+	}
+	moved := filepath.Join(canonicalOutput, outRel)
+	svc.runJobHook = func(_ context.Context, _ string, jf audio.JobFile, opts audio.JobRunOptions) (*audio.JobRunResult, error) {
+		out := filepath.Join(opts.OutputRoot, outRel)
+		if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
+			return nil, err
+		}
+		if err := os.Rename(jf.Inputs[0], out); err != nil {
+			return nil, err
+		}
+		info, err := os.Stat(out)
+		if err != nil {
+			return nil, err
+		}
+		identity, ok := audio.FileIdentityFor(out, info)
+		if !ok {
+			return nil, errors.New("file identity unavailable")
+		}
+		return &audio.JobRunResult{
+			PrimaryOutput:         out,
+			MovedSourcePath:       out,
+			MovedSourceRoot:       opts.OutputRoot,
+			MovedSourceRelative:   outRel,
+			MovedSourceIdentity:   identity,
+			MovedSourceIdentityOK: true,
+		}, nil
+	}
+	ctx, stopWorkers := context.WithCancel(t.Context())
+	defer stopWorkers()
+	svc.RunWorkers(ctx, 1)
+
+	first := postStartProcessing(t, h, []int64{1}, []string{srcDir})
+	if first.Code != http.StatusOK {
+		t.Fatalf("first process status = %d; want 200 — body: %s", first.Code, first.Body.String())
+	}
+	var firstResp StartProcessingResponse
+	if err := json.NewDecoder(first.Body).Decode(&firstResp); err != nil {
+		t.Fatalf("decode first response: %v", err)
+	}
+	if len(firstResp.Jobs) != 1 {
+		t.Fatalf("first queued jobs = %d; want 1", len(firstResp.Jobs))
+	}
+	waitJobStatus(t, h.svc.DB, firstResp.Jobs[0].ID, "done")
+	stopWorkers()
+
+	args := newestJobArgs(t, h.svc.DB, 1)
+	if len(args.SrcPaths) != 1 || args.SrcPaths[0] != moved {
+		t.Fatalf("file-mode move src_paths = %v; want [%s]", args.SrcPaths, moved)
+	}
+	if args.ArchivedInputs == nil || len(args.ArchivedInputs.Inputs) != 1 ||
+		filepath.Clean(args.ArchivedInputs.Inputs[0].Root) != filepath.Clean(outputDir) {
+		t.Fatalf("file-mode move archived record = %+v; want the moved output", args.ArchivedInputs)
+	}
+
+	reprocessed := postReprocess(t, h, StartReprocessRequest{BookID: 1})
+	if reprocessed.Code != http.StatusOK {
+		t.Fatalf("reprocess after file-mode move = %d; want 200 — body: %s", reprocessed.Code, reprocessed.Body.String())
+	}
+	reprocessedArgs := newestJobArgs(t, h.svc.DB, 1)
+	if len(reprocessedArgs.SrcPaths) != 1 || reprocessedArgs.SrcPaths[0] != moved || reprocessedArgs.ArchivedInputs == nil {
+		t.Fatalf("reprocess archived inputs = %+v src_paths = %v; want the moved output record", reprocessedArgs.ArchivedInputs, reprocessedArgs.SrcPaths)
+	}
+	clearQueuedJobs(t, h.svc.DB, 1)
+
+	retried := postStartProcessing(t, h, []int64{1}, []string{srcDir})
+	if retried.Code != http.StatusOK {
+		t.Fatalf("queue retry after file-mode move = %d; want 200 — body: %s", retried.Code, retried.Body.String())
+	}
+	var retriedResp StartProcessingResponse
+	if err := json.NewDecoder(retried.Body).Decode(&retriedResp); err != nil {
+		t.Fatalf("decode retry response: %v", err)
+	}
+	if len(retriedResp.Jobs) != 1 {
+		t.Errorf("queue retry jobs = %d; want 1 (the moved output must stay resolvable)", len(retriedResp.Jobs))
+	}
+}
+
 // TestProcessJobRejectsChangedArchivedInput: the worker re-verifies every
 // archived input identity before the engine starts, so an archive entry
 // removed (or replaced) after queueing fails the job instead of consuming

@@ -1880,6 +1880,22 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		args.ArchivedInputs = &archivedInputs{SourcePath: args.ArchivedInputs.SourcePath, Inputs: inputs}
 		args.SrcPaths = paths
 	}
+	// A file-mode move consumes the single archived input and publishes those
+	// bytes at the output path, even with completion disabled. The verified
+	// move result is then the only authoritative location: re-point the
+	// archive record at it (keeping the source binding) so a queue retry or an
+	// explicit reprocess re-verifies the moved file instead of failing closed
+	// on the consumed path.
+	if args.ArchivedInputs != nil && args.MovedSource != nil &&
+		len(args.ArchivedInputs.Inputs) == 1 && len(args.SrcPaths) == 1 {
+		if movedPath, _, err := verifyMovedSource(*args.MovedSource); err == nil {
+			args.ArchivedInputs = &archivedInputs{
+				SourcePath: args.ArchivedInputs.SourcePath,
+				Inputs:     []movedSourceProvenance{*args.MovedSource},
+			}
+			args.SrcPaths = []string{movedPath}
+		}
+	}
 	argsJSON, argsJSONErr := json.Marshal(args)
 	txErr := argsJSONErr
 	output := result.Stderr
