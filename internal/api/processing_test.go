@@ -3904,8 +3904,17 @@ func TestStartProcessingRejectsSrcDirWithoutAudio(t *testing.T) {
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("process status = %d; want 400 (book 2 has no audio) — body: %s", w.Code, w.Body.String())
 	}
-	if !strings.Contains(w.Body.String(), sidecars) {
-		t.Errorf("response %s does not name the offending directory %s", w.Body.String(), sidecars)
+	var envelope struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &envelope); err != nil {
+		t.Fatalf("decode error response: %v — body: %s", err, w.Body.String())
+	}
+	if !strings.HasPrefix(envelope.Error, "no audio files found in ") {
+		t.Errorf("error = %q; want the no-audio rejection", envelope.Error)
+	}
+	if !strings.Contains(envelope.Error, sidecars) {
+		t.Errorf("error = %q; want the offending directory %s", envelope.Error, sidecars)
 	}
 	var n int
 	if err := fx.h.svc.DB.QueryRow("SELECT COUNT(*) FROM processing_jobs").Scan(&n); err != nil {

@@ -84,4 +84,12 @@ describe('cleanAdbError write-permission mapping', () => {
 			'The server has no permission to access that path — check its permissions in Settings.'
 		);
 	});
+
+	it('keeps a local rejection whose directory name contains cause words', () => {
+		const message =
+			'no audio files found in /srv/books/permission denied/rate limit: the directory contains no .mp3, .m4a, or .m4b files';
+		const cleaned = cleanAdbError(`API 400: ${JSON.stringify({ error: message })}`);
+		expect(cleaned.message).toBe(message);
+		expect(cleaned.rateLimited).toBe(false);
+	});
 });
