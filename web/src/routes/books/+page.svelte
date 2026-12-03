@@ -591,8 +591,16 @@
 			// delete's 409), so re-check the active set now and skip those
 			// books. Skipped books stay selected (no pruneSelectionId), so they
 			// remain in the selection and the bar for a later retry.
-			const activeJobs = await get<JobsListResponse>('/jobs?limit=1');
-			const inFlight = activeJobBookIds(activeJobs.jobs);
+			let inFlight: Set<number>;
+			try {
+				const activeJobs = await get<JobsListResponse>('/jobs?limit=1');
+				inFlight = activeJobBookIds(activeJobs.jobs);
+			} catch (e) {
+				bulkError = toCleanedError(e);
+				bulkErrorAction = 'rematch';
+				confirmRematchOpen = false;
+				return;
+			}
 			for (const book of rematchList) {
 				if (criteriaGen !== requestedGen) {
 					stale = true;
@@ -631,7 +639,10 @@
 								: '')
 					);
 					if (selectedCount === 0) clearSelection();
-					await goto('/match');
+					// Stay on the catalog when a book was skipped mid-loop:
+					// it remains selected for a later retry, and navigating
+					// would lose the selection.
+					if (skippedNow === 0) await goto('/match');
 				}
 			}
 		} finally {
