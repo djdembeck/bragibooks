@@ -29,6 +29,7 @@ It is an operations board for a personal audiobook pipeline, not a cloud library
 - [Usage](#usage)
 - [Screens](#screens)
 - [Configuration](#configuration)
+  - [Output path format tokens](#output-path-format-tokens)
 - [Migrating from the Python (Django) app](#migrating-from-the-python-django-app)
 - [API](#api)
 - [Contributing](#contributing)
@@ -203,6 +204,25 @@ processing:
   # metadata_chapters: write                  # or: preserve
   # file_mode: copy                           # or: move, hardlink, symlink
 ```
+
+### Output path format tokens
+
+A path format is a template of `{token}` placeholders and literal text, for example `{authors}/{series_name}/{title}`. The Settings builder lists the tokens the installed `m4b-merge` reports, plus a live example of the format. The [engine's Path Format Variables table](https://github.com/djdembeck/m4b-merge#path-format-variables) is the authority for all of them.
+
+Four tokens name identifiers and are easy to mix up:
+
+| Token | Resolves to |
+| --- | --- |
+| `{book_id}` | The book's canonical AudiobookDB book id, captured at Match. |
+| `{metadata_id}` | The engine's provider-dependent looked-up id. In Bragibooks this is always the same canonical AudiobookDB book id as `{book_id}`. |
+| `{asin}` | The book's Audible ASIN, captured at Match or by an update that names one. It is a separate identifier from the AudiobookDB book id. |
+| `{release_id}` | The AudiobookDB release id selected at Match. |
+
+`{metadata_id}` exists because m4b-merge can look up a catalog itself. In the engine's provider mode, `{metadata_id}` resolves to the provider's id: the ASIN for Audnexus, the catalog id for AudiobookDB. Bragibooks never runs the engine in provider mode. It captures a snapshot at Match and sends that snapshot with every job, and the engine uses the supplied `metadata_id` as-is. The snapshot feeds its canonical AudiobookDB book id to both `{book_id}` and `{metadata_id}`, so the two tokens write the same segment here.
+
+`{asin}` remains for the Audible ASIN, a separate value that the Python app also supported. A Match resolved through the internal AudiobookDB book endpoint carries no ASIN, so `{asin}` can produce no segment where `{book_id}` still resolves.
+
+A token with an empty value drops its path segment: `({metadata_id})` does not become `()`. The people tokens (`{author}`, `{authors}`, `{narrator}`, `{narrators}`) are the exception and write `Unknown` when no person is known.
 
 Output-directory validation (saved output profiles and queue output-directory overrides) is platform-appropriate: the directory must be absolute, and on the Windows build `C:\...` and UNC roots are accepted alongside the `/`-prefixed paths used on Unix.
 
