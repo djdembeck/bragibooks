@@ -2797,6 +2797,70 @@ func TestStartProcessingRepeatRetryReusesArchivedInputs(t *testing.T) {
 	}
 }
 
+// TestStartProcessingRetriesAfterCancel: a queued fallback job cancelled
+// before it runs leaves the archived files untouched and the book's status
+// unchanged; the next queue attempt must resolve them again from the
+// archived_inputs record on the cancelled row.
+func TestStartProcessingRetriesAfterCancel(t *testing.T) {
+	h, _, outputDir := queueMoveFixture(t)
+	completedDir := t.TempDir()
+	archived := filepath.Join(completedDir, "a.m4a")
+	if err := os.WriteFile(archived, []byte("a"), 0o644); err != nil {
+		t.Fatalf("seed completed entry: %v", err)
+	}
+	srcDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcDir, "cover.jpg"), []byte("img"), 0o644); err != nil {
+		t.Fatalf("seed sidecar: %v", err)
+	}
+	if _, err := h.svc.DB.Exec(
+		"INSERT INTO books (id, title, status, src_path) VALUES (1, 'Book', 'done', ?)", srcDir,
+	); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+	seedSnapshot(t, h.svc.DB, 1)
+	seedPriorMerge(t, h, "prior", 1, jobArgs{
+		SrcPaths:     []string{filepath.Join(srcDir, "a.m4a")},
+		OutputDir:    outputDir,
+		OutputScheme: "{title}",
+		CompletedDir: completedDir,
+		Snapshot:     &snapshotJSON{Version: snapshotVersionCurrent},
+	})
+
+	first := postStartProcessing(t, h, []int64{1}, []string{srcDir})
+	if first.Code != http.StatusOK {
+		t.Fatalf("first process status = %d; want 200 — body: %s", first.Code, first.Body.String())
+	}
+	var firstResp StartProcessingResponse
+	if err := json.NewDecoder(first.Body).Decode(&firstResp); err != nil {
+		t.Fatalf("decode first response: %v", err)
+	}
+	if len(firstResp.Jobs) != 1 {
+		t.Fatalf("first queued jobs = %d; want 1", len(firstResp.Jobs))
+	}
+	if _, err := h.svc.ProcessingSvc.CancelJob(firstResp.Jobs[0].ID); err != nil {
+		t.Fatalf("cancel queued fallback job: %v", err)
+	}
+
+	second := postStartProcessing(t, h, []int64{1}, []string{srcDir})
+	if second.Code != http.StatusOK {
+		t.Fatalf("retry after cancel status = %d; want 200 — body: %s", second.Code, second.Body.String())
+	}
+	var secondResp StartProcessingResponse
+	if err := json.NewDecoder(second.Body).Decode(&secondResp); err != nil {
+		t.Fatalf("decode retry response: %v", err)
+	}
+	if len(secondResp.Jobs) != 1 {
+		t.Fatalf("retry queued jobs = %d; want 1 (cancellation must not strand the archived inputs)", len(secondResp.Jobs))
+	}
+	args := newestJobArgs(t, h.svc.DB, 1)
+	if len(args.SrcPaths) != 1 || args.SrcPaths[0] != archived {
+		t.Errorf("retry src_paths = %v; want [%s]", args.SrcPaths, archived)
+	}
+	if args.ArchivedInputs == nil || filepath.Clean(args.ArchivedInputs.SourcePath) != filepath.Clean(srcDir) {
+		t.Errorf("retry archived record = %+v; want the original source path", args.ArchivedInputs)
+	}
+}
+
 // TestProcessJobRejectsChangedArchivedInput: the worker re-verifies every
 // archived input identity before the engine starts, so an archive entry
 // removed (or replaced) after queueing fails the job instead of consuming
