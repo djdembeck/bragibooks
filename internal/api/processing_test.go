@@ -2840,6 +2840,12 @@ func TestStartProcessingRetriesAfterCancel(t *testing.T) {
 	if _, err := h.svc.ProcessingSvc.CancelJob(firstResp.Jobs[0].ID); err != nil {
 		t.Fatalf("cancel queued fallback job: %v", err)
 	}
+	// Drop the pre-fallback run: without it, only the cancelled row's
+	// archived_inputs record can resolve the inputs, so the retry below
+	// fails if that row is ever excluded from the lookup.
+	if _, err := h.svc.DB.Exec("DELETE FROM processing_jobs WHERE id = ?", "prior"); err != nil {
+		t.Fatalf("remove prior merge before retry: %v", err)
+	}
 
 	second := postStartProcessing(t, h, []int64{1}, []string{srcDir})
 	if second.Code != http.StatusOK {
