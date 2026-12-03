@@ -259,6 +259,15 @@ type responseTransport struct{ response *http.Response }
 
 func (t responseTransport) RoundTrip(*http.Request) (*http.Response, error) { return t.response, nil }
 
+// contextTransport blocks on the request context, so a cancelled request
+// fails the transport deterministically without a server.
+type contextTransport struct{}
+
+func (contextTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	<-req.Context().Done()
+	return nil, req.Context().Err()
+}
+
 func TestAPIKeyStatusOutcomesAndIgnoredResponses(t *testing.T) {
 	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
 	// The response code is swapped per case through an atomic: the server's
@@ -283,22 +292,28 @@ func TestAPIKeyStatusOutcomesAndIgnoredResponses(t *testing.T) {
 		code int
 		want string
 	}{
+		{http.StatusOK, "accepted"},
 		{http.StatusAccepted, "accepted"},
 		{http.StatusUnauthorized, "rejected"},
 		{http.StatusForbidden, "rejected"},
 		{http.StatusTooManyRequests, "rate_limited"},
+		{http.StatusBadGateway, "service_error"},
+		{http.StatusServiceUnavailable, "service_error"},
+		{http.StatusNotFound, "accepted"}, // catalog miss keeps the previous observation
+		{http.StatusBadRequest, "request_rejected"},
+		{http.StatusConflict, "request_rejected"},
 	} {
+		// A 404 records nothing, so pin the previous observation first:
+		// the case then asserts that the 404 left it in place.
+		if tc.code == http.StatusNotFound {
+			responseCode.Store(int32(http.StatusOK))
+			request(client, server.URL)
+		}
 		responseCode.Store(int32(tc.code))
 		request(client, server.URL)
 		status := client.APIKeyStatus()
 		if status == nil || status.Outcome != tc.want || status.Timestamp.IsZero() {
 			t.Fatalf("status after %d = %#v, want %q with timestamp", tc.code, status, tc.want)
-		}
-		previous := *status
-		responseCode.Store(http.StatusBadGateway)
-		request(client, server.URL)
-		if got := client.APIKeyStatus(); !sameAPIKeyStatus(got, &previous) {
-			t.Fatalf("status changed after 502: got %#v, want %#v", got, previous)
 		}
 	}
 
@@ -316,14 +331,14 @@ func TestAPIKeyStatusOutcomesAndIgnoredResponses(t *testing.T) {
 		Request:    &http.Request{URL: mustURL(t, server.URL)},
 	}}
 	request(readFailure, server.URL)
-	if got := readFailure.APIKeyStatus(); got != nil {
-		t.Errorf("response-read error recorded status %#v", got)
+	if got := readFailure.APIKeyStatus(); got == nil || got.Outcome != "unexpected_response" {
+		t.Errorf("response-read error recorded status %#v, want unexpected_response", got)
 	}
 
 	networkFailure := NewClient("secret", "http://127.0.0.1:0")
 	request(networkFailure, "http://127.0.0.1:0")
-	if got := networkFailure.APIKeyStatus(); got != nil {
-		t.Errorf("network error recorded status %#v", got)
+	if got := networkFailure.APIKeyStatus(); got == nil || got.Outcome != "connection_error" {
+		t.Errorf("network error recorded status %#v, want connection_error", got)
 	}
 }
 
@@ -500,8 +515,9 @@ func TestAPIKeyStatusKeepsNewestObservation(t *testing.T) {
 	newer := time.Now().UTC()
 	older := newer.Add(-time.Second)
 	units := int64(12)
-	s.record(http.StatusOK, newer, &units)        // accepted at `newer`
-	s.record(http.StatusUnauthorized, older, nil) // stale 401 observed earlier
+	s.record(acceptedOutcome, newer, &units)    // accepted at `newer`
+	s.record(rejectedOutcome, older, nil)       // stale 401 observed earlier
+	s.record("", newer.Add(2*time.Second), nil) // no outcome: never records
 	if got := s.snapshot(); got == nil || got.Outcome != "accepted" || !got.Timestamp.Equal(newer) ||
 		got.DailyUnitsRemaining == nil || *got.DailyUnitsRemaining != units {
 		t.Fatalf("stale observation overwrote newer status: %#v", got)
@@ -510,11 +526,11 @@ func TestAPIKeyStatusKeepsNewestObservation(t *testing.T) {
 	// response without the daily headers clears the previous balance instead
 	// of inheriting it.
 	latest := newer.Add(time.Second)
-	s.record(http.StatusForbidden, latest, nil)
+	s.record(rejectedOutcome, latest, nil)
 	if got := s.snapshot(); got == nil || got.Outcome != "rejected" || !got.Timestamp.Equal(latest) || got.DailyUnitsRemaining != nil {
 		t.Fatalf("newer observation not applied: %#v", got)
 	}
-	s.record(http.StatusOK, latest.Add(time.Second), nil)
+	s.record(acceptedOutcome, latest.Add(time.Second), nil)
 	if got := s.snapshot(); got == nil || got.Outcome != "accepted" || got.DailyUnitsRemaining != nil {
 		t.Fatalf("accepted response without headers inherited a balance: %#v", got)
 	}
@@ -556,6 +572,100 @@ func TestAPIKeyStatusTracksLateSameKeyRequestOnly(t *testing.T) {
 	}
 	if got := changedURL.APIKeyStatus(); got != nil {
 		t.Fatalf("base-URL-only change inherited old endpoint's status: %#v", got)
+	}
+}
+
+// TestAPIKeyStatusIgnoredAndFailureOutcomes pins the edge cases: a 404
+// catalog miss and a cancelled request must not erase a previous credential
+// observation, a 401 with an unreadable body keeps the authoritative
+// rejection, and the stored status never carries the key, the body, or the
+// URL.
+func TestAPIKeyStatusIgnoredAndFailureOutcomes(t *testing.T) {
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+	var responseCode atomic.Int32
+	responseCode.Store(http.StatusOK)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(int(responseCode.Load()))
+		_, _ = w.Write([]byte("secret-body-marker"))
+	}))
+	client := NewClient("top-secret-key", server.URL)
+	request(t, client, server.URL)
+	if got := client.APIKeyStatus(); got == nil || got.Outcome != "accepted" {
+		t.Fatalf("initial status = %#v, want accepted", got)
+	}
+	accepted := *client.APIKeyStatus()
+
+	// A 404 is a catalog miss, not a statement about the credential.
+	responseCode.Store(http.StatusNotFound)
+	request(t, client, server.URL)
+	if got := client.APIKeyStatus(); !sameAPIKeyStatus(got, &accepted) {
+		t.Errorf("404 erased the accepted observation: got %#v, want %#v", got, accepted)
+	}
+
+	// A cancelled in-flight request must not erase the observation either.
+	// The transport blocks on the request context, so cancellation is
+	// deterministic: no server, no timing.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	canceledClient := NewClient("top-secret-key", server.URL)
+	canceledClient.ShareStatusFrom(client) // same tracker, so it erases `accepted`
+	canceledClient.http.Transport = contextTransport{}
+	req, _ := http.NewRequestWithContext(cancelCtx, http.MethodGet, server.URL, nil)
+	_ = canceledClient.do(req.Context(), req, nil)
+	if got := canceledClient.APIKeyStatus(); !sameAPIKeyStatus(got, &accepted) {
+		t.Errorf("cancellation erased the accepted observation: got %#v, want %#v", got, accepted)
+	}
+
+	// A 401 whose body cannot be read is still an authoritative rejection:
+	// the status line decides, not the body.
+	readFailure := NewClient("top-secret-key", server.URL)
+	readFailure.http.Transport = responseTransport{response: &http.Response{
+		StatusCode: http.StatusUnauthorized,
+		Body:       failingBody{},
+		Header:     make(http.Header),
+		Request:    &http.Request{URL: mustURL(t, server.URL)},
+	}}
+	request(t, readFailure, server.URL)
+	if got := readFailure.APIKeyStatus(); got == nil || got.Outcome != "rejected" {
+		t.Errorf("401 with unreadable body recorded status %#v, want rejected", got)
+	}
+
+	// A 2xx whose body is unreadable is an unexpected response, not an
+	// acceptance: the credential could not be confirmed.
+	decodeFailure := NewClient("top-secret-key", server.URL)
+	decodeFailure.http.Transport = responseTransport{response: &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       failingBody{},
+		Header:     make(http.Header),
+		Request:    &http.Request{URL: mustURL(t, server.URL)},
+	}}
+	request(t, decodeFailure, server.URL)
+	if got := decodeFailure.APIKeyStatus(); got == nil || got.Outcome != "unexpected_response" {
+		t.Errorf("2xx with unreadable body recorded status %#v, want unexpected_response", got)
+	}
+
+	// A 2xx body that is not the expected JSON is an unexpected response.
+	decodeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("not-json"))
+	}))
+	defer decodeServer.Close()
+	decodeClient := NewClient("top-secret-key", decodeServer.URL)
+	decodeReq, _ := http.NewRequest(http.MethodGet, decodeServer.URL, nil)
+	var out int
+	_ = decodeClient.do(decodeReq.Context(), decodeReq, &out)
+	if got := decodeClient.APIKeyStatus(); got == nil || got.Outcome != "unexpected_response" {
+		t.Errorf("non-JSON 2xx body recorded status %#v, want unexpected_response", got)
+	}
+
+	// The stored status must not leak the key, the body, or the URL.
+	encoded, err := json.Marshal(client.APIKeyStatus())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"top-secret-key", "secret-body-marker", server.URL} {
+		if strings.Contains(string(encoded), secret) {
+			t.Errorf("status JSON %s leaks %q", encoded, secret)
+		}
 	}
 }
 

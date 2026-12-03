@@ -160,6 +160,8 @@ func (h *Handler) RegisterRoutes(r chi.Router, auth func(http.Handler) http.Hand
 
 		// Settings
 		r.Get("/settings", h.GetSettings)
+		// On-demand quota check for the active AudiobookDB key.
+		r.Get("/settings/audiobookdb/quota", h.GetAudiobookdbQuota)
 		r.Put("/settings", h.UpdateSettings)
 		r.Post("/settings/api-endpoint/enable", h.EnableAPIEndpoint)
 		r.Post("/settings/api-endpoint/disable", h.DisableAPIEndpoint)

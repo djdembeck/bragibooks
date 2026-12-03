@@ -1,17 +1,51 @@
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import { get, post, put, del, ApiError } from '#lib/api.js';
 	import { Pencil, Trash2 } from '@lucide/svelte';
 	import { PageHeader, Button, Alert, ErrorDetail, Skeleton, Spinner, DirPicker, Modal, PathFormatBuilder } from '#lib/components/index.js';
 	import { parseParts, validateScheme, trimSegment } from '#lib/scheme.js';
 	import { getEngineCapabilities, refreshEngineCapabilities } from '#lib/engineCapabilities.svelte.js';
-	import type { Settings, OutputProfile, IndexStatus, IndexState } from '#lib/types.js';
+	import type { AudiobookDBAPIKeyStatus, AudiobookDBQuotaResult, Settings, OutputProfile, IndexStatus, IndexState } from '#lib/types.js';
 	import { delayedLoad, type DelayedLoadState } from '#lib/delayedLoad.svelte.js';
 	import { toCleanedError, type CleanedAdbError } from '#lib/adbError.js';
 	import { Save, FolderOpen, Check, Copy, Plus } from '@lucide/svelte';
 
 	type PathField = 'input_dir' | 'output_dir' | 'completed_dir';
 
+	const credentialOutcomes: Record<AudiobookDBAPIKeyStatus['outcome'], { label: string; hint?: string }> = {
+		accepted: { label: 'Key valid' },
+		rejected: { label: 'Key rejected', hint: 'Check the key and make sure your AudiobookDB account email is verified.' },
+		rate_limited: { label: 'Rate limited', hint: 'Try again later. Rate limits can apply even when you have daily units left.' },
+		connection_error: { label: 'Connection failed', hint: "Check your server's connection to AudiobookDB and try again." },
+		service_error: { label: 'AudiobookDB service error', hint: 'Try the lookup again later.' },
+		unexpected_response: { label: 'Unreadable response', hint: 'Try again later.' },
+		request_rejected: { label: 'Lookup rejected', hint: 'Try a different lookup.' },
+		missing_scope: { label: 'Missing catalog permissions', hint: 'Use a key with the Catalog read and search preset.' }
+	};
+
+	const audiobookDBAPIAccess = 'https://audiobookdb.org/settings/api-key';
+	const catalogRead = 'catalog:read';
+	const catalogSearch = 'catalog:search';
+	const scopeLabels = new Map([
+		[catalogRead, 'Catalog read'],
+		[catalogSearch, 'Catalog search'],
+		['catalog:write', 'Catalog contributions and editing'],
+		['catalog:repair', 'Catalog repair'],
+		['shelves:read', 'Read own shelves'],
+		['shelves:write', 'Write own shelves']
+	]);
+	const quotaMessages: Record<Exclude<AudiobookDBQuotaResult['state'], 'available'>, string> = {
+		unsupported: 'This AudiobookDB endpoint does not offer a quota check yet. Catalog lookups are unchanged.',
+		rejected: 'AudiobookDB did not accept the key. Check the key and verify your account email.',
+		rate_limited: 'AudiobookDB limited quota checks. Try again later. This does not tell you how many daily units are left.',
+		unavailable: 'Could not check the key and quota. Try again later.',
+		no_key: 'No active key. Reload Settings to see the current key status.'
+	};
+
 	let settings = $state<Settings | null>(null);
+	let quotaResult = $state<AudiobookDBQuotaResult | null>(null);
+	let quotaCheckedAt = $state<Date | null>(null);
+	let quotaRequest = $state<AbortController | null>(null);
 	const customAudiobookDBURL = $derived.by(() => {
 		const url = settings?.audiobookdb_base_url?.trim();
 		const base = url?.replace(/\/+$/, '');
@@ -63,6 +97,33 @@
 	// (settings.m4b_merge_binary) is mutated by the input before the save,
 	// so comparing the response against it can never detect a swap.
 	let serverConfirmedBinary = $state('');
+
+	function resetQuotaCheck() {
+		quotaRequest?.abort();
+		quotaRequest = null;
+		quotaResult = null;
+		quotaCheckedAt = null;
+	}
+
+	onDestroy(resetQuotaCheck);
+
+	async function checkAudiobookDBQuota() {
+		if (!settings?.audiobookdb_api_key_set || saving || quotaRequest) return;
+		const request = new AbortController();
+		quotaRequest = request;
+		quotaResult = null;
+		quotaCheckedAt = null;
+		try {
+			const result = await get<AudiobookDBQuotaResult>('/settings/audiobookdb/quota', { signal: request.signal });
+			if (request.signal.aborted) return;
+			quotaResult = result;
+			if (result.state === 'available') quotaCheckedAt = new Date();
+		} catch {
+			if (!request.signal.aborted) quotaResult = { state: 'unavailable' };
+		} finally {
+			if (quotaRequest === request) quotaRequest = null;
+		}
+	}
 
 	async function load() {
 		await dl.run(async () => {
@@ -357,10 +418,17 @@
 			return;
 		}
 
+		const wroteKey = !settings.audiobookdb_api_key_env_managed && settings.audiobookdb_api_key !== undefined;
 		saving = true;
 		try {
 			const updated = await put<Settings>('/settings', settings);
 			if (updated) {
+				if (wroteKey || updated.audiobookdb_api_key_set !== settings.audiobookdb_api_key_set ||
+					updated.audiobookdb_api_key_env_managed !== settings.audiobookdb_api_key_env_managed ||
+					updated.audiobookdb_base_url !== settings.audiobookdb_base_url) {
+					resetQuotaCheck();
+				}
+				settings.audiobookdb_base_url = updated.audiobookdb_base_url;
 				settings.bragibooks_version = updated.bragibooks_version;
 				settings.m4b_merge_version = updated.m4b_merge_version;
 				settings.file_mode = updated.file_mode ?? settings.file_mode;
@@ -1227,7 +1295,6 @@
 					<label for="audiobookdb_api_key" class="settings-label">API key</label>
 					{#if settings.audiobookdb_api_key_env_managed || settings.audiobookdb_api_key_set}
 						<span class="badge status-done" id="audiobookdb-key-presence">
-							<Check size={12} aria-hidden="true" />
 							{settings.audiobookdb_api_key_env_managed ? 'Environment key' : 'Key saved'}
 						</span>
 					{/if}
@@ -1249,19 +1316,66 @@
 				{/if}
 				{#if settings.audiobookdb_api_key_set}
 					{@const status = settings.audiobookdb_api_key_status}
-					<p class="credential-response" data-testid="audiobookdb-api-key-status">
+					<div role="status" data-testid="audiobookdb-api-key-status">
+						<p class="credential-response">
+							{#if status}
+								<span class="credential-outcome" data-outcome={status.outcome}>
+									{#if status.outcome === 'accepted'}<Check size={14} aria-hidden="true" />{/if}
+									{status.outcome === 'accepted' && quotaResult ? 'Lookup succeeded' : credentialOutcomes[status.outcome].label}
+								</span>
+								<span>Last lookup: <time datetime={status.timestamp}>{new Date(status.timestamp).toLocaleString()}</time></span>
+							{:else}
+								<span>{quotaResult?.state === 'available' ? 'No catalog lookup yet.' : 'Not used yet since the server started or the key changed.'}</span>
+							{/if}
+						</p>
 						{#if status}
-							<span class="credential-outcome" data-outcome={status.outcome}>
-								{status.outcome === 'accepted' ? 'Accepted (2xx)' : status.outcome === 'rejected' ? 'Rejected (401/403)' : 'Rate limited (429)'}
-							</span>
-							<time datetime={status.timestamp}>{new Date(status.timestamp).toLocaleString()}</time>
-						{:else}
-							<span>Not used yet since the server started or the key changed.</span>
+							{@const hint = credentialOutcomes[status.outcome].hint}
+							{#if hint}<p class="settings-help">{hint}</p>{/if}
+							{#if status.daily_units_remaining != null && quotaResult?.state !== 'available'}
+								<p class="settings-help">
+									Daily quota: <strong>{status.daily_units_remaining.toLocaleString()} cost units left</strong> at last lookup.
+									{#if !customAudiobookDBURL}Resets at midnight UTC.{/if}
+								</p>
+							{/if}
 						{/if}
-					</p>
-					{#if status?.daily_units_remaining != null}
-						<p class="settings-help">Daily quota at last response: <strong>{status.daily_units_remaining.toLocaleString()} cost units left</strong>.</p>
-					{/if}
+					</div>
+					<div class="credential-quota">
+						<Button variant="secondary" loading={quotaRequest !== null} disabled={saving} onclick={checkAudiobookDBQuota}>
+							Check key and quota
+						</Button>
+						<p class="settings-help">Checks the active key without using any daily cost units.</p>
+						<div role="status" data-testid="audiobookdb-quota-status">
+							{#if quotaRequest}
+								<p class="credential-response">Checking the active key…</p>
+							{:else if quotaResult?.state === 'available'}
+								{@const scopes = quotaResult.granted_scopes}
+								<p class="credential-response">
+									<span class="credential-outcome" data-outcome="accepted"><Check size={14} aria-hidden="true" /> Key valid</span>
+									{#if quotaCheckedAt}<span>Checked: <time datetime={quotaCheckedAt.toISOString()}>{quotaCheckedAt.toLocaleString()}</time></span>{/if}
+								</p>
+								<p class="settings-help">
+									Daily quota: <strong>{quotaResult.remaining.toLocaleString()} of {quotaResult.limit.toLocaleString()} cost units left</strong>.
+									Resets at <time datetime={quotaResult.reset_at}>{new Date(quotaResult.reset_at).toLocaleString(undefined, { timeZoneName: 'short' })}</time>.
+								</p>
+								{#if scopes}
+									<p class="settings-help credential-scopes"><strong>Key permissions:</strong> {scopes.length ? scopes.map((scope) => scopeLabels.get(scope) ?? scope).join(', ') : 'None'}</p>
+									{#if scopes.some((scope) => scope !== catalogRead && scope !== catalogSearch)}
+										<p class="settings-help credential-warning">
+											<strong>Extra permissions.</strong> Bragibooks only needs catalog read and search.
+											<a href={audiobookDBAPIAccess} target="_blank" rel="noopener noreferrer">Create a more limited key in AudiobookDB</a>.
+										</p>
+									{/if}
+									{#if !scopes.includes(catalogRead) || !scopes.includes(catalogSearch)}
+										<p class="settings-help credential-warning"><strong>Missing catalog permissions.</strong> Use the Catalog read and search preset.</p>
+									{/if}
+								{:else}
+									<p class="settings-help">AudiobookDB did not report this key's permissions.</p>
+								{/if}
+							{:else if quotaResult}
+								<p class="settings-help">{quotaMessages[quotaResult.state]}</p>
+							{/if}
+						</div>
+					</div>
 				{/if}
 				<details class="apikey-help">
 					<summary class="apikey-help__summary">How to get an API key</summary>
@@ -1271,13 +1385,13 @@
 							<a href="https://audiobookdb.org/users/signup" target="_blank" rel="noopener noreferrer">audiobookdb.org</a>
 							(Sign In → Register).
 						</li>
-						<li>Open your account settings once signed in.</li>
-						<li>Generate an API key — it is shown once, so copy it immediately.</li>
-						<li>Paste it into the field above and save.</li>
+						<li>Verify your email, then open <a href={audiobookDBAPIAccess} target="_blank" rel="noopener noreferrer">API Access</a> in AudiobookDB.</li>
+						<li>Create a key for Bragibooks. If you see an access preset, choose <strong>Catalog read and search</strong> and leave other permissions off. If asked for a key role ceiling, choose <strong>User</strong>.</li>
+						<li>Copy the key when AudiobookDB shows it. Paste it into the field above and save, or set <code>AUDIOBOOKDB_API_KEY</code> and restart.</li>
 					</ol>
 					<p class="apikey-help__note">
 						AudiobookDB has separate short-term request limits and a daily cost-unit budget.
-						Searches use more units than detail lookups. The daily budget resets at midnight UTC.
+						Searches use more units than detail lookups.
 						See <a href="https://audiobookdb.org/docs#rate-limit-headers" target="_blank" rel="noopener noreferrer">AudiobookDB's rate limit guide</a>.
 					</p>
 				</details>
@@ -1841,6 +1955,10 @@
 		margin-bottom: 0;
 	}
 
+	.credential-quota {
+		margin-top: 0.75rem;
+	}
+
 	.credential-response {
 		display: flex;
 		flex-wrap: wrap;
@@ -1852,15 +1970,29 @@
 	}
 
 	.credential-outcome {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.25rem;
 		font-weight: 600;
-	}
-
-	.credential-outcome[data-outcome='rejected'] {
 		color: var(--state-red);
 	}
 
-	.credential-outcome[data-outcome='rate_limited'] {
+	.credential-outcome[data-outcome='accepted'] {
+		color: var(--state-green);
+	}
+
+	.credential-outcome[data-outcome='rate_limited'],
+	.credential-warning strong {
 		color: var(--state-amber);
+	}
+
+	.credential-scopes {
+		overflow-wrap: anywhere;
+	}
+
+	.credential-warning a {
+		color: var(--action);
+		text-decoration: underline;
 	}
 
 	/* Checkbox row: the toggle reads as a setting, not a form field. */

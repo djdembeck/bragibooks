@@ -1385,7 +1385,12 @@ func TestAudiobookDBKeyStatusResponseShapeParity(t *testing.T) {
 	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
 	db := newSettingsTestDB(t)
 	h := newSettingsTestService(t, db)
+	var unavailable atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if unavailable.Load() {
+			http.Error(w, "upstream echoed request-secret", http.StatusServiceUnavailable)
+			return
+		}
 		w.Header().Set("X-RateLimit-Period", "daily")
 		w.Header().Set("X-RateLimit-Budget", "17")
 		_, _ = w.Write([]byte(`[]`))
@@ -1432,6 +1437,19 @@ func TestAudiobookDBKeyStatusResponseShapeParity(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), "request-secret") {
 		t.Fatal("PUT response exposed the API key")
+	}
+
+	unavailable.Store(true)
+	if _, err := h.getAudiobookDB().Search(context.Background(), "query", nil, 0, 1); err == nil {
+		t.Fatal("search succeeded while the upstream was unavailable")
+	}
+	_, failed := settingsRoundTrip(t, h, http.MethodGet, "/api/settings")
+	failedStatus, ok := failed["audiobookdb_api_key_status"].(map[string]any)
+	if !ok || failedStatus["outcome"] != "service_error" || failedStatus["timestamp"] == nil || len(failedStatus) != 2 {
+		t.Fatalf("GET failed key status = %#v", failed["audiobookdb_api_key_status"])
+	}
+	if strings.Contains(fmt.Sprint(failed), "request-secret") {
+		t.Fatal("GET exposed credential text from the upstream error")
 	}
 }
 

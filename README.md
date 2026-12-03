@@ -263,6 +263,7 @@ The web frontend uses the HTTP API below. Responses are JSON unless noted otherw
 | `GET` | `/api/jobs/{id}` | Read job status |
 | `GET` | `/api/jobs/{id}/stream` | Stream live job output over SSE |
 | `GET` | `/api/settings` | Read runtime settings |
+| `GET` | `/api/settings/audiobookdb/quota` | Check the active AudiobookDB key and read its daily quota without using daily cost units. Includes the key’s permissions when AudiobookDB reports them. |
 | `PUT` | `/api/settings` | Update runtime settings |
 | `POST` | `/api/migrate` | Migrate a legacy database |
 | `POST` | `/api/migrate/people` | Recover people from a legacy database |

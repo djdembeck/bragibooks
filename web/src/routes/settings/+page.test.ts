@@ -1,6 +1,6 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { IndexState, IndexStatus, InvalidOutputProfile, OutputProfile, Settings } from '#lib/types.js';
+import type { AudiobookDBQuotaResult, IndexState, IndexStatus, InvalidOutputProfile, OutputProfile, Settings } from '#lib/types.js';
 // vi.mock hoists above these, so the factory can name them directly.
 import RefreshButtonStub from './RefreshButtonStub.svelte';
 
@@ -662,8 +662,10 @@ describe('settings save result at the save bar', () => {
 });
 
 describe('settings AudiobookDB API key status', () => {
-		let target: HTMLElement;
-		let component: Record<string, any> | undefined;
+	let target: HTMLElement;
+	let component: Record<string, any> | undefined;
+	const quotaPath = '/settings/audiobookdb/quota';
+	const quotaMock = vi.fn<() => Promise<AudiobookDBQuotaResult>>();
 
 	beforeEach(() => {
 		vi.useFakeTimers();
@@ -685,8 +687,10 @@ describe('settings AudiobookDB API key status', () => {
 	});
 
 	async function mountPage(overrides: Partial<Settings> = {}) {
+		quotaMock.mockReset();
 		getMock.mockImplementation(async (path: string) => {
 			if (path === '/settings') return { ...settingsFixture(), ...overrides };
+			if (path === quotaPath) return quotaMock();
 			if (path === '/output-profiles') return { profiles: [] };
 			return {};
 		});
@@ -709,6 +713,8 @@ describe('settings AudiobookDB API key status', () => {
 		expect(label?.parentElement?.textContent).toContain('Key saved');
 		expect(input?.disabled).toBe(false);
 		expect(input?.value).toBe('');
+		expect(button('Check key and quota').disabled).toBe(false);
+		expect(getMock.mock.calls.some(([path]) => path === quotaPath)).toBe(false);
 		expect(target.querySelector('[data-testid="audiobookdb-api-key-status"]')?.textContent).toContain('Not used yet');
 	});
 
@@ -738,36 +744,140 @@ describe('settings AudiobookDB API key status', () => {
 		expect(target.textContent).toContain('Not used yet since the server started or the key changed.');
 	});
 
-	it('shows a saved key outcome and timestamp for each response class', async () => {
+	it.each([
+		['accepted', 'Key valid', 'Last lookup:'],
+		['rejected', 'Key rejected', 'account email is verified'],
+		['rate_limited', 'Rate limited', 'Try again later'],
+		['connection_error', 'Connection failed', 'connection to AudiobookDB'],
+		['service_error', 'AudiobookDB service error', 'Try the lookup again later'],
+		['unexpected_response', 'Unreadable response', 'Try again later'],
+		['request_rejected', 'Lookup rejected', 'Try a different lookup'],
+		['missing_scope', 'Missing catalog permissions', 'Catalog read and search']
+	] as const)('explains a %s lookup without HTTP codes', async (outcome, label, hint) => {
 		const timestamp = '2026-11-30T15:42:07.123Z';
-		for (const [outcome, label] of [
-			['accepted', 'Accepted (2xx)'],
-			['rejected', 'Rejected (401/403)'],
-			['rate_limited', 'Rate limited (429)']
-		] as const) {
-			if (component) unmount(component);
-			target.replaceChildren();
-			await mountPage({ audiobookdb_api_key_set: true, audiobookdb_api_key_status: { outcome, timestamp } });
-			const status = target.querySelector('[data-testid="audiobookdb-api-key-status"]');
-			expect(target.querySelector('#audiobookdb-key-presence')?.textContent).toContain('Key saved');
-			expect(status?.textContent).toContain(label);
-			expect(status?.querySelector('time')?.getAttribute('datetime')).toBe(timestamp);
-			expect(status?.textContent).toContain(new Date(timestamp).toLocaleString());
-			expect(target.textContent).not.toContain('Daily quota');
-		}
+		await mountPage({ audiobookdb_api_key_set: true, audiobookdb_api_key_status: { outcome, timestamp } });
+		const status = target.querySelector('[data-testid="audiobookdb-api-key-status"]');
+		expect(status?.textContent).toContain(label);
+		expect(status?.textContent).toContain(hint);
+		expect(status?.querySelector('time')?.getAttribute('datetime')).toBe(timestamp);
+		expect(status?.textContent).not.toMatch(/2xx|401|403|429/);
+		expect(status?.textContent).not.toContain('Daily quota');
 	});
 
-	it('shows an upstream daily quota of zero as an observed balance', async () => {
+	it.each([
+		[undefined, 0, true],
+		['https://api.audiobookdb.org/api/', 7192, true],
+		['https://staging.audiobookdb.org/api', 7192, false]
+	] as const)('shows the observed quota for %s without assuming a maximum', async (url, remaining, showReset) => {
 		await mountPage({
+			audiobookdb_base_url: url,
 			audiobookdb_api_key_set: true,
 			audiobookdb_api_key_status: {
 				outcome: 'accepted',
 				timestamp: '2026-11-30T15:42:07.123Z',
-				daily_units_remaining: 0
+				daily_units_remaining: remaining
 			}
 		});
-		expect(target.textContent).toContain('Daily quota at last response:');
-		expect(target.textContent).toContain('0 cost units left');
+		const status = target.querySelector('[data-testid="audiobookdb-api-key-status"]')?.textContent ?? '';
+		expect(status).toContain(`${remaining.toLocaleString()} cost units left at last lookup.`);
+		expect(status.includes('Resets at midnight UTC.')).toBe(showReset);
+	});
+
+	function button(text: string) {
+		const found = [...target.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === text);
+		if (!found) throw new Error(`Button not rendered: ${text}`);
+		return found;
+	}
+
+	function quotaStatus() {
+		return target.querySelector('[data-testid="audiobookdb-quota-status"]');
+	}
+
+	async function settle() {
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+	}
+
+	it('recommends a dedicated Catalog read and search key and never checks a key on load', async () => {
+		await mountPage();
+		expect(target.textContent).toContain('Catalog read and search');
+		expect(target.querySelector('a[href="https://audiobookdb.org/settings/api-key"]')).not.toBeNull();
+		expect(quotaStatus()).toBeNull();
+		expect(getMock.mock.calls.some(([path]) => path === quotaPath)).toBe(false);
+	});
+
+	it('shows the actual limit and reset time even at zero, without hiding a catalog failure', async () => {
+		const reset = '2026-12-03T00:00:00Z';
+		await mountPage({
+			audiobookdb_api_key_set: true,
+			audiobookdb_api_key_env_managed: true,
+			audiobookdb_api_key_status: { outcome: 'missing_scope', timestamp: '2026-12-02T13:30:00Z' }
+		});
+		quotaMock.mockResolvedValue({ state: 'available', limit: 13861, remaining: 0, reset_at: reset });
+		button('Check key and quota').click();
+		await settle();
+		expect(quotaStatus()?.textContent).toContain('Key valid');
+		expect(quotaStatus()?.textContent).toContain(`0 of ${(13861).toLocaleString()} cost units left`);
+		expect(quotaStatus()?.querySelector('time[datetime="' + reset + '"]')).not.toBeNull();
+		expect(target.textContent).toContain('Missing catalog permissions');
+	});
+
+	it.each([
+		['unsupported', 'does not offer a quota check yet'],
+		['rejected', 'did not accept the key'],
+		['rate_limited', 'limited quota checks'],
+		['unavailable', 'Could not check the key and quota'],
+		['no_key', 'No active key']
+	] as const)('keeps passive quota on %s without guessing a total', async (state, message) => {
+		await mountPage({
+			audiobookdb_api_key_set: true,
+			audiobookdb_api_key_status: { outcome: 'accepted', timestamp: '2026-12-02T13:30:00Z', daily_units_remaining: 12 }
+		});
+		quotaMock.mockResolvedValue({ state });
+		button('Check key and quota').click();
+		await settle();
+		expect(quotaStatus()?.textContent).toContain(message);
+		expect(quotaStatus()?.textContent).not.toContain('Key valid');
+		expect(target.textContent).toContain('12 cost units left at last lookup.');
+	});
+
+	it.each([
+		{ scopes: ['catalog:read', 'catalog:search'], label: 'Catalog read, Catalog search', extra: false, missing: false },
+		{ scopes: ['catalog:read', 'catalog:search', 'shelves:read'], label: 'Read own shelves', extra: true, missing: false },
+		{ scopes: ['catalog:read', 'catalog:search', 'future:export'], label: 'future:export', extra: true, missing: false },
+		{ scopes: ['catalog:read'], label: 'Catalog read', extra: false, missing: true },
+		{ scopes: [], label: 'None', extra: false, missing: true },
+		{ scopes: undefined, label: "AudiobookDB did not report this key's permissions.", extra: false, missing: false }
+	])('shows grants $scopes and warns only about reported permission gaps or extras', async ({ scopes, label, extra, missing }) => {
+		await mountPage({ audiobookdb_api_key_set: true });
+		quotaMock.mockResolvedValue({ state: 'available', limit: 12, remaining: 8, reset_at: '2026-12-03T00:00:00Z', granted_scopes: scopes });
+		button('Check key and quota').click();
+		await settle();
+		const status = quotaStatus();
+		expect(status?.textContent).toContain(label);
+		expect(status?.textContent).toContain('8 of 12 cost units left');
+		expect(status?.textContent?.includes('Extra permissions.')).toBe(extra);
+		expect(status?.textContent?.includes('Missing catalog permissions.')).toBe(missing);
+		expect(!!status?.querySelector('a[href="https://audiobookdb.org/settings/api-key"]')).toBe(extra);
+	});
+
+	it('discards a late quota check when Settings saves a replacement key', async () => {
+		await mountPage({ audiobookdb_api_key_set: true });
+		let finish!: (value: AudiobookDBQuotaResult) => void;
+		quotaMock.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+		button('Check key and quota').click();
+		flushSync();
+		expect(button('Check key and quota').disabled).toBe(true);
+		const input = target.querySelector<HTMLInputElement>('#audiobookdb_api_key')!;
+		input.value = 'different-key';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		putMock.mockResolvedValue({ ...settingsFixture(), audiobookdb_api_key_set: true });
+		button('Save settings').click();
+		await settle();
+		finish({ state: 'available', limit: 313, remaining: 312, reset_at: '2026-12-03T00:00:00Z' });
+		await settle();
+		expect(quotaStatus()?.textContent?.trim()).toBe('');
+		expect(button('Check key and quota').disabled).toBe(false);
 	});
 
 	it('applies null status from PUT immediately without reloading', async () => {

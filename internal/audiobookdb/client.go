@@ -28,7 +28,11 @@ type Client struct {
 	status  *keyStatusTracker
 }
 
-// APIKeyStatus reports the latest response outcome for a request that sent a key.
+// APIKeyStatus reports the latest outcome for a request that sent a key.
+// Outcome is one of accepted, rejected, rate_limited, service_error,
+// request_rejected, connection_error, or unexpected_response; the first
+// three classify the credential, the rest describe how the request failed.
+// A 404 catalog miss records nothing, so the previous observation stays.
 // DailyUnitsRemaining is set only when an accepted response carried the daily
 // rate-limit headers, so a rejected or unkeyed request cannot show a stale
 // balance.
@@ -46,6 +50,75 @@ type keyStatusTracker struct {
 // maxSafeJSInt caps daily_units_remaining so JSON decoders in the browser do
 // not lose precision on a very large reported budget.
 const maxSafeJSInt = 1<<53 - 1
+
+// Outcome literals for APIKeyStatus.Outcome. accepted/rejected/rate_limited
+// classify the credential; the rest describe how the request failed without
+// making that call.
+const (
+	acceptedOutcome           = "accepted"
+	rejectedOutcome           = "rejected"
+	rateLimitedOutcome        = "rate_limited"
+	serviceErrorOutcome       = "service_error"
+	requestRejectedOutcome    = "request_rejected"
+	connectionErrorOutcome    = "connection_error"
+	unexpectedResponseOutcome = "unexpected_response"
+	missingScopeOutcome       = "missing_scope"
+)
+
+// apiKeyScopeRequiredCode is the JSON:API error code a named key without the
+// required catalog grant gets on a 403 from a catalog route: the credential
+// itself is valid, only its grant is. Quota lookups are scope-free, so such a
+// key can pass /auth/quota and then hit this code on a data request — the
+// passive status must say "needs a scope", not "invalid key".
+const apiKeyScopeRequiredCode = "api_key_scope_required"
+
+// classifyOutcome maps an HTTP response to a credential-check outcome.
+// A 3xx cannot reach the client (redirects are followed) and a 404 is a
+// catalog miss, not a statement about the credential, so both return nil and
+// the tracker keeps the previous observation. A 403 whose body is a
+// JSON:API document with errors[].code api_key_scope_required classifies as
+// missing_scope: only that exact, safely parsed code changes the outcome;
+// any other 403 body (including an unparseable one) stays rejected.
+func classifyOutcome(code int, body []byte) string {
+	switch {
+	case code >= 200 && code < 300:
+		return acceptedOutcome
+	case code == http.StatusUnauthorized || code == http.StatusForbidden:
+		if code == http.StatusForbidden && firstJSONAPIErrorCode(body) == apiKeyScopeRequiredCode {
+			return missingScopeOutcome
+		}
+		return rejectedOutcome
+	case code == http.StatusTooManyRequests:
+		return rateLimitedOutcome
+	case code >= 500:
+		return serviceErrorOutcome
+	case code >= 400 && code != http.StatusNotFound:
+		return requestRejectedOutcome
+	default:
+		return ""
+	}
+}
+
+// firstJSONAPIErrorCode returns the code of the first errors[] entry of a
+// JSON:API error document, or "" when the body is not one. Parsing is
+// bounded (64 KiB) and only the code field is read: no raw body is kept.
+func firstJSONAPIErrorCode(body []byte) string {
+	if len(body) == 0 || len(body) > 64<<10 {
+		return ""
+	}
+	var doc struct {
+		Errors []struct {
+			Code string `json:"code"`
+		} `json:"errors"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return ""
+	}
+	if len(doc.Errors) == 0 {
+		return ""
+	}
+	return doc.Errors[0].Code
+}
 
 // dailyUnitsRemaining reads the remaining daily cost units from the response
 // headers. Both headers must be present and describe the daily budget.
@@ -69,31 +142,24 @@ func dailyUnitsRemaining(header http.Header) *int64 {
 	return &units
 }
 
-func (s *keyStatusTracker) record(code int, observed time.Time, dailyUnits *int64) {
-	outcome := ""
-	switch {
-	case code >= 200 && code < 300:
-		outcome = "accepted"
-	case code == http.StatusUnauthorized || code == http.StatusForbidden:
-		outcome = "rejected"
-	case code == http.StatusTooManyRequests:
-		outcome = "rate_limited"
-	default:
+// record stores a keyed request's outcome, keeping only the newest
+// observation. observed is the response-completion time, captured by the
+// caller with Go's monotonic clock reading intact, so the ordering below is
+// immune to a host wall-clock rollback: a request that received its response
+// first (e.g. a 401) cannot record an older outcome over a newer one (a 200)
+// even if it pauses before the write and resumes later. The stored time keeps
+// its monotonic reading for these comparisons; JSON serialization strips it
+// for display.
+func (s *keyStatusTracker) record(outcome string, observed time.Time, dailyUnits *int64) {
+	if outcome == "" {
 		return
 	}
-	// observed is the response-completion time, captured by the caller with
-	// Go's monotonic clock reading intact, so the ordering below is immune to
-	// a host wall-clock rollback. Keep only the newest: a request that
-	// received its response first (e.g. a 401) cannot record an older outcome
-	// over a newer one (a 200) even if it pauses before the write and resumes
-	// later. The stored time keeps its monotonic reading for these
-	// comparisons; JSON serialization strips it for display.
 	s.mu.Lock()
 	if s.status == nil || !s.status.Timestamp.After(observed) {
 		// Only an accepted response reports the daily budget: the 429 secondary
 		// balance is contextual to that request, so it is not a quota reading.
 		next := &APIKeyStatus{Outcome: outcome, Timestamp: observed}
-		if outcome == "accepted" && dailyUnits != nil {
+		if outcome == acceptedOutcome && dailyUnits != nil {
 			units := *dailyUnits
 			next.DailyUnitsRemaining = &units
 		}
@@ -238,26 +304,50 @@ func (c *Client) do(ctx context.Context, req *http.Request, v interface{}) error
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "Bragibooks/1.0 (+https://github.com/djdembeck/bragibooks)")
 
+	// recordOutcome stores a keyed request's status observation. The
+	// timestamp is the moment the observation becomes known, so a slow
+	// response cannot claim a newer time than a faster one that finished
+	// earlier; time.Now() keeps Go's monotonic reading for the ordering
+	// comparison; .UTC() would strip it and fall back to wall-clock ordering.
+	recordOutcome := func(outcome string) {
+		if sentAPIKey && c.status != nil {
+			c.status.record(outcome, time.Now(), nil)
+		}
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
+		// Transport failure: no status line, so there is nothing to
+		// classify the credential with. A caller-cancellation is not a
+		// statement about the credential either, so it records nothing.
+		if ctx.Err() == nil {
+			recordOutcome(connectionErrorOutcome)
+		}
 		return fmt.Errorf("audiobookdb request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
+		// The status line is authoritative even when the body cannot be
+		// read; only when there is no status (a raw transport response)
+		// does the failure stand on its own.
+		if resp.StatusCode >= 400 {
+			// The body failed to read, so a 403's scope code cannot be
+			// inspected; the status code alone is authoritative.
+			recordOutcome(classifyOutcome(resp.StatusCode, nil))
+		} else {
+			recordOutcome(unexpectedResponseOutcome)
+		}
 		return fmt.Errorf("audiobookdb read response: %w", err)
 	}
 	if sentAPIKey {
 		// Observation order: timestamp the moment the response is complete,
 		// before any later work, so a slow response cannot claim a newer time.
-		// time.Now() keeps Go's monotonic reading for the ordering comparison;
-		// .UTC() would strip it and fall back to wall-clock ordering.
 		var dailyUnits *int64
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			dailyUnits = dailyUnitsRemaining(resp.Header)
 		}
-		c.status.record(resp.StatusCode, time.Now(), dailyUnits)
+		c.status.record(classifyOutcome(resp.StatusCode, body), time.Now(), dailyUnits)
 	}
 
 	if resp.StatusCode >= 400 {
@@ -269,6 +359,7 @@ func (c *Client) do(ctx context.Context, req *http.Request, v interface{}) error
 	}
 
 	if err := json.Unmarshal(body, v); err != nil {
+		recordOutcome(unexpectedResponseOutcome)
 		return fmt.Errorf("audiobookdb unmarshal %s: %w", resp.Request.URL.Path, err)
 	}
 	return nil
