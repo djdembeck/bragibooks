@@ -2149,7 +2149,7 @@ func (h *Handler) StartProcessing(w http.ResponseWriter, r *http.Request) {
 			// that book, so the queue page cleared the selection as if the
 			// batch had been accepted. Keep the book-scoped log line: the
 			// 400 reaches the caller, not the server log.
-			log.Printf("no audio files found in %s for book %d", srcDir, bookID)
+			log.Printf("no audio files found in %q for book %d", srcDir, bookID)
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("no audio files found in %s: the directory contains no .mp3, .m4a, or .m4b files", srcDir))
 			return
 		}

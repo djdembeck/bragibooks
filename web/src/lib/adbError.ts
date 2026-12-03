@@ -42,49 +42,12 @@ function jsonApiMessage(body: Record<string, unknown>): string | null {
 }
 
 /**
- * Remove path-like runs before the fallback phrase tests. A path is data:
- * a directory named `permission denied` or `rate limit` must not be read as
- * the cause of the failure. A run starts at a slash or a drive prefix and
- * ends at a colon followed by whitespace, a quote, a newline, or the end of
- * the text. Spaces stay inside the run because paths may contain them.
- */
-function stripPathRuns(text: string): string {
-	const out: string[] = [];
-	let i = 0;
-	while (i < text.length) {
-		const startsPath =
-			text[i] === '/' || text[i] === '\\' || /^[A-Za-z]:[\\/]/.test(text.slice(i, i + 3));
-		if (!startsPath) {
-			out.push(text[i]);
-			i++;
-			continue;
-		}
-		let j = i;
-		while (j < text.length) {
-			const c = text[j];
-			if (c === '\n' || c === '"' || c === "'") break;
-			if (c === ':' && (j + 1 >= text.length || /\s/.test(text[j + 1]))) {
-				j++;
-				break;
-			}
-			j++;
-		}
-		out.push(' ');
-		i = j;
-	}
-	return out.join('');
-}
-
-/**
  * Backend-native Go errors: the api layer writes `{"error": "<message>"}`
  * straight from os/exec/DB. Map the actionable ones to a plain sentence and
  * keep the offending path visible so the operator knows which setting to fix.
  * Returns null when the text is not a recognised backend error.
  */
 function backendMessage(working: string): string | null {
-	// The fallback tests below scan free text, so they read `bare`, where
-	// path runs are removed. The path-capturing regexes keep `working`.
-	const bare = stripPathRuns(working);
 	// ENOENT, in any verb-prefixed form the stdlib uses:
 	//   `stat /input: no such file or directory`
 	//   `cannot read src_dir /x: open /x: no such file or directory`
@@ -96,7 +59,7 @@ function backendMessage(working: string): string | null {
 	if (missing) {
 		return `Source directory "${missing[1].trim()}" is not found on the server — check the path in Settings.`;
 	}
-	if (/no such file or directory|ENOENT/i.test(bare)) {
+	if (/no such file or directory|ENOENT/i.test(working)) {
 		return 'A file the server needed is missing — check the configured paths in Settings.';
 	}
 
@@ -137,13 +100,13 @@ function backendMessage(working: string): string | null {
 	if (writeDenied) {
 		return `The server can’t write to "${writeDenied[1].trim()}" — permission denied. Check that the directory is writable by the Bragi Books service.`;
 	}
-	if (/permission denied/i.test(bare)) {
+	if (/permission denied/i.test(working)) {
 		return 'The server has no permission to access that path — check its permissions in Settings.';
 	}
 
 	// `not a directory` from the stdlib; `invalid argument` is what
 	// readDirectory returns when the path exists but is a file.
-	if (/not a directory/i.test(bare) || /^invalid argument$/i.test(working.trim())) {
+	if (/not a directory/i.test(working) || /^invalid argument$/i.test(working.trim())) {
 		return 'That path exists but is not a directory — pick a directory in Settings.';
 	}
 
@@ -166,8 +129,7 @@ function backendMessage(working: string): string | null {
 function isAdbRateLimited(text: string): boolean {
 	const body = extractJson(text);
 	const walk = (value: string) => {
-		const bare = stripPathRuns(value);
-		if (/rate limit/i.test(bare) || /audiobookdb\s+429\b/i.test(bare)) return true;
+		if (/rate limit/i.test(value) || /audiobookdb\s+429\b/i.test(value)) return true;
 		const inner = extractJson(value);
 		if (inner) {
 			const msg = jsonApiMessage(inner);
@@ -206,6 +168,16 @@ export function cleanAdbError(message: string): CleanedAdbError {
 	// Strip frontend/proxy prefixes: `API 502: `, `audiobookdb ...: `
 	working = working.replace(/^API \d{3}:\s*/, '');
 	working = working.replace(/^audiobookdb [^:]+:\s*/, '');
+
+	// The queue pre-pass rejection (StartProcessing) is already an operator
+	// sentence, and the directory inside it is data. Match the fixed frame
+	// before the heuristics below: a path may contain punctuation or words
+	// such as "permission denied" or "rate limit", and must not be read as
+	// the cause. Keep this in step with the message written in
+	// internal/api/processing.go (StartProcessing).
+	if (/^no audio files found in [\s\S]+: the directory contains no \.mp3, \.m4a, or \.m4b files$/.test(working)) {
+		return { message: working, rateLimited: false, raw };
+	}
 
 	// Backend-native Go errors (os/exec) from the API's {"error": "..."} envelope.
 	// Checked before the rate limit: an ENOENT/permission path that merely

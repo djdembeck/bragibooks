@@ -85,11 +85,18 @@ describe('cleanAdbError write-permission mapping', () => {
 		);
 	});
 
-	it('keeps a local rejection whose directory name contains cause words', () => {
+	it('keeps the no-audio rejection for a directory name with punctuation', () => {
 		const message =
-			'no audio files found in /srv/books/permission denied/rate limit: the directory contains no .mp3, .m4a, or .m4b files';
+			"no audio files found in /srv/books/Collector's permission denied: rate limit: the directory contains no .mp3, .m4a, or .m4b files";
 		const cleaned = cleanAdbError(`API 400: ${JSON.stringify({ error: message })}`);
 		expect(cleaned.message).toBe(message);
 		expect(cleaned.rateLimited).toBe(false);
+	});
+
+	it('keeps rate-limit detection when the upstream detail mentions a route', () => {
+		const cleaned = cleanAdbError(
+			'API 502: {"errors":[{"detail":"Requests to /api/books exceeded the rate limit"}]}'
+		);
+		expect(cleaned.rateLimited).toBe(true);
 	});
 });
