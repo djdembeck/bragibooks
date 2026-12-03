@@ -2472,6 +2472,222 @@ func m4bsForBook(t *testing.T, h *Handler, bookID int64) string {
 // int64Ptr returns a pointer to v for optional request fields.
 func int64Ptr(v int64) *int64 { return &v }
 
+// postStartProcessing drives POST /api/process for a plain global-settings
+// batch.
+func postStartProcessing(t *testing.T, h *Handler, bookIDs []int64, srcDirs []string) *httptest.ResponseRecorder {
+	t.Helper()
+	body, err := json.Marshal(StartProcessingRequest{BookIDs: bookIDs, SrcDirs: srcDirs})
+	if err != nil {
+		t.Fatalf("marshal process body: %v", err)
+	}
+	w := httptest.NewRecorder()
+	h.StartProcessing(w, httptest.NewRequest("POST", "/api/process", bytes.NewReader(body)))
+	return w
+}
+
+// queueMoveFixture builds a jobs handler whose live completed directory is
+// CLEARED — the operator's way to stop moving files after an earlier run —
+// while prior-run rows still record it frozen. Returns the global output
+// root the live config names.
+func queueMoveFixture(t *testing.T) (*Handler, *ProcessingService, string) {
+	t.Helper()
+	h, svc := newTestJobsHandler(t)
+	outputDir := t.TempDir()
+	cm := config.NewConfigManager()
+	live := cm.Config()
+	live.Directories.OutputDir = outputDir
+	live.Directories.CompletedDir = ""
+	live.Processing.PathFormat = "{title}"
+	cm.Store(live)
+	h.svc.Config = cm
+	svc.proc = testProcessor(&audio.Processor{OutputDir: outputDir, PathFormat: "{title}", LogLevel: "info"})
+	return h, svc, outputDir
+}
+
+func seedPriorMerge(t *testing.T, h *Handler, jobID string, bookID int64, args jobArgs) {
+	t.Helper()
+	argsJSON, err := json.Marshal(args)
+	if err != nil {
+		t.Fatalf("marshal prior args: %v", err)
+	}
+	seedMergeRow(t, h, jobID, bookID, string(argsJSON), "2026-01-01 00:00:00")
+}
+
+// TestStartProcessingLocatesMovedSourcesFromCompletedDir is the queue-path
+// counterpart of the reprocess lookup (#593): a book whose run moved its
+// inputs into the frozen completed directory must still be queueable from
+// its recorded source path — whether that path is a directory that now holds
+// only sidecars or a single audio file that no longer exists. The live
+// completed directory is cleared, so only the run's frozen value can resolve
+// the inputs.
+func TestStartProcessingLocatesMovedSourcesFromCompletedDir(t *testing.T) {
+	h, _, outputDir := queueMoveFixture(t)
+	completedDir := t.TempDir()
+
+	dirSource := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dirSource, "cover.jpg"), []byte("img"), 0o644); err != nil {
+		t.Fatalf("seed sidecar: %v", err)
+	}
+	fileSource := filepath.Join(t.TempDir(), "b.m4a")
+	for _, name := range []string{"a.m4a", "b.m4a"} {
+		if err := os.WriteFile(filepath.Join(completedDir, name), []byte(name), 0o644); err != nil {
+			t.Fatalf("seed completed entry %s: %v", name, err)
+		}
+	}
+	if _, err := h.svc.DB.Exec(
+		"INSERT INTO books (id, title, status, src_path) VALUES (1, 'Dir Book', 'done', ?), (2, 'File Book', 'done', ?)",
+		dirSource, fileSource,
+	); err != nil {
+		t.Fatalf("seed books: %v", err)
+	}
+	seedSnapshot(t, h.svc.DB, 1)
+	seedSnapshot(t, h.svc.DB, 2)
+
+	snapshot := &snapshotJSON{Version: snapshotVersionCurrent}
+	seedPriorMerge(t, h, "prior-dir", 1, jobArgs{
+		SrcPaths:     []string{filepath.Join(dirSource, "a.m4a")},
+		OutputDir:    outputDir,
+		OutputScheme: "{title}",
+		CompletedDir: completedDir,
+		Snapshot:     snapshot,
+	})
+	seedPriorMerge(t, h, "prior-file", 2, jobArgs{
+		SrcPaths:     []string{fileSource},
+		OutputDir:    outputDir,
+		OutputScheme: "{title}",
+		CompletedDir: completedDir,
+		Snapshot:     snapshot,
+	})
+
+	w := postStartProcessing(t, h, []int64{1, 2}, []string{dirSource, fileSource})
+	if w.Code != http.StatusOK {
+		t.Fatalf("process status = %d; want 200 — body: %s", w.Code, w.Body.String())
+	}
+	var resp StartProcessingResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(resp.Jobs) != 2 {
+		t.Fatalf("queued jobs = %d; want 2 (both books' moved sources must be located)", len(resp.Jobs))
+	}
+	want := map[int64]string{
+		1: filepath.Join(completedDir, "a.m4a"),
+		2: filepath.Join(completedDir, "b.m4a"),
+	}
+	for _, job := range resp.Jobs {
+		args := newestJobArgs(t, h.svc.DB, job.BookID)
+		if len(args.SrcPaths) != 1 || args.SrcPaths[0] != want[job.BookID] {
+			t.Errorf("book %d queued src_paths = %v; want [%s]", job.BookID, args.SrcPaths, want[job.BookID])
+		}
+		if args.CompletedDir != "" {
+			t.Errorf("book %d queued completed_dir = %q; want the live (cleared) value", job.BookID, args.CompletedDir)
+		}
+		if args.ReprocessInput != nil {
+			t.Errorf("book %d: basename completed-dir lookup must not claim moved-source provenance", job.BookID)
+		}
+	}
+}
+
+// TestStartProcessingDoesNotFallBackForAnotherSourcePath pins the fallback's
+// scope: only a request naming the book's own recorded source path resolves
+// against its completed directory. An explicit different directory with no
+// audio must not silently queue an older run's inputs.
+func TestStartProcessingDoesNotFallBackForAnotherSourcePath(t *testing.T) {
+	h, _, outputDir := queueMoveFixture(t)
+	completedDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(completedDir, "a.m4a"), []byte("a"), 0o644); err != nil {
+		t.Fatalf("seed completed entry: %v", err)
+	}
+	recorded := t.TempDir()
+	if _, err := h.svc.DB.Exec(
+		"INSERT INTO books (id, title, status, src_path) VALUES (1, 'Book', 'done', ?)", recorded,
+	); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+	seedSnapshot(t, h.svc.DB, 1)
+	seedPriorMerge(t, h, "prior", 1, jobArgs{
+		SrcPaths:     []string{filepath.Join(recorded, "a.m4a")},
+		OutputDir:    outputDir,
+		OutputScheme: "{title}",
+		CompletedDir: completedDir,
+		Snapshot:     &snapshotJSON{Version: snapshotVersionCurrent},
+	})
+
+	w := postStartProcessing(t, h, []int64{1}, []string{t.TempDir()})
+	var n int
+	if err := h.svc.DB.QueryRow("SELECT COUNT(*) FROM processing_jobs WHERE action = 'merge' AND status = 'queued'").Scan(&n); err != nil {
+		t.Fatalf("count queued jobs: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("queued jobs = %d after a request for a different source path; want 0 (body %s)", n, w.Body.String())
+	}
+}
+
+// TestStartProcessingCarriesMovedSourceProvenance: when the previous run's
+// verified moved source is the only surviving copy, the queue path must use
+// it AND carry its provenance into the new job, exactly like StartReprocess —
+// otherwise the worker would consume the file without the identity check the
+// reprocess design requires.
+func TestStartProcessingCarriesMovedSourceProvenance(t *testing.T) {
+	h, _, outputDir := queueMoveFixture(t)
+	completedDir := t.TempDir()
+	srcDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcDir, "cover.jpg"), []byte("img"), 0o644); err != nil {
+		t.Fatalf("seed sidecar: %v", err)
+	}
+	movedDir := filepath.Join(outputDir, "Author")
+	if err := os.MkdirAll(movedDir, 0o755); err != nil {
+		t.Fatalf("mkdir moved dir: %v", err)
+	}
+	moved := filepath.Join(movedDir, "Title.m4b")
+	if err := os.WriteFile(moved, []byte("source-bytes"), 0o644); err != nil {
+		t.Fatalf("write moved source: %v", err)
+	}
+	info, err := os.Stat(moved)
+	if err != nil {
+		t.Fatalf("stat moved source: %v", err)
+	}
+	identity, ok := audio.FileIdentityFor(moved, info)
+	if !ok {
+		t.Skip("file identity unavailable on this filesystem")
+	}
+	if _, err := h.svc.DB.Exec(
+		"INSERT INTO books (id, title, status, src_path) VALUES (1, 'Book', 'done', ?)", srcDir,
+	); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+	seedSnapshot(t, h.svc.DB, 1)
+	seedPriorMerge(t, h, "prior", 1, jobArgs{
+		SrcPaths:        []string{filepath.Join(srcDir, "book.m4a")},
+		MovedSourcePath: moved,
+		MovedSource:     &movedSourceProvenance{Root: outputDir, Relative: filepath.Join("Author", "Title.m4b"), Identity: identity},
+		OutputDir:       outputDir,
+		OutputScheme:    "{title}",
+		CompletedDir:    completedDir,
+		Snapshot:        &snapshotJSON{Version: snapshotVersionCurrent},
+	})
+
+	w := postStartProcessing(t, h, []int64{1}, []string{srcDir})
+	if w.Code != http.StatusOK {
+		t.Fatalf("process status = %d; want 200 — body: %s", w.Code, w.Body.String())
+	}
+	var resp StartProcessingResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(resp.Jobs) != 1 {
+		t.Fatalf("queued jobs = %d; want 1", len(resp.Jobs))
+	}
+	args := newestJobArgs(t, h.svc.DB, 1)
+	if len(args.SrcPaths) != 1 || args.SrcPaths[0] != moved {
+		t.Fatalf("queued src_paths = %v; want [%s]", args.SrcPaths, moved)
+	}
+	if args.ReprocessInput == nil || args.ReprocessInput.Root != outputDir ||
+		args.ReprocessInput.Relative != filepath.Join("Author", "Title.m4b") {
+		t.Errorf("queued reprocess provenance = %+v; want the verified moved source", args.ReprocessInput)
+	}
+}
+
 // TestQueueProfileDirOnlySnapshotsGlobalSchema: a directory-only profile for
 // a two-book batch resolves the global scheme at queue time; both jobs store
 // the same complete pair and land under the profile root with the inherited

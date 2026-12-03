@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
@@ -853,6 +854,11 @@ func (s *ProcessingService) QueueJob(ctx context.Context, bookID int64, srcPaths
 type queueBatchItem struct {
 	BookID   int64
 	SrcPaths []string
+	// ReprocessInput is the verified moved-source provenance for an item
+	// whose inputs the pre-pass resolved from a previous run's completed
+	// directory — the queue-path counterpart of StartReprocess's
+	// provenance. Nil for an ordinary queue item.
+	ReprocessInput *movedSourceProvenance
 }
 
 // QueueBatch enqueues every (bookID, srcPaths) pair as ONE request's batch:
@@ -923,7 +929,11 @@ func (s *ProcessingService) QueueBatch(ctx context.Context, batchID string, opts
 
 	for i := range items {
 		item := &items[i]
-		snap, args, bookPreStatus, err := s.buildQueueArgs(item.BookID, item.SrcPaths, opts, queueQue)
+		itemOpts := opts
+		if item.ReprocessInput != nil {
+			itemOpts.ReprocessInput = item.ReprocessInput
+		}
+		snap, args, bookPreStatus, err := s.buildQueueArgs(item.BookID, item.SrcPaths, itemOpts, queueQue)
 		if err != nil {
 			return nil, err
 		}
@@ -1917,6 +1927,35 @@ type StartProcessingResponse struct {
 	OutputScheme string                 `json:"output_scheme,omitempty"`
 }
 
+// sourceAudioPaths lists the audio inputs a queue request's source path
+// names: a directory's audio entries, or the file itself. An absent path or
+// a directory holding no audio yields no paths with a nil error; an
+// unreadable location (permission, I/O) or a non-audio file returns an
+// error, which the caller reports instead of redirecting the lookup.
+func sourceAudioPaths(srcDir string) ([]string, error) {
+	info, err := os.Stat(srcDir)
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		entries, err := readDirectory(srcDir)
+		if err != nil {
+			return nil, err
+		}
+		paths := make([]string, 0, len(entries))
+		for _, e := range entries {
+			if e.Type == "file" && audio.IsAudioFile(e.Name) {
+				paths = append(paths, e.Path)
+			}
+		}
+		return paths, nil
+	}
+	if audio.IsAudioFile(srcDir) {
+		return []string{srcDir}, nil
+	}
+	return nil, errors.New("not an audio file or directory")
+}
+
 // StartProcessing handles POST /api/process.
 // Accepts {"book_ids": [1,2], "src_dirs": ["/input/dir1", "/input/dir2"]}.
 // Each pair creates a ProcessingJob. Returns {"jobs": [{"id": "uuid", "book_id": 1}, ...]}.
@@ -1982,26 +2021,27 @@ func (h *Handler) StartProcessing(w http.ResponseWriter, r *http.Request) {
 
 		// Collect input file paths: a source is either a directory of
 		// audio files (the folder route) or a bare audio file itself.
-		var inputPaths []string
-		if info, err := os.Stat(srcDir); err == nil && info.IsDir() {
-			entries, err := readDirectory(srcDir)
-			if err != nil {
-				writeError(w, http.StatusBadRequest, fmt.Sprintf("cannot read src_dir %s: %v", srcDir, err))
-				return
+		inputPaths, readErr := sourceAudioPaths(srcDir)
+
+		// A processed book's recorded src_path stops holding audio once its
+		// run moved the files into the frozen completed directory (#593).
+		// Resolve them there, exactly as the reprocess path does, before
+		// treating the empty source as a missing-input failure. Only a
+		// path that is absent or holds no audio qualifies: a read failure
+		// keeps its cannot-read error, never a silent redirect.
+		var reprocessInput *movedSourceProvenance
+		if len(inputPaths) == 0 && bookID > 0 && (readErr == nil || errors.Is(readErr, fs.ErrNotExist)) {
+			if resolved, provenance, ok := h.queuedFallbackInputs(bookID, srcDir, queueQue.CompletedDir); ok {
+				inputPaths = resolved
+				reprocessInput = provenance
 			}
-			for _, e := range entries {
-				if e.Type == "file" && audio.IsAudioFile(e.Name) {
-					inputPaths = append(inputPaths, e.Path)
-				}
-			}
-		} else if _, err := os.Stat(srcDir); err == nil && audio.IsAudioFile(srcDir) {
-			inputPaths = append(inputPaths, srcDir)
-		} else {
-			writeError(w, http.StatusBadRequest, fmt.Sprintf("cannot read src_dir %s: %v", srcDir, err))
-			return
 		}
 
 		if len(inputPaths) == 0 {
+			if readErr != nil {
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("cannot read src_dir %s: %v", srcDir, readErr))
+				return
+			}
 			log.Printf("no audio files found in %s for book %d", srcDir, bookID)
 			continue
 		}
@@ -2030,7 +2070,7 @@ func (h *Handler) StartProcessing(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		items = append(items, queueBatchItem{BookID: bookID, SrcPaths: inputPaths})
+		items = append(items, queueBatchItem{BookID: bookID, SrcPaths: inputPaths, ReprocessInput: reprocessInput})
 	}
 
 	// The batch is ONE transaction: every insert and the batch closure
@@ -2282,6 +2322,43 @@ func locateJobInputs(args jobArgs, completedDir string) (resolved []string, foun
 	}
 	resolved, foundCompleted, foundOriginal, missing = locateInputs(args.SrcPaths, completedDir)
 	return resolved, 0, foundCompleted, foundOriginal, missing, nil, nil
+}
+
+// queuedFallbackInputs resolves a queue request's inputs from the completed
+// directory recorded on the book's latest run, for a request whose source
+// path no longer holds audio because that run moved the files (#593).
+//
+// It only answers when the request names the book's OWN recorded source path:
+// an explicit different directory must not silently queue an older run's
+// inputs. ok is false when the book has no recorded run, any recorded input
+// cannot be found, or a resolved input came from the original paths — the
+// last case means the recorded run is stale relative to the requested
+// source, so the caller's missing-input path must decide.
+func (h *Handler) queuedFallbackInputs(bookID int64, srcDir, liveCompletedDir string) (paths []string, provenance *movedSourceProvenance, ok bool) {
+	var recorded string
+	if err := h.svc.DB.QueryRow("SELECT COALESCE(src_path, '') FROM books WHERE id = ?", bookID).Scan(&recorded); err != nil {
+		return nil, nil, false
+	}
+	if recorded == "" || filepath.Clean(recorded) != filepath.Clean(srcDir) {
+		return nil, nil, false
+	}
+	args, _, err := h.latestMergeJob(bookID)
+	if err != nil {
+		return nil, nil, false
+	}
+	// The same frozen-completed-directory rule as reprocess: the run's own
+	// value, with the live global only for a legacy row that predates the
+	// freeze (a post-cutover row with completion deliberately disabled keeps
+	// its frozen empty value).
+	completedDir := args.CompletedDir
+	if args.Snapshot == nil && completedDir == "" {
+		completedDir = strings.TrimSpace(liveCompletedDir)
+	}
+	resolved, _, _, foundOriginal, missing, prov, provErr := locateJobInputs(args, completedDir)
+	if provErr != nil || len(resolved) == 0 || len(missing) > 0 || foundOriginal > 0 {
+		return nil, nil, false
+	}
+	return resolved, prov, true
 }
 
 // isLocatedInput reports whether path exists as a REGULAR FILE: a directory
