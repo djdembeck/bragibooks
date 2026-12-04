@@ -1913,3 +1913,134 @@ describe('match ASIN fast path', () => {
 		}
 	});
 });
+
+describe('match save blocker tooltip', () => {
+	let target: HTMLElement;
+	let component: Record<string, any>;
+
+	beforeEach(() => {
+		getMock.mockReset();
+		postMock.mockReset();
+		putMock.mockReset();
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		unmount(component);
+		target.remove();
+	});
+
+	async function mountUnverifiedRow(): Promise<HTMLButtonElement> {
+		// The by-ASIN hit sets the selected book, then the canonical detail
+		// fetch fails: the row keeps `details.book` with `detailLoaded` false,
+		// the exact "Catalog details unverified" state Save is disabled on.
+		wireApi({}, {}, { source_asin: { status: 'present', value: 'B00B5HZGUG' } });
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search/books/')) throw new Error('API 500: internal server error');
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(() => target.querySelector('button.match__save') !== null, {
+			timeout: 4000,
+			interval: 5
+		});
+		await vi.waitUntil(
+			() => (target.textContent ?? '').includes('Catalog details unverified'),
+			{ timeout: 4000, interval: 10 }
+		);
+		return target.querySelector<HTMLButtonElement>('button.match__save')!;
+	}
+
+	it('names the unverified row in a popover on the blocked Save control', async () => {
+		const save = await mountUnverifiedRow();
+		expect(save.disabled).toBe(true);
+		const trigger = save.parentElement!;
+		const popover = trigger.querySelector<HTMLElement>('.match__explanation-popover');
+		expect(popover).not.toBeNull();
+		expect(trigger.getAttribute('aria-describedby')).toBe(popover!.id);
+		// Keyboard reach: the disabled button has no focus/pointer events, so
+		// the wrapper is the labeled stop that carries the description.
+		expect(trigger.getAttribute('role')).toBe('group');
+		expect(trigger.getAttribute('aria-label')).toBe('Save blocked');
+		expect(trigger.tabIndex).toBe(0);
+		expect(popover!.textContent).toContain('Catalog details unverified');
+		// The specific source, not just a generic sentence.
+		expect(popover!.textContent).toContain('Winter’s Lament.mp3');
+	});
+
+	async function mountBlockedPopover(): Promise<HTMLElement> {
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => {
+				const save = target.querySelector<HTMLButtonElement>('button.match__save');
+				return save?.disabled === true;
+			},
+			{ timeout: 4000, interval: 10 }
+		);
+		const save = target.querySelector<HTMLButtonElement>('button.match__save')!;
+		const popover = save.parentElement?.querySelector<HTMLElement>('.match__explanation-popover');
+		expect(popover).not.toBeNull();
+		return popover!;
+	}
+
+	it('names unavailable output settings instead of a pending preview', async () => {
+		wireApi();
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') throw new Error('API 500: internal server error');
+			return base(path);
+		});
+		const popover = await mountBlockedPopover();
+		await vi.waitUntil(
+			() => (popover.textContent ?? '').includes('Output settings unavailable'),
+			{ timeout: 4000, interval: 10 }
+		);
+		expect(popover.textContent).toContain('retry settings');
+		// The preview never dispatches without settings; a pending sentence
+		// would promise a resolution that cannot happen.
+		expect(popover.textContent).not.toContain('Output name preview is not ready');
+	});
+
+	it('points at the output scheme setting when none is configured', async () => {
+		wireApi();
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { output_scheme: '', output_dir: '/out' };
+			return base(path);
+		});
+		const popover = await mountBlockedPopover();
+		await vi.waitUntil(
+			() => (popover.textContent ?? '').includes('Output scheme is not set'),
+			{ timeout: 4000, interval: 10 }
+		);
+		expect(popover.textContent).toContain('configure it in Settings');
+		expect(popover.textContent).not.toContain('Output name preview is not ready');
+	});
+
+	it('leaves Save without a blocker popover once the row is ready', async () => {
+		wireApi();
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => {
+				const save = target.querySelector<HTMLButtonElement>('button.match__save');
+				return save !== null && !save.disabled;
+			},
+			{ timeout: 4000, interval: 10 }
+		);
+		const save = target.querySelector<HTMLButtonElement>('button.match__save')!;
+		const trigger = save.parentElement!;
+		expect(trigger.querySelector('.match__explanation-popover')).toBeNull();
+		// An enabled Save must not add a stray tab stop or description.
+		expect(trigger.hasAttribute('tabindex')).toBe(false);
+		expect(trigger.hasAttribute('aria-describedby')).toBe(false);
+		expect(trigger.hasAttribute('role')).toBe(false);
+	});
+});
