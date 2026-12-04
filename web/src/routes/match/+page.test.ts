@@ -517,6 +517,61 @@ describe('match ASIN fast path', () => {
 		expect(callsWith('/search/books/')).toContain('/search/books/wUre6z8XQYqm?include=releases,people,series,images,external,genres');
 	});
 
+	it('auto-selects an exact record behind an author name in the source title', async () => {
+		// The reported row: "Micky Carre - Love the Bombshells 2.m4b". The
+		// catalog record is an EXACT title match, but the author name in the
+		// filename keeps the raw containment score below the gate — without
+		// the source-author strip the row stays "No close title match".
+		const hit = {
+			id: 'EXnC783FJgNw',
+			title: 'Love the Bombshells 2: A Post-Apocalyptic Base Building Adventure',
+			people: [{ role: { name: 'Author' }, person: { id: 'p1', name: 'Micky Carre' } }],
+			series: []
+		};
+		const pendingBook = {
+			id: 7,
+			title: 'Micky Carre - Love the Bombshells 2',
+			src_path: '/in/Micky Carre - Love the Bombshells 2.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			source_authors: ['micky carre'],
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: hit }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return hit;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Love the Bombshells 2', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		await mountAndSettle();
+		// The exact record was auto-selected (its detail fetched), not left
+		// at "No close title match".
+		expect(callsWith('/search/books/')).toContain('/search/books/EXnC783FJgNw?include=releases,people,series,images,external,genres');
+	});
+
 	it('prefers the source\'s author over a same-title record', async () => {
 		// "Escaping Gravity" has two catalog records: Lori Garver's (the
 		// only hit the title search returns) and Bruce Sentar's. The source's
