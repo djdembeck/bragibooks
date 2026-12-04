@@ -734,6 +734,10 @@ func languageDisplayName(base string) string {
 
 var datePrefix = regexp.MustCompile(`^(\d{4})(?:-(\d{1,2})(?:-(\d{1,2}))?)?`)
 
+// dateTimeSuffix matches the clock that follows a date prefix in a
+// timestamp: "T00:00:00Z", " 00:00", or an offset form.
+var dateTimeSuffix = regexp.MustCompile(`^[Tt ]\d{1,2}:\d{2}`)
+
 type dateParts struct {
 	year, month, day int
 	hasMonth, hasDay bool
@@ -760,17 +764,20 @@ func parseDatePrefix(value string) (dateParts, bool) {
 	return parts, true
 }
 
-// dateOnlyDisplay keeps the calendar-date prefix of a date value and drops
-// any time component. AudiobookDB sends date-only fields as midnight UTC
-// instants ("2025-09-29T00:00:00Z"), and the Match tooltip renders the
-// comparison's display values verbatim; the zero clock is noise there.
-// Values without a recognized date prefix are returned unchanged.
+// dateOnlyDisplay drops a recognized clock suffix from a date value.
+// AudiobookDB sends date-only fields as midnight UTC instants
+// ("2025-09-29T00:00:00Z"), and the Match tooltip renders the comparison's
+// display values verbatim; the zero clock is noise there. Only a date
+// prefix followed by a clock is trimmed: other formats ("2025/09/30") and
+// unparseable values are returned unchanged, because a permissive prefix
+// match alone would hide a month and day that carry no time component.
 func dateOnlyDisplay(value string) string {
 	trimmed := strings.TrimSpace(value)
-	if match := datePrefix.FindString(trimmed); match != "" {
-		return match
+	loc := datePrefix.FindStringIndex(trimmed)
+	if loc == nil || !dateTimeSuffix.MatchString(trimmed[loc[1]:]) {
+		return value
 	}
-	return value
+	return trimmed[:loc[1]]
 }
 
 func compareDates(sourceValue, selectedValue, provenance string) models.FieldComparison {
