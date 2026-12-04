@@ -196,8 +196,29 @@ export interface StatusCounts {
 	};
 }
 
+export interface AudiobookDBAPIKeyStatus {
+	outcome:
+		| 'accepted'
+		| 'rejected'
+		| 'rate_limited'
+		| 'connection_error'
+		| 'service_error'
+		| 'unexpected_response'
+		| 'request_rejected'
+		| 'missing_scope';
+	timestamp: string;
+	daily_units_remaining?: number;
+}
+
+export type AudiobookDBQuotaResult =
+	| { state: 'available'; remaining: number; limit: number; reset_at: string; granted_scopes?: string[] }
+	| { state: 'unsupported' | 'rejected' | 'rate_limited' | 'unavailable' | 'no_key' };
+
 export interface Settings {
 	audiobookdb_api_key?: string;
+	audiobookdb_api_key_set?: boolean;
+	audiobookdb_api_key_env_managed?: boolean;
+	audiobookdb_api_key_status?: AudiobookDBAPIKeyStatus | null;
 	audiobookdb_base_url?: string;
 	m4b_merge_binary: string;
 	input_dir: string;
