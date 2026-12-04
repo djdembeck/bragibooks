@@ -231,14 +231,21 @@
 					(outputPreviews[c.bookId] ?? '') !== ''
 			)
 	);
+	// Rows with a removal pending are already outside the save set (saveReady
+	// skips them): they must not flip the bar or be rewritten by the bulk
+	// toggle, or canceling the removal would silently exclude a row that was
+	// included before the confirmation opened.
+	const saveSetRows = $derived(candidates.filter((c) => !c.removing));
 	// "Select all ready" is applied only when the save set IS the ready set:
 	// every ready row included AND every not-ready/failed row excluded. Rows
 	// start included, so a failed lookup leaves the bar indeterminate until
 	// the operator applies the selection rather than claiming it is already on.
 	const allReadyIncluded = $derived(
-		readyCandidates.length > 0 && candidates.every((c) => c.included === isReady(c))
+		readyCandidates.length > 0 && saveSetRows.every((c) => c.included === isReady(c))
 	);
-	const someReadyIncluded = $derived(readyCandidates.some((c) => c.included));
+	// Mixed state: any row in the save set is included while the selection is
+	// not exactly the ready set (including failed rows included on their own).
+	const someIncluded = $derived(saveSetRows.some((c) => c.included));
 
 	const removeCount = $derived(candidates.filter((c) => removePick.has(c.bookId)).length);
 	const allRemovePicked = $derived(
@@ -1822,6 +1829,9 @@
 		const input = event.currentTarget as HTMLInputElement;
 		const include = input.checked;
 		for (const candidate of candidates) {
+			// A pending removal keeps its inclusion for a cancel; the write
+			// applies only to rows that are actually in the save set.
+			if (candidate.removing) continue;
 			candidate.included = include && isReady(candidate);
 		}
 		removalNotice = '';
@@ -2759,7 +2769,7 @@
 					<input
 						type="checkbox"
 						checked={allReadyIncluded}
-						use:setIndeterminate={someReadyIncluded && !allReadyIncluded}
+						use:setIndeterminate={someIncluded && !allReadyIncluded}
 						disabled={readyCandidates.length === 0 || removingMany || saving}
 						onchange={toggleAllReady}
 					/>
