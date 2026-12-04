@@ -1939,6 +1939,13 @@ func (h *Handler) listIndexedChildren(dir string) ([]IndexedDirectoryEntry, bool
 	if decodeFail > 0 {
 		log.Printf("index: %d entries with undecodable payloads in %s", decodeFail, dir)
 	}
+	// Mark entries whose source path has a completed book; the paths are
+	// already rebased onto the lexical display root the client sees.
+	if done := h.doneSourcePaths(indexedPathsOf(out)); done != nil {
+		for i := range out {
+			out[i].Completed = done[canonicalRoot(out[i].Path)]
+		}
+	}
 	// Same rule as the page's filesystem listing: dirs first, name
 	// ascending.
 	sort.Slice(out, func(i, j int) bool {
@@ -1951,6 +1958,15 @@ func (h *Handler) listIndexedChildren(dir string) ([]IndexedDirectoryEntry, bool
 		out = []IndexedDirectoryEntry{}
 	}
 	return out, true, nil
+}
+
+// indexedPathsOf extracts the entry paths for a scoped completion lookup.
+func indexedPathsOf(entries []IndexedDirectoryEntry) []string {
+	paths := make([]string, len(entries))
+	for i := range entries {
+		paths[i] = entries[i].Path
+	}
+	return paths
 }
 
 // IndexedDirectoryEntry extends DirectoryEntry with the per-path evidence

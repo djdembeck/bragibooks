@@ -1,6 +1,7 @@
 package api
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"log"
@@ -9,15 +10,17 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // DirectoryEntry represents a single file or directory in the listing.
 type DirectoryEntry struct {
-	Name    string `json:"name"`
-	Type    string `json:"type"` // "file" or "dir"
-	Path    string `json:"path"`
-	Size    int64  `json:"size"`
-	ModTime string `json:"mod_time"` // RFC 3339 timestamp
+	Name      string `json:"name"`
+	Type      string `json:"type"` // "file" or "dir"
+	Path      string `json:"path"`
+	Size      int64  `json:"size"`
+	ModTime   string `json:"mod_time"` // RFC 3339 timestamp
+	Completed bool   `json:"completed"`
 }
 
 // DirectoryTreeEntry extends DirectoryEntry with recursive children.
@@ -229,6 +232,13 @@ func (h *Handler) ListDirectories(w http.ResponseWriter, r *http.Request) {
 			entries[i].Path = filepath.Join(path, entries[i].Name)
 		}
 	}
+	// Mark entries whose source path has a completed book; the flag binds
+	// to the final client-facing path above.
+	if done := h.doneSourcePaths(pathsOf(entries)); done != nil {
+		for i := range entries {
+			entries[i].Completed = done[canonicalRoot(entries[i].Path)]
+		}
+	}
 
 	resp := ListDirectoriesResponse{
 		Path:    path,
@@ -275,6 +285,300 @@ func (h *Handler) ListDirectories(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// doneSourcePaths returns the subset of paths that are completed: a
+// completed (status='done') book AND a source that currently exists at the
+// path and is plausibly the imported one. The lookup is scoped to the
+// lexical forms of the canonical paths being listed — never the full books
+// table — so an empty or one-child directory pays one lookup instead of a
+// full-table scan on every listing call. Normalization is LEXICAL
+// (expandTilde + Clean + Abs via canonicalRoot), never symlink-resolving:
+// books.src_path stores the client string verbatim, so a resolved form
+// would miss its book — and the IN list carries EVERY lexical form a
+// stored alias could take: srcPathForms (tilde, relative, trailing
+// separator) plus lexicalDotForms (the "./"-inserted variants), so a
+// book imported via a relative or tilde path of the same location, or
+// stored with lexical redundancy ("/input/./book", which matches none
+// of the Clean'd forms), is found. A done book keeps its original
+// src_path after processing (the source move to the completed
+// directory is done by the engine, with no Go-side src_path write), so a
+// NEW source later arriving at that same path must not be marked completed
+// by the stale book: isImportedSource keeps completion bound to a source
+// that is there NOW and not newer than the import record. A DB read failure
+// degrades to an empty set — the listing must never fail because the flag
+// is unavailable.
+//
+// completionQueryMaxArgs caps one lookup's bind arguments at SQLite's
+// host-parameter limit (999): a directory large enough to exceed the
+// limit is looked up in several chunked queries whose results merge,
+// instead of one oversized query failing and degrading the whole listing
+// to no completion flags. The forms per canonical path are the lexical
+// forms (srcPathForms, ≤6) plus the "./"-inserted variants
+// (lexicalDotForms). lexicalDotForms emits the dot-inserted form with
+// every combination of insertions at each interior separator (a 2^(n-1)
+// mask over the n-1 interior positions), so a path string of n
+// components contributes 2^(n-1)-1 dot-inserted forms plus 3 trailing
+// and leading forms (c+"/.", c+"/./", and "./"+c) — exponential in the
+// component count, absorbed by the 999-arg chunking budget.
+const completionQueryMaxArgs = 999
+
+func (h *Handler) doneSourcePaths(paths []string) map[string]bool {
+	canonical := make([]string, 0, len(paths))
+	seen := make(map[string]struct{}, len(paths))
+	for _, p := range paths {
+		c := canonicalRoot(p)
+		if _, ok := seen[c]; !ok {
+			seen[c] = struct{}{}
+			canonical = append(canonical, c)
+		}
+	}
+	if len(canonical) == 0 {
+		return map[string]bool{}
+	}
+	// books.src_path stores the client string VERBATIM, so a stored row for
+	// a clean canonical path C carries C in any lexical form that
+	// canonicalRoot maps to C (srcPathForms), and MAY carry lexical
+	// redundancy (a client-built "/input/./book" or a trailing "/.") that
+	// matches none of the Clean'd forms. lexicalDotForms emits the
+	// "./"-inserted variants of C that canonicalRoot also maps to C, so
+	// the IN list is a superset that reaches such aliases, O(entries);
+	// the Go-side canonicalRoot membership check below makes the match
+	// EXACT, so the superset can never mark a path that is not being
+	// listed.
+	var args []any
+	seenForm := make(map[string]struct{})
+	addForm := func(f string) {
+		if _, ok := seenForm[f]; !ok {
+			seenForm[f] = struct{}{}
+			args = append(args, f)
+		}
+	}
+	for _, c := range canonical {
+		for _, f := range srcPathForms(c) {
+			addForm(f)
+		}
+		for _, f := range lexicalDotForms(c) {
+			addForm(f)
+		}
+	}
+	m := make(map[string]bool, len(canonical))
+	for start := 0; start < len(args); start += completionQueryMaxArgs {
+		end := start + completionQueryMaxArgs
+		if end > len(args) {
+			end = len(args)
+		}
+		rows, err := h.svc.DB.Query(
+			"SELECT src_path, created_at FROM books WHERE status = 'done' AND src_path IN ("+
+				strings.Repeat("?,", len(args[start:end])-1)+"?)",
+			args[start:end]...,
+		)
+		if err != nil {
+			return nil
+		}
+		for rows.Next() {
+			// created_at is NULLABLE (the schema's DEFAULT does not make
+			// it NOT NULL): a NULL timestamp reaches the documented
+			// existence fallback (importTime("") -> zero time), so Scan
+			// must accept NULL instead of silently dropping the row.
+			var (
+				p       string
+				created sql.NullString
+			)
+			if rows.Scan(&p, &created) == nil {
+				c := canonicalRoot(p)
+				if _, ok := seen[c]; ok && isImportedSource(c, importTime(created.String)) {
+					m[c] = true
+				}
+			}
+		}
+		// A late iteration (or close) error degrades to the empty set
+		// (nil): a partial map would mark an arbitrary subset completed,
+		// which is worse than marking nothing. Mirrors the index listing's
+		// treatment of late row errors.
+		if rows.Close() != nil || rows.Err() != nil {
+			return nil
+		}
+	}
+	return m
+}
+
+// srcPathForms returns every lexical form a stored books.src_path for the
+// clean canonical path c could take: the client string is stored VERBATIM
+// and canonicalRoot (expandTilde + Clean + Abs) maps each of these to c —
+// the absolute form, with a trailing separator, the tilde form (under the
+// user's home, in BOTH the separator spelling and its forward-slash
+// spelling — expandTilde recognizes only a "~/" prefix), and the
+// relative form (under the server's working directory). Duplicates
+// (e.g. cwd == home) collapse to one entry.
+func srcPathForms(c string) []string {
+	sep := string(filepath.Separator)
+	forms := []string{c, c + sep}
+	add := func(f ...string) {
+		for _, x := range f {
+			dup := false
+			for _, y := range forms {
+				if x == y {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				forms = append(forms, x)
+			}
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		home = filepath.Clean(home)
+		switch {
+		case c == home:
+			add("~" + sep) // expandTilde("~/") = home
+		case strings.HasPrefix(c, home+sep):
+			t := "~" + c[len(home):] // e.g. ~/books/done
+			// expandTilde recognizes ONLY a "~/" prefix, so on
+			// Windows a "~"-spelled form with backslash separators
+			// ("~\books\done") never expands: also emit the
+			// forward-slash spelling of the same relative path.
+			if windows := filepath.Separator != '/'; windows {
+				tFS := "~" + strings.ReplaceAll(c[len(home):], sep, "/")
+				add(t, t+sep, tFS, tFS+"/")
+			} else {
+				add(t, t+sep)
+			}
+		}
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		cwd = filepath.Clean(cwd)
+		switch {
+		case c == cwd:
+			add(".")
+		case strings.HasPrefix(c, cwd+sep):
+			if r, err := filepath.Rel(cwd, c); err == nil && !strings.HasPrefix(r, "..") {
+				add(r, r+sep)
+			}
+		}
+	}
+	return forms
+}
+
+// lexicalDotForms returns the lexical-redundant variants of the clean
+// canonical path c that a VERBATIM-stored books.src_path could take and
+// that canonicalRoot (Clean) maps back to c: at each interior separator,
+// the dot-inserted form (e.g. /input/./book or C:\input\.\book) and the
+// double-separator form (e.g. /input//book or C:\input\\book), in BOTH
+// the '/' spelling and the '\\' spelling on Windows (a verbatim-stored
+// src_path may spell interior separators with either); on Linux the two
+// spellings coincide, so each position yields a single spelling and the
+// emitted forms are byte-for-byte unchanged; the trailing forms c+"/."
+// and c+"/./"; and the leading "./" form ("./"+c, which Clean maps back
+// to c because "./" is a no-op prefix before an absolute path). Each
+// interior position carries a dot-inserted form with every combination
+// of insertions at the other positions, so a stored value with dot
+// segments at SEVERAL interior positions at once (a client that inserts
+// "./" at each "/") is reachable too. The count is bounded by the
+// path's component count, not the directory's — a stored value with
+// lexical redundancy of its OWN location is reachable, while a book
+// stored under a DIFFERENT location is not fetched.
+func lexicalDotForms(c string) []string {
+	forms := []string{}
+	if c == "" || c == "/" {
+		return forms
+	}
+	rest := strings.TrimSuffix(c, "/")
+	windows := filepath.Separator != '/'
+	var seps []int
+	for i := range len(rest) {
+		if rest[i] == '/' || rest[i] == filepath.Separator {
+			seps = append(seps, i)
+		}
+	}
+	// dotInserted tracks, for each interior separator position, whether
+	// a "./" was inserted AT that position (the other positions keep the
+	// plain separator), so a stored value with dot segments at several
+	// interior positions at once is emitted too — not only the
+	// one-position forms.
+	dotInserted := make([]bool, len(seps))
+	for mask := 0; mask < 1<<len(seps); mask++ {
+		for j := range seps {
+			dotInserted[j] = mask&(1<<j) != 0
+		}
+		var sb strings.Builder
+		prev := 0
+		for j, i := range seps {
+			if dotInserted[j] {
+				sb.WriteString(rest[prev:i])
+				sb.WriteString("/./")
+			} else {
+				sb.WriteString(rest[prev:i])
+				sb.WriteByte('/')
+			}
+			prev = i + 1
+		}
+		sb.WriteString(rest[prev:])
+		form := sb.String()
+		if windows && strings.ContainsRune(rest, filepath.Separator) {
+			// A verbatim-stored src_path may spell interior separators
+			// with either separator kind on Windows: emit the '\\'
+			// spelling of the form too.
+			alt := strings.ReplaceAll(form, "/", string(filepath.Separator))
+			if alt != form {
+				forms = append(forms, alt)
+			}
+		}
+		forms = append(forms, form)
+	}
+	return append(forms, "./"+rest, rest+"/.", rest+"/./")
+}
+
+// importTime parses books.created_at (SQLite datetime('now'): UTC, second
+// granularity). The parse is pinned to time.UTC: a location-less parse
+// yields a local-zone time, which would shift the mtime comparison by the
+// local offset. A missing or unparseable value yields the zero time: the
+// identity check then falls back to existence alone.
+func importTime(s string) time.Time {
+	t, err := time.ParseInLocation("2006-01-02 15:04:05", s, time.UTC)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+// isImportedSource reports whether the source currently at p is plausibly
+// the source the done book, imported at importedAt, was processed from. A
+// stat failure (vanished, unreadable) is treated as absent: a completed
+// flag must never outlive its source. The schema records no size or hash
+// of the source at import time — books.created_at is the only import-time
+// identity it carries — so the check is a heuristic with an explicit
+// direction: a source whose mtime is NEWER than the import record appeared
+// (or changed) after the import, so it is a REPLACEMENT and the path is
+// not completed; at or older is accepted. The comparison is made at the
+// database's second granularity: a source whose sub-second mtime falls
+// inside the import's own second is treated as the imported source.
+// Residual limitation: a replacement written in the same second as the
+// import (any sub-second offset) is indistinguishable from the imported
+// source, and a replacement with an artificially aged mtime passes.
+func isImportedSource(p string, importedAt time.Time) bool {
+	fi, err := os.Stat(p)
+	if err != nil {
+		return false
+	}
+	if importedAt.IsZero() {
+		return true
+	}
+	// Compare at the precision the database records (created_at is
+	// second-granularity): a source written fractionally into the import's
+	// own second is treated as the imported source, not a later
+	// replacement.
+	return !fi.ModTime().Truncate(time.Second).After(importedAt)
+}
+
+// pathsOf extracts the entry paths for a scoped completion lookup.
+func pathsOf(entries []DirectoryEntry) []string {
+	paths := make([]string, len(entries))
+	for i := range entries {
+		paths[i] = entries[i].Path
+	}
+	return paths
+}
+
 // StreamDirectories handles GET /api/directories/stream?path=/some/dir.
 // Outputs NDJSON with one JSON object per line per directory entry.
 func (h *Handler) StreamDirectories(w http.ResponseWriter, r *http.Request) {
@@ -290,6 +594,11 @@ func (h *Handler) StreamDirectories(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if done := h.doneSourcePaths(pathsOf(entries)); done != nil {
+		for i := range entries {
+			entries[i].Completed = done[canonicalRoot(entries[i].Path)]
+		}
 	}
 
 	enc := json.NewEncoder(w)

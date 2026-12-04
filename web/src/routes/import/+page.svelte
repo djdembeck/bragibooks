@@ -8,6 +8,7 @@
 		IndexedDirectoryEntry, IndexedDirectoriesResponse, IndexEvidence,
 		IndexState
 	} from '#lib/types.js';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { PageHeader, Alert, ErrorDetail, Button, Skeleton, EmptyState } from '#lib/components/index.js';
 	import { delayedLoad, type DelayedLoadState } from '#lib/delayedLoad.svelte.js';
 	import { toCleanedError, type CleanedAdbError } from '#lib/adbError.js';
@@ -42,6 +43,15 @@
 	const dl: DelayedLoadState = delayedLoad({ delay: 200 });
 	let creating = $state(false);
 	let search = $state('');
+	let showCompleted = $state(false);
+	// Paths observed completed across listings, retained across directory
+	// navigation so a selection made in one directory stays excluded from
+	// the import payload after the user browses elsewhere. SvelteSet (not
+	// $state around a native Set, whose .add/.delete/.has are NOT
+	// reactive) so a re-list's .add/.delete (a selected source marked
+	// completed, or a stale completed cleared) re-runs the derived
+	// selection count and the dispatch button state.
+	let completedPaths = new SvelteSet<string>();
 	let sortBy = $state<'name' | 'date' | 'size'>('name');
 	let sortDir = $state<'asc' | 'desc'>('asc');
 	onDestroy(() => {
@@ -136,6 +146,7 @@
 			if (response.index !== undefined) indexState = response.index ?? null;
 			if (seq !== listingSeq || (background && (bg !== bgListingSeq || reListPath !== currentPath))) return;
 			entries = validEntries(response.entries || []);
+			syncCompletedPaths(entries);
 			currentPath = response.path || path;
 			return;
 		}
@@ -145,6 +156,7 @@
 		indexState = null;
 		if (seq !== listingSeq || (background && (bg !== bgListingSeq || reListPath !== currentPath))) return;
 		entries = validEntries(response.entries || []);
+		syncCompletedPaths(entries);
 		currentPath = response.path || path;
 	}
 
@@ -247,6 +259,18 @@
 		return list.filter((e) => e.name && e.path && e.name !== '.' && e.name !== '..');
 	}
 
+	// Replace the completion status ONLY for the paths this response
+	// covers (add if completed, remove if not) — a newer listing that
+	// reports completed:false must clear a stale cached status — while
+	// retaining the status of paths in OTHER directories (the
+	// cross-navigation retention above).
+	function syncCompletedPaths(list: IndexedDirectoryEntry[]) {
+		for (const e of list) {
+			if (e.completed === true) completedPaths.add(e.path);
+			else completedPaths.delete(e.path);
+		}
+	}
+
 	async function loadDirectory(path: string) {
 		loading = true;
 		await dl.run(async () => {
@@ -321,6 +345,10 @@
 			result = entries.filter((e) => e.name.toLowerCase().includes(q));
 		}
 
+		if (!showCompleted) {
+			result = result.filter((e) => e.completed !== true);
+		}
+
 		result = [...result].sort((a, b) => {
 			// Directories always first
 			if (a.type === 'dir' && b.type !== 'dir') return -1;
@@ -379,7 +407,9 @@
 	}
 
 	function selectedSourcePaths(): string[] {
-		const paths = Array.from(selectedPaths).sort((a, b) => a.length - b.length || a.localeCompare(b));
+		const paths = Array.from(selectedPaths)
+			.filter((p) => showCompleted || !completedPaths.has(p))
+			.sort((a, b) => a.length - b.length || a.localeCompare(b));
 		const kept: string[] = [];
 		for (const path of paths) {
 			const covered = kept.some((parent) => path === parent || path.startsWith(`${parent.replace(/\/$/, '')}/`));
@@ -541,13 +571,19 @@
 					</button>
 				{/each}
 			</div>
-			<input
-				bind:value={search}
-				type="search"
-				placeholder="Filter entries…"
-				class="w-full sm:w-52 min-h-[44px]"
-				aria-label="Filter entries"
-			/>
+			<div class="flex items-center gap-3">
+				<label class="inline-flex min-h-[44px] cursor-pointer select-none items-center gap-2 text-sm text-[var(--text-secondary)]">
+					<input type="checkbox" class="h-4 w-4" bind:checked={showCompleted} aria-label="Show completed" />
+					Show completed
+				</label>
+				<input
+					bind:value={search}
+					type="search"
+					placeholder="Filter entries…"
+					class="w-full sm:w-52 min-h-[44px]"
+					aria-label="Filter entries"
+				/>
+			</div>
 		</div>
 	</div>
 
@@ -683,17 +719,42 @@
 					</div>
 				{/if}
 			{:else}
-				<!-- No entries match filter -->
-				<div class="px-4 py-6 text-center text-sm text-[var(--text-muted)]">
-					No entries match your filter.
-					<button
-						type="button"
-						class="ml-1 text-[var(--text-secondary)] hover:text-[var(--text)] hover:underline"
-						onclick={() => (search = '')}
-					>
-						Clear filter
-					</button>
-				</div>
+				{#if search.trim() !== ''}
+					<!-- No entries match filter -->
+					<div class="px-4 py-6 text-center text-sm text-[var(--text-muted)]">
+						No entries match your filter.
+						<button
+							type="button"
+							class="ml-1 text-[var(--text-secondary)] hover:text-[var(--text)] hover:underline"
+							onclick={() => (search = '')}
+						>
+							Clear filter
+						</button>
+						{#if !showCompleted && entries.some((e) => e.completed === true)}
+							<button
+								type="button"
+								class="ml-1 text-[var(--text-secondary)] hover:text-[var(--text)] hover:underline"
+								onclick={() => (showCompleted = true)}
+							>
+								Show completed
+							</button>
+						{/if}
+					</div>
+				{:else if !showCompleted && entries.some((e) => e.completed === true)}
+					<!-- All entries hidden by the completed filter -->
+					<div class="px-4 py-6 text-center text-sm text-[var(--text-muted)]">
+						All entries here are completed.
+						<button
+							type="button"
+							class="ml-1 text-[var(--text-secondary)] hover:text-[var(--text)] hover:underline"
+							onclick={() => (showCompleted = true)}
+						>
+							Show completed
+						</button>
+					</div>
+				{:else}
+					<div class="px-4 py-6 text-center text-sm text-[var(--text-muted)]">No entries.</div>
+				{/if}
 			{/each}
 		</div>
 	{/if}

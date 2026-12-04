@@ -142,6 +142,176 @@ describe('import index-enable failure recovery', () => {
 	});
 });
 
+describe('import show-completed filter', () => {
+	let target: HTMLElement;
+	let component: Record<string, any>;
+
+	beforeEach(() => {
+		vi.useFakeTimers();
+		getMock.mockReset();
+		putMock.mockReset();
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return settingsFixture();
+			if (path.startsWith('/directories'))
+				return {
+					path: '/in',
+					entries: [
+						{ name: 'old', type: 'dir', path: '/in/old', completed: true, size: 0, mod_time: '' },
+						{ name: 'new', type: 'dir', path: '/in/new', completed: false, size: 0, mod_time: '' }
+					]
+				};
+			return {};
+		});
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		try {
+			unmount(component);
+		} catch {
+			// not mounted (an earlier step failed)
+		}
+		target.remove();
+		vi.useRealTimers();
+	});
+
+	async function mountPage() {
+		component = mount(ImportPage, { target });
+		flushSync();
+		// Settle the mount-time load chain: settings -> directory listing.
+		await vi.advanceTimersByTimeAsync(0);
+	}
+
+	function showCompletedCheckbox(): HTMLInputElement {
+		const cb = target.querySelector<HTMLInputElement>('input[aria-label="Show completed"]');
+		if (!cb) throw new Error('Show completed checkbox not rendered');
+		return cb;
+	}
+
+	it('hides completed entries by default and the checkbox brings them back', async () => {
+		await mountPage();
+
+		expect(target.textContent).toContain('new');
+		// The toolbar checkbox label also reads "Show completed", so
+		// assert on the entry row's select control, not the page text.
+		expect(target.querySelector('input[aria-label="Select directory old"]')).toBeNull();
+
+		showCompletedCheckbox().click();
+		flushSync();
+		expect(target.querySelector('input[aria-label="Select directory old"]')).not.toBeNull();
+	});
+
+	it('excludes hidden completed entries from the import selection', async () => {
+		await mountPage();
+
+		// Select the completed directory while it is visible...
+		showCompletedCheckbox().click();
+		flushSync();
+		const selectOld = target.querySelector<HTMLInputElement>('input[aria-label="Select directory old"]');
+		if (!selectOld) throw new Error('completed entry not selectable while shown');
+		selectOld.click();
+		flushSync();
+
+		// The selection counts while the row is visible: the footer reads
+		// 1 before hiding. The count span sits in the <p> that also carries
+		// the "for match" label, which pins it to the selection footer
+		// (not the path bar).
+		const footer = [...target.querySelectorAll('p')].find((p) =>
+			/for match/.test(p.textContent || '')
+		);
+		if (!footer) throw new Error('selection footer not rendered');
+		expect(footer.querySelector('span')?.textContent).toBe('1');
+
+		// ...then hide completed entries again. The hidden selection must
+		// not ride into the import payload: the footer count reads 0.
+		showCompletedCheckbox().click();
+		flushSync();
+		expect(footer.querySelector('span')?.textContent).toBe('0');
+	});
+
+	it('keeps a completed selection excluded after navigating away', async () => {
+		// Two directories: /in (with the completed entry) and /in/sub.
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return settingsFixture();
+			if (path.startsWith('/directories?path=%2Fin%2Fsub'))
+				return {
+					path: '/in/sub',
+					entries: [
+						{ name: 'a.mp3', type: 'file', path: '/in/sub/a.mp3', size: 1, mod_time: '' },
+						{ name: 'c.mp3', type: 'file', path: '/in/sub/c.mp3', completed: true, size: 1, mod_time: '' }
+					]
+				};
+			if (path.startsWith('/directories'))
+				return {
+					path: '/in',
+					entries: [
+						{ name: 'old', type: 'dir', path: '/in/old', completed: true, size: 0, mod_time: '' },
+						{ name: 'sub', type: 'dir', path: '/in/sub', size: 0, mod_time: '' }
+					]
+				};
+			return {};
+		});
+		await mountPage();
+
+		// Select the completed directory while it is visible.
+		showCompletedCheckbox().click();
+		flushSync();
+		const selectOld = target.querySelector<HTMLInputElement>('input[aria-label="Select directory old"]');
+		if (!selectOld) throw new Error('completed entry not selectable while shown');
+		selectOld.click();
+		flushSync();
+
+		// Navigate into a subdirectory (the name button drives the
+		// navigation); the selection persists by design.
+		const navSub = [...target.querySelectorAll<HTMLButtonElement>('button.import-entry__name')].find(
+			b => b.textContent?.trim() === 'sub'
+		);
+		if (!navSub) throw new Error('sub directory navigation button not rendered');
+		navSub.click();
+		flushSync();
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+
+		// In the new directory, before hiding: c.mp3 is rendered (hidden
+		// only once the completed filter applies), and the footer still
+		// counts the selected row from /in.
+		expect(target.textContent).toContain('c.mp3');
+		const footer = [...target.querySelectorAll('p')].find((p) => /for match/.test(p.textContent || ''));
+		if (!footer) throw new Error('selection footer not rendered');
+		expect(footer.querySelector('span')?.textContent).toBe('1');
+
+		// Hide completed entries from the new directory: the off-directory
+		// completed selection must stay excluded from the payload count.
+		showCompletedCheckbox().click();
+		flushSync();
+		expect(footer.querySelector('span')?.textContent).toBe('0');
+	});
+
+	it('offers the all-completed empty state and its show-completed action', async () => {
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return settingsFixture();
+			if (path.startsWith('/directories'))
+				return {
+					path: '/in',
+					entries: [{ name: 'old', type: 'dir', path: '/in/old', completed: true, size: 0, mod_time: '' }]
+				};
+			return {};
+		});
+		await mountPage();
+
+		expect(target.textContent).toContain('All entries here are completed.');
+
+		const button = [...target.querySelectorAll('button')].find(
+			b => b.textContent?.trim() === 'Show completed'
+		);
+		if (!button) throw new Error('empty-state Show completed button not rendered');
+		button.click();
+		flushSync();
+		expect(target.querySelector('input[aria-label="Select directory old"]')).not.toBeNull();
+	});
+});
+
 describe('import enabled-index listing', () => {
 	let target: HTMLElement;
 	let component: Record<string, any>;

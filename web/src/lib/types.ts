@@ -237,6 +237,12 @@ export interface DirectoryEntry {
 	path: string;
 	size: number;
 	mod_time: string;
+	/** The server's classification of THIS source: a done book alone is
+	 *  not enough — the server returns false for a newer source at the
+	 *  same path (the stale book no longer covers it). Optional, so
+	 *  older responses without the flag parse as undefined; the Import
+	 *  page hides completed entries by default. */
+	completed?: boolean;
 }
 
 export interface DirectoriesResponse {
