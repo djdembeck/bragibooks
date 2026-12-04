@@ -85,12 +85,17 @@ func newEngineCommand(ctx context.Context, binary, jobFile, logLevel string, num
 //     checks the source identity captured before the engine started. A
 //     symlink is published only when its authorized target path cannot be
 //     changed by less-trusted writers.
-//  5. On any non-success: PRESERVE the staging tree (the engine retained its
-//     recoverable staged entry) and surface the diagnosed group errors.
+//  5. On a reported failure ("failed"/"partial_failure"), remove this run's
+//     staging siblings with the same pid/baseline scoping as success: the
+//     failed group published nothing and its sources stay in place, so the
+//     staged copy is dead bytes no retry reuses. On any outcome that cannot
+//     be verified (a contradictory exit, a changed engine identity) or a run
+//     killed before it reported a result, PRESERVE the staging tree and
+//     surface the diagnosed group errors.
 //
-// Cancellation is the caller's job (the context kills the process tree); on a
-// cancelled run the engine dies mid-staging and the preserved siblings are
-// what recovery reads.
+// Cancellation is the caller's job (the context kills the process tree); a run
+// killed before it reports a machine document returns without touching the
+// staging the engine left mid-write.
 type JobRunResult struct {
 	// Status is the engine's top-level status: "succeeded",
 	// "partial_failure", or "failed".
@@ -116,7 +121,9 @@ type JobRunResult struct {
 	// Stderr is the stripped progress stream (the job log body).
 	Stderr string
 	// StagingPreserved is the OutputRoot when a non-success left recoverable
-	// staging behind ("" on a clean success, where Bragi removed it).
+	// staging behind because cleanup could not run or the outcome could not be
+	// verified ("" on a clean success, or after a reported failure whose
+	// staging Bragi removed).
 	StagingPreserved string
 	// ExitCode is the engine's process exit code (0 success, nonzero failure).
 	ExitCode int
@@ -545,7 +552,9 @@ func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts J
 }
 
 // finishJobRun validates a parsed machine document and reports the outcome.
-// It never deletes recoverable staging on a non-success.
+// A reported failure removes this run's own staging (scoped by engine pid and
+// the pre-run baseline); it never deletes a previous or concurrent run's
+// staging, the staging of an outcome it cannot verify, or a published tree.
 func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts JobRunOptions, root string, outputRoot *os.Root, engPID int, preExisting map[string]bool, preExistingComplete bool, fileMode string, source *fileModeSource, sourceWarning string) (*JobRunResult, error) {
 	result.Status = doc.Status
 	for _, g := range doc.Groups {
@@ -564,11 +573,27 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 		)
 	}
 	if doc.Status != "succeeded" {
-		result.StagingPreserved = root
-		if len(result.GroupErrors) == 0 {
+		// The group failed before publication. The engine keeps its staged
+		// sibling as a "recoverable" entry, but nothing in Bragi reads it and
+		// every retry stages under a fresh <pid>-<nanos> name, so retaining
+		// it leaked one full-size file per failed attempt in the book's own
+		// directory (issue #611). This run published nothing for the failed
+		// group and the engine leaves the sources in place on failure, so
+		// removing THIS run's staging loses no recoverable output. The scan is
+		// scoped exactly like the success path: this run's engine pid and
+		// absent from the pre-run baseline, so a concurrent run or a previous
+		// failed attempt is never touched. A cleanup that cannot run (no
+		// ownership proof, incomplete baseline) preserves the tree, and the
+		// error then names the preserved root.
+		if err := removeStagingSiblingsAt(outputRoot, engPID, preExisting, preExistingComplete); err != nil {
+			log.Printf("remove failed-run staging siblings under %s: %v", root, err)
+			result.StagingPreserved = root
+		}
+		diagnosis := result.GroupErrors
+		if len(diagnosis) == 0 {
 			result.GroupErrors = []string{result.Stderr}
 		}
-		return result, fmt.Errorf("engine run %s (exit %d)", doc.Status, result.ExitCode)
+		return result, failedRunError(doc.Status, result.ExitCode, diagnosis, result.StagingPreserved)
 	}
 	if result.ExitCode != 0 {
 		result.StagingPreserved = root
@@ -758,6 +783,29 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 		log.Printf("remove staging siblings under %s: %v", root, err)
 	}
 	return result, nil
+}
+
+// failedRunError reports a failed engine run with the cause the engine already
+// diagnosed, so books.status_message and jobs.error name it instead of only
+// the coarse exit status. The stderr fallback stays out of the message: it is
+// the job log body (already persisted to jobs.output) and would bury the
+// diagnosis. stagingRoot is set only when this run's staging could not be
+// removed and was therefore preserved.
+func failedRunError(status string, exitCode int, diagnosed []string, stagingRoot string) error {
+	msg := fmt.Sprintf("engine run %s (exit %d)", status, exitCode)
+	var parts []string
+	for _, e := range diagnosed {
+		if trimmed := strings.TrimSpace(e); trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
+	if len(parts) > 0 {
+		msg += ": " + strings.Join(parts, "; ")
+	}
+	if stagingRoot != "" {
+		msg += fmt.Sprintf("; recoverable staging preserved under %s", stagingRoot)
+	}
+	return errors.New(msg)
 }
 
 func rootPathMatchesHandle(path string, root *os.Root) bool {

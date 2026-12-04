@@ -1,0 +1,139 @@
+package audio
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// writeFailedGroupEngine writes an executable that speaks the structured job
+// protocol up to the point the engine gives up: it signs up for the protocol,
+// stages the output under the final artifact's own directory (named with its
+// own pid, like the real engine), then reports the group failure with a
+// diagnosis and exits 1. It never publishes an artifact, which is the shape
+// of a Tagging-stage refusal.
+func writeFailedGroupEngine(t *testing.T, dir, diagnosis string) string {
+	t.Helper()
+	p := filepath.Join(dir, "failed-group-engine")
+	script := `#!/usr/bin/env python3
+import json, os, sys
+
+if "--version" in sys.argv:
+    print("m4b-merge 2.3.2")
+    sys.exit(0)
+if "--capabilities" in sys.argv:
+    print(json.dumps({"schema_version": 1, "resolver_version": "3",
+        "default_path_format": "{author}/{title}",
+        "path_tokens": [{"name": "metadata_id", "value": "m", "example": "M"},
+            {"name": "book_id", "value": "b", "example": "B"},
+            {"name": "authors", "value": "a", "example": "A"},
+            {"name": "narrators", "value": "n", "example": "N"},
+            {"name": "asin", "value": "s", "example": "B08XYZ1234"},
+            {"name": "release_id", "value": "r", "example": "rel123abc456"},
+            {"name": "title", "value": "t", "example": "T"}],
+        "field_policies": {"values": ["write", "preserve", "clear"],
+            "scalar_fields": ["title", "subtitle", "authors", "narrators",
+                "series", "description", "genres", "year"]},
+        "cover_policies": {"constraint": "str", "variants": ["write_url", "preserve", "clear"]},
+        "chapter_policies": {"constraint": "str", "variants": ["write", "preserve", "clear"]}}))
+    sys.exit(0)
+job = None
+for i, a in enumerate(sys.argv):
+    if a == "--job" and i + 1 < len(sys.argv):
+        job = sys.argv[i + 1]
+with open(job) as f:
+    jf = json.load(f)
+book_dir = os.path.join(jf["output_root"], "Michael Dalton")
+os.makedirs(book_dir, exist_ok=True)
+staging = os.path.join(book_dir, ".m4b-merge-staging-%d-%d-0.m4b" % (os.getpid(), 1796424727896641087))
+with open(staging, "wb") as f:
+    f.write(b"staged output")
+print(json.dumps({
+    "schema_version": 1,
+    "resolver_version": "3",
+    "status": "failed",
+    "pid": os.getpid(),
+    "error": None,
+    "groups": [{
+        "group": "main",
+        "outcome": "failed",
+        "artifacts": [],
+        "files_moved": False,
+        "error": ` + pyQuote(diagnosis) + `
+    }]
+}))
+sys.exit(1)
+`
+	if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
+		t.Fatalf("write failed-group engine: %v", err)
+	}
+	return p
+}
+
+// pyQuote renders s as a Python string literal.
+func pyQuote(s string) string {
+	return `"` + strings.ReplaceAll(strings.ReplaceAll(s, `\`, `\\`), `"`, `\"`) + `"`
+}
+
+// TestRunJobFailedGroupCleansOnlyItsOwnStaging pins issue #611: a group the
+// engine refuses (the reported Tagging-stage subtitle refusal) must not leave
+// its staging sibling in the book directory. Every retry stages under a fresh
+// <pid>-<nanos> name, so the success-only cleanup leaked one full-size file
+// per attempt. The removed file is THIS run's own (pid-scoped, absent from
+// the pre-run baseline): a previous failed attempt's staging stays untouched.
+// The engine's diagnosed group error must also reach the returned error, which
+// the worker stores as books.status_message and jobs.error.
+func TestRunJobFailedGroupCleansOnlyItsOwnStaging(t *testing.T) {
+	const diagnosis = "Tagging error: cannot preserve 'subtitle' for book.m4b: the preserved component cannot be established from the existing \u00a9nam/\u00a9alb atoms; refusing to mutate. Use an explicit write with the known value."
+	bin := writeFailedGroupEngine(t, t.TempDir(), diagnosis)
+	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info", "")
+	root := t.TempDir()
+
+	previous := filepath.Join(root, stagingSiblingPrefix+"4242-1-0.m4b")
+	if err := os.WriteFile(previous, []byte("previous attempt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	jf := jobFileForRunTest()
+	jf.OutputRoot = root
+	res, err := proc.RunJob(context.Background(), "failed-group", jf, JobRunOptions{
+		OutputRoot: root,
+		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+	})
+	if err == nil {
+		t.Fatal("RunJob = nil error; want the group failure")
+	}
+	if res == nil {
+		t.Fatal("RunJob returned a nil result; want the failure outcome")
+	}
+	if res.Status != "failed" {
+		t.Errorf("status = %q; want failed", res.Status)
+	}
+
+	var staging []string
+	if walkErr := filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if !d.IsDir() && strings.HasPrefix(d.Name(), stagingSiblingPrefix) {
+			staging = append(staging, path)
+		}
+		return nil
+	}); walkErr != nil {
+		t.Fatalf("walk output root: %v", walkErr)
+	}
+	if len(staging) != 1 || staging[0] != previous {
+		t.Fatalf("staging siblings after the failed run = %v; want only the previous attempt's %q", staging, previous)
+	}
+	if _, statErr := os.Stat(previous); statErr != nil {
+		t.Fatalf("a previous failed attempt's staging was removed: %v", statErr)
+	}
+	if !strings.Contains(err.Error(), diagnosis) {
+		t.Fatalf("error = %q; want the engine's diagnosed group error (%q)", err, diagnosis)
+	}
+	if res.StagingPreserved != "" {
+		t.Errorf("StagingPreserved = %q; want empty after this run's staging was removed", res.StagingPreserved)
+	}
+}
