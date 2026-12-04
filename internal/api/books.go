@@ -664,10 +664,35 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 			title = deriveTitle(entry.SrcPath)
 		}
 
+		// The same source file must not become a second queue item: a
+		// re-add of an already-imported path reuses its existing book
+		// instead of inserting a duplicate row. The IN covers a historical
+		// row stored with an uncleaned path while the request sends the
+		// cleaned form (or vice versa).
+		srcPath := filepath.Clean(entry.SrcPath)
+		var existingID int64
+		err := h.svc.DB.QueryRow(
+			"SELECT id FROM books WHERE src_path IN (?, ?) ORDER BY id LIMIT 1",
+			entry.SrcPath, srcPath,
+		).Scan(&existingID)
+		if err == nil {
+			book, err := h.getBook(existingID)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, fmt.Sprintf("get existing book: %v", err))
+				return
+			}
+			created = append(created, *book)
+			continue
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("find existing book: %v", err))
+			return
+		}
+
 		res, err := h.svc.DB.Exec(
 			`INSERT INTO books (title, src_path, release_date, status, created_at, updated_at)
 			 VALUES (?, ?, '', 'pending', datetime('now'), datetime('now'))`,
-			title, entry.SrcPath,
+			title, srcPath,
 		)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf("create book: %v", err))

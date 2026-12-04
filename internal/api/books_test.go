@@ -410,6 +410,54 @@ func TestDeleteBookRemovesExtractedCover(t *testing.T) {
 	}
 }
 
+// TestCreateBooksReusesExistingSource pins the queue dedupe: re-adding a
+// source path already imported returns its existing book instead of
+// inserting a second row (the "same input added twice" report).
+func TestCreateBooksReusesExistingSource(t *testing.T) {
+	h := newTestHandlerWithJobs(t)
+	srcPath := "/some/path/Author_Book_Title.m4b"
+
+	first := postBook(t, h, srcPath)
+	second := postBook(t, h, srcPath)
+
+	if second.ID != first.ID {
+		t.Fatalf("re-add created book %d; want existing book %d", second.ID, first.ID)
+	}
+	var count int
+	if err := h.svc.DB.QueryRow("SELECT COUNT(*) FROM books").Scan(&count); err != nil {
+		t.Fatalf("count books: %v", err)
+	}
+	if count != 1 {
+		t.Errorf("books = %d; want 1 (re-add must not duplicate)", count)
+	}
+}
+
+// TestCreateBooksDedupesWithinOneRequest pins the same guard inside a
+// single batch: a request that lists the same path twice yields one row.
+func TestCreateBooksDedupesWithinOneRequest(t *testing.T) {
+	h := newTestHandlerWithJobs(t)
+	srcPath := "/some/path/Author_Book_Title.m4b"
+	reqBody, err := json.Marshal(CreateBooksRequest{
+		Books: []CreateBookEntry{{SrcPath: srcPath}, {SrcPath: srcPath}},
+	})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	req := httptest.NewRequest("POST", "/api/books", bytes.NewReader(reqBody))
+	w := httptest.NewRecorder()
+	h.CreateBooks(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create status = %d; want 201 — body: %s", w.Code, w.Body.String())
+	}
+	var count int
+	if err := h.svc.DB.QueryRow("SELECT COUNT(*) FROM books").Scan(&count); err != nil {
+		t.Fatalf("count books: %v", err)
+	}
+	if count != 1 {
+		t.Errorf("books = %d; want 1 (duplicate path in one batch)", count)
+	}
+}
+
 func TestDeriveTitleStripsOnlyAudioExtensions(t *testing.T) {
 	cases := []struct {
 		name string

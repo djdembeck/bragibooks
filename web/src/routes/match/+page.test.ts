@@ -450,6 +450,170 @@ describe('match ASIN fast path', () => {
 		expect(callsWith('/search?')).toHaveLength(1);
 	});
 
+	it('retries the core query when a leading ordinal drowns the full search', async () => {
+		// "01 Apex Shifter Omnibus" returns upstream's many "01"-titled
+		// books; none is a confident match. The page must retry the term
+		// alone ("Apex Shifter Omnibus") and select the exact hit.
+		const byQuery: Record<string, Record<string, unknown>> = {
+			'01 Apex Shifter Omnibus': { id: 'x1', title: 'Nomad Omnibus 01: A Kurtherian Gambit Series', people: [], series: [] },
+			'Apex Shifter Omnibus': { id: 'wUre6z8XQYqm', title: 'Apex Shifter Omnibus', people: [], series: [] }
+		};
+		const detail = byQuery['Apex Shifter Omnibus'];
+		const pendingBook = {
+			id: 7,
+			title: '01 Apex Shifter Omnibus',
+			src_path: '/in/01.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(
+					(path.split('query=')[1] ?? '').split('&')[0]
+				);
+				return { results: [{ type: 'books', data: byQuery[query] }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return detail;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Apex Shifter Omnibus', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			if (path.includes('/match-evidence')) {
+				return {
+					sourceRead: { status: 'read', detail: '' },
+					selection: { bookId: 'wUre6z8XQYqm', releaseId: 'r1' },
+					origin: 'title',
+					identifiers: [],
+					comparisons: {}
+				};
+			}
+			return {};
+		});
+		await mountAndSettle();
+		const queries = callsWith('/search?');
+		expect(queries.some((p) => p.startsWith('/search?query=01%20Apex%20Shifter%20Omnibus'))).toBe(true);
+		expect(queries.some((p) => p.startsWith('/search?query=Apex%20Shifter%20Omnibus'))).toBe(true);
+		// The exact record was selected (not the "01" noise): the title path
+		// fetched its detail and release.
+		expect(callsWith('/search/books/')).toContain('/search/books/wUre6z8XQYqm?include=releases,people,series,images,external,genres');
+	});
+
+	it('prefers the source\'s author over a same-title record', async () => {
+		// "Escaping Gravity" has two catalog records: Lori Garver's (the
+		// only hit the title search returns) and Bruce Sentar's. The source's
+		// own author (Bruce Sentar) must be preferred when the catalog has a
+		// record whose authors the source agrees with.
+		const lori = { id: 'XtFqicMHHAdy', title: 'Escaping Gravity', people: [{ role: { name: 'Author' }, person: { id: 'p1', name: 'Lori Garver' } }], series: [] };
+		const bruce = { id: 'bruce-eg', title: 'Escaping Gravity', people: [{ role: { name: 'Author' }, person: { id: 'p2', name: 'Bruce Sentar' } }], series: [] };
+		const pendingBook = {
+			id: 7,
+			title: 'Escaping Gravity',
+			src_path: '/in/eg.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			source_authors: ['bruce sentar'],
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: lori }, { type: 'books', data: bruce }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) {
+				return path.includes('bruce-eg') ? bruce : lori;
+			}
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Escaping Gravity', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		await mountAndSettle();
+		// The Bruce Sentar record (the source's author) was selected, not the
+		// first title-search hit (Lori Garver's).
+		expect(callsWith('/search/books/')).toContain('/search/books/bruce-eg?include=releases,people,series,images,external,genres');
+	});
+
+	it('rejects a numbered source whose hit carries a different number', async () => {
+		// "Starship Tigress 3" must not attach to the series' book 1: the
+		// containment gate requires the trailing position number to agree.
+		const hit = { id: '6RznBNJPgRp7', title: 'Starship Tigress', people: [], series: [] };
+		const pendingBook = {
+			id: 7,
+			title: 'Starship Tigress 3',
+			src_path: '/in/st3.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: hit }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			return {};
+		});
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await new Promise<void>((r) => setTimeout(r, 100));
+		// The single hit (the series' book 1) is NOT selected: no confident
+		// match, so the title path stops at "No close title match".
+		expect(callsWith('/search/books/')).toEqual([]);
+	});
+
 	it('saves the resolved ASIN and series even though the by-asin payload lacks them', async () => {
 		// The by-asin endpoint returns the upstream payload with no
 		// `series`; the page must fetch the canonical detail so the save

@@ -345,6 +345,24 @@ func TestBuildMatchEvidenceComparisons(t *testing.T) {
 	}
 }
 
+// TestBuildMatchEvidenceCreditsSplit pins the credit-set comparison: a
+// source tag carrying several credits ("A, B") is split on the credit
+// separators before the set comparison, so the same complete credit set
+// written as separate catalog people is a match, not a difference.
+func TestBuildMatchEvidenceCreditsSplit(t *testing.T) {
+	snap := completeSourceSnap(map[string]audio.SourceField{
+		audio.FieldAuthor: {Values: []string{"Ada Author, Second Author"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
+	})
+	catalog := evidenceTestCatalog()
+	catalog.Book.People = append(catalog.Book.People,
+		audiobookdb.PersonRoleRelation{Role: audiobookdb.RoleRef{Name: "Author"}, Person: audiobookdb.PersonRef{ID: "p3", Name: "Second Author"}},
+	)
+	report := buildMatchEvidence(snap, catalog, false, evidenceSelection("book-a", ""))
+	if got := report.Comparisons["author"].State; got != models.ComparisonMatch {
+		t.Errorf("author = %q (%s); want match", got, report.Comparisons["author"].Reason)
+	}
+}
+
 func TestBuildMatchEvidenceRuntimeDifferent(t *testing.T) {
 	snap := completeSourceSnap(nil)
 	snap.DurationSeconds = 2 * 60 * 60

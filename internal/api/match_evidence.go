@@ -1007,6 +1007,7 @@ func (h *Handler) attachSourceProjections(books []models.BookWithPeople) {
 			continue
 		}
 		book.SourceASIN = deriveSourceASIN(&snap)
+		book.SourceAuthors = deriveSourceAuthors(&snap)
 		report := matchEvidenceBase(sourceReadForSnapshot(&snap))
 		book.MatchEvidence = &report
 	}

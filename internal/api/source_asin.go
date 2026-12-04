@@ -62,6 +62,41 @@ func deriveSourceASIN(snap *audio.SourceMetadata) *models.SourceASIN {
 	}
 }
 
+// deriveSourceAuthors projects the source's author credits onto the narrow
+// list view the Match selection uses to disambiguate same-title records.
+// Nil means no complete author evidence (no row, incomplete pass, missing
+// field, or a truncated credit list); it never reads the books table.
+func deriveSourceAuthors(snap *audio.SourceMetadata) []string {
+	if snap == nil || !sourceMetadataComplete(snap) {
+		return nil
+	}
+	field, ok := snap.Fields[audio.FieldAuthor]
+	if !ok || field.Status != audio.StatusPresent || field.Truncated {
+		return nil
+	}
+	return splitCreditNames(distinctValues(field.Values))
+}
+
+// splitCreditNames splits multi-credit tag values ("A, B", "A & B") into
+// ordered, normalized, distinct names — the same split the evidence
+// comparison runs, so a projection and a comparison agree on what the
+// source's credits are.
+func splitCreditNames(values []string) []string {
+	seen := make(map[string]bool, len(values))
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		for _, part := range creditSeparator.Split(value, -1) {
+			name := normalizeText(part)
+			if name == "" || seen[name] {
+				continue
+			}
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
 // normalizeASINValues uppercases and trims each raw value, keeps only
 // canonical ASINs, dedupes, and preserves first-seen order.
 func normalizeASINValues(raw []string) []string {

@@ -60,6 +60,10 @@
 		evidence: MatchEvidenceReport | undefined;
 		/** Read-only ASIN detection from the source, not the matched catalog ASIN. */
 		sourceAsin: SourceASINEvidence | null;
+		/** The source's own author credits (split), read-only: lets the
+		 *  title-selection prefer a record whose authors the source agrees
+		 *  with and keep author names out of the containment score. */
+		sourceAuthors: string[];
 		searchResults: AudiobookDBBook[];
 		selectedBookId: string | null;
 		selectedReleaseId: string | null;
@@ -387,6 +391,7 @@
 					coverUrl: book.cover_image_url || '',
 					evidence: book.match_evidence,
 					sourceAsin: book.source_asin ?? null,
+					sourceAuthors: book.source_authors ?? [],
 					searchResults: [],
 					selectedBookId: null,
 					selectedReleaseId: null,
@@ -466,15 +471,27 @@
 					return;
 				}
 			}
-			// Title search fallback (existing path, unchanged below).
-			const hits = await searchBooks(stripExtension(candidate.title));
+			// Title search fallback. A leading volume ordinal ("01 Apex …")
+			// drowns the term in upstream's many "01"-titled books, so when
+			// the full query yields no confident hit, retry with the ordinal
+			// stripped: the term alone searches properly.
+			const fullQuery = stripExtension(candidate.title);
+			let hits = await searchBooks(fullQuery);
 			if (seq !== candidate.seq) return;
-			candidate.searchResults = hits;
 			// Only auto-select a result that clearly IS the source: the
 			// shorter title's tokens must be fully contained in the other
 			// (containment >= 0.9). Blindly taking hits[0] attaches unrelated
 			// books (e.g. a "Ghost Stories" hit on a "Forbidden Grove" folder).
-			const best = bestContainedHit(candidate.title, hits);
+			let best = bestContainedHit(candidate.title, hits, candidate.sourceAuthors);
+			if (!best) {
+				const coreQuery = coreSearchQuery(fullQuery);
+				if (coreQuery && coreQuery !== fullQuery) {
+					hits = await searchBooks(coreQuery);
+					if (seq !== candidate.seq) return;
+					best = bestContainedHit(candidate.title, hits, candidate.sourceAuthors);
+				}
+			}
+			candidate.searchResults = hits;
 			if (best) {
 				candidate.selectedBookId = best.id;
 				candidate.details = { book: null, release: null, detailLoaded: false };
@@ -500,26 +517,84 @@
 
 	// Returns the best hit whose title is near-fully token-contained by (or
 	// contains) the source title, or null when no hit is a confident match.
+	// sourceAuthors (the source's own credits) are dropped from the source
+	// tokens first: a catalog title never contains them, so "Micky Carre -
+	// Love the Bombshells 2" would otherwise cap at 4/6 containment and the
+	// exact record would never auto-select.
 	function bestContainedHit(
 		sourceTitle: string,
-		hits: AudiobookDBBook[]
+		hits: AudiobookDBBook[],
+		sourceAuthors: string[] = []
 	): AudiobookDBBook | null {
 		const srcTokens = titleTokens(sourceTitle);
+		for (const author of sourceAuthors) {
+			for (const token of titleTokens(author)) srcTokens.delete(token);
+		}
 		if (srcTokens.size === 0) return null;
+		const sourceOrdinal = titleOrdinal(sourceTitle);
 		let best: AudiobookDBBook | null = null;
 		let bestScore = 0;
 		for (const hit of hits) {
 			const hitTokens = titleTokens(hit.title);
 			if (hitTokens.size === 0) continue;
+			// A source that asserts a position number must land on a record
+			// carrying the SAME number: "Starship Tigress 3" is not the
+			// series' book 1 (an unnumbered record reads as book 1). A
+			// record carrying a number the source does not assert is extra
+			// catalog detail, not a disagreement.
+			if (sourceOrdinal !== null) {
+				if ((titleOrdinal(hit.title) ?? 1) !== sourceOrdinal) continue;
+			}
 			const inter = setIntersection(srcTokens, hitTokens);
 			const smaller = Math.min(srcTokens.size, hitTokens.size);
 			const score = inter / smaller;
-			if (score >= 0.9 && score > bestScore) {
-				bestScore = score;
-				best = hit;
+			if (score < 0.9) continue;
+			// Among equally contained hits, prefer the record whose authors
+			// the source agrees with: same-title/different-author records
+			// ("Escaping Gravity" by Lori Garver vs Bruce Sentar) must not
+			// win on upstream rank alone. A hit with NO author overlap still
+			// wins when no other hit overlaps.
+			if (best !== null && score === bestScore) {
+				if (authorOverlap(sourceAuthors, hit) <= authorOverlap(sourceAuthors, best)) continue;
 			}
+			bestScore = score;
+			best = hit;
 		}
 		return best;
+	}
+
+	/** How many of the source's author credits the hit's author credits
+	 *  name (0 when either side has none). */
+	function authorOverlap(sourceAuthors: string[], hit: AudiobookDBBook): number {
+		if (sourceAuthors.length === 0) return 0;
+		const hitAuthors = new Set(
+			rolePeople(hit, null, 'author').map((p) => p.name.toLowerCase())
+		);
+		let n = 0;
+		for (const author of sourceAuthors) {
+			if (hitAuthors.has(author.toLowerCase())) n++;
+		}
+		return n;
+	}
+
+	/** Drops a leading volume ordinal ("01 ", "1 ") from a search query:
+	 *  upstream ranks its many "01"-titled books above the real title, and
+	 *  the term alone searches properly. A four-digit leading number
+	 *  ("1984") is part of the title, not an ordinal, so it stays. */
+	function coreSearchQuery(query: string): string {
+		const stripped = query.replace(/^\s*\d{1,3}(?=\s)/, '').trim();
+		return stripped || query;
+	}
+
+	/** The title's trailing position number ("… Tigress 3" -> 3), or null
+	 *  when the title carries no number. */
+	function titleOrdinal(title: string): number | null {
+		const tokens = title.toLowerCase().match(/[a-z0-9]+/g);
+		for (let i = tokens ? tokens.length - 1 : -1; i >= 0; i--) {
+			const token = tokens![i];
+			if (/^\d+$/.test(token)) return parseInt(token, 10);
+		}
+		return null;
 	}
 
 	function titleTokens(s: string): Set<string> {
