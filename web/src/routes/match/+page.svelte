@@ -231,8 +231,12 @@
 					(outputPreviews[c.bookId] ?? '') !== ''
 			)
 	);
+	// "Select all ready" is applied only when the save set IS the ready set:
+	// every ready row included AND every not-ready/failed row excluded. Rows
+	// start included, so a failed lookup leaves the bar indeterminate until
+	// the operator applies the selection rather than claiming it is already on.
 	const allReadyIncluded = $derived(
-		readyCandidates.length > 0 && readyCandidates.every((c) => c.included)
+		readyCandidates.length > 0 && candidates.every((c) => c.included === isReady(c))
 	);
 	const someReadyIncluded = $derived(readyCandidates.some((c) => c.included));
 
@@ -1810,12 +1814,15 @@
 		return candidate.included && isReady(candidate);
 	}
 
+	/** Apply the ready/not-ready split to every row: checking the bar selects
+	 *  exactly the ready rows and drops not-ready/failed lookups from the save
+	 *  set, so they can never block the counted save. */
 	function toggleAllReady(event: Event) {
 		if (removingMany || saving) return;
 		const input = event.currentTarget as HTMLInputElement;
 		const include = input.checked;
 		for (const candidate of candidates) {
-			if (isReady(candidate)) candidate.included = include;
+			candidate.included = include && isReady(candidate);
 		}
 		removalNotice = '';
 	}

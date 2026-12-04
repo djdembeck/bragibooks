@@ -1412,6 +1412,79 @@ describe('match ASIN fast path', () => {
 		expect(putMock.mock.calls.length).toBe(1);
 	});
 
+	it('select all ready includes exactly the ready rows and excludes failed lookups', async () => {
+		// Mixed batch: book 7 matches by ASIN (ready) and book 8's catalog
+		// lookup fails (rate limit). Every row starts included, so the
+		// failed row keeps Save blocked. The bar must not claim the selection
+		// is applied while that failed row is still in the save set, and one
+		// click must leave EXACTLY the ready rows included — deselecting the
+		// failed lookup — so the verified row can be saved.
+		wireApi(
+			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } },
+			undefined,
+			{},
+			{},
+			undefined,
+			[{ id: 8, title: 'Rate Limited Title', src_path: '/in/ratelimited.mp3' }]
+		);
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?') && decodeURIComponent(path).includes('Rate Limited')) {
+				throw new Error('API 429: rate limit reached');
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		await vi.waitUntil(
+			() => mountTarget?.querySelector('.batch__error') != null,
+			{ timeout: 4000, interval: 5 }
+		);
+		flushSync();
+		const allBox = mountTarget?.querySelector<HTMLInputElement>('.batch__all input');
+		const readyBox = mountTarget?.querySelector<HTMLInputElement>(
+			'input[aria-label="Include Winter’s Lament.mp3 in this save"]'
+		);
+		const failedBox = mountTarget?.querySelector<HTMLInputElement>(
+			'input[aria-label="Include ratelimited.mp3 in this save"]'
+		);
+		expect(allBox).not.toBeNull();
+		expect(readyBox).not.toBeNull();
+		expect(failedBox).not.toBeNull();
+		expect(readyBox!.checked).toBe(true);
+		expect(failedBox!.checked).toBe(true);
+		// The bar is NOT "select all ready" while the failed row is in the
+		// save set: it renders indeterminate until the selection is applied.
+		expect(allBox!.checked).toBe(false);
+		expect(allBox!.indeterminate).toBe(true);
+		// One click on the bar selects exactly the ready rows.
+		allBox!.click();
+		flushSync();
+		expect(readyBox!.checked).toBe(true);
+		expect(failedBox!.checked).toBe(false);
+		expect(allBox!.checked).toBe(true);
+		expect(allBox!.indeterminate).toBe(false);
+		// Unchecking the bar clears the whole save set (a failed row left
+		// included here would keep blocking the next save).
+		allBox!.click();
+		flushSync();
+		expect(readyBox!.checked).toBe(false);
+		expect(failedBox!.checked).toBe(false);
+		// Re-applying it restores exactly the ready selection before saving.
+		allBox!.click();
+		flushSync();
+		expect(readyBox!.checked).toBe(true);
+		expect(failedBox!.checked).toBe(false);
+		// The failed row no longer blocks the batch, so the save carries only
+		// the verified row (book 7).
+		await waitSaveEnabled();
+		saveButton()!.click();
+		await vi.waitUntil(() => putMock.mock.calls.length > 0, { timeout: 4000, interval: 5 });
+		expect(putMock.mock.calls).toHaveLength(1);
+		expect(putMock.mock.calls[0][0]).toBe('/books/7');
+	});
+
 	it(
 		'does not carry a preview failure into a switched edition',
 		async () => {
