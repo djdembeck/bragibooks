@@ -407,6 +407,68 @@ func TestBuildMatchEvidenceLanguageEquivalence(t *testing.T) {
 	}
 }
 
+// TestBuildMatchEvidenceLanguageDisplayLabels is the repro+regression for
+// issue #602: the comparison echoed the raw ISO 639 tag, so the Match
+// tooltip and Source details showed "und" instead of a human-readable
+// label. The comparison state still comes from the raw values.
+func TestBuildMatchEvidenceLanguageDisplayLabels(t *testing.T) {
+	tests := []struct {
+		name         string
+		source       string
+		catalog      string
+		wantSource   string
+		wantSelected string
+		wantState    string
+	}{
+		{
+			name: "undetermined code", source: "und", catalog: "English",
+			wantSource: "Undetermined", wantSelected: "English", wantState: models.ComparisonDifferent,
+		},
+		{
+			name: "undetermined code without catalog language", source: "und", catalog: "",
+			wantSource: "Undetermined", wantState: models.ComparisonUnavailable,
+		},
+		{
+			name: "ISO 639-2 code", source: "eng", catalog: "English",
+			wantSource: "English", wantSelected: "English", wantState: models.ComparisonMatch,
+		},
+		{
+			name: "expanded name", source: "English", catalog: "English",
+			wantSource: "English", wantSelected: "English", wantState: models.ComparisonMatch,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			snap := completeSourceSnap(map[string]audio.SourceField{
+				audio.FieldLanguage: {
+					Values: []string{tt.source}, Source: audio.SourceEmbedded, Status: audio.StatusPresent,
+				},
+			})
+			catalog := evidenceTestCatalog()
+			catalog.Release.Language = audiobookdb.NameRef{Name: tt.catalog}
+			report := buildMatchEvidence(snap, catalog, false, evidenceSelection("book-a", "release-a"))
+			comparison := report.Comparisons["language"]
+			if comparison.State != tt.wantState {
+				t.Fatalf("state = %q; want %q", comparison.State, tt.wantState)
+			}
+			gotSource := ""
+			if comparison.Source != nil {
+				gotSource = *comparison.Source
+			}
+			if gotSource != tt.wantSource {
+				t.Errorf("Source = %q; want %q", gotSource, tt.wantSource)
+			}
+			gotSelected := ""
+			if comparison.Selected != nil {
+				gotSelected = *comparison.Selected
+			}
+			if gotSelected != tt.wantSelected {
+				t.Errorf("Selected = %q; want %q", gotSelected, tt.wantSelected)
+			}
+		})
+	}
+}
+
 func TestBuildMatchEvidenceDatePrecisionMismatch(t *testing.T) {
 	snap := completeSourceSnap(map[string]audio.SourceField{
 		audio.FieldDate: {Values: []string{"2020"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
