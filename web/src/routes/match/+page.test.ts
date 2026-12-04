@@ -1495,6 +1495,229 @@ describe('match ASIN fast path', () => {
 		expect(putMock.mock.calls[0][0]).toBe('/books/7');
 	});
 
+	it('includes a manually picked row the batch bar excluded', async () => {
+		// Book 8's lookup fails (rate limit), so "Select all ready" drops it
+		// from the save set. Repairing it by hand — picking a catalog record —
+		// is the operator's confirmation of that row, so the pick must put it
+		// back in the save set. Otherwise the repaired row is silently left
+		// out of the save and needs a second, separate include toggle.
+		const b8 = {
+			...BOOK,
+			id: 'b8',
+			title: 'Rate Limited Title',
+			releases: [{ id: 'r1', title: 'Rate Limited Title (2020)' }]
+		};
+		wireApi(
+			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } },
+			undefined,
+			{},
+			{},
+			undefined,
+			[{ id: 8, title: 'Rate Limited Title', src_path: '/in/ratelimited.mp3' }]
+		);
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?') && decodeURIComponent(path).includes('Rate Limited')) {
+				throw new Error('API 429: rate limit reached');
+			}
+			if (path.startsWith('/search/books/b8')) return b8;
+			return base(path);
+		});
+		await mountAndSettle();
+		await vi.waitUntil(() => mountTarget?.querySelector('.batch__error') != null, {
+			timeout: 4000,
+			interval: 5
+		});
+		flushSync();
+		const allBox = mountTarget?.querySelector<HTMLInputElement>('.batch__all input');
+		const failedBox = mountTarget?.querySelector<HTMLInputElement>(
+			'input[aria-label="Include ratelimited.mp3 in this save"]'
+		);
+		expect(failedBox).not.toBeNull();
+		expect(failedBox!.checked).toBe(true);
+		// Select all ready: the failed row leaves the save set.
+		allBox!.click();
+		flushSync();
+		expect(failedBox!.checked).toBe(false);
+		type Candidate = { bookId: number; included: boolean };
+		const proxy = component as unknown as {
+			getCandidates: () => Candidate[];
+			selectResult: (c: unknown, bookId: string, manual: boolean) => Promise<void>;
+		};
+		const failed = proxy.getCandidates().find((c) => c.bookId === 8)!;
+		// A manual pick of the row's catalog match re-includes it.
+		await proxy.selectResult(failed, 'b8', true);
+		flushSync();
+		expect(failed.included).toBe(true);
+		expect(failedBox!.checked).toBe(true);
+		// The repaired row is part of the save, not silently left behind.
+		await waitSaveEnabled();
+		saveButton()!.click();
+		await vi.waitUntil(() => putMock.mock.calls.length >= 2, { timeout: 4000, interval: 5 });
+		expect(putMock.mock.calls.map((c) => c[0])).toContain('/books/8');
+	});
+
+	it('leaves an excluded row excluded on an automatic re-selection', async () => {
+		// Retry/Verify of an auto-matched row re-runs selectResult with
+		// manual=false. An explicit exclusion is the operator's call and must
+		// survive it: only a manual pick re-includes a row.
+		wireApi(
+			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } }
+		);
+		await mountAndSettle();
+		await waitSaveEnabled();
+		const readyBox = mountTarget?.querySelector<HTMLInputElement>(
+			'input[aria-label="Include Winter’s Lament.mp3 in this save"]'
+		);
+		expect(readyBox!.checked).toBe(true);
+		readyBox!.click();
+		flushSync();
+		expect(readyBox!.checked).toBe(false);
+		type Candidate = { bookId: number; included: boolean };
+		const proxy = component as unknown as {
+			getCandidates: () => Candidate[];
+			selectResult: (c: unknown, bookId: string, manual: boolean) => Promise<void>;
+		};
+		const target = proxy.getCandidates()[0];
+		await proxy.selectResult(target, 'b1', false);
+		flushSync();
+		expect(target.included).toBe(false);
+		expect(readyBox!.checked).toBe(false);
+		expect(saveButton()?.disabled).toBe(true);
+	});
+
+	it('keeps a retried failed manual pick excluded', async () => {
+		// A failed manual pick leaves manualPick=true and the attempted
+		// selectedBookId, so Retry lookup re-runs selectResult with
+		// manual=true. A retry is not a new confirmation: it must keep the
+		// operator's exclusion instead of re-including the row.
+		const b8 = {
+			...BOOK,
+			id: 'b8',
+			title: 'Winter’s Lament',
+			releases: [{ id: 'r1', title: 'Winter’s Lament (2021)' }]
+		};
+		wireApi();
+		let detailCalls = 0;
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			// The automatic title lookup fails, so the row has no selection.
+			if (path.startsWith('/search?')) throw new Error('API 429: rate limit reached');
+			if (path.startsWith('/search/books/b8')) {
+				detailCalls += 1;
+				// The first manual pick's detail fetch fails; the retry's
+				// succeeds.
+				if (detailCalls === 1) throw new Error('API 500: internal server error');
+				return b8;
+			}
+			return base(path);
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await vi.waitUntil(() => mountTarget?.querySelector('.batch__error') != null, {
+			timeout: 4000,
+			interval: 5
+		});
+		flushSync();
+		type Candidate = {
+			bookId: number;
+			included: boolean;
+			manualPick: boolean;
+			selectedBookId: string | null;
+			details: { book: { id: string } | null };
+		};
+		const proxy = component as unknown as {
+			getCandidates: () => Candidate[];
+			selectResult: (c: unknown, bookId: string, manual: boolean) => Promise<void>;
+		};
+		const row = proxy.getCandidates()[0];
+		const box = () =>
+			mountTarget?.querySelector<HTMLInputElement>(
+				'input[aria-label="Include Winter’s Lament.mp3 in this save"]'
+			);
+		await proxy.selectResult(row, 'b8', true);
+		flushSync();
+		// The pick failed with no prior record: the row errored, but the
+		// provenance and the attempted selection stay for a retry.
+		expect(row.details.book).toBeNull();
+		expect(row.manualPick).toBe(true);
+		expect(row.selectedBookId).toBe('b8');
+		// The operator excludes the row, then retries the lookup.
+		box()!.click();
+		flushSync();
+		expect(box()!.checked).toBe(false);
+		mountTarget!.querySelector<HTMLButtonElement>('.batch__error button')!.click();
+		flushSync();
+		await vi.waitUntil(() => row.details.book != null, { timeout: 4000, interval: 5 });
+		flushSync();
+		// The retry loaded the record but is not a fresh confirmation.
+		expect(detailCalls).toBe(2);
+		expect(row.included).toBe(false);
+		expect(box()!.checked).toBe(false);
+		// Nothing is in the save set, so Save stays disabled.
+		expect(saveButton()?.disabled).toBe(true);
+	});
+
+	it('keeps an inclusion edit made while a pick is loading', async () => {
+		// The include boxes stay enabled during a pick's fetch. Unchecking
+		// the row while that fetch is pending must survive the response: the
+		// pick may not resurrect the row into the save set.
+		const b8 = {
+			...BOOK,
+			id: 'b8',
+			title: 'Other Record',
+			releases: [{ id: 'r1', title: 'Other Record (2020)' }]
+		};
+		wireApi(
+			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } }
+		);
+		const { promise: pendingBook, resolve: releaseBook } = Promise.withResolvers<unknown>();
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) =>
+			path.startsWith('/search/books/b8') ? pendingBook : base(path)
+		);
+		await mountAndSettle();
+		await waitSaveEnabled();
+		type Candidate = {
+			bookId: number;
+			included: boolean;
+			selectedBookId: string | null;
+			details: { book: { id: string } | null };
+		};
+		const proxy = component as unknown as {
+			getCandidates: () => Candidate[];
+			selectResult: (c: unknown, bookId: string, manual: boolean) => Promise<void>;
+		};
+		const target = proxy.getCandidates()[0];
+		const box = () =>
+			mountTarget?.querySelector<HTMLInputElement>(
+				'input[aria-label="Include Winter’s Lament.mp3 in this save"]'
+			);
+		expect(box()!.checked).toBe(true);
+		const picking = proxy.selectResult(target, 'b8', true);
+		flushSync();
+		// The pick is still fetching; the include box stays live.
+		expect(box()!.disabled).toBe(false);
+		box()!.click();
+		flushSync();
+		expect(box()!.checked).toBe(false);
+		releaseBook(b8);
+		await picking;
+		flushSync();
+		// The pick landed, but the later exclusion stands.
+		expect(target.selectedBookId).toBe('b8');
+		expect(target.details.book?.id).toBe('b8');
+		expect(target.included).toBe(false);
+		expect(box()!.checked).toBe(false);
+	});
+
 	it('keeps a pending removal out of the bar comparison and bulk write', async () => {
 		// A row with its inline removal confirmation open is already outside
 		// the save set, so it must not make the bar indeterminate, and a bulk

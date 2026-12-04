@@ -71,6 +71,10 @@
 		releaseError: CleanedAdbError | null;
 		/** Explicit batch inclusion. Persists across modes and sources. */
 		included: boolean;
+		/** Bumped by every explicit inclusion write (row box, batch bar). A
+		 *  pick still loading when the operator edits inclusion must not
+		 *  override that edit when its response lands. */
+		inclusionRev: number;
 		/** Every book/release request increments this; only the newest may apply. */
 		seq: number;
 		manualPick: boolean;
@@ -396,6 +400,7 @@
 					releaseLoading: false,
 					releaseError: null,
 					included: true,
+					inclusionRev: 0,
 					seq: 0,
 					manualPick: false,
 					asinPick: false,
@@ -667,15 +672,25 @@
 
 	// Exported (on the Svelte 5 mount() proxy) so tests can drive a pick
 	// directly (the picker UI is focused-mode-only).
+	// `manual` is selection PROVENANCE (the "Selected manually" badge, kept by
+	// a later Retry); `include` is the separate CONFIRMATION intent that may
+	// add the row to the save set. They default together — a picker/search
+	// pick is both — but a Retry/Verify re-fetch is neither a new pick nor a
+	// new confirmation, so it passes `include: false`.
 	export async function selectResult(
 		candidate: MatchCandidate,
 		bookId: string,
-		manual: boolean
+		manual: boolean,
+		include = manual
 	) {
 		// A save in flight preflights and builds payloads from the current
 		// selection; swapping the selection mid-save would let the preflight
 		// restore a stale book onto the new release. Block re-selection.
 		if (saving || removingMany) return;
+		// Inclusion edits made while this pick's fetches are pending win: the
+		// row's box and the batch bar stay live during loading, and this pick
+		// must not silently undo the operator's latest choice.
+		const inclusionRev = candidate.inclusionRev;
 		// Re-picking the already-loaded record keeps its edition: resetting to
 		// the default release would silently discard a deliberate choice.
 		// Errors still fall through to a real retry below. detailLoaded is
@@ -693,6 +708,11 @@
 			if (book) {
 				const release = candidate.details.release;
 				candidate.manualPick = manual || candidate.manualPick;
+				// Re-picking the loaded record is still a manual confirmation:
+				// put it back in the save set. Automatic re-selections never
+				// rewrite inclusion (an explicit exclusion stands). Nothing
+				// awaits here, so no inclusion edit can interleave.
+				if (include) candidate.included = true;
 				// The cached book may be the by-ASIN fallback hit (lacking
 				// `external`), not a canonical detail: carry the candidate's
 				// own detailLoaded, never assume true.
@@ -778,6 +798,13 @@
 			if (seq !== candidate.seq) return;
 			candidate.details = { book, release, detailLoaded };
 			candidate.selectedReleaseId = release?.id ?? null;
+			// A manual pick is the operator's confirmation of this record, so
+			// it joins the save set: repairing an excluded row (for example
+			// one the batch bar dropped after a failed lookup) must not also
+			// require a separate include toggle. Retry/Verify re-fetches pass
+			// `include: false`, and an inclusion edit made while these
+			// fetches were pending (a bumped revision) wins over the pick.
+			if (include && candidate.inclusionRev === inclusionRev) candidate.included = true;
 			// Publish the record actually selected so picker metadata and the
 			// inspector cannot disagree after a recovered or alternate choice.
 			// Carry the SAME detailLoaded the candidate keeps (a cached
@@ -866,7 +893,10 @@
 
 	function retryCandidate(candidate: MatchCandidate) {
 		if (candidate.selectedBookId) {
-			void selectResult(candidate, candidate.selectedBookId, candidate.manualPick);
+			// A Retry/Verify re-fetches the attempted selection; it is not a
+			// new pick, so it must not re-include a row the operator unchecked
+			// (manualPick is provenance, not a fresh confirmation).
+			void selectResult(candidate, candidate.selectedBookId, candidate.manualPick, false);
 		} else {
 			candidate.error = null;
 			candidate.loading = true;
@@ -1833,6 +1863,8 @@
 			// applies only to rows that are actually in the save set.
 			if (candidate.removing) continue;
 			candidate.included = include && isReady(candidate);
+			// An explicit bar action supersedes a pick still in flight.
+			candidate.inclusionRev += 1;
 		}
 		removalNotice = '';
 	}
@@ -1842,6 +1874,7 @@
 	function setIncluded(candidate: MatchCandidate, included: boolean) {
 		if (removingMany || saving) return;
 		candidate.included = included;
+		candidate.inclusionRev += 1;
 		removalNotice = '';
 	}
 
