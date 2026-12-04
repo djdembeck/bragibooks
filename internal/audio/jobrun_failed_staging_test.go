@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // writeFailedGroupEngine writes an executable that speaks the structured job
@@ -15,13 +16,19 @@ import (
 // own pid, like the real engine), then reports the configured status and
 // diagnosis and exits with the configured code. It never publishes an
 // artifact, which is the shape of a Tagging-stage refusal. status, exitCode,
-// and killReport let a test model an unconfirmed outcome too.
-func writeFailedGroupEngine(t *testing.T, dir, diagnosis, status string, exitCode int, killReport bool) string {
+// killReport, and holdPipes let a test model an unconfirmed outcome too.
+func writeFailedGroupEngine(t *testing.T, dir, diagnosis, status string, exitCode int, killReport, holdPipes bool) string {
 	t.Helper()
 	p := filepath.Join(dir, "failed-group-engine")
 	stop := "sys.exit(" + strconv.Itoa(exitCode) + ")"
 	if killReport {
 		stop = "sys.stdout.flush()\nimport signal\nos.kill(os.getpid(), signal.SIGKILL)"
+	}
+	hold := ""
+	if holdPipes {
+		// A descendant that inherits both streams outlives the engine's own
+		// exit, so Bragi's bounded drain times out and force-kills the tree.
+		hold = "\nimport subprocess\nsubprocess.Popen([sys.executable, \"-c\", \"import time; time.sleep(30)\"])\n"
 	}
 	script := `#!/usr/bin/env python3
 import json, os, sys
@@ -56,7 +63,7 @@ os.makedirs(book_dir, exist_ok=True)
 staging = os.path.join(book_dir, ".m4b-merge-staging-%d-%d-0.m4b" % (os.getpid(), 1796424727896641087))
 with open(staging, "wb") as f:
     f.write(b"staged output")
-print(json.dumps({
+` + hold + `print(json.dumps({
     "schema_version": 1,
     "resolver_version": "3",
     "status": ` + pyQuote(status) + `,
@@ -93,7 +100,7 @@ func pyQuote(s string) string {
 // the worker stores as books.status_message and jobs.error.
 func TestRunJobFailedGroupCleansOnlyItsOwnStaging(t *testing.T) {
 	const diagnosis = "Tagging error: cannot preserve 'subtitle' for book.m4b: the preserved component cannot be established from the existing \u00a9nam/\u00a9alb atoms; refusing to mutate. Use an explicit write with the known value."
-	bin := writeFailedGroupEngine(t, t.TempDir(), diagnosis, "failed", 1, false)
+	bin := writeFailedGroupEngine(t, t.TempDir(), diagnosis, "failed", 1, false, false)
 	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info", "")
 	root := t.TempDir()
 
@@ -166,7 +173,7 @@ func TestRunJobUnconfirmedOutcomePreservesStaging(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			bin := writeFailedGroupEngine(t, t.TempDir(), diagnosis, tc.status, tc.exitCode, tc.killReport)
+			bin := writeFailedGroupEngine(t, t.TempDir(), diagnosis, tc.status, tc.exitCode, tc.killReport, false)
 			proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info", "")
 			root := t.TempDir()
 			// RunJob reports the symlink-resolved root (macOS /var ->
@@ -250,5 +257,59 @@ func TestRunJobCancelledFailurePreservesStaging(t *testing.T) {
 	}
 	if !strings.Contains(runErr.Error(), "recoverable staging preserved under "+canonicalRoot) {
 		t.Errorf("error = %q; want the preserved root named", runErr)
+	}
+}
+
+// TestRunJobDrainTimeoutFailurePreservesStaging pins the bounded-drain kill as
+// an interrupted outcome: the launched process can exit with a plain failure
+// code while a descendant still holds the pipes, forcing Bragi's drain bound
+// to kill the tree. The engine's own exit was never observed there, so the
+// exit code cannot confirm a failure.
+func TestRunJobDrainTimeoutFailurePreservesStaging(t *testing.T) {
+	const diagnosis = "Tagging error: cannot preserve 'subtitle'; refusing to mutate."
+	bin := writeFailedGroupEngine(t, t.TempDir(), diagnosis, "failed", 1, false, true)
+	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info", "")
+	root := t.TempDir()
+	canonicalRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatalf("resolve output root: %v", err)
+	}
+
+	start := time.Now()
+	jf := jobFileForRunTest()
+	jf.OutputRoot = root
+	res, runErr := proc.RunJob(context.Background(), "draintimeout", jf, JobRunOptions{
+		OutputRoot: root,
+		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+	})
+	if runErr == nil {
+		t.Fatal("RunJob = nil error; want the failure")
+	}
+	if elapsed := time.Since(start); elapsed < drainTimeout {
+		t.Fatalf("run finished in %v; want the bounded drain to time out (drainTimeout %v)", elapsed, drainTimeout)
+	}
+	if res == nil {
+		t.Fatal("RunJob returned a nil result")
+	}
+	if res.StagingPreserved != canonicalRoot {
+		t.Errorf("StagingPreserved = %q; want %q (a drain-timeout kill must preserve staging)", res.StagingPreserved, canonicalRoot)
+	}
+	if !strings.Contains(runErr.Error(), "recoverable staging preserved under "+canonicalRoot) {
+		t.Errorf("error = %q; want the preserved root named", runErr)
+	}
+	var staging []string
+	if walkErr := filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if !d.IsDir() && strings.HasPrefix(d.Name(), stagingSiblingPrefix) {
+			staging = append(staging, path)
+		}
+		return nil
+	}); walkErr != nil {
+		t.Fatalf("walk output root: %v", walkErr)
+	}
+	if len(staging) != 1 {
+		t.Fatalf("staging siblings = %v; want the interrupted run's own sibling preserved", staging)
 	}
 }
