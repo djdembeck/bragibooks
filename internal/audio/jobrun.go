@@ -85,13 +85,15 @@ func newEngineCommand(ctx context.Context, binary, jobFile, logLevel string, num
 //     checks the source identity captured before the engine started. A
 //     symlink is published only when its authorized target path cannot be
 //     changed by less-trusted writers.
-//  5. On a reported failure ("failed"/"partial_failure"), remove this run's
-//     staging siblings with the same pid/baseline scoping as success: the
-//     failed group published nothing and its sources stay in place, so the
-//     staged copy is dead bytes no retry reuses. On any outcome that cannot
-//     be verified (a contradictory exit, a changed engine identity) or a run
-//     killed before it reported a result, PRESERVE the staging tree and
-//     surface the diagnosed group errors.
+//  5. On a CONFIRMED failure (status "failed"/"partial_failure", a plain
+//     nonzero exit, and a pid that provably belongs to this run), remove
+//     this run's staging siblings with the same pid/baseline scoping as
+//     success: the failed group published nothing and its sources stay in
+//     place, so the staged copy is dead bytes no retry reuses. On an
+//     unconfirmed outcome (unknown or missing status, contradictory exit,
+//     unverified engine pid, changed engine identity) or a run killed before
+//     it reported a result, PRESERVE the staging tree and surface the
+//     diagnosed group errors.
 //
 // Cancellation is the caller's job (the context kills the process tree); a run
 // killed before it reports a machine document returns without touching the
@@ -536,26 +538,33 @@ func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts J
 	//
 	// The reported pid authorizes deletion, so it is ownership-verified:
 	// it must be this run's child or a verified descendant (the /proc ppid
-	// chain on unix); anything else falls back to the known child pid
-	// rather than deleting siblings it does not own. The verification
-	// happened in the reader goroutine at document-read time (earlyPID) —
-	// while the process tree is still alive — because a wrapped run's
-	// wrapper reaps the engine before it exits, so a post-Wait /proc read
-	// would find the engine gone and fall back to the wrapper's pid.
-	// earlyPID already carries the verified pid, or 0 when the document
-	// reported none / it was unverifiable (the child-pid fallback).
-	engPID := cmd.Process.Pid
-	if early := int(earlyPID.Load()); early > 0 {
-		engPID = early
+	// chain on unix), otherwise verifyEnginePID falls back to the child
+	// pid. The verification happened in the reader goroutine at
+	// document-read time (earlyPID) — while the process tree is still
+	// alive — because a wrapped run's wrapper reaps the engine before it
+	// exits, so a post-Wait /proc read would find the engine gone.
+	engPID := childPID
+	enginePIDOwned := true
+	if doc.Pid != nil && *doc.Pid > 0 && *doc.Pid != childPID {
+		// The document claims a pid for a WRAPPED engine. Cleanup may scan
+		// under it only when the read-time check proved it belongs to this
+		// run's tree; the fallback (the wrapper's pid) cannot reach the
+		// engine's staging, so a failure under it must report preservation
+		// instead of a clean scan of a prefix the engine never used.
+		if int(earlyPID.Load()) == *doc.Pid {
+			engPID = *doc.Pid
+		} else {
+			enginePIDOwned = false
+		}
 	}
-	return p.finishJobRun(result, doc, opts, canonicalRoot, outputRoot, engPID, preExisting, preExistingComplete, fileMode, source, sourceWarning)
+	return p.finishJobRun(result, doc, opts, canonicalRoot, outputRoot, engPID, enginePIDOwned, preExisting, preExistingComplete, fileMode, source, sourceWarning)
 }
 
 // finishJobRun validates a parsed machine document and reports the outcome.
-// A reported failure removes this run's own staging (scoped by engine pid and
+// A CONFIRMED failure removes this run's own staging (scoped by engine pid and
 // the pre-run baseline); it never deletes a previous or concurrent run's
 // staging, the staging of an outcome it cannot verify, or a published tree.
-func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts JobRunOptions, root string, outputRoot *os.Root, engPID int, preExisting map[string]bool, preExistingComplete bool, fileMode string, source *fileModeSource, sourceWarning string) (*JobRunResult, error) {
+func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts JobRunOptions, root string, outputRoot *os.Root, engPID int, enginePIDOwned bool, preExisting map[string]bool, preExistingComplete bool, fileMode string, source *fileModeSource, sourceWarning string) (*JobRunResult, error) {
 	result.Status = doc.Status
 	for _, g := range doc.Groups {
 		if g.Error != nil && *g.Error != "" {
@@ -582,10 +591,23 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 		// removing THIS run's staging loses no recoverable output. The scan is
 		// scoped exactly like the success path: this run's engine pid and
 		// absent from the pre-run baseline, so a concurrent run or a previous
-		// failed attempt is never touched. A cleanup that cannot run (no
-		// ownership proof, incomplete baseline) preserves the tree, and the
-		// error then names the preserved root.
-		if err := removeStagingSiblingsAt(outputRoot, engPID, preExisting, preExistingComplete); err != nil {
+		// failed attempt is never touched.
+		//
+		// Cleanup runs only for an outcome that CONFIRMS the run stopped
+		// before publishing: a recognized failure status, a plain nonzero
+		// exit, and a pid that provably belongs to this run. parseMachineResult
+		// only unmarshals JSON, so a missing or unknown status is not a
+		// failure report; a zero exit contradicts a failure document; signal
+		// termination (-1) means the process was killed while reporting; and
+		// an unverified wrapped-engine pid leaves the scan under the wrapper's
+		// pid, where a clean result would falsely claim the engine's staging
+		// was removed. Each of those preserves the tree, and the error names
+		// the preserved root.
+		confirmedFailure := (doc.Status == "failed" || doc.Status == "partial_failure") &&
+			result.ExitCode > 0 && enginePIDOwned
+		if !confirmedFailure {
+			result.StagingPreserved = root
+		} else if err := removeStagingSiblingsAt(outputRoot, engPID, preExisting, preExistingComplete); err != nil {
 			log.Printf("remove failed-run staging siblings under %s: %v", root, err)
 			result.StagingPreserved = root
 		}
@@ -792,7 +814,11 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 // diagnosis. stagingRoot is set only when this run's staging could not be
 // removed and was therefore preserved.
 func failedRunError(status string, exitCode int, diagnosed []string, stagingRoot string) error {
-	msg := fmt.Sprintf("engine run %s (exit %d)", status, exitCode)
+	label := status
+	if label == "" {
+		label = "unknown"
+	}
+	msg := fmt.Sprintf("engine run %s (exit %d)", label, exitCode)
 	var parts []string
 	for _, e := range diagnosed {
 		if trimmed := strings.TrimSpace(e); trimmed != "" {

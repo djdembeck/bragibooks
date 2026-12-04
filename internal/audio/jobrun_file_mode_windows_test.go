@@ -72,7 +72,7 @@ func TestWindowsFileModeFinalizesSymlink(t *testing.T) {
 			}},
 			FilesMoved: true,
 		}},
-	}, opts, rootPath, outputRoot, 0, map[string]bool{}, true, "symlink", source, "")
+	}, opts, rootPath, outputRoot, 0, true, map[string]bool{}, true, "symlink", source, "")
 	if err != nil {
 		t.Fatalf("finishJobRun: %v", err)
 	}

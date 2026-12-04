@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -11,12 +12,17 @@ import (
 // writeFailedGroupEngine writes an executable that speaks the structured job
 // protocol up to the point the engine gives up: it signs up for the protocol,
 // stages the output under the final artifact's own directory (named with its
-// own pid, like the real engine), then reports the group failure with a
-// diagnosis and exits 1. It never publishes an artifact, which is the shape
-// of a Tagging-stage refusal.
-func writeFailedGroupEngine(t *testing.T, dir, diagnosis string) string {
+// own pid, like the real engine), then reports the configured status and
+// diagnosis and exits with the configured code. It never publishes an
+// artifact, which is the shape of a Tagging-stage refusal. status, exitCode,
+// and killReport let a test model an unconfirmed outcome too.
+func writeFailedGroupEngine(t *testing.T, dir, diagnosis, status string, exitCode int, killReport bool) string {
 	t.Helper()
 	p := filepath.Join(dir, "failed-group-engine")
+	stop := "sys.exit(" + strconv.Itoa(exitCode) + ")"
+	if killReport {
+		stop = "sys.stdout.flush()\nimport signal\nos.kill(os.getpid(), signal.SIGKILL)"
+	}
 	script := `#!/usr/bin/env python3
 import json, os, sys
 
@@ -53,7 +59,7 @@ with open(staging, "wb") as f:
 print(json.dumps({
     "schema_version": 1,
     "resolver_version": "3",
-    "status": "failed",
+    "status": ` + pyQuote(status) + `,
     "pid": os.getpid(),
     "error": None,
     "groups": [{
@@ -64,7 +70,7 @@ print(json.dumps({
         "error": ` + pyQuote(diagnosis) + `
     }]
 }))
-sys.exit(1)
+` + stop + `
 `
 	if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
 		t.Fatalf("write failed-group engine: %v", err)
@@ -87,7 +93,7 @@ func pyQuote(s string) string {
 // the worker stores as books.status_message and jobs.error.
 func TestRunJobFailedGroupCleansOnlyItsOwnStaging(t *testing.T) {
 	const diagnosis = "Tagging error: cannot preserve 'subtitle' for book.m4b: the preserved component cannot be established from the existing \u00a9nam/\u00a9alb atoms; refusing to mutate. Use an explicit write with the known value."
-	bin := writeFailedGroupEngine(t, t.TempDir(), diagnosis)
+	bin := writeFailedGroupEngine(t, t.TempDir(), diagnosis, "failed", 1, false)
 	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info", "")
 	root := t.TempDir()
 
@@ -135,5 +141,69 @@ func TestRunJobFailedGroupCleansOnlyItsOwnStaging(t *testing.T) {
 	}
 	if res.StagingPreserved != "" {
 		t.Errorf("StagingPreserved = %q; want empty after this run's staging was removed", res.StagingPreserved)
+	}
+}
+
+// TestRunJobUnconfirmedOutcomePreservesStaging pins the confirmation gate: a
+// non-succeeded document alone does not authorize staging deletion.
+// parseMachineResult only unmarshals JSON, so a missing or unknown status is
+// not a failure report; a zero exit contradicts a failure document; and a
+// process killed while reporting has no confirmed outcome. Each case must
+// leave the run's own staging in place and name the preserved root.
+func TestRunJobUnconfirmedOutcomePreservesStaging(t *testing.T) {
+	const diagnosis = "Tagging error: cannot preserve 'subtitle'; refusing to mutate."
+	cases := []struct {
+		name       string
+		status     string
+		exitCode   int
+		killReport bool
+	}{
+		{name: "unknown-status", status: "exploded", exitCode: 1},
+		{name: "missing-status", exitCode: 1},
+		{name: "failure-with-zero-exit", status: "failed", exitCode: 0},
+		{name: "killed-while-reporting", status: "failed", killReport: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := writeFailedGroupEngine(t, t.TempDir(), diagnosis, tc.status, tc.exitCode, tc.killReport)
+			proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info", "")
+			root := t.TempDir()
+			jf := jobFileForRunTest()
+			jf.OutputRoot = root
+			res, err := proc.RunJob(context.Background(), "unconfirmed-"+tc.name, jf, JobRunOptions{
+				OutputRoot: root,
+				Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+			})
+			if err == nil {
+				t.Fatal("RunJob = nil error; want the non-success outcome")
+			}
+			if res == nil {
+				t.Fatal("RunJob returned a nil result")
+			}
+			if res.StagingPreserved != root {
+				t.Errorf("StagingPreserved = %q; want %q (an unconfirmed outcome must preserve staging)", res.StagingPreserved, root)
+			}
+			if !strings.Contains(err.Error(), "recoverable staging preserved under "+root) {
+				t.Errorf("error = %q; want the preserved root named", err)
+			}
+			var staging []string
+			if walkErr := filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
+				if walkErr != nil {
+					return walkErr
+				}
+				if !d.IsDir() && strings.HasPrefix(d.Name(), stagingSiblingPrefix) {
+					staging = append(staging, path)
+				}
+				return nil
+			}); walkErr != nil {
+				t.Fatalf("walk output root: %v", walkErr)
+			}
+			if len(staging) != 1 {
+				t.Fatalf("staging siblings = %v; want the unconfirmed run's own sibling preserved", staging)
+			}
+			if !strings.Contains(err.Error(), diagnosis) {
+				t.Errorf("error = %q; want the engine's diagnosed group error", err)
+			}
+		})
 	}
 }
