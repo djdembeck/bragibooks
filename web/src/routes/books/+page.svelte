@@ -8,7 +8,7 @@
 	import { delayedLoad, type DelayedLoadState } from '#lib/delayedLoad.svelte.js';
 	import { toCleanedError, type CleanedAdbError } from '#lib/adbError.js';
 	import { createBookSelection } from '#lib/bookSelection.svelte.js';
-	import { partitionForRemoval } from '#lib/removeGuard.js';
+	import { partitionForRemoval, activeJobBookIds } from '#lib/removeGuard.js';
 	import { fetchInChunks } from '#lib/fetchInChunks.js';
 	import { criteriaChanged } from '#lib/bulkCriteria.js';
 	import { bulkErrorRetryDispatch, type BulkErrorAction } from '#lib/staleBulkError.js';
@@ -49,7 +49,7 @@
 	let selectingAll = $state(false);
 	let selectAllControl = $state<HTMLInputElement | null>(null);
 	// Which bulk operation is running (its button shows progress); null = idle.
-	let bulkActing = $state<null | 'requeue' | 'done' | 'remove'>(null);
+	let bulkActing = $state<null | 'requeue' | 'done' | 'remove' | 'rematch'>(null);
 	// Books finished by the running sequential loop — shown as "n of m".
 	let bulkProgress = $state(0);
 	// Total books in the running loop, captured when it starts: the live
@@ -71,6 +71,11 @@
 	// them. The server refuses such a delete anyway (409); excluding them here
 	// keeps the confirmation list honest instead of failing mid-loop.
 	let removeSkipped = $state<BookWithPeople[]>([]);
+	// Re-match confirmation dialog.
+	let confirmRematchOpen = $state(false);
+	let rematchList = $state<BookWithPeople[]>([]);
+	let rematchListLoading = $state(false);
+	let rematchSkipped = $state<BookWithPeople[]>([]);
 	let profiles = $state<OutputProfile[]>([]);
 	let profilesError = $state<string | null>(null);
 	// null = "Global settings"; set only when the user picks a saved profile.
@@ -516,6 +521,135 @@
 		}
 	}
 
+	// Re-match is confirm-gated: open the dialog, then run it on confirm.
+	// Same shape as removal, but the server has no in-flight-job guard on a
+	// status PUT (only delete has the 409), so a flip to pending under a
+	// queued/running job would be overwritten when the worker lands its
+	// terminal status — the books are skipped in the dialog instead.
+	async function openRematchConfirm() {
+		const ids = effectiveSelectedIds();
+		if (ids.length === 0) return;
+		confirmRematchOpen = true;
+		rematchListLoading = true;
+		rematchList = [];
+		rematchSkipped = [];
+		try {
+			// Titles for the confirmation list; the PUT loop below uses the ids.
+			// Rows already on the current page come from the list response —
+			// only off-page ids need a fetch, capped at 16 in flight.
+			const known = new Map(
+				(response?.books ?? []).map((b) => [b.id, b] as [number, BookWithPeople]),
+			);
+			const missingIds = ids.filter((id) => !known.has(id));
+			const missing = await fetchInChunks(missingIds.map((id) => () => get<BookWithPeople>(`/books/${id}`)), 16);
+			for (const b of missing) known.set(b.id, b);
+			// Books with a queued or running job are owned by the queue until
+			// that job finishes. Derive the set from the ACTIVE JOB list, not
+			// from books.status (same rule as removal).
+			const activeJobs = await get<JobsListResponse>('/jobs?limit=1');
+			const { resolved, skipped } = partitionForRemoval(ids.map((id) => known.get(id)!), activeJobs.jobs);
+			rematchSkipped = skipped;
+			rematchList = resolved;
+			if (rematchList.length === 0 && skipped.length > 0) {
+				confirmRematchOpen = false;
+				bulkError = {
+					message: `Nothing to re-match — ${skipped.length} book${skipped.length === 1 ? '' : 's'} still ${skipped.length === 1 ? 'has a' : 'have'} queued or running processing ${skipped.length === 1 ? 'job' : 'jobs'}. Cancel ${skipped.length === 1 ? 'it' : 'them'} first.`,
+					raw: '',
+					rateLimited: false,
+					needsSettings: false
+				};
+				bulkErrorAction = 'confirm-rematch';
+			}
+		} catch (e) {
+			confirmRematchOpen = false;
+			bulkError = toCleanedError(e);
+			bulkErrorAction = 'confirm-rematch';
+		} finally {
+			rematchListLoading = false;
+		}
+	}
+
+	// Send the selection back to Match: one PUT per book, sequential so a
+	// mid-way failure leaves a coherent "n of m" and the survivors selected.
+	async function bulkRematch() {
+		if (rematchList.length === 0) return;
+		bulkActing = 'rematch';
+		bulkError = null;
+		bulkSuccess = null;
+		bulkProgress = 0;
+		bulkTotal = rematchList.length;
+		const requestedGen = criteriaGen;
+		let failed: CleanedAdbError | null = null;
+		let done = 0;
+		let skippedNow = 0;
+		let survivors: BookWithPeople[] = [];
+		let stale = false;
+		try {
+			// TOCTOU guard: the dialog's skip set was computed at open time, but
+			// a job can be enqueued between the open and the loop (another tab).
+			// The status PUT has no server-side in-flight guard (unlike the
+			// delete's 409), so re-check the active set now and skip those
+			// books. Skipped books stay selected (no pruneSelectionId), so they
+			// remain in the selection and the bar for a later retry.
+			let inFlight: Set<number>;
+			try {
+				const activeJobs = await get<JobsListResponse>('/jobs?limit=1');
+				inFlight = activeJobBookIds(activeJobs.jobs);
+			} catch (e) {
+				bulkError = toCleanedError(e);
+				bulkErrorAction = 'rematch';
+				confirmRematchOpen = false;
+				return;
+			}
+			for (const book of rematchList) {
+				if (criteriaGen !== requestedGen) {
+					stale = true;
+					break;
+				}
+				if (inFlight.has(book.id)) {
+					skippedNow++;
+					continue;
+				}
+				try {
+					await put(`/books/${book.id}`, { status: 'pending' });
+					done++;
+				} catch (e) {
+					failed = toCleanedError(e);
+					// This book and every one after it stay in the list, so
+					// Retry re-runs exactly the survivors.
+					survivors = rematchList.slice(rematchList.indexOf(book));
+					break;
+				}
+				bulkProgress = done;
+				selection.pruneSelectionId(book.id);
+			}
+			confirmRematchOpen = false;
+			rematchList = failed ? survivors : [];
+			rematchSkipped = [];
+			if (!stale && criteriaGen === requestedGen) {
+				await loadBooks();
+				if (failed) {
+					bulkError = failed;
+					bulkErrorAction = 'rematch';
+				} else {
+					showBulkSuccess(
+						`${done} book${done === 1 ? '' : 's'} sent back to Match.` +
+							(skippedNow > 0
+								? ` ${skippedNow} skipped — a processing job became active for ${skippedNow === 1 ? 'it' : 'them'}; it stays selected.`
+								: '')
+					);
+					if (selectedCount === 0) clearSelection();
+					// Stay on the catalog when a book was skipped mid-loop:
+					// it remains selected for a later retry, and navigating
+					// would lose the selection.
+					if (skippedNow === 0) await goto('/match');
+				}
+			}
+		} finally {
+			bulkActing = null;
+		}
+	}
+
 	// Alert Retry dispatch: re-run the operation that produced the error. The
 	// routing decision (clear vs. which handler) is pure — see
 	// bulkErrorRetryDispatch — so the regression (a failed select-all must take
@@ -531,7 +665,9 @@
 			requeue: () => void bulkRequeue(),
 			confirm: () => void openRemoveConfirm(),
 			done: () => void bulkMarkDone(),
-			remove: () => void bulkRemove()
+			remove: () => void bulkRemove(),
+			'confirm-rematch': () => void openRematchConfirm(),
+			rematch: () => void bulkRematch()
 		};
 		handlers[dispatch]();
 	}
@@ -609,7 +745,7 @@
 
 <PageHeader
 	title="Books"
-	description="Every book in your library, with status filters and bulk requeue, mark-as-done, and remove."
+	description="Every book in your library, with status filters and bulk requeue, re-match, mark-as-done, and remove."
 />
 
 {#if dl.error}
@@ -715,6 +851,9 @@
 						<Button loading={bulkActing === 'requeue'} disabled={bulkActing !== null} onclick={bulkRequeue}>
 							Requeue &amp; view progress
 						</Button>
+						<Button variant="secondary" loading={bulkActing === 'rematch'} disabled={bulkActing !== null} onclick={openRematchConfirm}>
+							{bulkActing === 'rematch' ? `Re-matching ${bulkProgress} of ${bulkTotal}…` : 'Re-match'}
+						</Button>
 						<Button variant="secondary" loading={bulkActing === 'done'} disabled={bulkActing !== null} onclick={bulkMarkDone}>
 							{bulkActing === 'done' ? `Marking ${bulkProgress} of ${bulkTotal}…` : 'Mark as done'}
 						</Button>
@@ -725,11 +864,15 @@
 					</div>
 					<!-- Screen readers: the per-item counter on the buttons is
 					     not in its own live region, so mirror it here. -->
-					{#if bulkActing === 'done' || bulkActing === 'remove'}
+					{#if bulkActing === 'done' || bulkActing === 'remove' || bulkActing === 'rematch'}
 						<p
 							class="sr-only"
 							role="status"
-							>{bulkActing === 'done' ? `Marking ${bulkProgress} of ${bulkTotal}…` : `Removing ${bulkProgress} of ${bulkTotal}…`}</p
+							>{bulkActing === 'done'
+								? `Marking ${bulkProgress} of ${bulkTotal}…`
+								: bulkActing === 'remove'
+									? `Removing ${bulkProgress} of ${bulkTotal}…`
+									: `Re-matching ${bulkProgress} of ${bulkTotal}…`}</p
 						>
 					{/if}
 				</div>
@@ -786,6 +929,47 @@
 			<Button variant="ghost" disabled={bulkActing === 'remove'} onclick={() => (confirmRemoveOpen = false)}>Cancel</Button>
 			<Button variant="danger" loading={bulkActing === 'remove'} disabled={removeListLoading || removeList.length === 0} onclick={bulkRemove}>
 				Remove {removeList.length || selectedCount} {removeList.length === 1 ? 'book' : 'books'}
+			</Button>
+		</div>
+	{/snippet}
+</Modal>
+
+<!-- ── Re-match confirmation ─────────────────────────────────── -->
+<Modal
+	bind:open={confirmRematchOpen}
+	title="Re-match books"
+	closeDisabled={bulkActing === 'rematch'}
+	beforeClose={() => bulkActing !== 'rematch'}
+>
+	<p class="text-sm text-[var(--text-secondary)]">
+		{rematchList.length} book{rematchList.length === 1 ? '' : 's'} will be sent back to Match for metadata review.
+	</p>
+	{#if rematchSkipped.length > 0}
+		<p class="mt-2 text-sm text-[var(--text-muted)]">
+			{rematchSkipped.length} selected book{rematchSkipped.length === 1 ? ' is' : 's are'} skipped — a queued or running
+			processing job owns {rematchSkipped.length === 1 ? 'it' : 'them'}. Cancel the job first to re-match the book.
+		</p>
+	{/if}
+	{#if rematchListLoading}
+		<p class="mt-3 text-sm text-[var(--text-muted)]">Loading the list…</p>
+	{:else if rematchList.length > 0}
+		<ul class="mt-3 max-h-72 overflow-y-auto rounded-sm border border-[var(--border-subtle)]" aria-label="Books to re-match">
+			{#each rematchList as book (book.id)}
+				<li class="border-b border-[var(--border-subtle)] px-3 py-2 last:border-b-0">
+					<p class="truncate text-sm" title={book.title}>{book.title}</p>
+					<p class="truncate text-xs text-[var(--text-muted)]">
+						{book.authors.map((a) => a.name).join(', ') || 'Unknown author'}
+						{#if book.series} · {book.series}{/if}
+					</p>
+				</li>
+			{/each}
+		</ul>
+	{/if}
+	{#snippet footer()}
+		<div class="flex items-center gap-2">
+			<Button variant="ghost" disabled={bulkActing === 'rematch'} onclick={() => (confirmRematchOpen = false)}>Cancel</Button>
+			<Button variant="secondary" loading={bulkActing === 'rematch'} disabled={rematchListLoading || rematchList.length === 0} onclick={bulkRematch}>
+				Re-match {rematchList.length || selectedCount} {rematchList.length === 1 ? 'book' : 'books'}
 			</Button>
 		</div>
 	{/snippet}

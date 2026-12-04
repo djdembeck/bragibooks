@@ -4,12 +4,13 @@
  * Which operation a bulk error was produced by determines what Retry re-runs.
  * 'select' operates on the whole matching set, not the current effective
  * selection, so an empty selection does not make its retry a no-op. For every
- * other action (requeue/confirm/done/remove) the handler posts for the
- * current selection, so a retry with an empty effective selection would
+ * other action (requeue/confirm/done/remove/confirm-rematch/rematch) the
+ * handler posts for the current selection, so a retry with an empty effective
+ * selection would
  * no-op silently and leave the alert stuck — clear the stale error instead
  * of invoking the handler.
  */
-export type BulkErrorAction = 'select' | 'requeue' | 'confirm' | 'done' | 'remove';
+export type BulkErrorAction = 'select' | 'requeue' | 'confirm' | 'done' | 'remove' | 'confirm-rematch' | 'rematch';
 
 /**
  * A single Alert Retry click, given the action that produced the error and the

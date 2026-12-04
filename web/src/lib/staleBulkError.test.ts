@@ -13,7 +13,11 @@ describe('bulkErrorRetryDispatch', () => {
 		['remove', 0, 'clear'],
 		['requeue', 3, 'requeue'],
 		['done', 1, 'done'],
-		['remove', 2, 'remove']
+		['remove', 2, 'remove'],
+		['confirm-rematch', 0, 'clear'],
+		['rematch', 0, 'clear'],
+		['rematch', 3, 'rematch'],
+		['confirm-rematch', 3, 'confirm-rematch']
 	] as const)('%s with %d selected → %s', (action, count, want) => {
 		expect(bulkErrorRetryDispatch(action, count)).toBe(want);
 	});

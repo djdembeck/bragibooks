@@ -232,6 +232,45 @@ describe('books bulk operations under a mid-batch criteria change', () => {
 		expect(target.textContent).not.toContain('removed');
 	});
 
+	it('rematch: a mid-batch criteria change stops the PUT loop and skips the re-fetch', async () => {
+		await mountPage();
+		await selectAllRows();
+		const gate = Promise.withResolvers<void>();
+		putMock.mockImplementation((path: string) =>
+			path === '/books/1' ? gate.promise : Promise.resolve()
+		);
+		// Open the confirmation (all books are on-page: no per-book fetch);
+		// the footer button renders once the dialog's fetches settle.
+		bulkButton('Re-match').click();
+		await vi.waitFor(
+			() => {
+				expect(bulkButton('Re-match 3 books')).toBeDefined();
+			},
+			{ timeout: 4000 }
+		);
+		bulkButton('Re-match 3 books').click();
+		await vi.waitFor(
+			() => {
+				expect(putMock.mock.calls.map((c) => c[0])).toEqual(['/books/1']);
+			},
+			{ timeout: 4000 }
+		); // loop parked on book 1
+
+		await changeFilter();
+
+		gate.resolve();
+		await vi.waitFor(() => expect(putMock.mock.calls.length).toBe(1), { timeout: 4000 });
+		await Promise.resolve();
+		await Promise.resolve();
+
+		// The stale break: books 2 and 3 were never PUT.
+		expect(putMock.mock.calls.map((c) => c[0])).toEqual(['/books/1']);
+		// The stale guard: the filter change's own URL-effect re-fetch is
+		// the ONLY post-batch catalog read (a regression re-fetches again).
+		expect(listGetCount()).toBe(2);
+		expect(target.textContent).not.toContain('sent back to Match');
+	});
+
 	it('requeue: a criteria change during the per-book fetch discards the dispatch', async () => {
 		await mountPage();
 		await selectAllRows();
