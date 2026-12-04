@@ -161,6 +161,7 @@ func TestRunJobUnconfirmedOutcomePreservesStaging(t *testing.T) {
 		{name: "unknown-status", status: "exploded", exitCode: 1},
 		{name: "missing-status", exitCode: 1},
 		{name: "failure-with-zero-exit", status: "failed", exitCode: 0},
+		{name: "signal-translated-exit", status: "failed", exitCode: 137},
 		{name: "killed-while-reporting", status: "failed", killReport: true},
 	}
 	for _, tc := range cases {
@@ -168,6 +169,12 @@ func TestRunJobUnconfirmedOutcomePreservesStaging(t *testing.T) {
 			bin := writeFailedGroupEngine(t, t.TempDir(), diagnosis, tc.status, tc.exitCode, tc.killReport)
 			proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info", "")
 			root := t.TempDir()
+			// RunJob reports the symlink-resolved root (macOS /var ->
+			// /private/var), so compare against that form.
+			canonicalRoot, symErr := filepath.EvalSymlinks(root)
+			if symErr != nil {
+				t.Fatalf("resolve output root: %v", symErr)
+			}
 			jf := jobFileForRunTest()
 			jf.OutputRoot = root
 			res, err := proc.RunJob(context.Background(), "unconfirmed-"+tc.name, jf, JobRunOptions{
@@ -180,10 +187,10 @@ func TestRunJobUnconfirmedOutcomePreservesStaging(t *testing.T) {
 			if res == nil {
 				t.Fatal("RunJob returned a nil result")
 			}
-			if res.StagingPreserved != root {
-				t.Errorf("StagingPreserved = %q; want %q (an unconfirmed outcome must preserve staging)", res.StagingPreserved, root)
+			if res.StagingPreserved != canonicalRoot {
+				t.Errorf("StagingPreserved = %q; want %q (an unconfirmed outcome must preserve staging)", res.StagingPreserved, canonicalRoot)
 			}
-			if !strings.Contains(err.Error(), "recoverable staging preserved under "+root) {
+			if !strings.Contains(err.Error(), "recoverable staging preserved under "+canonicalRoot) {
 				t.Errorf("error = %q; want the preserved root named", err)
 			}
 			var staging []string
@@ -205,5 +212,43 @@ func TestRunJobUnconfirmedOutcomePreservesStaging(t *testing.T) {
 				t.Errorf("error = %q; want the engine's diagnosed group error", err)
 			}
 		})
+	}
+}
+
+// TestRunJobCancelledFailurePreservesStaging pins cancellation as an
+// unconfirmed outcome even when the launched process reports a plain engine
+// failure: cmd.Cancel kills the process tree, and a wrapper can translate
+// that kill into a positive status that describes the wrapper, not the engine.
+func TestRunJobCancelledFailurePreservesStaging(t *testing.T) {
+	root := t.TempDir()
+	canonicalRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatalf("resolve output root: %v", err)
+	}
+	outputRoot, err := os.OpenRoot(canonicalRoot)
+	if err != nil {
+		t.Fatalf("open output root: %v", err)
+	}
+	defer outputRoot.Close()
+
+	res, runErr := (&Processor{}).finishJobRun(
+		&JobRunResult{ExitCode: 1},
+		machineResult{
+			SchemaVersion:   1,
+			ResolverVersion: "3",
+			Status:          "failed",
+			Groups:          []mGroup{{Group: "main", Outcome: "failed"}},
+		},
+		JobRunOptions{Identity: EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"}},
+		canonicalRoot, outputRoot, 4242, true, map[string]bool{}, true, "", nil, "", true,
+	)
+	if runErr == nil {
+		t.Fatal("finishJobRun = nil error; want the failure outcome")
+	}
+	if res.StagingPreserved != canonicalRoot {
+		t.Errorf("StagingPreserved = %q; want %q (a cancelled run must preserve staging)", res.StagingPreserved, canonicalRoot)
+	}
+	if !strings.Contains(runErr.Error(), "recoverable staging preserved under "+canonicalRoot) {
+		t.Errorf("error = %q; want the preserved root named", runErr)
 	}
 }

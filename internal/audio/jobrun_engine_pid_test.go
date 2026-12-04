@@ -177,6 +177,11 @@ func TestRunJobUnverifiedEnginePIDPreservesFailedRunStaging(t *testing.T) {
 	foreign := spawnForeignPIDHelper(t, dir)
 	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info", "")
 	root := t.TempDir()
+	// RunJob reports the symlink-resolved root (macOS /var -> /private/var).
+	canonicalRoot, symErr := filepath.EvalSymlinks(root)
+	if symErr != nil {
+		t.Fatalf("resolve output root: %v", symErr)
+	}
 	t.Setenv("BRAGI_TEST_ENGINE_PID", strconv.Itoa(foreign))
 
 	jf := jobFileForRunTest()
@@ -191,10 +196,10 @@ func TestRunJobUnverifiedEnginePIDPreservesFailedRunStaging(t *testing.T) {
 	if res == nil {
 		t.Fatal("RunJob returned a nil result")
 	}
-	if res.StagingPreserved != root {
-		t.Errorf("StagingPreserved = %q; want %q (an unverified engine pid cannot authorize cleanup)", res.StagingPreserved, root)
+	if res.StagingPreserved != canonicalRoot {
+		t.Errorf("StagingPreserved = %q; want %q (an unverified engine pid cannot authorize cleanup)", res.StagingPreserved, canonicalRoot)
 	}
-	if !strings.Contains(err.Error(), "recoverable staging preserved under "+root) {
+	if !strings.Contains(err.Error(), "recoverable staging preserved under "+canonicalRoot) {
 		t.Errorf("error = %q; want the preserved root named", err)
 	}
 	entries, readErr := os.ReadDir(root)

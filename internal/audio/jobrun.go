@@ -86,14 +86,14 @@ func newEngineCommand(ctx context.Context, binary, jobFile, logLevel string, num
 //     symlink is published only when its authorized target path cannot be
 //     changed by less-trusted writers.
 //  5. On a CONFIRMED failure (status "failed"/"partial_failure", a plain
-//     nonzero exit, and a pid that provably belongs to this run), remove
-//     this run's staging siblings with the same pid/baseline scoping as
-//     success: the failed group published nothing and its sources stay in
-//     place, so the staged copy is dead bytes no retry reuses. On an
-//     unconfirmed outcome (unknown or missing status, contradictory exit,
-//     unverified engine pid, changed engine identity) or a run killed before
-//     it reported a result, PRESERVE the staging tree and surface the
-//     diagnosed group errors.
+//     nonzero engine exit, a pid that provably belongs to this run, and no
+//     cancellation), remove this run's staging siblings with the same
+//     pid/baseline scoping as success: the failed group published nothing and
+//     its sources stay in place, so the staged copy is dead bytes no retry
+//     reuses. On an unconfirmed outcome (unknown or missing status,
+//     contradictory or signal-translated exit, unverified engine pid, changed
+//     engine identity, cancellation) or a run killed before it reported a
+//     result, PRESERVE the staging tree and surface the diagnosed errors.
 //
 // Cancellation is the caller's job (the context kills the process tree); a run
 // killed before it reports a machine document returns without touching the
@@ -557,14 +557,21 @@ func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts J
 			enginePIDOwned = false
 		}
 	}
-	return p.finishJobRun(result, doc, opts, canonicalRoot, outputRoot, engPID, enginePIDOwned, preExisting, preExistingComplete, fileMode, source, sourceWarning)
+	// Cancellation is an ambiguous outcome regardless of what the launched
+	// process reports: cmd.Cancel kills the process tree, and a non-exec
+	// wrapper can translate that kill into a positive status (a shell exits
+	// 128+signal; the Windows tree kill uses TerminateProcess(..., 1)). That
+	// status describes the WRAPPER, not the engine that wrote the document,
+	// so it cannot confirm a failure.
+	runCancelled := ctx.Err() != nil
+	return p.finishJobRun(result, doc, opts, canonicalRoot, outputRoot, engPID, enginePIDOwned, preExisting, preExistingComplete, fileMode, source, sourceWarning, runCancelled)
 }
 
 // finishJobRun validates a parsed machine document and reports the outcome.
 // A CONFIRMED failure removes this run's own staging (scoped by engine pid and
 // the pre-run baseline); it never deletes a previous or concurrent run's
 // staging, the staging of an outcome it cannot verify, or a published tree.
-func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts JobRunOptions, root string, outputRoot *os.Root, engPID int, enginePIDOwned bool, preExisting map[string]bool, preExistingComplete bool, fileMode string, source *fileModeSource, sourceWarning string) (*JobRunResult, error) {
+func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts JobRunOptions, root string, outputRoot *os.Root, engPID int, enginePIDOwned bool, preExisting map[string]bool, preExistingComplete bool, fileMode string, source *fileModeSource, sourceWarning string, runCancelled bool) (*JobRunResult, error) {
 	result.Status = doc.Status
 	for _, g := range doc.Groups {
 		if g.Error != nil && *g.Error != "" {
@@ -595,16 +602,19 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 		//
 		// Cleanup runs only for an outcome that CONFIRMS the run stopped
 		// before publishing: a recognized failure status, a plain nonzero
-		// exit, and a pid that provably belongs to this run. parseMachineResult
-		// only unmarshals JSON, so a missing or unknown status is not a
-		// failure report; a zero exit contradicts a failure document; signal
-		// termination (-1) means the process was killed while reporting; and
-		// an unverified wrapped-engine pid leaves the scan under the wrapper's
-		// pid, where a clean result would falsely claim the engine's staging
-		// was removed. Each of those preserves the tree, and the error names
-		// the preserved root.
+		// exit from the launched process, an engine pid that provably belongs
+		// to this run, and no cancellation. parseMachineResult only
+		// unmarshals JSON, so a missing or unknown status is not a failure
+		// report; a zero exit contradicts a failure document; an exit above
+		// 128 is the shell convention for a signalled child (a wrapper
+		// translating a killed engine) and -1 is Bragi's own kill; both are
+		// ambiguous termination, not an engine exit. An unverified wrapped
+		// engine pid leaves the scan under the wrapper's pid, where a clean
+		// result would falsely claim the engine's staging was removed. Each
+		// of those preserves the tree, and the error names the preserved
+		// root.
 		confirmedFailure := (doc.Status == "failed" || doc.Status == "partial_failure") &&
-			result.ExitCode > 0 && enginePIDOwned
+			result.ExitCode > 0 && result.ExitCode < 129 && enginePIDOwned && !runCancelled
 		if !confirmedFailure {
 			result.StagingPreserved = root
 		} else if err := removeStagingSiblingsAt(outputRoot, engPID, preExisting, preExistingComplete); err != nil {
