@@ -231,6 +231,45 @@
 					(outputPreviews[c.bookId] ?? '') !== ''
 			)
 	);
+	// The Save control's disabled state is one aggregate boolean, so the
+	// control must name the rows that hold it. Derive the same blockers
+	// from the same fields `saveReady` reads, scoped to the save set, in the
+	// order the per-row notes present them. A generic "not ready" sentence
+	// would not tell the operator which source to repair.
+	const saveBlockers = $derived.by(() => {
+		const reasons: string[] = [];
+		if (removingMany) reasons.push('A source removal is in progress.');
+		const included = candidates.filter((c) => c.included && !c.removing);
+		if (included.length === 0) {
+			reasons.push('No sources are included in the save.');
+			return reasons;
+		}
+		for (const c of included) {
+			const name = sourceBase(c);
+			if (c.loading || c.releaseLoading) {
+				reasons.push(`Still loading catalog details for ${name}.`);
+			} else if (c.error || c.releaseError) {
+				reasons.push(`Catalog lookup failed for ${name}; retry it.`);
+			} else if (
+				!c.details.book ||
+				c.selectedBookId == null ||
+				c.details.book.id !== c.selectedBookId ||
+				(c.selectedReleaseId != null && c.details.release?.id !== c.selectedReleaseId)
+			) {
+				reasons.push(`No verified catalog record is selected for ${name}.`);
+			} else if (c.bookId in effectiveMetaErrors) {
+				reasons.push(`Could not load saved overrides for ${name}; retry.`);
+			} else if (!c.details.detailLoaded) {
+				reasons.push(`Catalog details unverified for ${name}; verify before saving.`);
+			} else if (c.bookId in previewErrors) {
+				reasons.push(`Output name preview failed for ${name}; retry.`);
+			} else if ((outputPreviews[c.bookId] ?? '') === '') {
+				reasons.push(`Output name preview is not ready for ${name}.`);
+			}
+		}
+		return reasons;
+	});
+	const saveBlocked = $derived(includedReadyCount === 0 || removingMany || !saveReady);
 	// Rows with a removal pending are already outside the save set (saveReady
 	// skips them): they must not flip the bar or be rewritten by the bulk
 	// toggle, or canceling the removal would silently exclude a row that was
@@ -2620,20 +2659,42 @@
 							>
 								Remove…
 							</Button>
-						<Button
-							class="match__save"
-							loading={saving}
-							disabled={includedReadyCount === 0 || removingMany || !saveReady}
-							onclick={() => void saveMatches()}
+						<!-- svelte-ignore a11y_no_noninteractive_element_interactions, a11y_no_noninteractive_tabindex: a disabled control emits no pointer or focus events, so the tooltip hangs off its wrapper; while Save is blocked the wrapper is the keyboard stop that names the blocker, and it leaves the tab order once the control is usable -->
+						<span
+							class="match__explanation match__save-explanation"
+							role={saveBlocked ? 'group' : undefined}
+							aria-label={saveBlocked ? 'Save blocked' : undefined}
+							aria-describedby={saveBlocked ? 'match-save-blocked' : undefined}
+							tabindex={saveBlocked ? 0 : undefined}
+							onmouseenter={showEvidenceExplanation}
+							onmouseleave={hideEvidenceExplanation}
+							onfocus={showEvidenceExplanation}
+							onblur={hideEvidenceExplanation}
+							onkeydown={dismissEvidenceExplanation}
 						>
-							{#if saving}
-								Saving…
-							{:else}
-								Save {includedReadyCount}<span class="sr-only">
-									matches to the queue</span
-								><span aria-hidden="true"> → Queue</span>
+							<Button
+								class="match__save"
+								loading={saving}
+								disabled={saveBlocked}
+								onclick={() => void saveMatches()}
+							>
+								{#if saving}
+									Saving…
+								{:else}
+									Save {includedReadyCount}<span class="sr-only">
+										matches to the queue</span
+									><span aria-hidden="true"> → Queue</span>
+								{/if}
+							</Button>
+							{#if saveBlocked}
+								<span id="match-save-blocked" class="match__explanation-popover" popover="auto" role="tooltip">
+									<strong>Save blocked</strong>
+									{#each saveBlockers as blocker}
+										<span class="match__explanation-line">{blocker}</span>
+									{/each}
+								</span>
 							{/if}
-						</Button>
+						</span>
 					</div>
 				</div>
 			{:else if !initialLoadComplete}
@@ -3707,6 +3768,14 @@
 		gap: 12px;
 		flex-shrink: 0;
 		flex-wrap: wrap;
+	}
+
+	/* The Save control's tooltip wrapper must not change how the button
+	   sizes inside the commit row (the button keeps its own flex rules). */
+	.match__save-explanation {
+		display: flex;
+		flex: 0 0 auto;
+		min-width: 0;
 	}
 
 	.match__head :global(.match__remove) {
@@ -5184,6 +5253,11 @@
 		}
 
 		.match__commit-row {
+			width: 100%;
+		}
+
+		.match__save-explanation {
+			flex: 1 1 9rem;
 			width: 100%;
 		}
 

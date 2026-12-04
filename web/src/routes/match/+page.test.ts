@@ -1668,3 +1668,83 @@ describe('match ASIN fast path', () => {
 		20000
 	);
 });
+
+describe('match save blocker tooltip', () => {
+	let target: HTMLElement;
+	let component: Record<string, any>;
+
+	beforeEach(() => {
+		getMock.mockReset();
+		postMock.mockReset();
+		putMock.mockReset();
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		unmount(component);
+		target.remove();
+	});
+
+	async function mountUnverifiedRow(): Promise<HTMLButtonElement> {
+		// The by-ASIN hit sets the selected book, then the canonical detail
+		// fetch fails: the row keeps `details.book` with `detailLoaded` false,
+		// the exact "Catalog details unverified" state Save is disabled on.
+		wireApi({}, {}, { source_asin: { status: 'present', value: 'B00B5HZGUG' } });
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search/books/')) throw new Error('API 500: internal server error');
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(() => target.querySelector('button.match__save') !== null, {
+			timeout: 4000,
+			interval: 5
+		});
+		await vi.waitUntil(
+			() => (target.textContent ?? '').includes('Catalog details unverified'),
+			{ timeout: 4000, interval: 10 }
+		);
+		return target.querySelector<HTMLButtonElement>('button.match__save')!;
+	}
+
+	it('names the unverified row in a popover on the blocked Save control', async () => {
+		const save = await mountUnverifiedRow();
+		expect(save.disabled).toBe(true);
+		const trigger = save.parentElement!;
+		const popover = trigger.querySelector<HTMLElement>('.match__explanation-popover');
+		expect(popover).not.toBeNull();
+		expect(trigger.getAttribute('aria-describedby')).toBe(popover!.id);
+		// Keyboard reach: the disabled button has no focus/pointer events, so
+		// the wrapper is the labeled stop that carries the description.
+		expect(trigger.getAttribute('role')).toBe('group');
+		expect(trigger.getAttribute('aria-label')).toBe('Save blocked');
+		expect(trigger.tabIndex).toBe(0);
+		expect(popover!.textContent).toContain('Catalog details unverified');
+		// The specific source, not just a generic sentence.
+		expect(popover!.textContent).toContain('Winter’s Lament.mp3');
+	});
+
+	it('leaves Save without a blocker popover once the row is ready', async () => {
+		wireApi();
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => {
+				const save = target.querySelector<HTMLButtonElement>('button.match__save');
+				return save !== null && !save.disabled;
+			},
+			{ timeout: 4000, interval: 10 }
+		);
+		const save = target.querySelector<HTMLButtonElement>('button.match__save')!;
+		const trigger = save.parentElement!;
+		expect(trigger.querySelector('.match__explanation-popover')).toBeNull();
+		// An enabled Save must not add a stray tab stop or description.
+		expect(trigger.hasAttribute('tabindex')).toBe(false);
+		expect(trigger.hasAttribute('aria-describedby')).toBe(false);
+		expect(trigger.hasAttribute('role')).toBe(false);
+	});
+});
