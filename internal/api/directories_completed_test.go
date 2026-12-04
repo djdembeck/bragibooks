@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -85,8 +86,8 @@ func TestListDirectoriesCompletedFlag(t *testing.T) {
 		if got["done"] != true {
 			t.Fatalf("done dir completed = %v, want true", got["done"])
 		}
-		if got["fresh"] != false {
-			t.Fatalf("fresh dir completed = %v, want false", got["fresh"])
+		if v, ok := got["fresh"]; !ok || v {
+			t.Fatalf("fresh dir completed = %v (present = %v), want false", v, ok)
 		}
 	})
 
@@ -238,13 +239,17 @@ func TestListDirectoriesCompletedFlag(t *testing.T) {
 		}
 
 		// Source moved away (the engine moves it to the completed
-		// directory; src_path is kept): NOT completed.
+		// directory; src_path is kept): the entry is absent (dropped by
+		// readDirectory), not completed.
 		if err := os.RemoveAll(swap); err != nil {
 			t.Fatal(err)
 		}
 		got = list(root)
-		if got["swap"] != false {
-			t.Fatalf("swap dir (source removed) completed = %v, want false", got["swap"])
+		// The source directory is gone, so readDirectory drops the entry
+		// entirely: the listing no longer carries swap (an absent entry
+		// cannot be completed). The stale done row must not resurrect it.
+		if _, ok := got["swap"]; ok {
+			t.Fatalf("swap dir (source removed) still listed with completed = %v", got["swap"])
 		}
 
 		// A NEW (non-empty) source at the same path, created AFTER the
@@ -257,8 +262,8 @@ func TestListDirectoriesCompletedFlag(t *testing.T) {
 			t.Fatal(err)
 		}
 		got = list(root)
-		if got["swap"] != false {
-			t.Fatalf("swap dir (replacement source) completed = %v, want false", got["swap"])
+		if v, ok := got["swap"]; !ok || v {
+			t.Fatalf("swap dir (replacement source) completed = %v (present = %v), want false", v, ok)
 		}
 
 		// The original restored (mtime older than the import record) is
@@ -328,7 +333,13 @@ func TestDoneSourcePathsLexicalForms(t *testing.T) {
 	}
 
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	// On Windows os.UserHomeDir reads USERPROFILE; on Unix HOME. Set both
+	// so the tilde form reaches the stored alias on either platform.
+	if runtime.GOOS == "windows" {
+		t.Setenv("USERPROFILE", home)
+	} else {
+		t.Setenv("HOME", home)
+	}
 	if got, err := os.UserHomeDir(); err != nil || got != home {
 		t.Fatalf("UserHomeDir = %q, %v; want %q", got, err, home)
 	}
@@ -417,18 +428,24 @@ func TestDoneSourcePathsLexicalForms(t *testing.T) {
 }
 
 // containsNDJSONCompleted reports whether the NDJSON body carries an entry
-// named name whose completed field equals want.
+// named name whose completed field equals want. The completed field is
+// decoded as *bool: an OMITTED field (DirectoryEntry's zero false) must
+// NOT match want=false — only an explicit false does.
 func containsNDJSONCompleted(body, name string, want bool) bool {
+	type ndjsonEntry struct {
+		Name      string `json:"name"`
+		Completed *bool  `json:"completed"`
+	}
 	for _, line := range strings.Split(body, "\n") {
 		if line == "" {
 			continue
 		}
-		var e DirectoryEntry
+		var e ndjsonEntry
 		if err := json.Unmarshal([]byte(line), &e); err != nil {
 			continue
 		}
 		if e.Name == name {
-			return e.Completed == want
+			return e.Completed != nil && *e.Completed == want
 		}
 	}
 	return false

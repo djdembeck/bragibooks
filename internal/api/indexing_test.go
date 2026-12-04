@@ -1871,17 +1871,45 @@ func TestListDirectoriesIndexMode(t *testing.T) {
 		if err := json.Unmarshal(rec2.Body.Bytes(), &body2); err != nil {
 			t.Fatalf("decode: %v", err)
 		}
-		entries2, _ := body2["entries"].([]any)
+		// The second response must still be the INDEXED shape: a
+		// filesystem fallback carries index state too, but its entries
+		// carry no evidence. An entry with a stored payload (a, probed
+		// to a degraded snapshot) must show evidence.
+		entries2, ok := body2["entries"].([]any)
+		if !ok {
+			t.Fatalf("entries = %T, want array", body2["entries"])
+		}
+		if len(entries2) != 2 {
+			t.Fatalf("entries = %d, want 2 (a, b)", len(entries2))
+		}
+		entryA, _ := entries2[0].(map[string]any)
+		if entryA["name"] != "a" {
+			t.Fatalf("first entry = %v, want dir a", entries2[0])
+		}
+		if _, ok := entryA["evidence"].(map[string]any); !ok {
+			t.Fatalf("entry a has no evidence (not the indexed shape): %s", rec2.Body.String())
+		}
+		// Both entries must carry an EXPLICIT boolean completed flag:
+		// a two-value lookup (not `== true`, which an absent field also
+		// passes as false) and a bool type assertion.
 		completed := map[string]bool{}
 		for _, e := range entries2 {
 			em, _ := e.(map[string]any)
-			completed[em["name"].(string)] = em["completed"] == true
+			name := em["name"].(string)
+			v, ok := em["completed"].(bool)
+			if !ok {
+				t.Fatalf("entry %s: completed is %T, want bool", name, em["completed"])
+			}
+			if _, dup := completed[name]; dup {
+				t.Fatalf("entry %s listed twice", name)
+			}
+			completed[name] = v
 		}
-		if completed["a"] != true {
-			t.Fatalf("entry a completed = %v, want true", completed["a"])
+		if v, ok := completed["a"]; !ok || !v {
+			t.Fatalf("entry a completed = %v (present = %v), want true", v, ok)
 		}
-		if completed["b"] != false {
-			t.Fatalf("entry b completed = %v, want false", completed["b"])
+		if v, ok := completed["b"]; !ok || v {
+			t.Fatalf("entry b completed = %v (present = %v), want false", v, ok)
 		}
 	})
 

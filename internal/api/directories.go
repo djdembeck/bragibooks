@@ -1,6 +1,7 @@
 package api
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"log"
@@ -312,14 +313,12 @@ func (h *Handler) ListDirectories(w http.ResponseWriter, r *http.Request) {
 // instead of one oversized query failing and degrading the whole listing
 // to no completion flags. The forms per canonical path are the lexical
 // forms (srcPathForms, ≤6) plus the "./"-inserted variants
-// (lexicalDotForms), which grow with the path's component count: a
-// path string of n components contributes 2(n-1)+3 of them on Linux
-// (a "./" and a double-separator form at each of the n-1 interior
-// separators, plus the leading "./", trailing "/." and trailing "/./"
-// forms) and 4(n-1)+3 on Windows (both separator spellings at each
-// interior separator); a path bounded to 256 bytes has at most 128
-// components, so at most 257 forms per path on Linux and 515 on
-// Windows in the worst case, far under the 999-arg query budget.
+// (lexicalDotForms). lexicalDotForms emits the dot-inserted form with
+// every combination of insertions at each interior separator (a 2^(n-1)
+// mask over the n-1 interior positions), so a path string of n
+// components contributes 2^(n-1)-1 dot-inserted forms plus 3 trailing
+// and leading forms (c+"/.", c+"/./", and "./"+c) — exponential in the
+// component count, absorbed by the 999-arg chunking budget.
 const completionQueryMaxArgs = 999
 
 func (h *Handler) doneSourcePaths(paths []string) map[string]bool {
@@ -376,10 +375,17 @@ func (h *Handler) doneSourcePaths(paths []string) map[string]bool {
 			return nil
 		}
 		for rows.Next() {
-			var p, created string
+			// created_at is NULLABLE (the schema's DEFAULT does not make
+			// it NOT NULL): a NULL timestamp reaches the documented
+			// existence fallback (importTime("") -> zero time), so Scan
+			// must accept NULL instead of silently dropping the row.
+			var (
+				p       string
+				created sql.NullString
+			)
 			if rows.Scan(&p, &created) == nil {
 				c := canonicalRoot(p)
-				if _, ok := seen[c]; ok && isImportedSource(c, importTime(created)) {
+				if _, ok := seen[c]; ok && isImportedSource(c, importTime(created.String)) {
 					m[c] = true
 				}
 			}
@@ -399,8 +405,10 @@ func (h *Handler) doneSourcePaths(paths []string) map[string]bool {
 // clean canonical path c could take: the client string is stored VERBATIM
 // and canonicalRoot (expandTilde + Clean + Abs) maps each of these to c —
 // the absolute form, with a trailing separator, the tilde form (under the
-// user's home), and the relative form (under the server's working
-// directory). Duplicates (e.g. cwd == home) collapse to one entry.
+// user's home, in BOTH the separator spelling and its forward-slash
+// spelling — expandTilde recognizes only a "~/" prefix), and the
+// relative form (under the server's working directory). Duplicates
+// (e.g. cwd == home) collapse to one entry.
 func srcPathForms(c string) []string {
 	sep := string(filepath.Separator)
 	forms := []string{c, c + sep}
@@ -425,7 +433,16 @@ func srcPathForms(c string) []string {
 			add("~" + sep) // expandTilde("~/") = home
 		case strings.HasPrefix(c, home+sep):
 			t := "~" + c[len(home):] // e.g. ~/books/done
-			add(t, t+sep)
+			// expandTilde recognizes ONLY a "~/" prefix, so on
+			// Windows a "~"-spelled form with backslash separators
+			// ("~\books\done") never expands: also emit the
+			// forward-slash spelling of the same relative path.
+			if windows := filepath.Separator != '/'; windows {
+				tFS := "~" + strings.ReplaceAll(c[len(home):], sep, "/")
+				add(t, t+sep, tFS, tFS+"/")
+			} else {
+				add(t, t+sep)
+			}
 		}
 	}
 	if cwd, err := os.Getwd(); err == nil {
@@ -452,11 +469,14 @@ func srcPathForms(c string) []string {
 // spellings coincide, so each position yields a single spelling and the
 // emitted forms are byte-for-byte unchanged; the trailing forms c+"/."
 // and c+"/./"; and the leading "./" form ("./"+c, which Clean maps back
-// to c because "./" is a no-op prefix before an absolute path). The
-// count is bounded by the path's component count, not the directory's —
-// a stored value with lexical redundancy of its OWN location is
-// reachable, while a book stored under a DIFFERENT location is not
-// fetched.
+// to c because "./" is a no-op prefix before an absolute path). Each
+// interior position carries a dot-inserted form with every combination
+// of insertions at the other positions, so a stored value with dot
+// segments at SEVERAL interior positions at once (a client that inserts
+// "./" at each "/") is reachable too. The count is bounded by the
+// path's component count, not the directory's — a stored value with
+// lexical redundancy of its OWN location is reachable, while a book
+// stored under a DIFFERENT location is not fetched.
 func lexicalDotForms(c string) []string {
 	forms := []string{}
 	if c == "" || c == "/" {
@@ -464,17 +484,46 @@ func lexicalDotForms(c string) []string {
 	}
 	rest := strings.TrimSuffix(c, "/")
 	windows := filepath.Separator != '/'
+	var seps []int
 	for i := range len(rest) {
 		if rest[i] == '/' || rest[i] == filepath.Separator {
-			forms = append(forms, rest[:i]+"/./"+rest[i+1:])
-			forms = append(forms, rest[:i]+"//"+rest[i+1:])
-			if windows {
-				forms = append(forms,
-					rest[:i]+string(filepath.Separator)+"."+string(filepath.Separator)+rest[i+1:])
-				forms = append(forms,
-					rest[:i]+string(filepath.Separator)+string(filepath.Separator)+rest[i+1:])
+			seps = append(seps, i)
+		}
+	}
+	// dotInserted tracks, for each interior separator position, whether
+	// a "./" was inserted AT that position (the other positions keep the
+	// plain separator), so a stored value with dot segments at several
+	// interior positions at once is emitted too — not only the
+	// one-position forms.
+	dotInserted := make([]bool, len(seps))
+	for mask := 0; mask < 1<<len(seps); mask++ {
+		for j := range seps {
+			dotInserted[j] = mask&(1<<j) != 0
+		}
+		var sb strings.Builder
+		prev := 0
+		for j, i := range seps {
+			if dotInserted[j] {
+				sb.WriteString(rest[prev:i])
+				sb.WriteString("/./")
+			} else {
+				sb.WriteString(rest[prev:i])
+				sb.WriteByte('/')
+			}
+			prev = i + 1
+		}
+		sb.WriteString(rest[prev:])
+		form := sb.String()
+		if windows && strings.ContainsRune(rest, filepath.Separator) {
+			// A verbatim-stored src_path may spell interior separators
+			// with either separator kind on Windows: emit the '\\'
+			// spelling of the form too.
+			alt := strings.ReplaceAll(form, "/", string(filepath.Separator))
+			if alt != form {
+				forms = append(forms, alt)
 			}
 		}
+		forms = append(forms, form)
 	}
 	return append(forms, "./"+rest, rest+"/.", rest+"/./")
 }

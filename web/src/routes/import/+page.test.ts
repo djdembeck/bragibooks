@@ -213,16 +213,20 @@ describe('import show-completed filter', () => {
 		selectOld.click();
 		flushSync();
 
-		// ...then hide completed entries again. The hidden selection must
-		// not ride into the import payload: the footer count reads 0. The
-		// count span sits in the <p> that also carries the "for match"
-		// label, which pins it to the selection footer (not the path bar).
-		showCompletedCheckbox().click();
-		flushSync();
+		// The selection counts while the row is visible: the footer reads
+		// 1 before hiding. The count span sits in the <p> that also carries
+		// the "for match" label, which pins it to the selection footer
+		// (not the path bar).
 		const footer = [...target.querySelectorAll('p')].find((p) =>
 			/for match/.test(p.textContent || '')
 		);
 		if (!footer) throw new Error('selection footer not rendered');
+		expect(footer.querySelector('span')?.textContent).toBe('1');
+
+		// ...then hide completed entries again. The hidden selection must
+		// not ride into the import payload: the footer count reads 0.
+		showCompletedCheckbox().click();
+		flushSync();
 		expect(footer.querySelector('span')?.textContent).toBe('0');
 	});
 
@@ -233,7 +237,10 @@ describe('import show-completed filter', () => {
 			if (path.startsWith('/directories?path=%2Fin%2Fsub'))
 				return {
 					path: '/in/sub',
-					entries: [{ name: 'c.mp3', type: 'file', path: '/in/sub/c.mp3', size: 1, mod_time: '' }]
+					entries: [
+						{ name: 'a.mp3', type: 'file', path: '/in/sub/a.mp3', size: 1, mod_time: '' },
+						{ name: 'c.mp3', type: 'file', path: '/in/sub/c.mp3', completed: true, size: 1, mod_time: '' }
+					]
 				};
 			if (path.startsWith('/directories'))
 				return {
@@ -266,12 +273,18 @@ describe('import show-completed filter', () => {
 		await vi.advanceTimersByTimeAsync(0);
 		flushSync();
 
+		// In the new directory, before hiding: c.mp3 is rendered (hidden
+		// only once the completed filter applies), and the footer still
+		// counts the selected row from /in.
+		expect(target.textContent).toContain('c.mp3');
+		const footer = [...target.querySelectorAll('p')].find((p) => /for match/.test(p.textContent || ''));
+		if (!footer) throw new Error('selection footer not rendered');
+		expect(footer.querySelector('span')?.textContent).toBe('1');
+
 		// Hide completed entries from the new directory: the off-directory
 		// completed selection must stay excluded from the payload count.
 		showCompletedCheckbox().click();
 		flushSync();
-		const footer = [...target.querySelectorAll('p')].find((p) => /for match/.test(p.textContent || ''));
-		if (!footer) throw new Error('selection footer not rendered');
 		expect(footer.querySelector('span')?.textContent).toBe('0');
 	});
 
