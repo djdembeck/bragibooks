@@ -1727,6 +1727,57 @@ describe('match save blocker tooltip', () => {
 		expect(popover!.textContent).toContain('Winter’s Lament.mp3');
 	});
 
+	async function mountBlockedPopover(): Promise<HTMLElement> {
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => {
+				const save = target.querySelector<HTMLButtonElement>('button.match__save');
+				return save?.disabled === true;
+			},
+			{ timeout: 4000, interval: 10 }
+		);
+		const save = target.querySelector<HTMLButtonElement>('button.match__save')!;
+		const popover = save.parentElement?.querySelector<HTMLElement>('.match__explanation-popover');
+		expect(popover).not.toBeNull();
+		return popover!;
+	}
+
+	it('names unavailable output settings instead of a pending preview', async () => {
+		wireApi();
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') throw new Error('API 500: internal server error');
+			return base(path);
+		});
+		const popover = await mountBlockedPopover();
+		await vi.waitUntil(
+			() => (popover.textContent ?? '').includes('Output settings unavailable'),
+			{ timeout: 4000, interval: 10 }
+		);
+		expect(popover.textContent).toContain('retry settings');
+		// The preview never dispatches without settings; a pending sentence
+		// would promise a resolution that cannot happen.
+		expect(popover.textContent).not.toContain('Output name preview is not ready');
+	});
+
+	it('points at the output scheme setting when none is configured', async () => {
+		wireApi();
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { output_scheme: '', output_dir: '/out' };
+			return base(path);
+		});
+		const popover = await mountBlockedPopover();
+		await vi.waitUntil(
+			() => (popover.textContent ?? '').includes('Output scheme is not set'),
+			{ timeout: 4000, interval: 10 }
+		);
+		expect(popover.textContent).toContain('configure it in Settings');
+		expect(popover.textContent).not.toContain('Output name preview is not ready');
+	});
+
 	it('leaves Save without a blocker popover once the row is ready', async () => {
 		wireApi();
 		component = mount(MatchPage, { target });

@@ -244,6 +244,19 @@
 			reasons.push('No sources are included in the save.');
 			return reasons;
 		}
+		// The preview effect dispatches nothing without output settings, so
+		// an empty preview path there is not transient: waiting never clears
+		// it. Name the settings recovery once for the whole save set.
+		const previewsBlocked = settingsError != null || outputScheme === '';
+		if (settingsError) {
+			reasons.push('Output settings unavailable; retry settings.');
+		} else if (!outputScheme) {
+			reasons.push(
+				settingsLoaded
+					? 'Output scheme is not set; configure it in Settings.'
+					: 'Output settings are still loading.'
+			);
+		}
 		for (const c of included) {
 			const name = sourceBase(c);
 			if (c.loading || c.releaseLoading) {
@@ -263,7 +276,7 @@
 				reasons.push(`Catalog details unverified for ${name}; verify before saving.`);
 			} else if (c.bookId in previewErrors) {
 				reasons.push(`Output name preview failed for ${name}; retry.`);
-			} else if ((outputPreviews[c.bookId] ?? '') === '') {
+			} else if (!previewsBlocked && (outputPreviews[c.bookId] ?? '') === '') {
 				reasons.push(`Output name preview is not ready for ${name}.`);
 			}
 		}
