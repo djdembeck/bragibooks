@@ -421,6 +421,55 @@ func TestBuildMatchEvidenceDatePrecisionMismatch(t *testing.T) {
 	}
 }
 
+// TestBuildMatchEvidenceDateDisplayIsDateOnly is the repro+regression for
+// issue #604: AudiobookDB sends date-only fields as midnight UTC instants
+// ("2025-09-29T00:00:00Z"), and the Match page's "Release date differs"
+// tooltip renders the comparison's Selected value verbatim. The zero time
+// component is noise, so the comparison must carry the calendar date only.
+func TestBuildMatchEvidenceDateDisplayIsDateOnly(t *testing.T) {
+	tests := []struct {
+		name     string
+		source   string
+		catalog  string
+		state    string
+		selected string
+	}{
+		{
+			name: "year differs", source: "2022", catalog: "2025-09-29T00:00:00Z",
+			state: models.ComparisonDifferent, selected: "2025-09-29",
+		},
+		{
+			name: "same day", source: "2025-09-29", catalog: "2025-09-29T00:00:00Z",
+			state: models.ComparisonMatch, selected: "2025-09-29",
+		},
+		{
+			name: "year-only catalog", source: "2025", catalog: "2025",
+			state: models.ComparisonMatch, selected: "2025",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			snap := completeSourceSnap(map[string]audio.SourceField{
+				audio.FieldDate: {Values: []string{tt.source}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
+			})
+			catalog := evidenceTestCatalog()
+			catalog.Release.ReleaseDate = new(tt.catalog)
+			report := buildMatchEvidence(snap, catalog, false, evidenceSelection("book-a", "release-a"))
+			comparison := report.Comparisons["date"]
+			if comparison.State != tt.state {
+				t.Fatalf("date = %q; want %q (reason: %s)", comparison.State, tt.state, comparison.Reason)
+			}
+			got := ""
+			if comparison.Selected != nil {
+				got = *comparison.Selected
+			}
+			if got != tt.selected {
+				t.Errorf("date selected = %q; want %q", got, tt.selected)
+			}
+		})
+	}
+}
+
 func TestBuildMatchEvidenceMissingSourceValue(t *testing.T) {
 	snap := completeSourceSnap(map[string]audio.SourceField{
 		audio.FieldTitle: {Status: audio.StatusMissing, Source: audio.SourceEmbedded},

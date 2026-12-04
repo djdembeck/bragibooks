@@ -760,10 +760,25 @@ func parseDatePrefix(value string) (dateParts, bool) {
 	return parts, true
 }
 
+// dateOnlyDisplay keeps the calendar-date prefix of a date value and drops
+// any time component. AudiobookDB sends date-only fields as midnight UTC
+// instants ("2025-09-29T00:00:00Z"), and the Match tooltip renders the
+// comparison's display values verbatim; the zero clock is noise there.
+// Values without a recognized date prefix are returned unchanged.
+func dateOnlyDisplay(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if match := datePrefix.FindString(trimmed); match != "" {
+		return match
+	}
+	return value
+}
+
 func compareDates(sourceValue, selectedValue, provenance string) models.FieldComparison {
 	if selectedValue == "" {
 		return comparisonUnavailable(sourceValue, "", provenance, "The selected catalog record has no release date.")
 	}
+	sourceValue = dateOnlyDisplay(sourceValue)
+	selectedValue = dateOnlyDisplay(selectedValue)
 	source, sourceOK := parseDatePrefix(sourceValue)
 	catalog, catalogOK := parseDatePrefix(selectedValue)
 	if !sourceOK || !catalogOK {
