@@ -2143,8 +2143,15 @@ func (h *Handler) StartProcessing(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, fmt.Sprintf("cannot read src_dir %s: %v", srcDir, readErr))
 				return
 			}
-			log.Printf("no audio files found in %s for book %d", srcDir, bookID)
-			continue
+			// A directory that exists but holds no audio, and whose book has
+			// no inputs in the completed directory either, must reject the
+			// whole request. Skipping it returned 200 with zero jobs for
+			// that book, so the queue page cleared the selection as if the
+			// batch had been accepted. Keep the book-scoped log line: the
+			// 400 reaches the caller, not the server log.
+			log.Printf("no audio files found in %q for book %d", srcDir, bookID)
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("no audio files found in %s: the directory contains no .mp3, .m4a, or .m4b files", srcDir))
+			return
 		}
 
 		// Same checks QueueJob runs, before any insert: an unsupported

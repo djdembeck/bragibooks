@@ -3882,6 +3882,49 @@ func TestStartProcessingPreflightRejectsWholeBatch(t *testing.T) {
 	}
 }
 
+// Regression: a source directory with no audio files (e.g. sidecars left
+// after the audio moved to the completed directory) must reject the WHOLE
+// batch with a 400 naming the directory. It used to be skipped with only a
+// log line, so the response was 200 with zero jobs for that book and the
+// queue page cleared the selection as if the batch had been accepted.
+func TestStartProcessingRejectsSrcDirWithoutAudio(t *testing.T) {
+	fx := setupProfileSuite(t)
+	srcA := t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcA, "a.m4b"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("seed source A: %v", err)
+	}
+	sidecars := t.TempDir()
+	for _, name := range []string{"book.cue", "book.nfo", "cover.jpg"} {
+		if err := os.WriteFile(filepath.Join(sidecars, name), []byte("x"), 0o644); err != nil {
+			t.Fatalf("seed sidecar %s: %v", name, err)
+		}
+	}
+
+	w := fx.postProcess(t, []string{srcA, sidecars}, nil, 1, 2)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("process status = %d; want 400 (book 2 has no audio) — body: %s", w.Code, w.Body.String())
+	}
+	var envelope struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &envelope); err != nil {
+		t.Fatalf("decode error response: %v — body: %s", err, w.Body.String())
+	}
+	if !strings.HasPrefix(envelope.Error, "no audio files found in ") {
+		t.Errorf("error = %q; want the no-audio rejection", envelope.Error)
+	}
+	if !strings.Contains(envelope.Error, sidecars) {
+		t.Errorf("error = %q; want the offending directory %s", envelope.Error, sidecars)
+	}
+	var n int
+	if err := fx.h.svc.DB.QueryRow("SELECT COUNT(*) FROM processing_jobs").Scan(&n); err != nil {
+		t.Fatalf("count jobs: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("jobs created = %d; want 0 (the whole batch must be rejected)", n)
+	}
+}
+
 // Regression: the aggregate's count/rollup and its id list must come from
 // one snapshot. StartProcessing enqueues a batch's jobs individually, so a
 // read that straddles an in-flight enqueue (two separate queries) can count
