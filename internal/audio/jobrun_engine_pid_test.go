@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -14,8 +15,9 @@ import (
 // writeForeignPIDJobBinary writes a job-protocol engine that reports a
 // CONFIGURED pid in its machine document (BRAGI_TEST_ENGINE_PID) and plants
 // a staging sibling under that pid, modeling an engine whose document
-// claims a process the ownership check must resolve.
-func writeForeignPIDJobBinary(t *testing.T, dir string) string {
+// claims a process the ownership check must resolve. status and exitCode
+// model a succeeded run or a reported failure.
+func writeForeignPIDJobBinary(t *testing.T, dir, status string, exitCode int) string {
 	t.Helper()
 	p := filepath.Join(dir, "foreign-pid-bin")
 	script := `#!/usr/bin/env python3
@@ -60,7 +62,7 @@ if foreign:
 doc = {
     "schema_version": 1,
     "resolver_version": "3",
-    "status": "succeeded",
+    "status": ` + pyQuote(status) + `,
     "groups": [{
         "group": "main",
         "outcome": "succeeded",
@@ -71,7 +73,7 @@ doc = {
 if foreign:
     doc["pid"] = int(foreign)
 print(json.dumps(doc))
-sys.exit(0)
+sys.exit(` + strconv.Itoa(exitCode) + `)
 `
 	if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
 		t.Fatalf("write foreign-pid binary: %v", err)
@@ -124,7 +126,7 @@ func TestRunJobUnverifiableEnginePIDsFallBackToWrapper(t *testing.T) {
 		t.Skip("pids are only ownership-verified via /proc on linux")
 	}
 	dir := t.TempDir()
-	bin := writeForeignPIDJobBinary(t, dir)
+	bin := writeForeignPIDJobBinary(t, dir, "succeeded", 0)
 	foreign := spawnForeignPIDHelper(t, dir)
 	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info", "")
 	root := t.TempDir()
@@ -159,4 +161,56 @@ func TestRunJobUnverifiableEnginePIDsFallBackToWrapper(t *testing.T) {
 	if !found {
 		t.Fatalf("output root = %v; want the foreign-pid staging sibling preserved (cleanup trusted a pid it did not own)", entries)
 	}
+}
+
+// TestRunJobUnverifiedEnginePIDPreservesFailedRunStaging pins the failure-side
+// counterpart of the wrapper fallback: when the document reports a pid that
+// cannot be proven to belong to this run, a failure cleanup would scan the
+// wrapper's pid, never reach the engine's staging, and falsely report a clean
+// sweep. The failure must preserve the tree and name the preserved root.
+func TestRunJobUnverifiedEnginePIDPreservesFailedRunStaging(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("pids are only ownership-verified via /proc on linux")
+	}
+	dir := t.TempDir()
+	bin := writeForeignPIDJobBinary(t, dir, "failed", 1)
+	foreign := spawnForeignPIDHelper(t, dir)
+	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info", "")
+	root := t.TempDir()
+	// RunJob reports the symlink-resolved root (macOS /var -> /private/var).
+	canonicalRoot, symErr := filepath.EvalSymlinks(root)
+	if symErr != nil {
+		t.Fatalf("resolve output root: %v", symErr)
+	}
+	t.Setenv("BRAGI_TEST_ENGINE_PID", strconv.Itoa(foreign))
+
+	jf := jobFileForRunTest()
+	jf.OutputRoot = root
+	res, err := proc.RunJob(context.Background(), "foreignpidfail", jf, JobRunOptions{
+		OutputRoot: root,
+		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+	})
+	if err == nil {
+		t.Fatal("RunJob = nil error; want the failure")
+	}
+	if res == nil {
+		t.Fatal("RunJob returned a nil result")
+	}
+	if res.StagingPreserved != canonicalRoot {
+		t.Errorf("StagingPreserved = %q; want %q (an unverified engine pid cannot authorize cleanup)", res.StagingPreserved, canonicalRoot)
+	}
+	if !strings.Contains(err.Error(), "recoverable staging preserved under "+canonicalRoot) {
+		t.Errorf("error = %q; want the preserved root named", err)
+	}
+	entries, readErr := os.ReadDir(root)
+	if readErr != nil {
+		t.Fatalf("read output root: %v", readErr)
+	}
+	want := ".m4b-merge-staging-" + strconv.Itoa(foreign) + "-3-3.m4b"
+	for _, e := range entries {
+		if e.Name() == want {
+			return
+		}
+	}
+	t.Fatalf("output root = %v; want the engine's staging sibling %q preserved", entries, want)
 }
