@@ -421,6 +421,69 @@ func TestBuildMatchEvidenceDatePrecisionMismatch(t *testing.T) {
 	}
 }
 
+// TestBuildMatchEvidenceDateDisplayIsDateOnly is the repro+regression for
+// issue #604: AudiobookDB sends date-only fields as midnight UTC instants
+// ("2025-09-29T00:00:00Z"), and the Match page's "Release date differs"
+// tooltip renders the comparison's Selected value verbatim. The zero time
+// component is noise, so the comparison must carry the calendar date only.
+func TestBuildMatchEvidenceDateDisplayIsDateOnly(t *testing.T) {
+	tests := []struct {
+		name     string
+		source   string
+		catalog  string
+		state    string
+		sourceOf string
+		selected string
+	}{
+		{
+			name: "year differs", source: "2022", catalog: "2025-09-29T00:00:00Z",
+			state: models.ComparisonDifferent, sourceOf: "2022", selected: "2025-09-29",
+		},
+		{
+			name: "same day", source: "2025-09-29", catalog: "2025-09-29T00:00:00Z",
+			state: models.ComparisonMatch, sourceOf: "2025-09-29", selected: "2025-09-29",
+		},
+		{
+			name: "year-only catalog", source: "2025", catalog: "2025",
+			state: models.ComparisonMatch, sourceOf: "2025", selected: "2025",
+		},
+		{
+			// A permissive prefix match must not truncate a date format
+			// that carries no time component: the month and day stay.
+			name: "slash-separated source keeps month and day", source: "2025/09/30", catalog: "2025-09-29T00:00:00Z",
+			state: models.ComparisonNotComparable, sourceOf: "2025/09/30", selected: "2025-09-29",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			snap := completeSourceSnap(map[string]audio.SourceField{
+				audio.FieldDate: {Values: []string{tt.source}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
+			})
+			catalog := evidenceTestCatalog()
+			catalog.Release.ReleaseDate = new(tt.catalog)
+			report := buildMatchEvidence(snap, catalog, false, evidenceSelection("book-a", "release-a"))
+			comparison := report.Comparisons["date"]
+			if comparison.State != tt.state {
+				t.Fatalf("date = %q; want %q (reason: %s)", comparison.State, tt.state, comparison.Reason)
+			}
+			gotSource := ""
+			if comparison.Source != nil {
+				gotSource = *comparison.Source
+			}
+			if gotSource != tt.sourceOf {
+				t.Errorf("date source = %q; want %q", gotSource, tt.sourceOf)
+			}
+			gotSelected := ""
+			if comparison.Selected != nil {
+				gotSelected = *comparison.Selected
+			}
+			if gotSelected != tt.selected {
+				t.Errorf("date selected = %q; want %q", gotSelected, tt.selected)
+			}
+		})
+	}
+}
+
 func TestBuildMatchEvidenceMissingSourceValue(t *testing.T) {
 	snap := completeSourceSnap(map[string]audio.SourceField{
 		audio.FieldTitle: {Status: audio.StatusMissing, Source: audio.SourceEmbedded},
