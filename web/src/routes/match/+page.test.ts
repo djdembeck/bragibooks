@@ -1667,4 +1667,26 @@ describe('match ASIN fast path', () => {
 		},
 		20000
 	);
+
+	it('keeps the change catalog match panel open while editing the search text', async () => {
+		wireApi();
+		await mountAndSettle();
+		await enterFocused();
+		const details = mountTarget!.querySelector<HTMLDetailsElement>('details.match__change');
+		expect(details).not.toBeNull();
+		// A row with a match starts collapsed; the operator expands the
+		// panel to search the catalog.
+		details!.open = true;
+		flushSync();
+		const input = mountTarget!.querySelector<HTMLInputElement>('#catalog-search');
+		expect(input).not.toBeNull();
+		// Typing and backspacing must not collapse the panel that holds
+		// the field.
+		for (const value of ['B0FSN4SLR', 'B0FSN4SL']) {
+			input!.value = value;
+			input!.dispatchEvent(new Event('input', { bubbles: true }));
+			flushSync();
+			expect(details!.open, `panel closed after typing ${value}`).toBe(true);
+		}
+	});
 });

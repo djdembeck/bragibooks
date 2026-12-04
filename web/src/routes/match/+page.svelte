@@ -3318,11 +3318,14 @@
 										<circle cx="10.5" cy="10.5" r="6.5" />
 										<path d="m16 16 4 4" />
 									</svg>
+									<!-- bind:value, not value + oninput: the details' reactive
+									     open assignment is compiled into the same template
+									     effect as this input, so a value prop would re-assert
+									     open on every keystroke and collapse the panel. -->
 									<input
 										id="catalog-search"
 										type="text"
-										value={searchQuery}
-										oninput={(e) => (searchQuery = e.currentTarget.value)}
+										bind:value={searchQuery}
 										onblur={(e) => (searchFormQuery = e.currentTarget.value)}
 										onkeydown={(e) => {
 											if (e.key === 'Enter') {
