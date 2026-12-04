@@ -1412,6 +1412,176 @@ describe('match ASIN fast path', () => {
 		expect(putMock.mock.calls.length).toBe(1);
 	});
 
+	it('select all ready includes exactly the ready rows and excludes failed lookups', async () => {
+		// Mixed batch: book 7 matches by ASIN (ready) and book 8's catalog
+		// lookup fails (rate limit). Every row starts included, so the
+		// failed row keeps Save blocked. The bar must not claim the selection
+		// is applied while that failed row is still in the save set, and one
+		// click must leave EXACTLY the ready rows included — deselecting the
+		// failed lookup — so the verified row can be saved.
+		wireApi(
+			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } },
+			undefined,
+			{},
+			{},
+			undefined,
+			[{ id: 8, title: 'Rate Limited Title', src_path: '/in/ratelimited.mp3' }]
+		);
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?') && decodeURIComponent(path).includes('Rate Limited')) {
+				throw new Error('API 429: rate limit reached');
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		await vi.waitUntil(
+			() => mountTarget?.querySelector('.batch__error') != null,
+			{ timeout: 4000, interval: 5 }
+		);
+		flushSync();
+		const allBox = mountTarget?.querySelector<HTMLInputElement>('.batch__all input');
+		const readyBox = mountTarget?.querySelector<HTMLInputElement>(
+			'input[aria-label="Include Winter’s Lament.mp3 in this save"]'
+		);
+		const failedBox = mountTarget?.querySelector<HTMLInputElement>(
+			'input[aria-label="Include ratelimited.mp3 in this save"]'
+		);
+		expect(allBox).not.toBeNull();
+		expect(readyBox).not.toBeNull();
+		expect(failedBox).not.toBeNull();
+		expect(readyBox!.checked).toBe(true);
+		expect(failedBox!.checked).toBe(true);
+		// The bar is NOT "select all ready" while the failed row is in the
+		// save set: it renders indeterminate until the selection is applied.
+		expect(allBox!.checked).toBe(false);
+		expect(allBox!.indeterminate).toBe(true);
+		// The mixed state comes from the save set, not only included ready
+		// rows: with the ready row unchecked but the failed row still
+		// included, the bar stays indeterminate instead of reading plain off.
+		readyBox!.click();
+		flushSync();
+		expect(failedBox!.checked).toBe(true);
+		expect(allBox!.checked).toBe(false);
+		expect(allBox!.indeterminate).toBe(true);
+		readyBox!.click();
+		flushSync();
+		// One click on the bar selects exactly the ready rows.
+		allBox!.click();
+		flushSync();
+		expect(readyBox!.checked).toBe(true);
+		expect(failedBox!.checked).toBe(false);
+		expect(allBox!.checked).toBe(true);
+		expect(allBox!.indeterminate).toBe(false);
+		// Unchecking the bar clears the whole save set (a failed row left
+		// included here would keep blocking the next save).
+		allBox!.click();
+		flushSync();
+		expect(readyBox!.checked).toBe(false);
+		expect(failedBox!.checked).toBe(false);
+		// Re-applying it restores exactly the ready selection before saving.
+		allBox!.click();
+		flushSync();
+		expect(readyBox!.checked).toBe(true);
+		expect(failedBox!.checked).toBe(false);
+		// The failed row no longer blocks the batch, so the save carries only
+		// the verified row (book 7).
+		await waitSaveEnabled();
+		saveButton()!.click();
+		await vi.waitUntil(() => putMock.mock.calls.length > 0, { timeout: 4000, interval: 5 });
+		expect(putMock.mock.calls).toHaveLength(1);
+		expect(putMock.mock.calls[0][0]).toBe('/books/7');
+	});
+
+	it('keeps a pending removal out of the bar comparison and bulk write', async () => {
+		// A row with its inline removal confirmation open is already outside
+		// the save set, so it must not make the bar indeterminate, and a bulk
+		// toggle while it is pending must not rewrite its inclusion — canceling
+		// the removal would otherwise silently exclude a previously included row.
+		const b8 = {
+			...BOOK,
+			id: 'b8',
+			title: 'Second Source',
+			releases: [{ id: 'r1', title: 'Second (2022)' }]
+		};
+		wireApi(
+			{},
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } },
+			(asin: string) =>
+				asin === 'B0SECONDBOOK'
+					? { ...b8, external: [] }
+					: { ...BOOK, external: [] },
+			{},
+			{},
+			undefined,
+			[
+				{
+					id: 8,
+					title: 'Second Source',
+					src_path: '/in/second.mp3',
+					source_asin: { status: 'present', value: 'B0SECONDBOOK' }
+				}
+			]
+		);
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) =>
+			path.startsWith('/search/books/b8') ? b8 : base(path)
+		);
+		await mountAndSettle();
+		await waitSaveEnabled();
+		const allBox = mountTarget?.querySelector<HTMLInputElement>('.batch__all input');
+		const include7 = mountTarget?.querySelector<HTMLInputElement>(
+			'input[aria-label="Include Winter’s Lament.mp3 in this save"]'
+		);
+		const include8 = mountTarget?.querySelector<HTMLInputElement>(
+			'input[aria-label="Include second.mp3 in this save"]'
+		);
+		expect(allBox!.checked).toBe(true);
+		expect(include7!.checked).toBe(true);
+		expect(include8!.checked).toBe(true);
+		// Open book 8's inline removal confirmation (More → Remove source…).
+		mountTarget!.querySelector<HTMLButtonElement>('#batch-remove-8')!.click();
+		flushSync();
+		// happy-dom does not implement the popover API; the row action closes
+		// its popover before starting the removal, so stub only that call.
+		const popover = mountTarget!.querySelector<HTMLElement>('#source-more-8');
+		popover!.hidePopover = () => {};
+		mountTarget!
+			.querySelector<HTMLButtonElement>('#source-more-8 button')!
+			.click();
+		flushSync();
+		expect(
+			mountTarget!.querySelector('.batch__removal[data-book-id="8"]')
+		).not.toBeNull();
+		// The pending removal stays outside the comparison: the bar is still
+		// "select all ready" because every row in the save set is ready.
+		expect(allBox!.checked).toBe(true);
+		expect(allBox!.indeterminate).toBe(false);
+		// Toggling off clears only the save-set row; the pending row keeps its
+		// inclusion for a cancel.
+		allBox!.click();
+		flushSync();
+		expect(include7!.checked).toBe(false);
+		expect(include8!.checked).toBe(true);
+		// Cancel the removal: book 8 is ready and still included, and the bar
+		// reports the mixed state (book 7 excluded) rather than a plain off.
+		const cancel = mountTarget!.querySelectorAll<HTMLButtonElement>(
+			'.batch__removal[data-book-id="8"] button'
+		)[1];
+		cancel!.click();
+		flushSync();
+		expect(
+			mountTarget!.querySelector('.batch__removal[data-book-id="8"]')
+		).toBeNull();
+		expect(include7!.checked).toBe(false);
+		expect(include8!.checked).toBe(true);
+		expect(allBox!.checked).toBe(false);
+		expect(allBox!.indeterminate).toBe(true);
+	});
+
 	it(
 		'does not carry a preview failure into a switched edition',
 		async () => {
