@@ -693,6 +693,10 @@
 			if (book) {
 				const release = candidate.details.release;
 				candidate.manualPick = manual || candidate.manualPick;
+				// Re-picking the loaded record is still a manual confirmation:
+				// put it back in the save set. Automatic re-selections never
+				// rewrite inclusion (an explicit exclusion stands).
+				if (manual) candidate.included = true;
 				// The cached book may be the by-ASIN fallback hit (lacking
 				// `external`), not a canonical detail: carry the candidate's
 				// own detailLoaded, never assume true.
@@ -778,6 +782,12 @@
 			if (seq !== candidate.seq) return;
 			candidate.details = { book, release, detailLoaded };
 			candidate.selectedReleaseId = release?.id ?? null;
+			// A manual pick is the operator's confirmation of this record, so
+			// it joins the save set: repairing an excluded row (for example
+			// one the batch bar dropped after a failed lookup) must not also
+			// require a separate include toggle. Automatic re-selections
+			// (Retry/Verify of an auto-matched row) leave inclusion alone.
+			if (manual) candidate.included = true;
 			// Publish the record actually selected so picker metadata and the
 			// inspector cannot disagree after a recovered or alternate choice.
 			// Carry the SAME detailLoaded the candidate keeps (a cached

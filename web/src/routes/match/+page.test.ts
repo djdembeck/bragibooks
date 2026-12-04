@@ -1495,6 +1495,101 @@ describe('match ASIN fast path', () => {
 		expect(putMock.mock.calls[0][0]).toBe('/books/7');
 	});
 
+	it('includes a manually picked row the batch bar excluded', async () => {
+		// Book 8's lookup fails (rate limit), so "Select all ready" drops it
+		// from the save set. Repairing it by hand — picking a catalog record —
+		// is the operator's confirmation of that row, so the pick must put it
+		// back in the save set. Otherwise the repaired row is silently left
+		// out of the save and needs a second, separate include toggle.
+		const b8 = {
+			...BOOK,
+			id: 'b8',
+			title: 'Rate Limited Title',
+			releases: [{ id: 'r1', title: 'Rate Limited Title (2020)' }]
+		};
+		wireApi(
+			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } },
+			undefined,
+			{},
+			{},
+			undefined,
+			[{ id: 8, title: 'Rate Limited Title', src_path: '/in/ratelimited.mp3' }]
+		);
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?') && decodeURIComponent(path).includes('Rate Limited')) {
+				throw new Error('API 429: rate limit reached');
+			}
+			if (path.startsWith('/search/books/b8')) return b8;
+			return base(path);
+		});
+		await mountAndSettle();
+		await vi.waitUntil(() => mountTarget?.querySelector('.batch__error') != null, {
+			timeout: 4000,
+			interval: 5
+		});
+		flushSync();
+		const allBox = mountTarget?.querySelector<HTMLInputElement>('.batch__all input');
+		const failedBox = mountTarget?.querySelector<HTMLInputElement>(
+			'input[aria-label="Include ratelimited.mp3 in this save"]'
+		);
+		expect(failedBox).not.toBeNull();
+		expect(failedBox!.checked).toBe(true);
+		// Select all ready: the failed row leaves the save set.
+		allBox!.click();
+		flushSync();
+		expect(failedBox!.checked).toBe(false);
+		type Candidate = { bookId: number; included: boolean };
+		const proxy = component as unknown as {
+			getCandidates: () => Candidate[];
+			selectResult: (c: unknown, bookId: string, manual: boolean) => Promise<void>;
+		};
+		const failed = proxy.getCandidates().find((c) => c.bookId === 8)!;
+		// A manual pick of the row's catalog match re-includes it.
+		await proxy.selectResult(failed, 'b8', true);
+		flushSync();
+		expect(failed.included).toBe(true);
+		expect(failedBox!.checked).toBe(true);
+		// The repaired row is part of the save, not silently left behind.
+		await waitSaveEnabled();
+		saveButton()!.click();
+		await vi.waitUntil(() => putMock.mock.calls.length >= 2, { timeout: 4000, interval: 5 });
+		expect(putMock.mock.calls.map((c) => c[0])).toContain('/books/8');
+	});
+
+	it('leaves an excluded row excluded on an automatic re-selection', async () => {
+		// Retry/Verify of an auto-matched row re-runs selectResult with
+		// manual=false. An explicit exclusion is the operator's call and must
+		// survive it: only a manual pick re-includes a row.
+		wireApi(
+			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } }
+		);
+		await mountAndSettle();
+		await waitSaveEnabled();
+		const readyBox = mountTarget?.querySelector<HTMLInputElement>(
+			'input[aria-label="Include Winter’s Lament.mp3 in this save"]'
+		);
+		expect(readyBox!.checked).toBe(true);
+		readyBox!.click();
+		flushSync();
+		expect(readyBox!.checked).toBe(false);
+		type Candidate = { bookId: number; included: boolean };
+		const proxy = component as unknown as {
+			getCandidates: () => Candidate[];
+			selectResult: (c: unknown, bookId: string, manual: boolean) => Promise<void>;
+		};
+		const target = proxy.getCandidates()[0];
+		await proxy.selectResult(target, 'b1', false);
+		flushSync();
+		expect(target.included).toBe(false);
+		expect(readyBox!.checked).toBe(false);
+		expect(saveButton()?.disabled).toBe(true);
+	});
+
 	it('keeps a pending removal out of the bar comparison and bulk write', async () => {
 		// A row with its inline removal confirmation open is already outside
 		// the save set, so it must not make the bar indeterminate, and a bulk
