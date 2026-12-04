@@ -452,6 +452,9 @@ func buildComparisons(snap *audio.SourceMetadata, catalog *matchCatalog) map[str
 		comparisons[key] = compareTextField(key, snap, catalog, lookupFailed)
 	}
 	comparisons["runtime"] = compareRuntime(snap, catalog, lookupFailed)
+	// The UI renders Source/Selected verbatim: name the language instead
+	// of echoing ffprobe's ISO 639 tag.
+	comparisons[audio.FieldLanguage] = withLanguageLabels(comparisons[audio.FieldLanguage])
 	return comparisons
 }
 
@@ -730,6 +733,60 @@ func languageDisplayName(base string) string {
 		return ""
 	}
 	return normalizeText(languageNameNamer.Name(tag))
+}
+
+// languageDisplayLabel renders a language value as the English label the
+// UI shows: ffprobe's tags ("eng", "en-US") become "English", and the
+// standard undetermined identifier "und" becomes "Undetermined". Expanded
+// catalog names ("English") pass through unchanged, as do codes that name
+// no language we can label. Comparison state is decided on the raw values;
+// only the displayed strings change.
+func languageDisplayLabel(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return value
+	}
+	tag, err := language.Parse(trimmed)
+	if err != nil {
+		return value
+	}
+	base, _, _ := tag.Raw()
+	if base.String() == language.Und.String() {
+		return "Undetermined"
+	}
+	if name := languageNameNamer.Name(base); name != "" && !strings.EqualFold(name, trimmed) {
+		return name
+	}
+	return value
+}
+
+// withLanguageLabels rewrites a language comparison's source display
+// string. Only the source is a tag: the catalog side is an expanded name
+// and must not be re-read as a code, because a valid name can look like
+// one ("Ga" names the Ga language, it is not the Irish tag "ga").
+func withLanguageLabels(comparison models.FieldComparison) models.FieldComparison {
+	raw := comparison.Source
+	comparison.Source = languageLabelPointer(comparison.Source)
+	// A different comparison must stay legible: when the label collides
+	// with the catalog's own label, keep the raw tag beside it.
+	if comparison.State == models.ComparisonDifferent &&
+		comparison.Source != nil && comparison.Selected != nil && raw != nil &&
+		*comparison.Source != *raw && strings.EqualFold(*comparison.Source, *comparison.Selected) {
+		labeled := fmt.Sprintf("%s (%s)", *comparison.Source, *raw)
+		comparison.Source = &labeled
+	}
+	return comparison
+}
+
+func languageLabelPointer(value *string) *string {
+	if value == nil {
+		return nil
+	}
+	label := languageDisplayLabel(*value)
+	if label == *value {
+		return value
+	}
+	return &label
 }
 
 var datePrefix = regexp.MustCompile(`^(\d{4})(?:-(\d{1,2})(?:-(\d{1,2}))?)?`)
