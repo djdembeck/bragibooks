@@ -436,6 +436,17 @@ func TestBuildMatchEvidenceLanguageDisplayLabels(t *testing.T) {
 			name: "expanded name", source: "English", catalog: "English",
 			wantSource: "English", wantSelected: "English", wantState: models.ComparisonMatch,
 		},
+		{
+			// The catalog name "Ga" must not be re-read as the Irish tag.
+			name: "catalog name that looks like a code", source: "eng", catalog: "Ga",
+			wantSource: "English", wantSelected: "Ga", wantState: models.ComparisonDifferent,
+		},
+		{
+			// Labels collide, but the state says the values differ: keep
+			// the raw tag visible.
+			name: "colliding labels", source: "und", catalog: "Undetermined",
+			wantSource: "Undetermined (und)", wantSelected: "Undetermined", wantState: models.ComparisonDifferent,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

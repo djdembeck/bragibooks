@@ -2,27 +2,23 @@ import { describe, expect, it } from 'vitest';
 import { languageLabel } from './language';
 
 describe('languageLabel', () => {
-	it('labels the undetermined identifier', () => {
+	it('names the undetermined identifier', () => {
 		expect(languageLabel('und')).toBe('Undetermined');
 		expect(languageLabel('UND')).toBe('Undetermined');
-		expect(languageLabel('und-US')).toBe('Undetermined');
+		expect(languageLabel(' und ')).toBe('Undetermined');
 	});
 
-	it('labels ISO 639 codes with their English name', () => {
-		expect(languageLabel('eng')).toBe('English');
-		expect(languageLabel('fre')).toBe('French');
-		expect(languageLabel('EN')).toBe('English');
-	});
-
-	it('leaves expanded catalog names unchanged', () => {
+	it('shows stored language names and codes as stored', () => {
+		// "Ga" names the Ga language; it is not the Irish tag "ga".
+		expect(languageLabel('Ga')).toBe('Ga');
 		expect(languageLabel('English')).toBe('English');
-		expect(languageLabel('Unknown')).toBe('Unknown');
+		// Legacy codes are ambiguous with short names; keep the stored spelling.
+		expect(languageLabel('eng')).toBe('eng');
+		expect(languageLabel('und-US')).toBe('und-US');
+		expect(languageLabel('und-12')).toBe('und-12');
 	});
 
-	it('returns unknown and malformed codes and empty values unchanged', () => {
-		expect(languageLabel('qqq')).toBe('qqq');
-		// Intl rejects this structurally invalid variant; it must not throw.
-		expect(languageLabel('en-12')).toBe('en-12');
+	it('returns empty values unchanged', () => {
 		expect(languageLabel('')).toBe('');
 		expect(languageLabel(null)).toBe('');
 		expect(languageLabel(undefined)).toBe('');

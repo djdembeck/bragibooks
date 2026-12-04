@@ -760,11 +760,21 @@ func languageDisplayLabel(value string) string {
 	return value
 }
 
-// withLanguageLabels rewrites a language comparison's display strings.
-// A nil side (no evidence) stays nil.
+// withLanguageLabels rewrites a language comparison's source display
+// string. Only the source is a tag: the catalog side is an expanded name
+// and must not be re-read as a code, because a valid name can look like
+// one ("Ga" names the Ga language, it is not the Irish tag "ga").
 func withLanguageLabels(comparison models.FieldComparison) models.FieldComparison {
+	raw := comparison.Source
 	comparison.Source = languageLabelPointer(comparison.Source)
-	comparison.Selected = languageLabelPointer(comparison.Selected)
+	// A different comparison must stay legible: when the label collides
+	// with the catalog's own label, keep the raw tag beside it.
+	if comparison.State == models.ComparisonDifferent &&
+		comparison.Source != nil && comparison.Selected != nil && raw != nil &&
+		*comparison.Source != *raw && strings.EqualFold(*comparison.Source, *comparison.Selected) {
+		labeled := fmt.Sprintf("%s (%s)", *comparison.Source, *raw)
+		comparison.Source = &labeled
+	}
 	return comparison
 }
 
