@@ -47,6 +47,15 @@
 		open = false;
 	}
 
+	function onBackdropClick(e: MouseEvent) {
+		// The backdrop sits outside the dialog content; a click there (or on
+		// the dialog element itself, which receives the backdrop's click)
+		// closes unless the caller refuses. The gate matches the X and
+		// Escape, and a refused close keeps the dialog open.
+		if (e.target !== dialog) return;
+		requestClose();
+	}
+
 	function requestClose() {
 		if (closeDisabled) return;
 		if (beforeClose && !beforeClose()) return;
@@ -76,6 +85,7 @@
 	onclose={onClose}
 	onkeydown={onKeydown}
 	oncancel={onCancel}
+	onclick={onBackdropClick}
 >
 	<div class="flex flex-col max-h-[80vh]">
 		{#if title}

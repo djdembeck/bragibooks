@@ -2,8 +2,12 @@ import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BooksListResponse, BookWithPeople } from '#lib/types.js';
 // vi.mock hoists above these, so the factories can name the stubs directly.
+import AlertButtonStub from './AlertButtonStub.svelte';
 import ButtonStub from './ButtonStub.svelte';
 import ModalStub from './ModalStub.svelte';
+// Static import: the vi.mock('#lib/api.js') factory above resolves to this
+// same mocked module, so ApiError is the stubbed class (with .status).
+import { ApiError } from '#lib/api.js';
 
 // T18: a filter/search change mid-batch is a stale-criteria signal for
 // every bulk operation. The done and remove loops must break on the first
@@ -33,7 +37,18 @@ vi.mock('#lib/api.js', () => ({
 	post: postMock,
 	put: putMock,
 	del: delMock,
-	ApiError: class ApiError extends Error {}
+	// Mirrors the real ApiError shape the page's 409 branch needs
+	// (instanceof + .status) and that toCleanedError reads (.cleaned).
+	ApiError: class ApiError extends Error {
+		status: number;
+		cleaned: { message: string; raw: string; rateLimited: boolean; needsSettings?: boolean };
+		constructor(status: number, text: string) {
+			super(`API ${status}: ${text}`);
+			this.name = 'ApiError';
+			this.status = status;
+			this.cleaned = { message: `API ${status}: ${text}`, raw: `API ${status}: ${text}`, rateLimited: false };
+		}
+	}
 }));
 vi.mock('$app/navigation', () => ({
 	goto: (path: string) => {
@@ -50,7 +65,13 @@ vi.mock('#lib/components/index.js', () => ({
 	StatusBadge: () => null,
 	Skeleton: () => null,
 	EmptyState: () => null,
-	Alert: () => null,
+	// The retry-wiring test needs a Retry button (Alert's onretry is
+	// onBulkErrorRetry). This inline component mirrors the real Alert's
+	// contract — renders its Retry button and calls onretry — so the stub
+	// factory keeps its own snippet children (a real component imported
+	// through the factory does not receive the page's snippet context under
+	// this test environment).
+	Alert: AlertButtonStub,
 	ErrorDetail: () => null,
 	CoverArt: () => null,
 	OutputProfileSelector: () => null,
@@ -305,5 +326,171 @@ describe('books bulk operations under a mid-batch criteria change', () => {
 		// goto fires for the filter URL itself (expected); it must NOT fire
 		// for the /process target (the stale post-fetch guard).
 		expect(gotoMock.mock.calls.map((c) => c[0])).not.toContain('/process');
+	});
+});
+
+// The two reviewer findings: both the mid-loop 409 skip and the hard-PUT
+// failure Retry wiring live in bulkRematch, which the components stub
+// cannot reach (Alert renders null in the stale-criteria tests, so
+// onBulkErrorRetry never fires there). These page-level tests drive both
+// through the mocked api — and the Retry button through the real Alert.
+describe('books re-match: mid-loop 409 skip and hard-failure retry wiring', () => {
+	let target: HTMLElement;
+	let component: Record<string, unknown>;
+
+	beforeEach(() => {
+		getMock.mockReset();
+		postMock.mockReset();
+		putMock.mockReset();
+		delMock.mockReset();
+		gotoMock.mockReset();
+		pageFixture.url = new URL('http://localhost/books/1');
+		wireApi();
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		unmount(component);
+		target.remove();
+	});
+
+	async function mountPage() {
+		component = mount(BooksPage, { target });
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('input[aria-label="Select Book 1"]')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+	}
+
+	async function selectAllRows() {
+		for (const id of [1, 2, 3]) {
+			const box = target.querySelector<HTMLInputElement>(`input[aria-label="Select Book ${id}"]`);
+			if (!box) throw new Error(`row checkbox for book ${id} not rendered`);
+			box.checked = true;
+			box.dispatchEvent(new Event('change', { bubbles: true }));
+		}
+		flushSync();
+	}
+
+	function bulkButton(label: string): HTMLButtonElement {
+		const btn = [...target.querySelectorAll<HTMLButtonElement>('button')].find(
+			(b) => b.textContent?.trim() === label
+		);
+		if (!btn) throw new Error(`bulk button "${label}" not rendered`);
+		return btn;
+	}
+
+	function rowCheckbox(id: number): HTMLInputElement {
+		const box = target.querySelector<HTMLInputElement>(`input[aria-label="Select Book ${id}"]`);
+		if (!box) throw new Error(`row checkbox for book ${id} not rendered`);
+		return box;
+	}
+
+	// Open the re-match confirmation for the current selection and wait until
+	// the footer button is enabled (its list + active-job fetches settled).
+	async function confirmRematch(label: string) {
+		bulkButton('Re-match').click();
+		await vi.waitFor(
+			() => {
+				const btn = bulkButton(label);
+				expect(btn.disabled).toBe(false);
+			},
+			{ timeout: 4000 }
+		);
+		bulkButton(label).click();
+	}
+
+	it('rematch: a mid-loop 409 counts as a skip, keeps the book selected, and stays on the catalog', async () => {
+		await mountPage();
+		await selectAllRows();
+		// The pre-loop /jobs recheck sees NO active job (the default wiring),
+		// but the PUT for book 2 is refused with a 409 — the exact race the
+		// page comment describes: a job was enqueued between the recheck and
+		// this PUT.
+		putMock.mockImplementation(async (path: string) => {
+			if (path === '/books/2') throw new ApiError(409, 'a processing job owns this book');
+			return Promise.resolve();
+		});
+
+		await confirmRematch('Re-match 3 books');
+		await vi.waitFor(
+			() => {
+				expect(target.textContent).toContain('2 books sent back to Match');
+			},
+			{ timeout: 4000 }
+		);
+
+		// Survivor set: books 1 and 3 were PUT; the 409 book was not retried.
+		expect(putMock.mock.calls.map((c) => c[0])).toEqual(['/books/1', '/books/2', '/books/3']);
+		// Counted as a skip, not a hard failure: the success message carries
+		// the 1 skip and no error alert was produced (no Retry button).
+		expect(target.textContent).toContain('1 skipped');
+		expect(target.textContent).not.toContain('409');
+		expect(
+			[...target.querySelectorAll<HTMLButtonElement>('button')].find(
+				(b) => b.textContent?.trim() === 'Retry'
+			)
+		).toBeUndefined();
+		// The 409 book stays selected (no prune); the PUT survivors pruned.
+		expect(rowCheckbox(2).checked).toBe(true);
+		expect(rowCheckbox(1).checked).toBe(false);
+		expect(rowCheckbox(3).checked).toBe(false);
+		// A skip means the catalog keeps the selection: no navigation to /match.
+		expect(gotoMock.mock.calls.map((c) => c[0])).not.toContain('/match');
+	});
+
+	it('rematch: a hard PUT failure surfaces a rematch-action error and Retry re-runs only confirmed∩selected', async () => {
+		await mountPage();
+		await selectAllRows();
+		// Book 1 fails hard on BOTH runs (the error keeps surfacing); books
+		// 2-3 succeed on the first run, so the retry's PUTs are unambiguous:
+		// the re-dispatched set is book 1 (the failed PUT, still selected) and
+		// nothing else (book 3 is unchecked below).
+		putMock.mockImplementation(async (path: string) => {
+			if (path === '/books/1') throw new ApiError(502, 'upstream exploded');
+			return Promise.resolve();
+		});
+
+		await confirmRematch('Re-match 3 books');
+		await vi.waitFor(
+			() => {
+				expect(target.textContent).toContain('API 502: upstream exploded');
+			},
+			{ timeout: 4000 }
+		);
+		const retryButton = [...target.querySelectorAll<HTMLButtonElement>('button')].find(
+			(b) => b.textContent?.trim() === 'Retry'
+		);
+		if (!retryButton) throw new Error('Alert Retry button not rendered');
+
+		// Uncheck book 3 since the confirmation: the hard failure carries
+		// bulkErrorAction === 'rematch', and Retry must re-run only the
+		// confirmed∩selected set. Book 1 (the failed PUT, still selected) must
+		// re-run; book 3 (unchecked) must not. Book 2 is NOT a clean witness:
+		// its successful first-run PUT pruned it from the selection, so the
+		// intersection excludes it whether or not the wiring ran.
+		rowCheckbox(3).checked = false;
+		rowCheckbox(3).dispatchEvent(new Event('change', { bubbles: true }));
+		flushSync();
+
+		// Clear the first run's calls so the retry's own PUTs are unambiguous.
+		putMock.mockClear();
+
+		// Retry re-dispatches the confirmed∩selected set: book 1 (the hard
+		// failure, still selected) fails hard again — proving the re-dispatch
+		// reached the PUT loop — and book 3 was never re-PUT (unchecked).
+		retryButton.click();
+		await vi.waitFor(
+			() => {
+				expect(putMock.mock.calls.map((c) => c[0])).toEqual(['/books/1']);
+			},
+			{ timeout: 4000 }
+		);
+		// The second hard failure keeps the alert open (still action 'rematch').
+		expect(target.textContent).toContain('API 502: upstream exploded');
 	});
 });

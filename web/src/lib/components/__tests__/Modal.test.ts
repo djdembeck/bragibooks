@@ -71,4 +71,38 @@ describe('Modal native close lifecycle', () => {
 			probe.teardown();
 		}
 	});
+
+	it('closes on a backdrop click', () => {
+		const probe = mountProbe();
+		try {
+			// The backdrop is the <dialog> element's own area: a click that
+			// targets the dialog (not its content) closes it.
+			probe.dialog.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+			flushSync();
+			expect(probe.dialog.open).toBe(false);
+			expect(probe.boundText()).toBe('closed');
+		} finally {
+			probe.teardown();
+		}
+	});
+
+	it('keeps the dialog open on a refused backdrop click', () => {
+		const target = document.createElement('div');
+		document.body.appendChild(target);
+		const component = mount(ModalProbe, {
+			target,
+			props: { beforeClose: () => false }
+		});
+		flushSync();
+		try {
+			const dialog = target.querySelector('dialog') as HTMLDialogElement;
+			dialog.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+			flushSync();
+			expect(dialog.open).toBe(true);
+			expect(target.querySelector('#probe-bound')?.textContent?.trim()).toBe('open');
+		} finally {
+			unmount(component);
+			target.remove();
+		}
+	});
 });

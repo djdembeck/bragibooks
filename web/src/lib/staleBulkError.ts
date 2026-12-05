@@ -31,3 +31,14 @@ export function bulkErrorRetryDispatch(
 	if (action !== 'select' && effectiveSelectedCount === 0) return 'clear';
 	return action;
 }
+
+/**
+ * The re-match Retry's confirmed ids: books that were confirmed AND are
+ * still selected. Books the user unchecked since the confirmation were
+ * never confirmed, so they must not be re-added; a book newly checked
+ * since was never confirmed, so it is not added either.
+ */
+export function staleBulkErrorRematchIds(confirmedIds: number[], selectedIds: number[]): number[] {
+	const selected = new Set(selectedIds);
+	return confirmedIds.filter((id) => selected.has(id));
+}

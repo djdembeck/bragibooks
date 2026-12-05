@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { bulkErrorRetryDispatch, type BulkErrorAction } from '#lib/staleBulkError.js';
+import { bulkErrorRetryDispatch, staleBulkErrorRematchIds, type BulkErrorAction } from '#lib/staleBulkError.js';
 
 describe('bulkErrorRetryDispatch', () => {
 	it.each([
@@ -38,7 +38,25 @@ describe('bulkErrorRetryDispatch', () => {
 		selected = 0;
 
 		// 3. Retry dispatches the select-all — which requests the matching
-		//    IDs only and never posts processing jobs.
+		// IDs only and never posts processing jobs.
 		expect(bulkErrorRetryDispatch(action, selected)).toBe('select');
+	});
+});
+
+describe('staleBulkErrorRematchIds', () => {
+	it('keeps only the confirmed books that are still selected', () => {
+		expect(staleBulkErrorRematchIds([1, 2, 3], [2, 3])).toEqual([2, 3]);
+	});
+
+	it('never adds a book that was not confirmed', () => {
+		expect(staleBulkErrorRematchIds([1, 2], [1, 2, 3])).toEqual([1, 2]);
+	});
+
+	it('drops every confirmed book that was unchecked', () => {
+		expect(staleBulkErrorRematchIds([1, 2], [3])).toEqual([]);
+	});
+
+	it('returns the confirmed list unchanged when all are still selected', () => {
+		expect(staleBulkErrorRematchIds([1, 2], [1, 2])).toEqual([1, 2]);
 	});
 });

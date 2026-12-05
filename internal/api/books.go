@@ -372,6 +372,25 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 		defer bookUnlock()
 	}
 
+	// A book with a queued or running processing job is refused with 409 for
+	// the same reason the delete refuses it: the worker owns the book's row
+	// until its job lands a terminal status, and a status write under that
+	// job (e.g. the bulk re-match's flip to pending) would be overwritten
+	// when the worker finishes. The per-book lock spans this check AND the
+	// enqueue's snapshot read, so a job queued after the check must win the
+	// lock and land with its own snapshot — never a frozen pre-update copy.
+	if req.Status != nil {
+		activeJobs, err := h.activeJobCount(bookID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("check active jobs: %v", err))
+			return
+		}
+		if activeJobs > 0 {
+			writeError(w, http.StatusConflict, busyBookMessage(bookID, activeJobs))
+			return
+		}
+	}
+
 	// This ONE read (under the per-book lock) carries the current catalog
 	// selection: the effective book/release ids (request value when
 	// present, else the stored value) decide both the selectionChanged
