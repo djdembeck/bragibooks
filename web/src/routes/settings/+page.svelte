@@ -429,10 +429,12 @@
 		// A key-changing save may fail after the server stores it (a lost
 		// response or a rollback failure), so clear the quota and permission
 		// results before the PUT: they belong to a key the server may no
-		// longer use. The post-save reset keeps them aligned with the saved
-		// key when the save succeeds.
+		// longer use. The lookup snapshot goes too — its daily balance and
+		// "Key valid" label describe the old key, and a successful PUT
+		// supplies the current snapshot.
 		if (wroteKey) {
 			resetQuotaCheck();
+			settings.audiobookdb_api_key_status = null;
 		}
 		saving = true;
 		try {

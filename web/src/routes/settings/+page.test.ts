@@ -940,6 +940,29 @@ describe('settings AudiobookDB API key status', () => {
 		expect(button('Check key and quota').disabled).toBe(false);
 	});
 
+	it('invalidates the old lookup status when a failed save replaces the key', async () => {
+		await mountPage({
+			audiobookdb_api_key_set: true,
+			audiobookdb_api_key_status: {
+				outcome: 'accepted',
+				timestamp: '2026-12-02T13:30:00Z',
+				daily_units_remaining: 12
+			}
+		});
+		const input = target.querySelector<HTMLInputElement>('#audiobookdb_api_key')!;
+		input.value = 'different-key';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		// The server stores the replacement but the response is lost: the
+		// old key's daily balance and "Key valid" label must not survive.
+		putMock.mockRejectedValue(new Error('response lost'));
+		button('Save settings').click();
+		await settle();
+		const status = target.querySelector('[data-testid="audiobookdb-api-key-status"]');
+		expect(status?.textContent).toContain('Not used yet since the server started or the key changed.');
+		expect(status?.textContent).not.toContain('12 cost units left');
+		expect(quotaStatus()?.textContent?.trim()).toBe('');
+	});
+
 	it('applies null status from PUT immediately without reloading', async () => {
 		await mountPage({
 			audiobookdb_api_key_set: true,
