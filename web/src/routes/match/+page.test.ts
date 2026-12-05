@@ -1972,6 +1972,37 @@ describe('match ASIN fast path', () => {
 			expect(details!.open, `panel closed after typing ${value}`).toBe(true);
 		}
 	});
+
+	it('omits upstream_override on a batch save when focused review never edited it', async () => {
+		// A stale loaded override must not ride into a batch save: the PUT
+		// carries upstream_override only when focused review edited it.
+		wireApi({}, {}, { upstream_override: true });
+		putMock.mockResolvedValue({});
+		await mountAndSettle();
+		await waitSaveEnabled();
+		saveButton()!.click();
+		await vi.waitUntil(() => putMock.mock.calls.length > 0, { timeout: 4000, interval: 5 });
+		const body = putMock.mock.calls[0][1] as Record<string, unknown>;
+		expect('upstream_override' in body).toBe(false);
+	});
+
+	it('stores an explicit boolean when the override equals the global default', async () => {
+		wireApi({}, {}, { upstream_override: null });
+		putMock.mockResolvedValue({});
+		await mountAndSettle();
+		await enterFocused();
+		const row = [...mountTarget!.querySelectorAll('label')].find((el) => el.textContent?.includes('Match upstream metadata for this book'))!;
+		const checkbox = row.querySelector<HTMLInputElement>('input')!;
+		// The global default is ON (checked). Toggling to the same value is
+		// a no-op visually, but an explicit check stores the boolean.
+		checkbox.checked = true;
+		checkbox.dispatchEvent(new Event('change', { bubbles: true }));
+		flushSync();
+		await waitSaveEnabled();
+		saveButton()!.click();
+		await vi.waitUntil(() => putMock.mock.calls.length > 0, { timeout: 4000, interval: 5 });
+		expect((putMock.mock.calls[0][1] as Record<string, unknown>).upstream_override).toBe(true);
+	});
 });
 
 describe('match save blocker tooltip', () => {

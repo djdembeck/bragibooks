@@ -449,13 +449,16 @@ ALTER TABLE settings ADD COLUMN metadata_extra_atoms TEXT NOT NULL DEFAULT '';
 		// from the selected release's publisher credits at Match save (the
 		// same release.PublisherName() path the Match evidence uses). It
 		// feeds the engine's publisher write policy (©pub). Existing rows
-		// are backfilled from their book row so a historical capture keeps
-		// its publisher; a book row with no publisher leaves the snapshot
-		// '' (no publisher captured).
+		// with a SELECTED RELEASE are backfilled from their book row so a
+		// historical capture keeps its publisher; a book row with no
+		// publisher leaves the snapshot '' (no publisher captured). A
+		// snapshot with no selected release stays '' — new captures
+		// deliberately leave those blank, so the backfill must not copy a
+		// stale book-row publisher into them.
 		version: 25,
 		sql: `
 ALTER TABLE book_snapshots ADD COLUMN publisher TEXT NOT NULL DEFAULT '';
-UPDATE book_snapshots SET publisher = COALESCE((SELECT publisher FROM books WHERE books.id = book_snapshots.book_id), '') WHERE publisher = '';
+UPDATE book_snapshots SET publisher = COALESCE((SELECT publisher FROM books WHERE books.id = book_snapshots.book_id), '') WHERE publisher = '' AND audiobookdb_release_id <> '';
 `,
 	},
 	{

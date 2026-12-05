@@ -53,6 +53,10 @@
 
 	interface MatchCandidate {
 		upstreamOverride: boolean | null;
+		/** True once focused review edited or reset the override. The PUT
+		 *  sends upstream_override only when this is set, so a batch save
+		 *  (no override control) never restores a stale loaded value. */
+		overrideDirty: boolean;
 		bookId: number;
 		srcPath: string;
 		title: string;
@@ -441,6 +445,7 @@
 				}
 				candidates = books.map((book) => ({
 					upstreamOverride: book.upstream_override ?? null,
+					overrideDirty: false,
 					bookId: book.id,
 					srcPath: book.src_path,
 					title: book.title,
@@ -2415,7 +2420,11 @@
 			.filter(Boolean)
 			.join(', ');
 		return {
-			upstream_override: candidate.upstreamOverride,
+			// Send upstream_override only when focused review edited or
+			// reset it this session. An absent field is UNCHANGED by the Go
+			// patch handler, so a batch save (no override control) never
+			// restores a stale loaded value over a newer one.
+			...(candidate.overrideDirty ? { upstream_override: candidate.upstreamOverride } : {}),
 			title: release?.title || book?.title || candidate.title,
 			// ALWAYS send both identifiers (never undefined): omission/null
 			// is treated as UNCHANGED by the Go patch handler, so the empty
@@ -3257,13 +3266,29 @@
 									disabled={c.removing || saving || removingMany}
 									onchange={(e) => {
 										const checked = e.currentTarget.checked;
-										c.upstreamOverride = checked === upstreamDefault ? null : checked;
+										// A direct choice stores an explicit
+										// boolean even when it matches the
+										// current global default, so the book
+										// keeps its preference through a later
+										// global change. null is reserved for
+										// the reset below.
+										c.upstreamOverride = checked;
+										c.overrideDirty = true;
 									}}
 								/>
 								<span>Match upstream metadata for this book</span>
 							</label>
 							{#if c.upstreamOverride !== null}
-								<button type="button" class="match__text-action" onclick={() => (c.upstreamOverride = null)}>Use the global setting</button>
+								<button
+									type="button"
+									class="match__text-action"
+									onclick={() => {
+										c.upstreamOverride = null;
+										c.overrideDirty = true;
+									}}
+								>
+									Use the global setting
+								</button>
 							{/if}
 							{@render sourceMore(c, false)}</div></div>
 					{#if c.removing}

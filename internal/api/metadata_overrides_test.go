@@ -1167,3 +1167,37 @@ func TestCoverUploadRejectsDecodedPixelAxisLimit(t *testing.T) {
 		})
 	}
 }
+
+// TestMetadataOverridePublisherClearFreezesPin: a cleared:["publisher"]
+// override forces the publisher clear pin through the queue freeze and
+// the engine job, the same path the other scalar clears take.
+func TestMetadataOverridePublisherClearFreezesPin(t *testing.T) {
+	h := newOverrideTestHandler(t)
+	if code := putOverride(t, h, 1, `{"cleared":["publisher"]}`); code != http.StatusOK {
+		t.Fatalf("PUT = %d", code)
+	}
+	state := getOverrideState(t, h, 1)
+	_, pins := applyMetadataOverride(state.Snapshot, state.Overrides)
+	if pins == nil || pins.Scalars == nil {
+		t.Fatal("pins = nil; the publisher clear must force scalar pins")
+	}
+	if pins.Scalars.Publisher != "clear" {
+		t.Fatalf("pins publisher = %q, want clear", pins.Scalars.Publisher)
+	}
+	// The frozen selection serializes the publisher pin, and buildEngineJob
+	// consumes it into the engine's publisher policy.
+	sel := &WriteSelection{
+		Fields:     nil,
+		Cover:      audio.WritePolicyValueWrite,
+		Chapters:   audio.ChaptersPolicyValueWrite,
+		ScalarPins: map[string]string{},
+	}
+	sel.ScalarPins["publisher"] = pins.Scalars.Publisher
+	jf, _, err := buildEngineJob(context.Background(), jobArgs{SrcPaths: []string{"/tmp/in.m4a"}, Snapshot: &snapshotJSON{Snapshot: *state.Snapshot, Selection: sel}}, "job-1", *state.Snapshot, t.TempDir(), "{title}")
+	if err != nil {
+		t.Fatalf("buildEngineJob: %v", err)
+	}
+	if jf.Policies.Publisher != "clear" {
+		t.Fatalf("engine publisher policy = %q, want clear", jf.Policies.Publisher)
+	}
+}

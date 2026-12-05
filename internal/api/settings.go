@@ -931,10 +931,13 @@ func (h *Handler) freezePinnedMetadata(snap *config.Config) error {
 		return nil
 	}
 	storedFields, storedChapters, fieldsOK, chaptersOK := h.svc.Config.StoredMetadataSelection()
+	storedUpstream, storedExtra, upstreamOK, extraOK := h.svc.Config.StoredMetadataUpstreamExtra()
 	fileFieldsPresent, fileChaptersPresent, fileUpstreamPresent, fileExtraPresent := h.svc.Config.StoredMetadataKeyPresent()
 	fieldsCorrupt := f && !fieldsOK && fileFieldsPresent
 	chaptersCorrupt := c && !chaptersOK && fileChaptersPresent
-	needRow := fieldsCorrupt || chaptersCorrupt ||
+	upstreamCorrupt := u && !upstreamOK && fileUpstreamPresent
+	extraCorrupt := e && !extraOK && fileExtraPresent
+	needRow := fieldsCorrupt || chaptersCorrupt || upstreamCorrupt || extraCorrupt ||
 		(f && !fileFieldsPresent) || (c && !fileChaptersPresent) ||
 		(u && !fileUpstreamPresent) || (e && !fileExtraPresent)
 	var rowFields *[]string
@@ -987,27 +990,37 @@ func (h *Handler) freezePinnedMetadata(snap *config.Config) error {
 		}
 	}
 	if u {
-		// Env-pinned key. The file carries no value (an env pin with a
-		// file value is handled by the boot precedence, not here), so the
-		// durable row is where the operator's preference lives — but only
-		// when the row exists. A MISSING row falls through to the env
-		// value: with nothing stored and the file silent, the ordinary
-		// first save persists the pin (the documented behavior), and the
-		// env value is the only candidate.
-		if rowExists {
+		// Env-pinned key. Precedence mirrors the boot load: a VALID YAML
+		// value is authoritative (the file actively manages the key), then
+		// the durable row when it exists, then the env value only for a
+		// missing row (the documented first-save behavior: with nothing
+		// stored and the file silent, the ordinary first save persists the
+		// pin).
+		switch {
+		case storedUpstream != nil && upstreamOK && fileUpstreamPresent:
+			snap.Processing.MetadataUpstreamOnly = storedUpstream
+		case rowExists:
 			snap.Processing.MetadataUpstreamOnly = h.rowUpstreamOnly()
-		} else if v, present := os.LookupEnv("PROCESSING_METADATA_UPSTREAM_ONLY"); present && v != "" {
-			b := strings.TrimSpace(v) == "true"
-			snap.Processing.MetadataUpstreamOnly = &b
+		default:
+			if v, present := os.LookupEnv("PROCESSING_METADATA_UPSTREAM_ONLY"); present && v != "" {
+				b := strings.TrimSpace(v) == "true"
+				snap.Processing.MetadataUpstreamOnly = &b
+			}
 		}
 	}
 	if e {
-		// Same precedence as the upstream-only key: the durable row value
-		// when the row exists, the env value only for a missing row.
-		if rowExists {
+		// Same precedence as the upstream-only key: a valid YAML value
+		// first, then the durable row when it exists, the env value only
+		// for a missing row.
+		switch {
+		case storedExtra != "" && extraOK && fileExtraPresent:
+			snap.Processing.MetadataExtraAtoms = storedExtra
+		case rowExists:
 			snap.Processing.MetadataExtraAtoms = h.rowExtraAtoms()
-		} else if v, present := os.LookupEnv("PROCESSING_METADATA_EXTRA_ATOMS"); present && v != "" {
-			snap.Processing.MetadataExtraAtoms = strings.TrimSpace(v)
+		default:
+			if v, present := os.LookupEnv("PROCESSING_METADATA_EXTRA_ATOMS"); present && v != "" {
+				snap.Processing.MetadataExtraAtoms = strings.TrimSpace(v)
+			}
 		}
 	}
 	return nil

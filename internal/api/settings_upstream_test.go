@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 )
@@ -139,5 +140,50 @@ func TestSettingsUpstreamPinFreezeKeepsDurableRow(t *testing.T) {
 	}
 	if up2 != "true" || ex2 != "clear" {
 		t.Fatalf("missing-row stored settings = %q/%q, want the env pin true/clear (first save persists the pin)", up2, ex2)
+	}
+}
+
+// TestSettingsUpstreamPinFreezePrefersYAMLValue pins the pin-freeze
+// precedence for a pinned key the FILE actively manages: a valid YAML
+// value is authoritative over both the durable row and the env value, so
+// an unrelated save persists the YAML preference instead of the env pin.
+func TestSettingsUpstreamPinFreezePrefersYAMLValue(t *testing.T) {
+	// The env pins DIFFER from the YAML values below, so a freeze that
+	// wrote the env value would be visible in the stored row.
+	t.Setenv("PROCESSING_METADATA_UPSTREAM_ONLY", "true")
+	t.Setenv("PROCESSING_METADATA_EXTRA_ATOMS", "clear")
+	db := newSettingsTestDB(t)
+	h := newSettingsTestService(t, db)
+
+	// Write the durable config file with the operator's YAML preferences:
+	// upstream-only OFF and extra atoms preserve.
+	cfgPath := h.svc.Config.ConfigPath()
+	if cfgPath == "" {
+		t.Fatal("config path empty")
+	}
+	yaml := "" +
+		"processing:\n" +
+		"  metadata_upstream_only: false\n" +
+		"  metadata_extra_atoms: preserve\n"
+	if err := os.WriteFile(cfgPath, []byte(yaml), 0o600); err != nil {
+		t.Fatalf("write config file: %v", err)
+	}
+
+	// An unrelated save (region) must persist the YAML values, not the
+	// env pins and not a (missing) row.
+	req := httptest.NewRequest("PUT", "/api/settings", strings.NewReader(`{"region":"ca"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	buildSettingsRouter(h).ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("unrelated pinned save = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var upstream, extra string
+	if err := db.QueryRow("SELECT metadata_upstream_only, metadata_extra_atoms FROM settings WHERE id = 1").Scan(&upstream, &extra); err != nil {
+		t.Fatal(err)
+	}
+	if upstream != "false" || extra != "preserve" {
+		t.Fatalf("stored settings = %q/%q, want the YAML values false/preserve (a pinned key the file manages freezes from YAML, not the env pin)", upstream, extra)
 	}
 }

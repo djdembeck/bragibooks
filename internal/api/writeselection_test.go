@@ -608,3 +608,26 @@ func TestBuildEngineJobUpstreamOnlyPresentChaptersWrites(t *testing.T) {
 		t.Fatalf("pinned chapters = %s, want the explicit-empty clear (an operator pin wins over upstream-only)", jf2.Chapters)
 	}
 }
+
+// TestLoadSnapshotForQueueOverrideReadErrorSurfaces: a query/scan failure
+// on the per-book upstream_override column is NOT the same as SQL NULL —
+// the enqueue stops and reports the read failure instead of silently
+// queueing under the global default-on policy.
+func TestLoadSnapshotForQueueOverrideReadErrorSurfaces(t *testing.T) {
+	h, svc := newTestJobsHandler(t)
+	svc.proc = testProcessor(svc.proc)
+	bookID := seedTestBook(t, h.svc.DB, 1, "Book One")
+	seedSnapshot(t, h.svc.DB, bookID)
+
+	// Drop the override column so the SELECT fails deterministically.
+	if _, err := h.svc.DB.Exec(`ALTER TABLE books DROP COLUMN upstream_override`); err != nil {
+		t.Fatalf("drop upstream_override: %v", err)
+	}
+	_, err := svc.loadSnapshotForQueue(bookID, svc.proc.QueueSnapshot())
+	if err == nil {
+		t.Fatal("loadSnapshotForQueue = nil error, want the override read failure surfaced")
+	}
+	if !strings.Contains(err.Error(), "read upstream override") {
+		t.Fatalf("error = %v, want the contextual override read failure", err)
+	}
+}

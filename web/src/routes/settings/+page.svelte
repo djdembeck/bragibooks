@@ -1191,7 +1191,7 @@
 									name="chapters_policy"
 									checked={chapterPolicy === 'write'}
 									value="write"
-									disabled={chaptersPinned}
+									disabled={chaptersPinned || upstreamOnlyOn}
 									onchange={() => settings && (settings.metadata_chapters = 'write')}
 								/>
 								<span>Write chapters</span>
@@ -1203,7 +1203,7 @@
 									name="chapters_policy"
 									checked={chapterPolicy === 'preserve'}
 									value="preserve"
-									disabled={chaptersPinned}
+									disabled={chaptersPinned || upstreamOnlyOn}
 									onchange={() => settings && (settings.metadata_chapters = 'preserve')}
 								/>
 								<span>Preserve existing chapters</span>
@@ -1212,6 +1212,14 @@
 								<p class="settings-help">
 									The chapter policy is set by the deployment
 									(PROCESSING_METADATA_CHAPTERS) and cannot be changed here.
+								</p>
+							{/if}
+							{#if upstreamOnlyOn && !chaptersPinned}
+								<p class="settings-help">
+									Upstream metadata only is on, so the chapter policy is not
+									applied: jobs write the matched edition's chapters, or
+									remove them when the record carries none. The saved choice
+									still applies to jobs that turn the setting off.
 								</p>
 							{/if}
 							<p class="settings-help">

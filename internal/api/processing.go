@@ -534,7 +534,13 @@ func (s *ProcessingService) loadSnapshotForQueue(bookID int64, que audio.QueueSn
 	// settings freeze below share one value.
 	var bookUpstream *bool
 	var up sql.NullInt64
-	if err := s.db.QueryRow("SELECT upstream_override FROM books WHERE id = ?", bookID).Scan(&up); err == nil && up.Valid {
+	if err := s.db.QueryRow("SELECT upstream_override FROM books WHERE id = ?", bookID).Scan(&up); err != nil {
+		// A query/scan failure is NOT the same as SQL NULL: a book that
+		// explicitly opted out must not silently queue under the global
+		// default-on policy. Stop the enqueue and report the read failure.
+		return nil, fmt.Errorf("read upstream override for book %d: %w", bookID, err)
+	}
+	if up.Valid {
 		b := up.Int64 != 0
 		bookUpstream = &b
 	}
@@ -713,6 +719,9 @@ func (s *ProcessingService) loadSnapshotForQueue(bookID int64, que audio.QueueSn
 			}
 			if s.Year != "" {
 				put("year", s.Year)
+			}
+			if s.Publisher != "" {
+				put("publisher", s.Publisher)
 			}
 		}
 	}

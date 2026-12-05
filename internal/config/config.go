@@ -481,6 +481,60 @@ func (cm *ConfigManager) StoredMetadataSelection() (fields *[]string, chapters s
 	return
 }
 
+// StoredMetadataUpstreamExtra reads the durable config file's
+// metadata_upstream_only and metadata_extra_atoms values (the same store
+// the Settings save persists through). A nil pointer / empty string means
+// "the file says nothing about the key" (the settings row is the durable
+// value); a present value is authoritative over a stale row. upstreamOK /
+// extraOK report that the file's value is valid (ABSENT counts as OK: an
+// absent key is the documented default, not an unreadable value); a
+// present malformed value leaves the value at its default AND its OK flag
+// false, so a caller that freezes a pinned key can preserve the durable
+// row's current value instead of writing a silently converted one.
+func (cm *ConfigManager) StoredMetadataUpstreamExtra() (upstream *bool, extra string, upstreamOK, extraOK bool) {
+	upstream = nil
+	extra = ""
+	upstreamOK = true
+	extraOK = true
+	path := cm.configPath
+	if path == "" {
+		return
+	}
+	m := parseYAMLMap(mustReadFile(path))
+	if m == nil {
+		return
+	}
+	if proc, ok := m["processing"].(map[string]any); ok {
+		if v, present := proc["metadata_upstream_only"]; present {
+			switch b := v.(type) {
+			case bool:
+				upstream = &b
+			case string:
+				switch strings.TrimSpace(b) {
+				case "true":
+					t := true
+					upstream = &t
+				case "false":
+					f := false
+					upstream = &f
+				default:
+					upstreamOK = false
+				}
+			default:
+				upstreamOK = false
+			}
+		}
+		if v, present := proc["metadata_extra_atoms"]; present {
+			if s, ok := v.(string); ok {
+				extra = s
+			} else {
+				extraOK = false
+			}
+		}
+	}
+	return
+}
+
 // StoredMetadataKeyPresent reports whether the durable config file
 // carries a value for each metadata key at all (a present MALFORMED
 // value is "present": the typed loader discarded it, so the file has

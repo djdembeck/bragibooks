@@ -457,6 +457,22 @@ describe('settings metadata write selection rendering', () => {
 		expect(target.textContent).toContain('PROCESSING_METADATA_FIELDS');
 		expect(target.textContent).toContain('PROCESSING_METADATA_CHAPTERS');
 	});
+
+	it('disables the chapter policy while upstream-only is on and re-enables it when off', async () => {
+		await mountWith(null);
+		const upstream = target.querySelector<HTMLInputElement>('#metadata_upstream_only')!;
+		expect(upstream.checked).toBe(true);
+		const radios = [...target.querySelectorAll<HTMLInputElement>('input[name=chapters_policy]')];
+		expect(radios.length).toBe(2);
+		for (const r of radios)
+			expect(r.disabled).toBe(true);
+		expect(target.textContent).toContain('Upstream metadata only is on, so the chapter policy is not');
+		upstream.checked = false;
+		upstream.dispatchEvent(new Event('change', { bubbles: true }));
+		flushSync();
+		for (const r of radios)
+			expect(r.disabled).toBe(false);
+	});
 });
 
 // The repair list (profiles the current engine rejects) is server-derived:
