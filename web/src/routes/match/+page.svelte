@@ -474,7 +474,11 @@
 			// Title search fallback. A leading volume ordinal ("01 Apex …")
 			// drowns the term in upstream's many "01"-titled books, so when
 			// the full query yields no confident hit, retry with the ordinal
-			// stripped: the term alone searches properly.
+			// stripped: the term alone searches properly. The retry scores
+			// against the CORE query, not the decorated title: the ordinal
+			// is search noise, not title content, so a longer correct hit
+			// ("Apex Shifter Omnibus: A Shifter Romance") must not lose the
+			// containment gate on the ordinal token.
 			const fullQuery = stripExtension(candidate.title);
 			let hits = await searchBooks(fullQuery);
 			if (seq !== candidate.seq) return;
@@ -488,7 +492,7 @@
 				if (coreQuery && coreQuery !== fullQuery) {
 					hits = await searchBooks(coreQuery);
 					if (seq !== candidate.seq) return;
-					best = bestContainedHit(candidate.title, hits, candidate.sourceAuthors);
+					best = bestContainedHit(coreQuery, hits, candidate.sourceAuthors);
 				}
 			}
 			candidate.searchResults = hits;
@@ -527,8 +531,16 @@
 		sourceAuthors: string[] = []
 	): AudiobookDBBook | null {
 		const srcTokens = titleTokens(sourceTitle);
-		for (const author of sourceAuthors) {
-			for (const token of titleTokens(author)) srcTokens.delete(token);
+		// Strip an author credit only when it is PREFIXED to the title
+		// ("Micky Carre - Love the Bombshells 2"): the credit must appear at
+		// the start of the source title, so a title word that merely happens
+		// to match an author name ("Love the Bombshells 2" with author
+		// "Love") is not silently dropped from the containment score.
+		if (sourceAuthors.length > 0) {
+			const prefix = authorPrefix(sourceTitle, sourceAuthors);
+			if (prefix) {
+				for (const token of titleTokens(prefix)) srcTokens.delete(token);
+			}
 		}
 		if (srcTokens.size === 0) return null;
 		const sourceOrdinal = titleOrdinal(sourceTitle);
@@ -539,11 +551,14 @@
 			if (hitTokens.size === 0) continue;
 			// A source that asserts a position number must land on a record
 			// carrying the SAME number: "Starship Tigress 3" is not the
-			// series' book 1 (an unnumbered record reads as book 1). A
-			// record carrying a number the source does not assert is extra
-			// catalog detail, not a disagreement.
+			// series' book 1 (an unnumbered record reads as book 1). The
+			// catalog's own series position decides when the hit's TITLE
+			// omits the number; a title-only record with no number reads as
+			// book 1. A record carrying a number the source does not assert
+			// is extra catalog detail, not a disagreement.
 			if (sourceOrdinal !== null) {
-				if ((titleOrdinal(hit.title) ?? 1) !== sourceOrdinal) continue;
+				const hitOrdinal = titleOrdinal(hit.title) ?? catalogSeriesPosition(hit);
+				if (hitOrdinal !== sourceOrdinal) continue;
 			}
 			const inter = setIntersection(srcTokens, hitTokens);
 			const smaller = Math.min(srcTokens.size, hitTokens.size);
@@ -561,6 +576,37 @@
 			best = hit;
 		}
 		return best;
+	}
+
+	/** The source title's leading author-credit prefix when one of the
+	 *  source's author names opens the title ("Micky Carre - …"), else null.
+	 *  A credit that only appears mid-title is part of the title and is not
+	 *  stripped. */
+	function authorPrefix(sourceTitle: string, sourceAuthors: string[]): string | null {
+		const trimmed = sourceTitle.trim();
+		for (const author of sourceAuthors) {
+			const name = author.trim().toLowerCase();
+			if (!name) continue;
+			if (!trimmed.toLowerCase().startsWith(name)) continue;
+			const rest = trimmed.slice(name.length);
+			// A credit prefix is followed by a separator (" - ", ": ", " — ")
+			// or ends the title; bare adjacency would eat a title word that
+			// happens to continue the author name.
+			if (rest === '' || /^\s*[-–—:]\s*/.test(rest)) {
+				return trimmed.slice(0, name.length);
+			}
+		}
+		return null;
+	}
+
+	/** The catalog's series position for a hit when its relation carries
+	 *  one (AudiobookDB books carry `series[].position`); null when the
+	 *  hit has no series relation or no usable position. */
+	function catalogSeriesPosition(hit: AudiobookDBBook): number | null {
+		const positions = (hit.series ?? [])
+			.map((entry) => entry?.position)
+			.filter((position): position is number => typeof position === 'number' && position > 0);
+		return positions.length > 0 ? positions[0]! : null;
 	}
 
 	/** How many of the source's author credits the hit's author credits

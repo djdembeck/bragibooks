@@ -432,6 +432,54 @@ func TestCreateBooksReusesExistingSource(t *testing.T) {
 	}
 }
 
+// TestCreateBooksMatchesHistoricalUncleanedPath pins the reviewer's
+// historical-path finding: a row stored with an uncleaned spelling (e.g.
+// "/library/series/../book.m4b") still matches a re-add that sends the
+// cleaned form, so the duplicate guard does not miss it.
+func TestCreateBooksMatchesHistoricalUncleanedPath(t *testing.T) {
+	h := newTestHandlerWithJobs(t)
+	clean := "/library/book.m4b"
+	uncleaned := "/library/series/../book.m4b"
+
+	// Seed a historical row with the uncleaned spelling directly.
+	if _, err := h.svc.DB.Exec(
+		`INSERT INTO books (title, src_path, release_date, status, created_at, updated_at)
+		 VALUES (?, ?, '', 'pending', datetime('now'), datetime('now'))`,
+		"Old Book", uncleaned,
+	); err != nil {
+		t.Fatalf("seed historical book: %v", err)
+	}
+
+	book := postBook(t, h, clean)
+	if book.ID != 1 {
+		t.Fatalf("re-add created book %d; want the existing book 1", book.ID)
+	}
+	var count int
+	if err := h.svc.DB.QueryRow("SELECT COUNT(*) FROM books").Scan(&count); err != nil {
+		t.Fatalf("count books: %v", err)
+	}
+	if count != 1 {
+		t.Errorf("books = %d; want 1 (cleaned re-add must match the uncleaned row)", count)
+	}
+}
+
+// TestCreateBooksRejectsEmptySrcPath pins the reviewer's empty-path
+// finding: an empty src_path is rejected with 400 instead of being stored
+// as the working directory.
+func TestCreateBooksRejectsEmptySrcPath(t *testing.T) {
+	h := newTestHandlerWithJobs(t)
+	reqBody, err := json.Marshal(CreateBooksRequest{Books: []CreateBookEntry{{SrcPath: ""}}})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	req := httptest.NewRequest("POST", "/api/books", bytes.NewReader(reqBody))
+	w := httptest.NewRecorder()
+	h.CreateBooks(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("empty src_path status = %d; want 400 — body: %s", w.Code, w.Body.String())
+	}
+}
+
 // TestCreateBooksDedupesWithinOneRequest pins the same guard inside a
 // single batch: a request that lists the same path twice yields one row.
 func TestCreateBooksDedupesWithinOneRequest(t *testing.T) {

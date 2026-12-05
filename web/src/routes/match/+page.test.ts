@@ -572,6 +572,160 @@ describe('match ASIN fast path', () => {
 		expect(callsWith('/search/books/')).toContain('/search/books/EXnC783FJgNw?include=releases,people,series,images,external,genres');
 	});
 
+	it('scores retry hits against the core query, not the decorated title', async () => {
+		// A longer correct hit ("Apex Shifter Omnibus: A Shifter Romance")
+		// shares only three of four tokens with the decorated title
+		// "01 Apex Shifter Omnibus" (the ordinal is noise). Scoring against
+		// the CORE query lets the retry select it; scoring against the full
+		// title would cap it at 0.75 and leave the row unselected.
+		const longer = { id: 'longer1', title: 'Apex Shifter Omnibus: A Shifter Romance', people: [], series: [] };
+		const pendingBook = {
+			id: 7,
+			title: '01 Apex Shifter Omnibus',
+			src_path: '/in/01.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent((path.split('query=')[1] ?? '').split('&')[0]);
+				return { results: query === 'Apex Shifter Omnibus' ? [{ type: 'books', data: longer }] : [] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return longer;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Apex Shifter Omnibus', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		await mountAndSettle();
+		expect(callsWith('/search/books/')).toContain('/search/books/longer1?include=releases,people,series,images,external,genres');
+	});
+
+	it('uses the catalog series position when the hit title omits the number', async () => {
+		// "Starship Tigress 3" with a catalog record whose TITLE carries no
+		// number but whose series relation says position 3 must still match:
+		// the ordinal gate falls back to the catalog position, not book 1.
+		const hit = { id: 's3', title: 'Starship Tigress', people: [], series: [{ seriesId: 'st', position: 3 }] };
+		const pendingBook = {
+			id: 7,
+			title: 'Starship Tigress 3',
+			src_path: '/in/st3.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: hit }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return hit;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Starship Tigress', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		await mountAndSettle();
+		expect(callsWith('/search/books/')).toContain('/search/books/s3?include=releases,people,series,images,external,genres');
+	});
+
+	it('keeps a mid-title author word in the containment score', async () => {
+		// Source title "Love the Bombshells 2" with author credit "Love"
+		// (mid-title, not a prefix): the word stays in the score, so a hit
+		// missing it ("The Bombshells 2") is not auto-selected.
+		// The hit carries EXTRA title tokens ("…: A Base Building
+		// Adventure"): under the old strip the author word "Love" left the
+		// source tokens and the hit scored 3/3 = 1.0 (auto-selected); under
+		// the prefix-only strip "love" stays and the hit scores 3/4 = 0.75
+		// (not selected). inter/smaller only discriminates when the hit has
+		// tokens the source lacks, so the hit must be longer than the title.
+		const hit = { id: 'tb2x', title: 'The Bombshells 2: A Base Building Adventure', people: [{ role: { name: 'Author' }, person: { id: 'p1', name: 'Love' } }], series: [] };
+		const pendingBook = {
+			id: 7,
+			title: 'Love the Bombshells 2',
+			src_path: '/in/l2.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			source_authors: ['love'],
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: hit }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			return {};
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => getMock.mock.calls.some((c) => (c[0] as string).startsWith('/search?')),
+			{ timeout: 4000, interval: 5 }
+		);
+		// "Love" is part of the title, not a stripped prefix: the hit's extra
+		// tokens make containment 3/4 = 0.75 < 0.9, so the row stays
+		// unselected (the old strip would have auto-selected it at 1.0).
+		expect(callsWith('/search/books/')).toEqual([]);
+	});
+
 	it('prefers the source\'s author over a same-title record', async () => {
 		// "Escaping Gravity" has two catalog records: Lori Garver's (the
 		// only hit the title search returns) and Bruce Sentar's. The source's
@@ -662,8 +816,14 @@ describe('match ASIN fast path', () => {
 			}
 			return {};
 		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
 		await new Promise<void>((r) => setTimeout(r, 0));
-		await new Promise<void>((r) => setTimeout(r, 100));
+		await vi.waitUntil(
+			() => getMock.mock.calls.some((c) => (c[0] as string).startsWith('/search?')),
+			{ timeout: 4000, interval: 5 }
+		);
 		// The single hit (the series' book 1) is NOT selected: no confident
 		// match, so the title path stops at "No close title match".
 		expect(callsWith('/search/books/')).toEqual([]);

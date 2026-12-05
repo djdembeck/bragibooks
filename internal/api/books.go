@@ -666,27 +666,35 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 
 		// The same source file must not become a second queue item: a
 		// re-add of an already-imported path reuses its existing book
-		// instead of inserting a duplicate row. The IN covers a historical
-		// row stored with an uncleaned path while the request sends the
-		// cleaned form (or vice versa).
+		// instead of inserting a duplicate row. The lookup compares BOTH
+		// spellings of the incoming path (raw and cleaned) against the
+		// stored path in cleaned form, so a historical row stored with an
+		// uncleaned spelling still matches.
+		if strings.TrimSpace(entry.SrcPath) == "" {
+			writeError(w, http.StatusBadRequest, "src_path is required")
+			return
+		}
 		srcPath := filepath.Clean(entry.SrcPath)
-		var existingID int64
-		err := h.svc.DB.QueryRow(
-			"SELECT id FROM books WHERE src_path IN (?, ?) ORDER BY id LIMIT 1",
-			entry.SrcPath, srcPath,
-		).Scan(&existingID)
-		if err == nil {
+		existingID, found, err := h.findBookBySrcPath(entry.SrcPath, srcPath)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("find existing book: %v", err))
+			return
+		}
+		if found {
 			book, err := h.getBook(existingID)
 			if err != nil {
 				writeError(w, http.StatusInternalServerError, fmt.Sprintf("get existing book: %v", err))
 				return
 			}
-			created = append(created, *book)
-			continue
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			writeError(w, http.StatusInternalServerError, fmt.Sprintf("find existing book: %v", err))
-			return
+			if book == nil {
+				// The row vanished between the lookup and the read (a
+				// concurrent delete): fall through and insert a fresh one
+				// rather than dereferencing a nil book.
+				existingID, found = 0, false
+			} else {
+				created = append(created, *book)
+				continue
+			}
 		}
 
 		res, err := h.svc.DB.Exec(
@@ -1327,6 +1335,38 @@ func (h *Handler) getPeopleByBookID(bookID int64) ([]models.Person, error) {
 		people = append(people, p)
 	}
 	return people, rows.Err()
+}
+
+// findBookBySrcPath locates an existing book for a source path. It matches
+// the stored path against BOTH spellings of the incoming path (raw and
+// filepath.Clean'd) AND against every stored path in cleaned form, so a
+// historical row saved with an uncleaned spelling still matches a re-add
+// that sends the cleaned form (or vice versa). found is false when no row
+// matches; the cleaned comparison is done in Go because the SQL driver has
+// no filepath function.
+func (h *Handler) findBookBySrcPath(rawSrc, cleanSrc string) (int64, bool, error) {
+	rows, err := h.svc.DB.Query("SELECT id, src_path FROM books")
+	if err != nil {
+		return 0, false, err
+	}
+	defer rows.Close()
+	var firstID int64
+	found := false
+	for rows.Next() {
+		var id int64
+		var stored string
+		if err := rows.Scan(&id, &stored); err != nil {
+			return 0, false, err
+		}
+		matches := stored == rawSrc || stored == cleanSrc || filepath.Clean(stored) == cleanSrc
+		if matches && !found {
+			firstID, found = id, true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, false, err
+	}
+	return firstID, found, nil
 }
 
 // scanBooks reads rows from a book query and returns a slice of books.
