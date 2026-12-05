@@ -29,7 +29,7 @@ func TestQueueJobNoneSelectedFreezesNonNilEmptySelection(t *testing.T) {
 	}
 
 	noneSel := []string{}
-	svc.proc.ApplyWriteSelection(&noneSel, audio.ChaptersPolicyValuePreserve)
+	svc.proc.ApplyWriteSelection(&noneSel, audio.ChaptersPolicyValuePreserve, nil, "")
 	jobID, err := svc.QueueJob(context.Background(), bookID, []string{srcPath}, queueDestination{}, "")
 	if err != nil {
 		t.Fatalf("QueueJob (none-selected): %v", err)

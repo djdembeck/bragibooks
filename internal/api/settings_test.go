@@ -56,6 +56,8 @@ func newSettingsTestDB(t *testing.T) *sql.DB {
 			indexing_enabled BOOLEAN NOT NULL DEFAULT 0,
 			metadata_fields TEXT NOT NULL DEFAULT '',
 			metadata_chapters TEXT NOT NULL DEFAULT 'write',
+			metadata_upstream_only TEXT NOT NULL DEFAULT '',
+			metadata_extra_atoms TEXT NOT NULL DEFAULT '',
 			file_mode TEXT NOT NULL DEFAULT 'copy',
 			created_at TEXT DEFAULT (datetime('now')),
 			updated_at TEXT DEFAULT (datetime('now'))
@@ -1129,7 +1131,7 @@ func TestSettingsBinarySwapRevalidatesSchemesAgainstCandidate(t *testing.T) {
 	script := `#!/bin/sh
 if [ "$1" = "--version" ]; then echo "m4b-merge 2.3.1"; exit 0; fi
 if [ "$1" = "--capabilities" ]; then
-  echo '{"schema_version":1,"resolver_version":"3","default_path_format":"{title}","path_tokens":[{"name":"book_id","value":"b","example":"B"},{"name":"metadata_id","value":"m","example":"M"},{"name":"authors","value":"a","example":"A"},{"name":"narrators","value":"n","example":"N"},{"name":"author","value":"a","example":"A"},{"name":"asin","value":"s","example":"B08XYZ1234"},{"name":"release_id","value":"r","example":"rel123abc456"},{"name":"title","value":"t","example":"T"}],"field_policies":{"values":["write","preserve","clear"],"scalar_fields":["title","subtitle","authors","narrators","series","description","genres","year"]},"cover_policies":{"constraint":"str","variants":["write_url","preserve","clear"]},"chapter_policies":{"constraint":"str","variants":["write","preserve","clear"]}}'
+  echo '{"schema_version":1,"resolver_version":"3","default_path_format":"{title}","path_tokens":[{"name":"book_id","value":"b","example":"B"},{"name":"metadata_id","value":"m","example":"M"},{"name":"authors","value":"a","example":"A"},{"name":"narrators","value":"n","example":"N"},{"name":"author","value":"a","example":"A"},{"name":"asin","value":"s","example":"B08XYZ1234"},{"name":"release_id","value":"r","example":"rel123abc456"},{"name":"title","value":"t","example":"T"}],"field_policies":{"values":["write","preserve","clear"],"scalar_fields":["title","subtitle","authors","narrators","series","description","genres","year","publisher"]},"cover_policies":{"constraint":"str","variants":["write_url","preserve","clear"]},"chapter_policies":{"constraint":"str","variants":["write","preserve","clear"]}, "extra_atom_policies": {"constraint": "str", "variants": ["preserve", "clear"]}}'
   exit 0
 fi
 exit 0

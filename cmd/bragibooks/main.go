@@ -175,7 +175,7 @@ func main() {
 	// The queue-time snapshot reads the selection from the processor, so
 	// the DB/YAML/env-loaded value must be published before the first job
 	// is enqueued (ApplyConfig alone only refreshes on a settings save).
-	processor.ApplyWriteSelection(cfg.Processing.MetadataFields, cfg.Processing.MetadataChapters)
+	processor.ApplyWriteSelection(cfg.Processing.MetadataFields, cfg.Processing.MetadataChapters, cfg.Processing.MetadataUpstreamOnly, cfg.Processing.MetadataExtraAtoms)
 
 	// Install the engine's path-format token vocabulary (the engine
 	// resolves {book_id}, {asin}, {release_id}, and the people tokens)
@@ -700,13 +700,14 @@ func loadSettingsFromDB(database *sql.DB, cfgMgr *config.ConfigManager) {
 	var numCPUs int
 	var endpointEnabled int
 	var indexingEnabled int
-	var metadataFields, metadataChapters, fileMode string
+	var metadataFields, metadataChapters, fileMode, metadataUpstreamOnly, metadataExtraAtoms string
 
 	err := database.QueryRow(`
 		SELECT m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, audiobookdb_api_key, audiobookdb_base_url, api_enabled, api_key_digest, indexing_enabled,
-		       COALESCE(metadata_fields, ''), COALESCE(metadata_chapters, 'write'), COALESCE(file_mode, 'copy')
+		       COALESCE(metadata_fields, ''), COALESCE(metadata_chapters, 'write'), COALESCE(file_mode, 'copy'),
+		       COALESCE(metadata_upstream_only, ''), COALESCE(metadata_extra_atoms, '')
 		FROM settings WHERE id = 1
-	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &endpointEnabled, &endpointKeyDigest, &indexingEnabled, &metadataFields, &metadataChapters, &fileMode)
+	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &endpointEnabled, &endpointKeyDigest, &indexingEnabled, &metadataFields, &metadataChapters, &fileMode, &metadataUpstreamOnly, &metadataExtraAtoms)
 	if err != nil {
 		log.Printf("Warning: could not load settings from DB: %v", err)
 		return
@@ -793,6 +794,31 @@ func loadSettingsFromDB(database *sql.DB, cfgMgr *config.ConfigManager) {
 	}
 	if !yamlKeys["processing.file_mode"] && os.Getenv("PROCESSING_FILE_MODE") == "" && fileMode != "" {
 		cfg.Processing.FileMode = fileMode
+	}
+	// Upstream-metadata-only (#upstream): '' is the documented default
+	// (on — an absent stored value reads as true at every consumer), so an
+	// empty column leaves the config's nil (default) untouched. "true"/
+	// "false" are the only stored spellings; anything else is a corrupt
+	// row value: log it and keep the default rather than refuse every
+	// queue.
+	if !yamlKeys["processing.metadata_upstream_only"] && os.Getenv("PROCESSING_METADATA_UPSTREAM_ONLY") == "" && metadataUpstreamOnly != "" {
+		switch metadataUpstreamOnly {
+		case "true":
+			b := true
+			cfg.Processing.MetadataUpstreamOnly = &b
+		case "false":
+			b := false
+			cfg.Processing.MetadataUpstreamOnly = &b
+		default:
+			log.Printf("Warning: settings.metadata_upstream_only holds %q; keeping the default (on)", metadataUpstreamOnly)
+		}
+	}
+	if !yamlKeys["processing.metadata_extra_atoms"] && os.Getenv("PROCESSING_METADATA_EXTRA_ATOMS") == "" && metadataExtraAtoms != "" {
+		if metadataExtraAtoms == "preserve" || metadataExtraAtoms == "clear" {
+			cfg.Processing.MetadataExtraAtoms = metadataExtraAtoms
+		} else {
+			log.Printf("Warning: settings.metadata_extra_atoms holds %q; keeping the default (preserve)", metadataExtraAtoms)
+		}
 	}
 }
 

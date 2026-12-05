@@ -54,6 +54,25 @@ func TestBuildEngineJobSelectionTitleOnly(t *testing.T) {
 	}
 }
 
+func TestBuildEngineJobUpstreamOnlyAndExtraAtoms(t *testing.T) {
+	snap := BookSnapshot{BookID: 7, Title: "Upstream Title", Authors: []string{"A"}}
+	upstreamOnly := true
+	sel := &WriteSelection{UpstreamOnly: &upstreamOnly, ExtraAtoms: "clear"}
+	jf, _, err := buildEngineJob(context.Background(), jobArgs{SrcPaths: []string{"/tmp/in.m4a"}, Snapshot: &snapshotJSON{Selection: sel}}, "job-upstream", snap, t.TempDir(), "{title}")
+	if err != nil {
+		t.Fatalf("buildEngineJob: %v", err)
+	}
+	if jf.Policies.Title != audio.WritePolicyValueWrite || jf.Policies.Authors != audio.WritePolicyValueWrite {
+		t.Fatalf("present upstream policies = %+v, want title/authors write", jf.Policies)
+	}
+	if jf.Policies.Subtitle != audio.WritePolicyValueClear {
+		t.Fatalf("blank upstream subtitle policy = %q, want clear", jf.Policies.Subtitle)
+	}
+	if jf.ExtraAtoms != "clear" {
+		t.Fatalf("extra_atoms = %q, want clear", jf.ExtraAtoms)
+	}
+}
+
 // TestBuildEngineJobSelectionTrimsStoredFieldNames pins the normalization
 // contract: a stored selection whose field names carry padding (startup
 // validation trims, so a legacy/hand-edited value can) must be applied via
@@ -199,22 +218,62 @@ func TestLoadSnapshotForQueueFreezesSelection(t *testing.T) {
 	bookID := seedTestBook(t, h.svc.DB, 1, "Book One")
 	seedSnapshot(t, h.svc.DB, bookID)
 
-	// No saved selection: the queue-time snapshot carries NO selection
-	// (byte-identical to the pre-selection shape) and the worker derives
-	// the all-supported-available baseline.
+	// No saved selection: the queue-time snapshot carries a selection
+	// with UpstreamOnly=true (the documented default ON), so the worker
+	// derives the upstream-only policies (write when present, clear when
+	// absent).
 	snap, err := svc.loadSnapshotForQueue(bookID, svc.proc.QueueSnapshot())
 	if err != nil {
 		t.Fatalf("loadSnapshotForQueue (default): %v", err)
 	}
-	if snap == nil || snap.Selection != nil {
-		t.Fatalf("default queue snapshot selection = %#v, want nil (no explicit selection)", snap)
+	if snap == nil || snap.Selection == nil {
+		t.Fatalf("default queue snapshot selection = %#v, want present (upstream default ON)", snap)
+	}
+	if snap.Selection.UpstreamOnly == nil || !*snap.Selection.UpstreamOnly {
+		t.Fatalf("default queue snapshot UpstreamOnly = %#v, want true (documented default ON)", snap.Selection.UpstreamOnly)
+	}
+
+	// An explicit per-book false overrides the global default and must
+	// survive persistence in the queued args (pointer false is not omitted).
+	if _, err := h.svc.DB.Exec("UPDATE books SET upstream_override = 0 WHERE id = ?", bookID); err != nil {
+		t.Fatalf("set per-book false override: %v", err)
+	}
+	perBookFalse, err := svc.loadSnapshotForQueue(bookID, svc.proc.QueueSnapshot())
+	if err != nil {
+		t.Fatalf("loadSnapshotForQueue (per-book false): %v", err)
+	}
+	if perBookFalse.Selection == nil || perBookFalse.Selection.UpstreamOnly == nil || *perBookFalse.Selection.UpstreamOnly {
+		t.Fatalf("per-book false frozen selection = %#v, want non-nil false", perBookFalse.Selection)
+	}
+	argsJSON, err := json.Marshal(perBookFalse)
+	if err != nil {
+		t.Fatalf("marshal frozen job args: %v", err)
+	}
+	var roundTripped snapshotJSON
+	if err := json.Unmarshal(argsJSON, &roundTripped); err != nil {
+		t.Fatalf("unmarshal frozen job args: %v", err)
+	}
+	if roundTripped.Selection == nil || roundTripped.Selection.UpstreamOnly == nil || *roundTripped.Selection.UpstreamOnly {
+		t.Fatalf("round-tripped upstream_only = %#v, want explicit false", roundTripped.Selection)
+	}
+
+	// NULL follows the same queue-time global setting (true by default).
+	if _, err := h.svc.DB.Exec("UPDATE books SET upstream_override = NULL WHERE id = ?", bookID); err != nil {
+		t.Fatalf("reset per-book override: %v", err)
+	}
+	global, err := svc.loadSnapshotForQueue(bookID, svc.proc.QueueSnapshot())
+	if err != nil {
+		t.Fatalf("loadSnapshotForQueue (global fallback): %v", err)
+	}
+	if global.Selection == nil || global.Selection.UpstreamOnly == nil || !*global.Selection.UpstreamOnly {
+		t.Fatalf("global fallback upstream_only = %#v, want true", global.Selection)
 	}
 
 	// An explicit selection freezes into the snapshot: title-only writes
 	// the title, cover is not selected so it preserves, chapters follow
 	// the saved chapter policy.
 	titleOnly := []string{"title"}
-	svc.proc.ApplyWriteSelection(&titleOnly, audio.ChaptersPolicyValuePreserve)
+	svc.proc.ApplyWriteSelection(&titleOnly, audio.ChaptersPolicyValuePreserve, nil, "")
 	snap, err = svc.loadSnapshotForQueue(bookID, svc.proc.QueueSnapshot())
 	if err != nil {
 		t.Fatalf("loadSnapshotForQueue (title-only): %v", err)
@@ -236,7 +295,7 @@ func TestLoadSnapshotForQueueFreezesSelection(t *testing.T) {
 	// the next queue captures the NEW selection, but the prior value is
 	// unchanged (a fresh load, not a mutation).
 	noneSel := []string{}
-	svc.proc.ApplyWriteSelection(&noneSel, audio.ChaptersPolicyValuePreserve)
+	svc.proc.ApplyWriteSelection(&noneSel, audio.ChaptersPolicyValuePreserve, nil, "")
 	again, err := svc.loadSnapshotForQueue(bookID, svc.proc.QueueSnapshot())
 	if err != nil {
 		t.Fatalf("loadSnapshotForQueue (none): %v", err)
@@ -270,7 +329,7 @@ func TestQueueChaptersPreserveWithDefaultFields(t *testing.T) {
 	seedSnapshot(t, h.svc.DB, bookID)
 
 	// Only the chapter policy is saved; the scalar selection stays nil.
-	svc.proc.ApplyWriteSelection(nil, audio.ChaptersPolicyValuePreserve)
+	svc.proc.ApplyWriteSelection(nil, audio.ChaptersPolicyValuePreserve, nil, "")
 	snap, err := svc.loadSnapshotForQueue(bookID, svc.proc.QueueSnapshot())
 	if err != nil {
 		t.Fatalf("loadSnapshotForQueue (chapters-only): %v", err)
@@ -338,8 +397,10 @@ func TestQueueJobFreezesSelectionInArgs(t *testing.T) {
 		t.Fatalf("QueueJob (default): %v", err)
 	}
 	sel, ok := storedSelection(t, h.svc.DB, jobID)
-	if !ok || sel != nil {
-		t.Fatalf("default stored selection = %#v, want absent", sel)
+	if !ok || sel == nil {
+		t.Fatalf("default stored selection = %#v, want present (upstream default ON)", sel)
+	} else if sel.UpstreamOnly == nil || !*sel.UpstreamOnly {
+		t.Fatalf("default stored selection UpstreamOnly = %#v, want true (documented default ON)", sel.UpstreamOnly)
 	}
 	// The active-job guard refuses a second queue for the same book:
 	// terminate the first job so the next queue captures the new selection.
@@ -349,7 +410,7 @@ func TestQueueJobFreezesSelectionInArgs(t *testing.T) {
 
 	// Explicit title+cover selection freezes into the stored row.
 	titleCover := []string{"title", "cover"}
-	svc.proc.ApplyWriteSelection(&titleCover, audio.ChaptersPolicyValueWrite)
+	svc.proc.ApplyWriteSelection(&titleCover, audio.ChaptersPolicyValueWrite, nil, "")
 	jobID, err = svc.QueueJob(context.Background(), bookID, []string{srcPath}, queueDestination{}, "")
 	if err != nil {
 		t.Fatalf("QueueJob (title+cover): %v", err)
@@ -370,7 +431,7 @@ func TestQueueJobFreezesSelectionInArgs(t *testing.T) {
 
 	// A settings change after queue must NOT mutate the stored row.
 	noneAfter := []string{}
-	svc.proc.ApplyWriteSelection(&noneAfter, audio.ChaptersPolicyValuePreserve)
+	svc.proc.ApplyWriteSelection(&noneAfter, audio.ChaptersPolicyValuePreserve, nil, "")
 	sel, _ = storedSelection(t, h.svc.DB, jobID)
 	if sel.Cover != audio.WritePolicyValueWrite || sel.Chapters != audio.ChaptersPolicyValueWrite {
 		t.Fatalf("stored selection mutated by a later settings change: %+v", sel)

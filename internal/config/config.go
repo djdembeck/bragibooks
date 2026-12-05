@@ -93,6 +93,18 @@ type ProcessingConfig struct {
 	// "preserve" (no chapter mutation; the engine enforces the single
 	// natively-copyable input requirement with a diagnosed error).
 	MetadataChapters string `mapstructure:"metadata_chapters" yaml:"metadata_chapters" json:"metadata_chapters"`
+	// MetadataUpstreamOnly makes the matched AudiobookDB metadata
+	// authoritative: the finished file carries the upstream metadata and
+	// any embedded tag the upstream record does not carry is removed. Nil
+	// (or a present false) is OFF; a present true is ON. When ON, the
+	// per-field selection (MetadataFields) is inactive. Default ON at
+	// every consumer (an absent key reads as true).
+	MetadataUpstreamOnly *bool `mapstructure:"metadata_upstream_only" yaml:"metadata_upstream_only" json:"metadata_upstream_only"`
+	// MetadataExtraAtoms is the engine's non-core atom policy: "" or
+	// "preserve" (the default; every mp4ameta-named atom the engine does
+	// not own is untouched) or "clear" (remove them all, keeping the
+	// freeform processing stamps).
+	MetadataExtraAtoms string `mapstructure:"metadata_extra_atoms" yaml:"metadata_extra_atoms" json:"metadata_extra_atoms"`
 	// FileMode is the output file mode (#523): how the finished .m4b
 	// relates to the source file. "copy" (default) — fresh file, source
 	// kept; "move" — source consumed, no duplicate data; "hardlink" —
@@ -381,9 +393,11 @@ func (cm *ConfigManager) APIEndpointEnvManaged() bool {
 // save ignores the pinned keys, and ReassertMetadataPins keeps the pinned
 // values authoritative in the live config until the operator removes the
 // pin. Mirrors APIEndpointEnvManaged.
-func (cm *ConfigManager) MetadataEnvManaged() (fields, chapters bool) {
+func (cm *ConfigManager) MetadataEnvManaged() (fields, chapters, upstreamOnly, extraAtoms bool) {
 	fields = os.Getenv("PROCESSING_METADATA_FIELDS") != ""
 	chapters = os.Getenv("PROCESSING_METADATA_CHAPTERS") != ""
+	upstreamOnly = os.Getenv("PROCESSING_METADATA_UPSTREAM_ONLY") != ""
+	extraAtoms = os.Getenv("PROCESSING_METADATA_EXTRA_ATOMS") != ""
 	return
 }
 
@@ -413,6 +427,13 @@ func ReassertMetadataPins(cfg *Config) {
 	}
 	if v := os.Getenv("PROCESSING_METADATA_CHAPTERS"); v != "" {
 		cfg.Processing.MetadataChapters = strings.TrimSpace(v)
+	}
+	if v := os.Getenv("PROCESSING_METADATA_UPSTREAM_ONLY"); v != "" {
+		b := strings.TrimSpace(v) == "true"
+		cfg.Processing.MetadataUpstreamOnly = &b
+	}
+	if v := os.Getenv("PROCESSING_METADATA_EXTRA_ATOMS"); v != "" {
+		cfg.Processing.MetadataExtraAtoms = strings.TrimSpace(v)
 	}
 }
 
@@ -468,19 +489,21 @@ func (cm *ConfigManager) StoredMetadataSelection() (fields *[]string, chapters s
 // (no fields key: the settings row is the durable selection) from "the
 // file actively manages the selection" (fields key present: its value,
 // default included, is authoritative over a stale row).
-func (cm *ConfigManager) StoredMetadataKeyPresent() (fields, chapters bool) {
+func (cm *ConfigManager) StoredMetadataKeyPresent() (fields, chapters, upstreamOnly, extraAtoms bool) {
 	path := cm.configPath
 	if path == "" {
-		return false, false
+		return false, false, false, false
 	}
 	m := parseYAMLMap(mustReadFile(path))
 	if m == nil {
-		return false, false
+		return false, false, false, false
 	}
 	proc, _ := m["processing"].(map[string]any)
 	_, f := proc["metadata_fields"]
 	_, c := proc["metadata_chapters"]
-	return f, c
+	_, u := proc["metadata_upstream_only"]
+	_, e := proc["metadata_extra_atoms"]
+	return f, c, u, e
 }
 
 // mustReadFile reads a file's raw bytes; missing files return nil. It is
@@ -786,6 +809,13 @@ func applyEnvPriority(cfg *Config) {
 	if v := envVal("processing.metadata_chapters"); v != "" {
 		cfg.Processing.MetadataChapters = strings.TrimSpace(v)
 	}
+	if v := envVal("processing.metadata_upstream_only"); v != "" {
+		b := strings.TrimSpace(v) == "true"
+		cfg.Processing.MetadataUpstreamOnly = &b
+	}
+	if v := envVal("processing.metadata_extra_atoms"); v != "" {
+		cfg.Processing.MetadataExtraAtoms = strings.TrimSpace(v)
+	}
 	if v := envVal("processing.file_mode"); v != "" {
 		cfg.Processing.FileMode = strings.TrimSpace(v)
 	}
@@ -889,6 +919,10 @@ func overrideKey(target, yamlOnly *Config, key string) {
 		target.Processing.MetadataFields = yamlOnly.Processing.MetadataFields
 	case "processing.metadata_chapters":
 		target.Processing.MetadataChapters = yamlOnly.Processing.MetadataChapters
+	case "processing.metadata_upstream_only":
+		target.Processing.MetadataUpstreamOnly = yamlOnly.Processing.MetadataUpstreamOnly
+	case "processing.metadata_extra_atoms":
+		target.Processing.MetadataExtraAtoms = yamlOnly.Processing.MetadataExtraAtoms
 	case "processing.file_mode":
 		target.Processing.FileMode = yamlOnly.Processing.FileMode
 	}

@@ -93,7 +93,7 @@ type MetadataOverride struct {
 var overrideFieldVocabulary = map[string]bool{
 	"title": true, "subtitle": true, "authors": true, "narrators": true,
 	"series": true, "description": true, "genres": true, "year": true,
-	"cover": true, "chapters": true,
+	"publisher": true, "cover": true, "chapters": true,
 }
 
 // validOverrideField reports whether name is a legal Cleared entry.

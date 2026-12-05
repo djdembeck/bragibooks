@@ -393,7 +393,7 @@ func TestMetadataOverrideEditedChaptersHonorPreserve(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The saved per-field selection says PRESERVE chapters.
-	svc.proc.ApplyWriteSelection(nil, audio.ChaptersPolicyValuePreserve)
+	svc.proc.ApplyWriteSelection(nil, audio.ChaptersPolicyValuePreserve, nil, "")
 	if code := putOverride(t, h, 1, `{"chapters":[{"title":"My Chapter","start_millis":0,"duration_millis":3000}]}`); code != http.StatusOK {
 		t.Fatalf("PUT = %d", code)
 	}
@@ -599,7 +599,7 @@ func TestMetadataOverrideValidationRejects(t *testing.T) {
 		name string
 		body string
 	}{
-		{"unknown cleared field", `{"cleared":["publisher"]}`},
+		{"unknown cleared field", `{"cleared":["not-a-field"]}`},
 		{"year too low", `{"year":999}`},
 		{"year too high", `{"year":10000}`},
 		{"empty chapter title", `{"chapters":[{"title":"","start_millis":1,"duration_millis":1}]}`},

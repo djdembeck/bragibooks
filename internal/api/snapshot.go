@@ -73,6 +73,11 @@ type BookSnapshot struct {
 	Description    string   `json:"description"`
 	Genres         []string `json:"genres"`
 	Year           *int     `json:"year"`
+	// Publisher is the captured publisher (the selected release's publisher
+	// credits, the same release.PublisherName() path the Match evidence
+	// uses). Empty means no publisher was captured. It feeds the engine's
+	// publisher write policy (©pub).
+	Publisher string `json:"publisher"`
 	// CoverFile is a filename under the covers directory: an immutable
 	// local artwork reference. At run time it is staged into the job's
 	// staging root (the engine's asset root) and embedded by local-file
@@ -120,6 +125,9 @@ func (s *BookSnapshot) toSupplied() audio.SuppliedMetadata {
 	if s.Year != nil {
 		y := *s.Year
 		meta.Year = &y
+	}
+	if p := strings.TrimSpace(s.Publisher); p != "" {
+		meta.Publisher = &p
 	}
 	if s.ADBBookID != "" {
 		meta.BookID = &s.ADBBookID
@@ -180,6 +188,17 @@ type WriteSelection struct {
 	// embeds it at execution time, so the URL must live on the frozen
 	// selection, not in the mutable override row.
 	CoverURL string `json:"cover_url,omitempty"`
+	// UpstreamOnly freezes the upstream-metadata-only setting (or the
+	// book's per-book override) at queue time. A POINTER so an explicit
+	// false survives the JSON round trip: omitempty on a bool would drop
+	// it, and the worker would then read the nil default (on) and keep a
+	// subtitle the operator's record does not carry. Nil means "no frozen
+	// value" — the job derives its policy the old way.
+	UpstreamOnly *bool `json:"upstream_only,omitempty"`
+	// ExtraAtoms freezes the engine's non-core atom policy at queue time
+	// ("" or "preserve" = preserve; "clear" = remove every unowned
+	// mp4ameta-named atom). Absent means the engine default (preserve).
+	ExtraAtoms string `json:"extra_atoms,omitempty"`
 }
 
 // snapshotJSON is the wire/storage form of a job's captured snapshot. It is
@@ -301,6 +320,26 @@ func (h *Handler) captureSnapshotUnlocked(ctx context.Context, bookID int64, cha
 		Year:         parseYear(releaseDate),
 	}
 	snap.SeriesName, snap.SeriesPosition = splitSeries(series)
+	// The publisher is captured from the SELECTED release's publisher
+	// credits (the same release.PublisherName() path the Match evidence
+	// uses), so the snapshot's value is exactly what the operator saw at
+	// Match. The book row's publisher column is the fallback: the book's
+	// own publisher text, which the Match flow may have written. The
+	// capture runs ONLY when the full enrichment does (changed or a first
+	// capture): the local-only backfill path must not fetch the release.
+	if changed && snap.ADBReleaseID != "" {
+		if rel, err := h.getAudiobookDB().GetRelease(ctx, snap.ADBReleaseID, "publishers"); err == nil && rel != nil {
+			if p := strings.TrimSpace(rel.PublisherName()); p != "" {
+				snap.Publisher = p
+			}
+		}
+	}
+	if snap.Publisher == "" {
+		var bookPublisher string
+		if err := h.svc.DB.QueryRow("SELECT COALESCE(publisher, '') FROM books WHERE id = ?", bookID).Scan(&bookPublisher); err == nil {
+			snap.Publisher = strings.TrimSpace(bookPublisher)
+		}
+	}
 
 	existing, err := h.loadSnapshot(bookID)
 	if err != nil {
@@ -554,8 +593,8 @@ func (h *Handler) upsertSnapshot(s *BookSnapshot) error {
 	_, err := h.svc.DB.Exec(
 		`INSERT INTO book_snapshots (book_id, audiobookdb_book_id, audiobookdb_release_id, asin,
 	   title, subtitle, authors, narrators, series_name, series_position, description,
-	   genres, year, cover_file, chapters, captured_at)
-	 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+	   genres, year, publisher, cover_file, chapters, captured_at)
+	 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
 	 ON CONFLICT(book_id) DO UPDATE SET
 	   audiobookdb_book_id=excluded.audiobookdb_book_id,
 	   audiobookdb_release_id=excluded.audiobookdb_release_id,
@@ -565,11 +604,12 @@ func (h *Handler) upsertSnapshot(s *BookSnapshot) error {
 	   authors=excluded.authors, narrators=excluded.narrators,
 	   series_name=excluded.series_name, series_position=excluded.series_position,
 	   description=excluded.description, genres=excluded.genres, year=excluded.year,
+	   publisher=excluded.publisher,
 	   cover_file=excluded.cover_file, chapters=excluded.chapters, captured_at=datetime('now')`,
 		s.BookID, s.ADBBookID, s.ADBReleaseID, s.ASIN,
 		s.Title, s.Subtitle,
 		string(authors), string(narrators), s.SeriesName, s.SeriesPosition,
-		s.Description, string(genres), year, s.CoverFile, string(chapters),
+		s.Description, string(genres), year, s.Publisher, s.CoverFile, string(chapters),
 	)
 	if err != nil {
 		return fmt.Errorf("upsert snapshot: %w", err)
@@ -589,19 +629,19 @@ func loadBookSnapshot(db *sql.DB, bookID int64) (*BookSnapshot, error) {
 	var (
 		adbBook, adbRelease, asin, title, subtitle, seriesName, seriesPosition, description string
 		authorsJSON, narratorsJSON, genresJSON, chaptersJSON                                string
-		coverFile                                                                           string
+		coverFile, publisher                                                                string
 		year, bookIDCol                                                                     sql.NullInt64
 		capturedAt                                                                          sql.NullString
 	)
 	err := db.QueryRow(
 		`SELECT book_id, audiobookdb_book_id, audiobookdb_release_id, asin, title,
 		        subtitle, authors, narrators, series_name, series_position, description, genres,
-		        year, cover_file, chapters, captured_at
+		        year, publisher, cover_file, chapters, captured_at
 		 FROM book_snapshots WHERE book_id = ?`,
 		bookID,
 	).Scan(&bookIDCol, &adbBook, &adbRelease, &asin, &title, &subtitle, &authorsJSON,
 		&narratorsJSON, &seriesName, &seriesPosition, &description, &genresJSON,
-		&year, &coverFile, &chaptersJSON, &capturedAt)
+		&year, &publisher, &coverFile, &chaptersJSON, &capturedAt)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -612,7 +652,7 @@ func loadBookSnapshot(db *sql.DB, bookID int64) (*BookSnapshot, error) {
 		BookID: bookIDCol.Int64, ADBBookID: adbBook, ADBReleaseID: adbRelease,
 		ASIN: asin, Title: title, Subtitle: subtitle, SeriesName: seriesName,
 		SeriesPosition: seriesPosition, Description: description,
-		CoverFile: coverFile, CapturedAt: capturedAt.String,
+		Publisher: publisher, CoverFile: coverFile, CapturedAt: capturedAt.String,
 	}
 	if year.Valid {
 		v := int(year.Int64)
@@ -761,6 +801,23 @@ func buildEngineJob(ctx context.Context, args jobArgs, jobID string, snap BookSn
 	if normalizedFields != nil {
 		jf.Policies = audio.WritePolicyFor(normalizedFields, supplied)
 	}
+	// Upstream-only (the frozen selection's UpstreamOnly, which the queue
+	// freeze recorded from the global setting or the book's per-book
+	// override): the matched AudiobookDB metadata is authoritative, so
+	// EVERY scalar field is derived from the snapshot's presence of a
+	// value — write when the effective metadata carries a non-blank value,
+	// clear when it does not (never preserve, never a blank write). A book
+	// whose record has no subtitle gets subtitle: clear, and the engine
+	// removes the component. Upstream-only OVERRIDES the per-field
+	// selection; the settings field grid is inactive while it is on.
+	// Extra atoms: a frozen "clear" removes every unowned mp4ameta-named
+	// atom; otherwise the key is omitted (the engine default is preserve).
+	if sel != nil && sel.UpstreamOnly != nil && *sel.UpstreamOnly {
+		jf.Policies = audio.UpstreamOnlyPolicies(supplied)
+	}
+	if sel != nil && sel.ExtraAtoms == "clear" {
+		jf.ExtraAtoms = "clear"
+	}
 	// The per-book editor's EXPLICIT clears (B3) are authoritative on top
 	// of the selection-derived baseline: a cleared field runs under the
 	// engine's "clear" policy regardless of the selection (the operator
@@ -785,6 +842,8 @@ func buildEngineJob(ctx context.Context, args jobArgs, jobID string, snap BookSn
 				jf.Policies.Genres = p
 			case "year":
 				jf.Policies.Year = p
+			case "publisher":
+				jf.Policies.Publisher = p
 			}
 		}
 	}
@@ -805,6 +864,18 @@ func buildEngineJob(ctx context.Context, args jobArgs, jobID string, snap BookSn
 	coverPolicy := audio.WritePolicyValueWrite
 	if sel != nil {
 		coverPolicy = sel.Cover
+	}
+	// Upstream-only cover rule: the snapshot carries no cover URL/file
+	// when the upstream record has none, so the cover policy becomes
+	// "clear" (no cover in the output) rather than relying on the
+	// missing-cover degrade path. An operator pin (a write_url or a
+	// cleared cover) still wins — the per-book editor is authoritative on
+	// top.
+	if sel != nil && sel.UpstreamOnly != nil && *sel.UpstreamOnly {
+		hasCover := snap.CoverFile != "" || (sel.CoverURL != "" && sel.Cover != audio.WritePolicyValueClear)
+		if !hasCover {
+			coverPolicy = audio.WritePolicyValueClear
+		}
 	}
 	switch coverPolicy {
 	case audio.WritePolicyValuePreserve:
@@ -892,6 +963,13 @@ func buildEngineJob(ctx context.Context, args jobArgs, jobID string, snap BookSn
 	chapterPolicy := audio.ChaptersPolicyValueWrite
 	if sel != nil {
 		chapterPolicy = sel.Chapters
+	}
+	// Upstream-only chapters rule: the snapshot carries no chapter list
+	// when the upstream record has none, so the chapter policy becomes
+	// "clear" (no chapters in the output, no sidecar) rather than relying
+	// on the empty-list degrade path. An operator pin still wins.
+	if sel != nil && sel.UpstreamOnly != nil && *sel.UpstreamOnly && len(snap.Chapters) == 0 && sel.Chapters != audio.WritePolicyValueClear {
+		chapterPolicy = audio.WritePolicyValueClear
 	}
 	switch {
 	case chapterPolicy == audio.ChaptersPolicyValuePreserve:

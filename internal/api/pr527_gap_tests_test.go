@@ -852,7 +852,7 @@ func TestQueueTimeNormalizationFreezesNormalizedCopy(t *testing.T) {
 
 	// Padded + duplicated + blank entries: the frozen copy is normalized.
 	padded := []string{" title ", "", "subtitle", "title"}
-	svc.proc.ApplyWriteSelection(&padded, audio.ChaptersPolicyValuePreserve)
+	svc.proc.ApplyWriteSelection(&padded, audio.ChaptersPolicyValuePreserve, nil, "")
 	snap, err := svc.loadSnapshotForQueue(bookID, svc.proc.QueueSnapshot())
 	if err != nil {
 		t.Fatalf("loadSnapshotForQueue (padded): %v", err)
@@ -871,7 +871,7 @@ func TestQueueTimeNormalizationFreezesNormalizedCopy(t *testing.T) {
 	// An ALL-BLANK list normalizes to the explicit empty selection:
 	// none-selected freezes cover AND chapters to preserve.
 	blank := []string{" ", ""}
-	svc.proc.ApplyWriteSelection(&blank, audio.ChaptersPolicyValueWrite)
+	svc.proc.ApplyWriteSelection(&blank, audio.ChaptersPolicyValueWrite, nil, "")
 	again, err := svc.loadSnapshotForQueue(bookID, svc.proc.QueueSnapshot())
 	if err != nil {
 		t.Fatalf("loadSnapshotForQueue (all-blank): %v", err)
@@ -929,7 +929,7 @@ func TestSettingsBinarySwapRevalidatesRequestSchemeAgainstCandidate(t *testing.T
 	script := `#!/bin/sh
 if [ "$1" = "--version" ]; then echo "m4b-merge 2.3.1"; exit 0; fi
 if [ "$1" = "--capabilities" ]; then
-  echo '{"schema_version":1,"resolver_version":"3","default_path_format":"{title}","path_tokens":[{"name":"metadata_id","value":"m","example":"M"},{"name":"book_id","value":"b","example":"B"},{"name":"author","value":"a","example":"A"},{"name":"authors","value":"a","example":"A"},{"name":"narrators","value":"n","example":"N"},{"name":"asin","value":"s","example":"B08XYZ1234"},{"name":"release_id","value":"r","example":"rel123abc456"},{"name":"title","value":"t","example":"T"}],"field_policies":{"values":["write","preserve","clear"],"scalar_fields":["title","subtitle","authors","narrators","series","description","genres","year"]},"cover_policies":{"constraint":"str","variants":["write_url","preserve","clear"]},"chapter_policies":{"constraint":"str","variants":["write","preserve","clear"]}}'
+  echo '{"schema_version":1,"resolver_version":"3","default_path_format":"{title}","path_tokens":[{"name":"metadata_id","value":"m","example":"M"},{"name":"book_id","value":"b","example":"B"},{"name":"author","value":"a","example":"A"},{"name":"authors","value":"a","example":"A"},{"name":"narrators","value":"n","example":"N"},{"name":"asin","value":"s","example":"B08XYZ1234"},{"name":"release_id","value":"r","example":"rel123abc456"},{"name":"title","value":"t","example":"T"}],"field_policies":{"values":["write","preserve","clear"],"scalar_fields":["title","subtitle","authors","narrators","series","description","genres","year","publisher"]},"cover_policies":{"constraint":"str","variants":["write_url","preserve","clear"]},"chapter_policies":{"constraint":"str","variants":["write","preserve","clear"]}, "extra_atom_policies": {"constraint": "str", "variants": ["preserve", "clear"]}}'
   exit 0
 fi
 exit 0
