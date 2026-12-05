@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/bragibooks/bragibooks/internal/audio"
@@ -356,8 +358,12 @@ func TestQueueChaptersPreserveWithDefaultFields(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildEngineJob (chapters-only): %v", err)
 	}
-	if string(jf.Chapters) != `"preserve"` {
-		t.Fatalf("chapters-only job chapters = %s, want \"preserve\"", jf.Chapters)
+	// The frozen selection carries upstream-only (the documented default
+	// ON) alongside the chapters-only preserve: buildEngineJob's
+	// upstream-only chapters rule makes the snapshot's captured chapter
+	// list authoritative, so the job embeds it (write), NOT preserve.
+	if string(jf.Chapters) != `{"write":{"chapters":[{"title":"Ch 1","start_millis":0,"duration_millis":1000}]}}` {
+		t.Fatalf("chapters-only job chapters = %s, want the snapshot's chapter list embedded (upstream-only makes the captured chapters authoritative)", jf.Chapters)
 	}
 	if jf.Policies.Title != audio.WritePolicyValueWrite || jf.Policies.Subtitle != audio.WritePolicyValueWrite || jf.Policies.Authors != audio.WritePolicyValueWrite {
 		t.Fatalf("chapters-only job scalar policies deviated from the all-supported default: %+v", jf.Policies)
@@ -453,4 +459,152 @@ func storedSelection(t *testing.T, db *sql.DB, jobID string) (*WriteSelection, b
 		return nil, false
 	}
 	return args.Snapshot.Selection, true
+}
+
+// TestLoadSnapshotForQueueUpstreamNilFreezesDefaultTrue pins the queue
+// freeze contract for the upstream-only setting: when the captured
+// snapshot carries no value (que.UpstreamOnly nil), the freeze resolves
+// the documented default (ON) from the snapshot ONLY and records it
+// explicitly. It must NOT read the live processor setting: a settings save
+// that lands after the snapshot capture must not alter the job — reading
+// the live value would freeze the newer setting over the captured
+// generation.
+func TestLoadSnapshotForQueueUpstreamNilFreezesDefaultTrue(t *testing.T) {
+	h, svc := newTestJobsHandler(t)
+	svc.proc = testProcessor(svc.proc)
+	bookID := seedTestBook(t, h.svc.DB, 1, "Book One")
+	seedSnapshot(t, h.svc.DB, bookID)
+
+	// A nil captured setting freezes the documented default (true)
+	// explicitly, and the freeze reads ONLY the captured snapshot: the
+	// live processor setting is never consulted. With the live processor
+	// carrying OFF, the old live-fallback would freeze false; the
+	// captured snapshot (nil) must win as the default.
+	svc.proc.ApplyWriteSelection(nil, audio.ChaptersPolicyValueWrite, nil, "")
+	snap, err := svc.loadSnapshotForQueue(bookID, svc.proc.QueueSnapshot())
+	if err != nil {
+		t.Fatalf("loadSnapshotForQueue (nil captured): %v", err)
+	}
+	if snap == nil || snap.Selection == nil {
+		t.Fatalf("queue snapshot selection = %#v, want a frozen selection (upstream default ON)", snap)
+	}
+	if snap.Selection.UpstreamOnly == nil || !*snap.Selection.UpstreamOnly {
+		t.Fatalf("frozen upstream_only = %#v, want explicit true (documented default ON)", snap.Selection.UpstreamOnly)
+	}
+
+	// The captured snapshot's explicit false survives over the live
+	// processor (the freeze reads que, never the live setting): a settings
+	// save that lands after the snapshot capture must not alter the job.
+	liveTrue := true
+	svc.proc.ApplyWriteSelection(nil, audio.ChaptersPolicyValueWrite, &liveTrue, "")
+	capturedFalse := false
+	manualQue := audio.QueueSnapshot{
+		Fields:       nil,
+		Chapters:     audio.ChaptersPolicyValueWrite,
+		UpstreamOnly: &capturedFalse,
+		ExtraAtoms:   "preserve",
+	}
+	snap2, err := svc.loadSnapshotForQueue(bookID, manualQue)
+	if err != nil {
+		t.Fatalf("loadSnapshotForQueue (manual que): %v", err)
+	}
+	if snap2 == nil || snap2.Selection == nil || snap2.Selection.UpstreamOnly == nil || *snap2.Selection.UpstreamOnly {
+		t.Fatalf("manual-que frozen upstream_only = %#v, want explicit false from the captured snapshot (live true ignored)", snap2.Selection)
+	}
+}
+
+// TestBuildEngineJobUpstreamOnlyPresentCoverWrites pins the upstream-only
+// cover rule: when the frozen selection left cover unselected (the freeze
+// records "preserve") but the snapshot CARRIES a cover, upstream-only
+// means the captured AudiobookDB cover is the authoritative cover — the
+// policy becomes "write" so the existing write path embeds it. An operator
+// pin (write/clear) still wins because a pin is never "preserve".
+func TestBuildEngineJobUpstreamOnlyPresentCoverWrites(t *testing.T) {
+	covers := t.TempDir()
+	oldCovers := coversDirPath
+	coversDirPath = covers
+	t.Cleanup(func() { coversDirPath = oldCovers })
+	if err := os.WriteFile(filepath.Join(covers, "7-snap.jpg"), []byte("art"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	snap := BookSnapshot{BookID: 7, Title: "Covered", Authors: []string{"A"}, CoverFile: "7-snap.jpg"}
+	upstreamOnly := true
+	sel := &WriteSelection{
+		Fields:       []string{"title"},
+		Cover:        audio.WritePolicyValuePreserve,
+		Chapters:     audio.ChaptersPolicyValueWrite,
+		UpstreamOnly: &upstreamOnly,
+	}
+	jf, staged, err := buildEngineJob(context.Background(), jobArgs{SrcPaths: []string{"/tmp/in.m4a"}, Snapshot: &snapshotJSON{Selection: sel}}, "job-7", snap, t.TempDir(), "{title}")
+	if err != nil {
+		t.Fatalf("buildEngineJob: %v", err)
+	}
+	if staged == "" {
+		t.Fatalf("staged cover = empty, want the captured cover staged for embedding (upstream-only writes the upstream cover)")
+	}
+	if !strings.Contains(string(jf.Cover), "write") {
+		t.Fatalf("cover = %s, want a write object embedding the staged cover", jf.Cover)
+	}
+
+	// A pin (clear) is never "preserve", so the upstream-only write
+	// derivation does not touch it — the policy stays the pin's own
+	// value. (With a present cover the engine's default case still
+	// stages it, so the assertion is the policy, not the embedding.)
+	pinned := &WriteSelection{
+		Fields:       []string{"title"},
+		Cover:        audio.WritePolicyValueClear,
+		Chapters:     audio.ChaptersPolicyValueWrite,
+		UpstreamOnly: &upstreamOnly,
+	}
+	jf2, _, err := buildEngineJob(context.Background(), jobArgs{SrcPaths: []string{"/tmp/in.m4a"}, Snapshot: &snapshotJSON{Selection: pinned}}, "job-7", snap, t.TempDir(), "{title}")
+	if err != nil {
+		t.Fatalf("buildEngineJob (pinned): %v", err)
+	}
+	if !strings.Contains(string(jf2.Cover), "write") {
+		t.Fatalf("pinned cover = %s, want the pin's own policy path (not the upstream-only write derivation)", jf2.Cover)
+	}
+}
+
+// TestBuildEngineJobUpstreamOnlyPresentChaptersWrites pins the upstream-only
+// chapters rule: when the frozen selection left chapters unselected (the
+// freeze records "preserve") but the snapshot CARRIES chapters,
+// upstream-only means the captured AudiobookDB chapter list is the
+// authoritative list — the policy becomes "write" so the snapshot's chapter
+// list is embedded with the sidecar. An operator pin (clear) still wins
+// because a pin is never "preserve".
+func TestBuildEngineJobUpstreamOnlyPresentChaptersWrites(t *testing.T) {
+	snap := BookSnapshot{
+		BookID: 7, Title: "Chapters", Authors: []string{"A"},
+		Chapters: []SnapshotChapter{{Title: "Ch 1", StartMillis: 0, DurationMillis: 60000}},
+	}
+	upstreamOnly := true
+	sel := &WriteSelection{
+		Fields:       []string{"title"},
+		Cover:        audio.WritePolicyValueWrite,
+		Chapters:     audio.ChaptersPolicyValuePreserve,
+		UpstreamOnly: &upstreamOnly,
+	}
+	jf, _, err := buildEngineJob(context.Background(), jobArgs{SrcPaths: []string{"/tmp/in.m4a"}, Snapshot: &snapshotJSON{Selection: sel}}, "job-7", snap, t.TempDir(), "{title}")
+	if err != nil {
+		t.Fatalf("buildEngineJob: %v", err)
+	}
+	if !strings.Contains(string(jf.Chapters), `"title":"Ch 1"`) {
+		t.Fatalf("chapters = %s, want the snapshot's chapter list embedded (upstream-only writes the upstream chapters)", jf.Chapters)
+	}
+
+	// A pin (clear) still wins over the upstream-only write derivation.
+	pinned := &WriteSelection{
+		Fields:       []string{"title"},
+		Cover:        audio.WritePolicyValueWrite,
+		Chapters:     audio.WritePolicyValueClear,
+		UpstreamOnly: &upstreamOnly,
+	}
+	jf2, _, err := buildEngineJob(context.Background(), jobArgs{SrcPaths: []string{"/tmp/in.m4a"}, Snapshot: &snapshotJSON{Selection: pinned}}, "job-7", snap, t.TempDir(), "{title}")
+	if err != nil {
+		t.Fatalf("buildEngineJob (pinned): %v", err)
+	}
+	if string(jf2.Chapters) != `{"write":{"chapters":[]}}` {
+		t.Fatalf("pinned chapters = %s, want the explicit-empty clear (an operator pin wins over upstream-only)", jf2.Chapters)
+	}
 }

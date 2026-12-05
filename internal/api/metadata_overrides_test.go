@@ -422,13 +422,16 @@ func TestMetadataOverrideEditedChaptersHonorPreserve(t *testing.T) {
 	if sel == nil || sel.Chapters != audio.ChaptersPolicyValuePreserve {
 		t.Fatalf("chapter policy = %+v, want preserve (saved selection, not a forced pin)", sel)
 	}
-	// The engine job honors preserve: no chapter embed, no sidecar.
+	// The engine job: the frozen selection's policy is preserve, but
+	// upstream-only (the documented default ON) makes the snapshot's
+	// chapter list authoritative — the edited list IS the snapshot's
+	// chapters, so the job embeds it (write), not the bare preserve.
 	jf, _, err := buildEngineJob(context.Background(), args, id, args.Snapshot.Snapshot, t.TempDir(), args.OutputScheme)
 	if err != nil {
 		t.Fatalf("buildEngineJob: %v", err)
 	}
-	if string(jf.Chapters) != `"preserve"` {
-		t.Fatalf("engine job chapters = %s, want the bare preserve policy (no embed/sidecar)", jf.Chapters)
+	if string(jf.Chapters) != `{"write":{"chapters":[{"title":"My Chapter","start_millis":0,"duration_millis":3000}]}}` {
+		t.Fatalf("engine job chapters = %s, want the snapshot's chapter list embedded (upstream-only makes the captured chapters authoritative)", jf.Chapters)
 	}
 }
 

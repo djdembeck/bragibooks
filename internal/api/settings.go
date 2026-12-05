@@ -918,6 +918,13 @@ func effectiveUpstreamOnly(v *bool) bool {
 // existing row is not an abort either: the full-row save writes the live
 // (default) value for that column, which REPAIRS the row to the documented
 // default, while the sibling's valid stored value is preserved.
+//
+// The upstream-only and extra-atoms pins (u/e) read the row only when the
+// row EXISTS (the same per-key presence discipline): a missing row keeps
+// the env value, because with nothing stored the ordinary first save
+// persists the pin (the documented behavior), and an unreadable u/e column
+// of an existing row is the documented default — the row read returns the
+// default, never a guess.
 func (h *Handler) freezePinnedMetadata(snap *config.Config) error {
 	f, c, u, e := h.svc.Config.MetadataEnvManaged()
 	if !f && !c && !u && !e {
@@ -932,6 +939,12 @@ func (h *Handler) freezePinnedMetadata(snap *config.Config) error {
 		(u && !fileUpstreamPresent) || (e && !fileExtraPresent)
 	var rowFields *[]string
 	rowChapters := "" // '' = the documented default (write)
+	// rowExists tracks whether the settings row exists; false when the
+	// row is missing (or was never read because needRow is false). The
+	// u/e pin freeze below reads the row only when it exists, so a missing
+	// row keeps the env value (the documented first-save behavior: with
+	// nothing stored, the ordinary first save persists the pin).
+	rowExists := false
 	if needRow {
 		// The reader returns the VALID sibling column and drops only the
 		// corrupt one (a corrupt column falls back to the documented
@@ -941,7 +954,7 @@ func (h *Handler) freezePinnedMetadata(snap *config.Config) error {
 		// readable states (rowExists is false only when there is no row).
 		var fieldsValid, chaptersValid, queryOK bool
 		rowFields, rowChapters, fieldsValid, chaptersValid, queryOK = h.storedMetadataRow()
-		rowExists := queryOK && (fieldsValid || chaptersValid)
+		rowExists = queryOK && (fieldsValid || chaptersValid)
 		if !queryOK {
 			// The row is the fallback for a pinned key and it cannot be
 			// read: writing would replace the durable selection with the
@@ -974,20 +987,27 @@ func (h *Handler) freezePinnedMetadata(snap *config.Config) error {
 		}
 	}
 	if u {
-		if v, present := os.LookupEnv("PROCESSING_METADATA_UPSTREAM_ONLY"); present && v != "" {
+		// Env-pinned key. The file carries no value (an env pin with a
+		// file value is handled by the boot precedence, not here), so the
+		// durable row is where the operator's preference lives — but only
+		// when the row exists. A MISSING row falls through to the env
+		// value: with nothing stored and the file silent, the ordinary
+		// first save persists the pin (the documented behavior), and the
+		// env value is the only candidate.
+		if rowExists {
+			snap.Processing.MetadataUpstreamOnly = h.rowUpstreamOnly()
+		} else if v, present := os.LookupEnv("PROCESSING_METADATA_UPSTREAM_ONLY"); present && v != "" {
 			b := strings.TrimSpace(v) == "true"
 			snap.Processing.MetadataUpstreamOnly = &b
-		} else {
-			// No file value: fall back to the durable row (the same
-			// precedence the boot load uses).
-			snap.Processing.MetadataUpstreamOnly = h.rowUpstreamOnly()
 		}
 	}
 	if e {
-		if v, present := os.LookupEnv("PROCESSING_METADATA_EXTRA_ATOMS"); present && v != "" {
-			snap.Processing.MetadataExtraAtoms = strings.TrimSpace(v)
-		} else {
+		// Same precedence as the upstream-only key: the durable row value
+		// when the row exists, the env value only for a missing row.
+		if rowExists {
 			snap.Processing.MetadataExtraAtoms = h.rowExtraAtoms()
+		} else if v, present := os.LookupEnv("PROCESSING_METADATA_EXTRA_ATOMS"); present && v != "" {
+			snap.Processing.MetadataExtraAtoms = strings.TrimSpace(v)
 		}
 	}
 	return nil

@@ -2428,7 +2428,11 @@
 			description: book?.description || undefined,
 			release_date: releaseDate,
 			series: series || undefined,
-			publisher: release ? (publisherName(release) ?? '') : undefined,
+			// ALWAYS send both identifiers (never undefined) — same rule as
+			// asin above: omission is UNCHANGED, so a selection whose
+			// release is gone must CLEAR the stale publisher with the empty
+			// string, never leave the previous edition's publisher on the row.
+			publisher: release ? (publisherName(release) ?? '') : '',
 			language: release?.language?.name || undefined,
 			runtime_length_minutes: runtimeMs ? Math.round(runtimeMs / 60000) : undefined,
 			cover_image_url: selectedCover(candidate),

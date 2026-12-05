@@ -1159,3 +1159,61 @@ func TestUpdateBookUnknownIDDoesNotLeakLock(t *testing.T) {
 		t.Errorf("bookCoversMu entries after unknown-id PUT = %d; want 0 (no lock acquired)", count)
 	}
 }
+
+// TestCaptureSnapshotPublisherNoReleaseNoFallback pins the publisher
+// capture rule: the book row's publisher column is the fallback ONLY when
+// a release is selected. A selection whose release is gone (empty release
+// id) has no publisher, so the snapshot stays empty — an upstream-only
+// job then clears ©pub instead of writing a stale publisher the operator
+// never selected. The catalog-degraded case (release id present,
+// GetRelease failed) keeps the fallback: the book row holds the
+// Match-written publisher.
+func TestCaptureSnapshotPublisherNoReleaseNoFallback(t *testing.T) {
+	h := newTestHandler(t)
+	av := &atomic.Value{}
+	av.Store(audiobookdb.NewClient("k", "http://127.0.0.1:1")) // catalog down
+	h.svc.AudiobookDB = av
+	h.svc.CoversDir = t.TempDir()
+
+	// (a) No selected release: the book row's publisher must NOT fall
+	// into the snapshot. The row already carries a publisher (the
+	// tempting backfill source), and the save is catalog-relevant so the
+	// capture runs.
+	if _, err := h.svc.DB.Exec(
+		"INSERT INTO books (id, title, status, audiobookdb_book_id, audiobookdb_release_id, publisher) VALUES (1, 'Seed Book', 'matched', '42', '', 'Old Press')",
+	); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+	w := doUpdateBook(t, h, 1, UpdateBookRequest{AudiobookdbReleaseID: ptrStr("")})
+	if w.Code != 200 {
+		t.Fatalf("no-release save = %d; want 200", w.Code)
+	}
+	s, err := h.loadSnapshot(1)
+	if err != nil {
+		t.Fatalf("load snapshot: %v", err)
+	}
+	if s.Publisher != "" {
+		t.Errorf("no-release snapshot publisher = %q; want '' (the selection has no release, so no publisher)", s.Publisher)
+	}
+
+	// (b) Catalog-degraded: release id present but the catalog is down —
+	// the book row's Match-written publisher is the fallback. Case (a)'s
+	// save already created the snapshot row (the book row's publisher is
+	// carried on it), so no second seed is needed.
+	if _, err := h.svc.DB.Exec(
+		"UPDATE books SET audiobookdb_release_id = '5', publisher = 'Old Press' WHERE id = 1",
+	); err != nil {
+		t.Fatalf("set degraded release: %v", err)
+	}
+	w = doUpdateBook(t, h, 1, UpdateBookRequest{Title: ptrStr("Edited Title")})
+	if w.Code != 200 {
+		t.Fatalf("degraded save = %d; want 200", w.Code)
+	}
+	s, err = h.loadSnapshot(1)
+	if err != nil {
+		t.Fatalf("load snapshot: %v", err)
+	}
+	if s.Publisher != "Old Press" {
+		t.Errorf("degraded snapshot publisher = %q; want 'Old Press' (the Match-written book-row fallback serves the degraded case)", s.Publisher)
+	}
+}

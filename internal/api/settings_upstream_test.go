@@ -72,3 +72,72 @@ func TestSettingsUpstreamMetadataEnvironmentPin(t *testing.T) {
 		t.Fatalf("pinned DB upstream value = %q, want true", upstream)
 	}
 }
+
+// TestSettingsUpstreamPinFreezeKeepsDurableRow pins the pin-freeze
+// contract for the upstream-only/extra-atoms env pins: when the durable
+// file is SILENT on the key and the settings row exists with a valid
+// stored value, an unrelated save must persist the ROW's durable
+// preference — never the env pin's value. The env pin drives the live
+// config (that is what the pin is for), but a later unpin must recover
+// the user's stored preference, not the pinned value. A MISSING row still
+// falls through to the env value (the documented first-save behavior:
+// with nothing stored, the ordinary first save persists the pin).
+func TestSettingsUpstreamPinFreezeKeepsDurableRow(t *testing.T) {
+	t.Setenv("PROCESSING_METADATA_UPSTREAM_ONLY", "true")
+	t.Setenv("PROCESSING_METADATA_EXTRA_ATOMS", "clear")
+	db := newSettingsTestDB(t)
+	// A durable row exists with the operator's stored preference:
+	// upstream-only OFF and extra atoms preserve.
+	if _, err := db.Exec("INSERT INTO settings (id, metadata_upstream_only, metadata_extra_atoms) VALUES (1, 'false', 'preserve')"); err != nil {
+		t.Fatalf("seed settings row: %v", err)
+	}
+	h := newSettingsTestService(t, db)
+	router := buildSettingsRouter(h)
+
+	// An unrelated save (region) must not persist the pinned values over
+	// the durable row.
+	req := httptest.NewRequest("PUT", "/api/settings", strings.NewReader(`{"region":"ca"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("unrelated pinned save = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var upstream, extra string
+	if err := db.QueryRow("SELECT metadata_upstream_only, metadata_extra_atoms FROM settings WHERE id = 1").Scan(&upstream, &extra); err != nil {
+		t.Fatal(err)
+	}
+	if upstream != "false" || extra != "preserve" {
+		t.Fatalf("stored settings = %q/%q, want the durable row values false/preserve (the pin must not ride into the row)", upstream, extra)
+	}
+	// The LIVE config still carries the env pins (that is what the pin is
+	// for): the freeze only guards the persisted snapshot.
+	cfg := h.svc.Config.Config()
+	if cfg.Processing.MetadataUpstreamOnly == nil || !*cfg.Processing.MetadataUpstreamOnly {
+		t.Fatalf("live upstream_only = %#v, want the env pin true", cfg.Processing.MetadataUpstreamOnly)
+	}
+	if cfg.Processing.MetadataExtraAtoms != "clear" {
+		t.Fatalf("live extra_atoms = %q, want the env pin clear", cfg.Processing.MetadataExtraAtoms)
+	}
+
+	// The env value still drives a MISSING row: the documented first save
+	// persists the pin (with nothing stored, the env value is the only
+	// candidate).
+	db2 := newSettingsTestDB(t)
+	h2 := newSettingsTestService(t, db2)
+	req2 := httptest.NewRequest("PUT", "/api/settings", strings.NewReader(`{"region":"ca"}`))
+	req2.Header.Set("Content-Type", "application/json")
+	rec2 := httptest.NewRecorder()
+	buildSettingsRouter(h2).ServeHTTP(rec2, req2)
+	if rec2.Code != 200 {
+		t.Fatalf("missing-row pinned save = %d: %s", rec2.Code, rec2.Body.String())
+	}
+	var up2, ex2 string
+	if err := db2.QueryRow("SELECT metadata_upstream_only, metadata_extra_atoms FROM settings WHERE id = 1").Scan(&up2, &ex2); err != nil {
+		t.Fatal(err)
+	}
+	if up2 != "true" || ex2 != "clear" {
+		t.Fatalf("missing-row stored settings = %q/%q, want the env pin true/clear (first save persists the pin)", up2, ex2)
+	}
+}

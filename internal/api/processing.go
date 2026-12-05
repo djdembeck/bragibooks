@@ -626,20 +626,20 @@ func (s *ProcessingService) loadSnapshotForQueue(bookID int64, que audio.QueueSn
 	// queued jobs carry no upstream_only key, so they keep deriving their
 	// policy the old way — a deployment does not change a queued job's
 	// behavior.
+	// The per-book override wins; otherwise the frozen setting from the
+	// ONE atomic read (que). A settings save that lands between the
+	// snapshot capture and this freeze must not alter the job: the nil
+	// resolution reads ONLY que, never the live processor — reading the
+	// live value here would let a save landing in that window freeze a
+	// newer setting than the captured snapshot generation.
 	upstream := bookUpstream
 	if upstream == nil {
 		upstream = que.UpstreamOnly
 	}
-	if upstream == nil {
-		// No per-book override and no frozen setting: fall back to the
-		// live global setting so the queue freeze records what the
-		// operator's settings said at this instant.
-		upstream = s.proc.UpstreamOnlySetting()
-	}
-	// The documented default is ON: a nil setting (no per-book override,
-	// no frozen value, no live value) means the effective default, which
-	// is true. Freeze it explicitly so buildEngineJob sees the frozen
-	// policy and an unavailable subtitle is cleared, not preserved.
+	// The documented default is ON: a nil setting (no per-book override
+	// and no frozen value) means the effective default, which is true.
+	// Freeze it explicitly so buildEngineJob sees the frozen policy and
+	// an unavailable subtitle is cleared, not preserved.
 	if upstream == nil {
 		t := true
 		upstream = &t

@@ -222,7 +222,7 @@ type snapshotJSON struct {
 // cover_file.
 func snapshotRelevantChanged(req *UpdateBookRequest) bool {
 	return req.Title != nil || req.ASIN != nil || req.Description != nil ||
-		req.ReleaseDate != nil || req.Series != nil ||
+		req.ReleaseDate != nil || req.Series != nil || req.Publisher != nil ||
 		req.AudiobookdbBookID != nil || req.AudiobookdbReleaseID != nil ||
 		req.Authors != nil || req.Narrators != nil || req.CoverImageURL != nil
 }
@@ -323,10 +323,14 @@ func (h *Handler) captureSnapshotUnlocked(ctx context.Context, bookID int64, cha
 	// The publisher is captured from the SELECTED release's publisher
 	// credits (the same release.PublisherName() path the Match evidence
 	// uses), so the snapshot's value is exactly what the operator saw at
-	// Match. The book row's publisher column is the fallback: the book's
-	// own publisher text, which the Match flow may have written. The
-	// capture runs ONLY when the full enrichment does (changed or a first
-	// capture): the local-only backfill path must not fetch the release.
+	// Match. The book row's publisher column is the fallback, but ONLY
+	// when a release is selected: with no release the selection has no
+	// publisher, so the snapshot stays empty and an upstream-only job
+	// clears ©pub. The fallback still serves the catalog-degraded case
+	// (release id present but GetRelease failed): the book row holds the
+	// Match-written publisher. The capture runs ONLY when the full
+	// enrichment does (changed or a first capture): the local-only
+	// backfill path must not fetch the release.
 	if changed && snap.ADBReleaseID != "" {
 		if rel, err := h.getAudiobookDB().GetRelease(ctx, snap.ADBReleaseID, "publishers"); err == nil && rel != nil {
 			if p := strings.TrimSpace(rel.PublisherName()); p != "" {
@@ -334,7 +338,7 @@ func (h *Handler) captureSnapshotUnlocked(ctx context.Context, bookID int64, cha
 			}
 		}
 	}
-	if snap.Publisher == "" {
+	if snap.Publisher == "" && snap.ADBReleaseID != "" {
 		var bookPublisher string
 		if err := h.svc.DB.QueryRow("SELECT COALESCE(publisher, '') FROM books WHERE id = ?", bookID).Scan(&bookPublisher); err == nil {
 			snap.Publisher = strings.TrimSpace(bookPublisher)
@@ -865,15 +869,22 @@ func buildEngineJob(ctx context.Context, args jobArgs, jobID string, snap BookSn
 	if sel != nil {
 		coverPolicy = sel.Cover
 	}
-	// Upstream-only cover rule: the snapshot carries no cover URL/file
-	// when the upstream record has none, so the cover policy becomes
-	// "clear" (no cover in the output) rather than relying on the
-	// missing-cover degrade path. An operator pin (a write_url or a
-	// cleared cover) still wins — the per-book editor is authoritative on
-	// top.
+	// Upstream-only cover rule: the captured AudiobookDB cover is the
+	// authoritative cover. When the snapshot carries one, the policy is
+	// "write" so the existing write path embeds it (stageCoverUnderRoot)
+	// — even when the saved field selection left cover unselected (the
+	// freeze records "preserve", which would otherwise skip all cover
+	// mutation); upstream-only means the upstream cover IS written. When
+	// the snapshot carries no cover, the policy becomes "clear" (no cover
+	// in the output) rather than relying on the missing-cover degrade
+	// path. An operator pin (a write_url or a cleared cover) still wins —
+	// a pin is never "preserve", so the condition below is safe.
 	if sel != nil && sel.UpstreamOnly != nil && *sel.UpstreamOnly {
 		hasCover := snap.CoverFile != "" || (sel.CoverURL != "" && sel.Cover != audio.WritePolicyValueClear)
-		if !hasCover {
+		switch {
+		case hasCover && sel.Cover == audio.WritePolicyValuePreserve:
+			coverPolicy = audio.WritePolicyValueWrite
+		case !hasCover:
 			coverPolicy = audio.WritePolicyValueClear
 		}
 	}
@@ -964,12 +975,30 @@ func buildEngineJob(ctx context.Context, args jobArgs, jobID string, snap BookSn
 	if sel != nil {
 		chapterPolicy = sel.Chapters
 	}
-	// Upstream-only chapters rule: the snapshot carries no chapter list
-	// when the upstream record has none, so the chapter policy becomes
+	// Upstream-only chapters rule: the captured AudiobookDB chapter list
+	// is authoritative. When the snapshot carries chapters, the policy is
+	// "write" so the snapshot's chapter list is embedded — even when the
+	// frozen selection left chapters unselected (the freeze records
+	// "preserve", which would otherwise skip all chapter mutation and the
+	// sidecar); upstream-only means the upstream chapters ARE written.
+	// When the snapshot carries no chapter list, the policy becomes
 	// "clear" (no chapters in the output, no sidecar) rather than relying
-	// on the empty-list degrade path. An operator pin still wins.
-	if sel != nil && sel.UpstreamOnly != nil && *sel.UpstreamOnly && len(snap.Chapters) == 0 && sel.Chapters != audio.WritePolicyValueClear {
-		chapterPolicy = audio.WritePolicyValueClear
+	// on the empty-list degrade path. An operator pin (write or clear)
+	// still wins — a pin is never "preserve", so the condition below is
+	// safe.
+	if sel != nil && sel.UpstreamOnly != nil && *sel.UpstreamOnly && sel.Chapters != audio.WritePolicyValueClear {
+		if len(snap.Chapters) > 0 {
+			chapterPolicy = audio.ChaptersPolicyValueWrite
+		} else {
+			chapterPolicy = audio.WritePolicyValueClear
+		}
+	}
+	if sel != nil && sel.UpstreamOnly != nil && *sel.UpstreamOnly && sel.Chapters != audio.WritePolicyValueClear {
+		if len(snap.Chapters) > 0 {
+			chapterPolicy = audio.ChaptersPolicyValueWrite
+		} else {
+			chapterPolicy = audio.WritePolicyValueClear
+		}
 	}
 	switch {
 	case chapterPolicy == audio.ChaptersPolicyValuePreserve:

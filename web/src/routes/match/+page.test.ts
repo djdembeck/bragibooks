@@ -541,6 +541,30 @@ describe('match ASIN fast path', () => {
 		expect(body.publisher).toBe('');
 	});
 
+	it('sends an empty publisher when the selected release is gone', async () => {
+		// A selection whose release is gone (empty releases) has no
+		// publisher, so buildUpdate must send the explicit empty string:
+		// omission is UNCHANGED, which would leave the book row's
+		// previous edition's publisher standing (the stale-publisher
+		// finding). The empty string clears it, same rule as asin above.
+		wireApi(
+			{ releases: [] },
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' }, publisher: 'Old Press' }
+		);
+		await mountAndSettle();
+		const save = mountTarget?.querySelector<HTMLButtonElement>('button.match__save');
+		expect(save).not.toBeNull();
+		await waitSaveEnabled();
+		save!.click();
+		await vi.waitUntil(
+			() => putMock.mock.calls.length > 0,
+			{ timeout: 4000, interval: 5 }
+		);
+		const body = putMock.mock.calls[0][1] as Record<string, unknown>;
+		expect(body.publisher).toBe('');
+	});
+
 	it('keeps the by-ASIN book selected when the canonical detail fetch fails', async () => {
 		// The detail fetch (include set) repairs the by-asin payload with
 		// `external`/`series` for the save. A 500 there must NOT demote the
