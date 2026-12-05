@@ -29,11 +29,11 @@ type Client struct {
 }
 
 // APIKeyStatus reports the latest outcome for a request that sent a key.
-// Outcome is one of accepted, rejected, rate_limited, service_error,
-// request_rejected, connection_error, or unexpected_response; the first
-// three classify the credential, the rest describe how the request failed.
-// A 404 catalog miss and any 5xx record nothing, so the previous observation
-// stays (issue #577: 5xx and network errors do not change the status).
+// Outcome is one of accepted, rejected, rate_limited, request_rejected,
+// or unexpected_response; the first three classify the credential, the rest
+// describe how the request failed. A 404 catalog miss, any 5xx, and a
+// transport failure record nothing, so the previous observation stays
+// (issue #577: 5xx and network errors do not change the status).
 // DailyUnitsRemaining is set only when an accepted response carried the daily
 // rate-limit headers, so a rejected or unkeyed request cannot show a stale
 // balance.
@@ -59,9 +59,7 @@ const (
 	acceptedOutcome           = "accepted"
 	rejectedOutcome           = "rejected"
 	rateLimitedOutcome        = "rate_limited"
-	serviceErrorOutcome       = "service_error"
 	requestRejectedOutcome    = "request_rejected"
-	connectionErrorOutcome    = "connection_error"
 	unexpectedResponseOutcome = "unexpected_response"
 	missingScopeOutcome       = "missing_scope"
 )
@@ -310,11 +308,9 @@ func (c *Client) do(ctx context.Context, req *http.Request, v interface{}) error
 	resp, err := c.http.Do(req)
 	if err != nil {
 		// Transport failure: no status line, so there is nothing to
-		// classify the credential with. A caller-cancellation is not a
-		// statement about the credential either, so it records nothing.
-		if trackStatus && ctx.Err() == nil {
-			c.status.record(connectionErrorOutcome, time.Now(), nil)
-		}
+		// classify the credential with. It records nothing either way —
+		// a caller-cancellation is not a statement about the credential
+		// (issue #577: network errors do not change the status).
 		return fmt.Errorf("audiobookdb request failed: %w", err)
 	}
 	defer resp.Body.Close()

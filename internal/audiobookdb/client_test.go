@@ -261,6 +261,14 @@ type responseTransport struct{ response *http.Response }
 
 func (t responseTransport) RoundTrip(*http.Request) (*http.Response, error) { return t.response, nil }
 
+// failingTransport fails every request, so a transport error is asserted
+// deterministically without a server.
+type failingTransport struct{}
+
+func (failingTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("dial failed")
+}
+
 // contextTransport blocks on the request context, so a cancelled request
 // fails the transport deterministically without a server.
 type contextTransport struct{}
@@ -341,10 +349,18 @@ func TestAPIKeyStatusOutcomesAndIgnoredResponses(t *testing.T) {
 		t.Errorf("response-read error recorded status %#v, want unexpected_response", got)
 	}
 
-	networkFailure := NewClient("secret", "http://127.0.0.1:0")
+	// A transport failure records nothing: the previous observation stays
+	// (issue #577: network errors do not change the status).
+	responseCode.Store(http.StatusOK)
+	networkFailure := NewClient("secret", server.URL)
+	request(networkFailure, server.URL)
+	if got := networkFailure.APIKeyStatus(); got == nil || got.Outcome != "accepted" {
+		t.Fatalf("pre-network status = %#v, want accepted", got)
+	}
+	networkFailure.http.Transport = failingTransport{}
 	request(networkFailure, "http://127.0.0.1:0")
-	if got := networkFailure.APIKeyStatus(); got == nil || got.Outcome != "connection_error" {
-		t.Errorf("network error recorded status %#v, want connection_error", got)
+	if got := networkFailure.APIKeyStatus(); got == nil || got.Outcome != "accepted" {
+		t.Errorf("network error changed status to %#v, want accepted", got)
 	}
 }
 
