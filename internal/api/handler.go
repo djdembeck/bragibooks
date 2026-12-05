@@ -34,6 +34,30 @@ type Services struct {
 	// save landing after an enable clears the freshly stored key digest).
 	settingsMu sync.Mutex
 
+	// intakeMu serializes the CreateBooks find-and-insert per source
+	// path: the lookup and the INSERT are separate statements, so two
+	// overlapping POST /api/books requests for the same path can both
+	// miss the lookup before either inserts, and the queue would hold a
+	// duplicate row for one file.
+	intakeMu sync.Mutex
+
+	// IntakePersistHook is a test hook called inside the intake critical
+	// section after each book is inserted — it widens the window between
+	// the lookup and the insert so an unsynchronized overlapping pair
+	// becomes deterministic. Production wiring leaves it nil.
+	IntakePersistHook func()
+
+	// IntakePersistDelay is a test hook run INSIDE the hook's goroutine,
+	// before the hook: the blocking wait in a hook then holds the intake
+	// critical section open while the request's own write loop continues.
+	// Production wiring leaves it nil.
+	IntakePersistDelay func()
+
+	// intakeHooks tracks the hook goroutines the critical section opened,
+	// so a test can wait for them before asserting (the hook goroutines
+	// outlive the write loop that opened them).
+	intakeHooks sync.WaitGroup
+
 	// SettingsPersistDelay is a test hook called, under the settings
 	// lock, inside the pre-commit window of the settings persistence
 	// flows — between the flow's boundaries, either just before the

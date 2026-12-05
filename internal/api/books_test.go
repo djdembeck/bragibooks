@@ -410,6 +410,172 @@ func TestDeleteBookRemovesExtractedCover(t *testing.T) {
 	}
 }
 
+// TestCreateBooksReusesExistingSource pins the queue dedupe: re-adding a
+// source path already imported returns its existing book instead of
+// inserting a second row (the "same input added twice" report).
+func TestCreateBooksReusesExistingSource(t *testing.T) {
+	h := newTestHandlerWithJobs(t)
+	srcPath := "/some/path/Author_Book_Title.m4b"
+
+	first := postBook(t, h, srcPath)
+	second := postBook(t, h, srcPath)
+
+	if second.ID != first.ID {
+		t.Fatalf("re-add created book %d; want existing book %d", second.ID, first.ID)
+	}
+	var count int
+	if err := h.svc.DB.QueryRow("SELECT COUNT(*) FROM books").Scan(&count); err != nil {
+		t.Fatalf("count books: %v", err)
+	}
+	if count != 1 {
+		t.Errorf("books = %d; want 1 (re-add must not duplicate)", count)
+	}
+}
+
+// TestCreateBooksMatchesHistoricalUncleanedPath pins the reviewer's
+// historical-path finding: a row stored with an uncleaned spelling (e.g.
+// "/library/series/../book.m4b") still matches a re-add that sends the
+// cleaned form, so the duplicate guard does not miss it.
+func TestCreateBooksMatchesHistoricalUncleanedPath(t *testing.T) {
+	h := newTestHandlerWithJobs(t)
+	clean := "/library/book.m4b"
+	uncleaned := "/library/series/../book.m4b"
+
+	// Seed a historical row with the uncleaned spelling directly.
+	if _, err := h.svc.DB.Exec(
+		`INSERT INTO books (title, src_path, release_date, status, created_at, updated_at)
+		 VALUES (?, ?, '', 'pending', datetime('now'), datetime('now'))`,
+		"Old Book", uncleaned,
+	); err != nil {
+		t.Fatalf("seed historical book: %v", err)
+	}
+
+	book := postBook(t, h, clean)
+	if book.ID != 1 {
+		t.Fatalf("re-add created book %d; want the existing book 1", book.ID)
+	}
+	var count int
+	if err := h.svc.DB.QueryRow("SELECT COUNT(*) FROM books").Scan(&count); err != nil {
+		t.Fatalf("count books: %v", err)
+	}
+	if count != 1 {
+		t.Errorf("books = %d; want 1 (cleaned re-add must match the uncleaned row)", count)
+	}
+}
+
+// TestCreateBooksRejectsEmptySrcPath pins the reviewer's empty-path
+// finding: an empty src_path is rejected with 400 instead of being stored
+// as the working directory.
+func TestCreateBooksRejectsEmptySrcPath(t *testing.T) {
+	h := newTestHandlerWithJobs(t)
+	reqBody, err := json.Marshal(CreateBooksRequest{Books: []CreateBookEntry{{SrcPath: ""}}})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	req := httptest.NewRequest("POST", "/api/books", bytes.NewReader(reqBody))
+	w := httptest.NewRecorder()
+	h.CreateBooks(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("empty src_path status = %d; want 400 — body: %s", w.Code, w.Body.String())
+	}
+}
+
+// TestCreateBooksDedupesWithinOneRequest pins the same guard inside a
+// single batch: a request that lists the same path twice yields one row.
+func TestCreateBooksDedupesWithinOneRequest(t *testing.T) {
+	h := newTestHandlerWithJobs(t)
+	srcPath := "/some/path/Author_Book_Title.m4b"
+	reqBody, err := json.Marshal(CreateBooksRequest{
+		Books: []CreateBookEntry{{SrcPath: srcPath}, {SrcPath: srcPath}},
+	})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	req := httptest.NewRequest("POST", "/api/books", bytes.NewReader(reqBody))
+	w := httptest.NewRecorder()
+	h.CreateBooks(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create status = %d; want 201 — body: %s", w.Code, w.Body.String())
+	}
+	var count int
+	if err := h.svc.DB.QueryRow("SELECT COUNT(*) FROM books").Scan(&count); err != nil {
+		t.Fatalf("count books: %v", err)
+	}
+	if count != 1 {
+		t.Errorf("books = %d; want 1 (duplicate path in one batch)", count)
+	}
+}
+
+// TestCreateBooksPartialBatchRejected pins the prevalidation fix: a batch
+// whose SECOND entry is blank returns 400 with NOTHING committed — the
+// first entry's insert, probe, and audit record must not survive a
+// rejected batch (the partial-import bug).
+func TestCreateBooksPartialBatchRejected(t *testing.T) {
+	h := newTestHandlerWithJobs(t)
+	reqBody, err := json.Marshal(CreateBooksRequest{
+		Books: []CreateBookEntry{{SrcPath: "/some/path/Book.m4b"}, {SrcPath: "  "}},
+	})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	req := httptest.NewRequest("POST", "/api/books", bytes.NewReader(reqBody))
+	w := httptest.NewRecorder()
+	h.CreateBooks(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("partial batch status = %d; want 400 — body: %s", w.Code, w.Body.String())
+	}
+	var count int
+	if err := h.svc.DB.QueryRow("SELECT COUNT(*) FROM books").Scan(&count); err != nil {
+		t.Fatalf("count books: %v", err)
+	}
+	if count != 0 {
+		t.Errorf("books = %d; want 0 (a rejected batch must not leave a partial import)", count)
+	}
+}
+
+// TestCreateBooksConcurrentRequestsReuse pins the atomic dedupe fix: two
+// overlapping POST /api/books requests for the same new path must both
+// reuse one row — the lookup and the insert are atomic per source path,
+// so the second request never inserts a duplicate. The persist hook holds
+// the first request INSIDE its intake critical section after its insert
+// (the pre-fix window); the second request starts there and its lookup
+// still finds the row the first inserted.
+func TestCreateBooksConcurrentRequestsReuse(t *testing.T) {
+	h := newTestHandlerWithJobs(t)
+	srcPath := "/some/path/Author_Book_Title.m4b"
+	// afterInsert fires when the FIRST request's hook goroutine is inside
+	// the intake critical section after its insert (the hook runs in its
+	// own goroutine, so the request's write loop continues around it).
+	// The critical section ends when CreateBooks waits for its hook
+	// goroutines, so the second request's lookup runs strictly after the
+	// first's insert — the pre-fix window the mutex closes.
+	afterInsert := make(chan struct{}, 1)
+	h.svc.IntakePersistHook = func() {
+		select {
+		case afterInsert <- struct{}{}:
+		default:
+		}
+	}
+	firstResults := make(chan models.BookWithPeople, 1)
+	go func() {
+		firstResults <- postBook(t, h, srcPath)
+	}()
+	// Wait for the first request's insert, then run the second request.
+	<-afterInsert
+	second := postBook(t, h, srcPath)
+	firstBook := <-firstResults
+	if firstBook.ID != second.ID {
+		t.Fatalf("concurrent re-add created book %d; want existing book %d", second.ID, firstBook.ID)
+	}
+	var count int
+	if err := h.svc.DB.QueryRow("SELECT COUNT(*) FROM books").Scan(&count); err != nil {
+		t.Fatalf("count books: %v", err)
+	}
+	if count != 1 {
+		t.Errorf("books = %d; want 1 (concurrent re-add must not duplicate)", count)
+	}
+}
+
 func TestDeriveTitleStripsOnlyAudioExtensions(t *testing.T) {
 	cases := []struct {
 		name string
@@ -445,6 +611,15 @@ func TestDeriveTitleStripsOnlyAudioExtensions(t *testing.T) {
 			name: "typographic apostrophe contraction",
 			path: "/library/Charlotte’s Web.m4b",
 			want: "Charlotte’s Web",
+		},
+		{
+			// The author-credit separator is REPLACED by a space (not
+			// kept): the match page's author guard must recognize the
+			// credit at the whitespace boundary, since the stored title
+			// carries no separator.
+			name: "author credit separator becomes a space",
+			path: "/library/Micky Carre - Love the Bombshells 2.m4b",
+			want: "Micky Carre Love The Bombshells 2",
 		},
 	}
 	for _, tc := range cases {

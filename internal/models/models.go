@@ -49,6 +49,12 @@ type BookWithPeople struct {
 	// unknown (no row, malformed row, or incomplete snapshot). It never
 	// writes to books.asin.
 	SourceASIN *SourceASIN `json:"source_asin,omitempty"`
+	// SourceAuthors is a read-only projection of the source metadata's
+	// author credits (split on the credit separators), populated only in
+	// the pending list view. Nil means no complete author evidence. It
+	// lets the Match selection prefer a catalog record whose authors the
+	// source agrees with, and never writes to the people table.
+	SourceAuthors []string `json:"source_authors,omitempty"`
 	// MatchEvidence is the optional Match presentation report. The pending
 	// list carries a source-only report (read status, no selection); the
 	// per-selection report is served by GET /api/books/{id}/match-evidence.

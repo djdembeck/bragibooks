@@ -60,6 +60,10 @@
 		evidence: MatchEvidenceReport | undefined;
 		/** Read-only ASIN detection from the source, not the matched catalog ASIN. */
 		sourceAsin: SourceASINEvidence | null;
+		/** The source's own author credits (split), read-only: lets the
+		 *  title-selection prefer a record whose authors the source agrees
+		 *  with and keep author names out of the containment score. */
+		sourceAuthors: string[];
 		searchResults: AudiobookDBBook[];
 		selectedBookId: string | null;
 		selectedReleaseId: string | null;
@@ -443,6 +447,7 @@
 					coverUrl: book.cover_image_url || '',
 					evidence: book.match_evidence,
 					sourceAsin: book.source_asin ?? null,
+					sourceAuthors: book.source_authors ?? [],
 					searchResults: [],
 					selectedBookId: null,
 					selectedReleaseId: null,
@@ -523,15 +528,54 @@
 					return;
 				}
 			}
-			// Title search fallback (existing path, unchanged below).
-			const hits = await searchBooks(stripExtension(candidate.title));
+			// Title search fallback. A leading volume ordinal ("01 Apex …")
+			// drowns the term in upstream's many "01"-titled books, so when
+			// the full query yields no confident hit, retry with the ordinal
+			// stripped: the term alone searches properly. The retry scores
+			// against the CORE query, not the decorated title: the ordinal
+			// is search noise, not title content, so a longer correct hit
+			// ("Apex Shifter Omnibus: A Shifter Romance") must not lose the
+			// containment gate on the ordinal token. The stripped ordinal is
+			// carried into the retry's gate so the retry never auto-selects a
+			// different-numbered record: "03 Starship Tigress" keeps its
+			// position gate, and a leading number that is title content
+			// ("12 Rules for Life") also stays gated ("21 Rules for Life"
+			// must not win).
+			const fullQuery = stripExtension(candidate.title);
+			let hits = await searchBooks(fullQuery);
 			if (seq !== candidate.seq) return;
-			candidate.searchResults = hits;
 			// Only auto-select a result that clearly IS the source: the
 			// shorter title's tokens must be fully contained in the other
 			// (containment >= 0.9). Blindly taking hits[0] attaches unrelated
 			// books (e.g. a "Ghost Stories" hit on a "Forbidden Grove" folder).
-			const best = bestContainedHit(candidate.title, hits);
+			let best = bestContainedHit(candidate.title, hits, candidate.sourceAuthors);
+			if (!best) {
+				const coreQuery = coreSearchQuery(fullQuery);
+				if (coreQuery && coreQuery !== fullQuery) {
+					// The retry's discovery query is broader than the source's
+					// title, so its own ordinal read is meaningless: keep the
+					// FULL title's asserted position for the gate.
+					let retryHits: AudiobookDBBook[];
+					try {
+						retryHits = await searchBooks(coreQuery);
+					} catch {
+						// A retry failure must not discard the first-pass hits:
+						// they stay as the picker's manual options.
+						retryHits = [];
+					}
+					if (seq !== candidate.seq) return;
+					best = bestContainedHit(candidate.title, retryHits, candidate.sourceAuthors, coreQuery, titleOrdinal(candidate.title));
+					if (retryHits.length > 0) {
+						// Merge the retry results into the picker list (by ID,
+						// first pass first) instead of overwriting: the first
+						// pass's options stay available for manual selection
+						// even when no retry hit wins the gate.
+						const seenIds = new Set(hits.map((hit) => hit.id));
+						hits = hits.concat(retryHits.filter((hit) => !seenIds.has(hit.id)));
+					}
+				}
+			}
+			candidate.searchResults = hits;
 			if (best) {
 				candidate.selectedBookId = best.id;
 				candidate.details = { book: null, release: null, detailLoaded: false };
@@ -557,26 +601,217 @@
 
 	// Returns the best hit whose title is near-fully token-contained by (or
 	// contains) the source title, or null when no hit is a confident match.
+	// sourceAuthors (the source's own credits) are sliced off the source
+	// string first: a catalog title never contains them, so "Micky Carre -
+	// Love the Bombshells 2" would otherwise cap at 4/6 containment and the
+	// exact record would never auto-select. Slicing the prefix off the STRING
+	// (not deleting its tokens from a set) keeps a repeated title word ("John
+	// Love - Love the Bombshells 2") in the score.
+	// searchQuery, when supplied, is the query the hits were searched with
+	// (the retry's stripped core query): a hit's ordinal is read against the
+	// query's vocabulary, not the decorated title. sourceOrdinal is the FULL
+	// title's asserted position ("01 Apex …" → 1) when it differs from what
+	// the search query itself yields.
 	function bestContainedHit(
 		sourceTitle: string,
-		hits: AudiobookDBBook[]
+		hits: AudiobookDBBook[],
+		sourceAuthors: string[] = [],
+		searchQuery?: string,
+		sourceOrdinal: number | null = null
 	): AudiobookDBBook | null {
-		const srcTokens = titleTokens(sourceTitle);
+		const ordinalSource = searchQuery ?? sourceTitle;
+		let srcTokens = titleTokens(ordinalSource);
+		// Strip an author credit only when it is PREFIXED to the title
+		// ("Micky Carre - Love the Bombshells 2"): the credit must appear at
+		// the start of the source title, so a title word that merely happens
+		// to match an author name ("Love the Bombshells 2" with author
+		// "Love") is not silently dropped from the containment score.
+		if (sourceAuthors.length > 0) {
+			const prefix = authorPrefix(ordinalSource, sourceAuthors);
+			if (prefix) {
+				srcTokens = titleTokens(ordinalSource.slice(prefix.length));
+			}
+		}
 		if (srcTokens.size === 0) return null;
+		// The gate's ordinal: the full title's asserted position when
+		// supplied, otherwise the title/query's own read. A 4-digit leading
+		// number is a year (title content), not a position, so the retry's
+		// core query never carries one.
+		const effectiveOrdinal = sourceOrdinal ?? titleOrdinal(ordinalSource);
 		let best: AudiobookDBBook | null = null;
 		let bestScore = 0;
+		let bestAuthorOverlap = 0;
+		let bestAuthorConflict = false;
 		for (const hit of hits) {
 			const hitTokens = titleTokens(hit.title);
 			if (hitTokens.size === 0) continue;
+			// The ordinal gate comes FIRST: it compares the source's number
+			// against the hit's, and an earlier hit that fails the gate must
+			// not let a later hit replace it (the replacement below only
+			// compares scores and author ties).
+			if (effectiveOrdinal !== null) {
+				const hitOrdinal = titleOrdinal(hit.title) ?? catalogSeriesPosition(hit);
+				if (hitOrdinal !== effectiveOrdinal) continue;
+			}
 			const inter = setIntersection(srcTokens, hitTokens);
 			const smaller = Math.min(srcTokens.size, hitTokens.size);
 			const score = inter / smaller;
-			if (score >= 0.9 && score > bestScore) {
-				bestScore = score;
+			if (score < 0.9) continue;
+			// A hit whose KNOWN authors disagree with the source's stays a
+			// manual option, not an auto-select ("Escaping Gravity" by Lori
+			// Garver vs a source crediting Bruce Sentar). The tie-break among
+			// equal scores stays below: a hit with NO author overlap still
+			// wins when no other hit overlaps.
+			const overlap = authorOverlap(sourceAuthors, hit);
+			const authorConflict = sourceAuthors.length > 0 && overlap === 0 && hitHasKnownAuthors(hit);
+			if (best !== null && score < bestScore) continue;
+			if (best === null || score > bestScore) {
 				best = hit;
+				bestScore = score;
+				bestAuthorOverlap = overlap;
+				bestAuthorConflict = authorConflict;
+				continue;
 			}
+			// score === bestScore: the author tie-break. A conflicting-known-
+			// author hit never beats a clean or no-author-data hit.
+			if (authorConflict && !bestAuthorConflict) continue;
+			if (authorConflict === bestAuthorConflict && overlap <= bestAuthorOverlap) continue;
+			best = hit;
+			bestAuthorOverlap = overlap;
+			bestAuthorConflict = authorConflict;
 		}
+		// The winning hit is returned only when it auto-selects cleanly: a
+		// single wrong-author hit stays a manual option (searchResults)
+		// instead of being auto-selected.
+		if (best !== null && bestAuthorConflict) return null;
 		return best;
+	}
+
+	/** The source title's leading author-credit prefix when one of the
+	 *  source's author names opens the title ("Micky Carre - …"), else null.
+	 *  A credit that only appears mid-title is part of the title and is not
+	 *  stripped. The credit ends at a separator (" - ", ": ", " — ") or at a
+	 *  whitespace boundary: an intake-derived title loses the separator
+	 *  ("Micky Carre Love The Bombshells 2" — deriveTitle replaces '-' with
+	 *  a space), so the credit is recognized by the boundary instead of the
+	 *  separator alone. */
+	function authorPrefix(sourceTitle: string, sourceAuthors: string[]): string | null {
+		const trimmed = sourceTitle.trim();
+		for (const author of sourceAuthors) {
+			const name = author.trim().toLowerCase();
+			if (!name) continue;
+			// A SINGLE-token credit is stripped only at an explicit
+			// separator ("Love - The Bombshells 2"): at a bare whitespace
+			// boundary it could be the title's own first word ("Love the
+			// Bombshells 2" with author "Love"), which the containment
+			// score must keep. A multi-word name is an unambiguous credit.
+			const singleToken = !name.includes(' ');
+			if (!trimmed.toLowerCase().startsWith(name)) continue;
+			const rest = trimmed.slice(name.length);
+			if (rest === '') return trimmed.slice(0, name.length);
+			if (singleToken) {
+				if (/^\s[-–—:]/.test(rest)) return trimmed.slice(0, name.length);
+				continue;
+			}
+			if (/^\s/.test(rest)) return trimmed.slice(0, name.length);
+		}
+		return null;
+	}
+
+	/** The catalog's series position for a hit when its relation carries
+	 *  one (AudiobookDB books carry `series[].position`); null when the
+	 *  hit has no series relation or no usable position. Upstream sends a
+	 *  position as a number, a numeric string ("3"), or an object whose
+	 *  value/label is numeric — the raw search path re-marshals it, so all
+	 *  three shapes are normalized here. A range ("1-4") has no single
+	 *  position and stays unusable. */
+	function catalogSeriesPosition(hit: AudiobookDBBook): number | null {
+		for (const entry of hit.series ?? []) {
+			const position = normalizeSeriesPosition(entry?.position);
+			if (position !== null) return position;
+		}
+		return null;
+	}
+
+	/** Normalizes one raw series position value (number, numeric string, or
+	 *  {value,label} object) to a positive 1-3-digit integer, or null when
+	 *  it is not one (a range like "1-4", a 4-digit year, a blank, or an
+	 *  unexpected shape). The 1-3-digit width matches titleOrdinal and
+	 *  coreSearchQuery: a 4-digit number is a year, not a position. */
+	function normalizeSeriesPosition(value: unknown): number | null {
+		let text: string;
+		if (typeof value === 'number') {
+			text = String(value);
+		} else if (typeof value === 'string') {
+			text = value.trim();
+		} else if (value !== null && typeof value === 'object') {
+			const record = value as Record<string, unknown>;
+			// value wins over label; an unusable value falls through to the
+			// label ({"value": 1.0, "label": "1"}). Mirror the Go flexText
+			// decoder: only a string or number is a usable candidate, so an
+			// object-shaped value (or a bool/array) is skipped and the label
+			// is tried instead — the same rule flexInt applies.
+			const candidates = [record.value, record.label];
+			text = '';
+			for (const cand of candidates) {
+				if (typeof cand === 'number' || typeof cand === 'string') {
+					text = String(cand).trim();
+					if (text !== '') break;
+				}
+			}
+		} else {
+			return null;
+		}
+		if (!/^\d{1,3}$/.test(text)) return null;
+		const n = parseInt(text, 10);
+		return n > 0 ? n : null;
+	}
+
+	/** How many of the source's author credits the hit's author credits
+	 *  name (0 when either side has none). */
+	function authorOverlap(sourceAuthors: string[], hit: AudiobookDBBook): number {
+		if (sourceAuthors.length === 0) return 0;
+		const hitAuthors = new Set(
+			rolePeople(hit, null, 'author').map((p) => p.name.toLowerCase())
+		);
+		let n = 0;
+		for (const author of sourceAuthors) {
+			if (hitAuthors.has(author.toLowerCase())) n++;
+		}
+		return n;
+	}
+
+	/** True when the hit carries at least one author credit: the hit HAS
+	 *  author data that can disagree with the source's, as opposed to no
+	 *  author data at all (which neither agrees nor conflicts). */
+	function hitHasKnownAuthors(hit: AudiobookDBBook): boolean {
+		return rolePeople(hit, null, 'author').length > 0;
+	}
+
+	/** Drops a leading volume ordinal ("01 ", "1 ") from a search query:
+	 *  upstream ranks its many "01"-titled books above the real title, and
+	 *  the term alone searches properly. A four-digit leading number
+	 *  ("1984") is part of the title, not an ordinal, so it stays. */
+	function coreSearchQuery(query: string): string {
+		const stripped = query.replace(/^\s*\d{1,3}(?=\s)/, '').trim();
+		return stripped || query;
+	}
+
+	/** The title's trailing position number ("… Tigress 3" -> 3), or null
+	 *  when the title carries no number. A 4-digit number is a year (title
+	 *  content), not a position — the same width rule coreSearchQuery uses —
+	 *  so "Dune 2021" reads as no position and the unnumbered catalog hit
+	 *  "Dune" is not rejected by a year the hit omits. A subtitle segment
+	 *  ("… 3: 24 Hours to Escape") is not scanned: its trailing number is
+	 *  subtitle content, not the position. */
+	function titleOrdinal(title: string): number | null {
+		const mainTitle = title.split(/:\s/)[0] ?? title;
+		const tokens = mainTitle.toLowerCase().match(/[a-z0-9]+/g);
+		for (let i = tokens ? tokens.length - 1 : -1; i >= 0; i--) {
+			const token = tokens![i];
+			if (/^\d{1,3}$/.test(token)) return parseInt(token, 10);
+		}
+		return null;
 	}
 
 	function titleTokens(s: string): Set<string> {

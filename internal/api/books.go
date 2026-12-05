@@ -653,6 +653,40 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Prevalidate the whole batch BEFORE any write: a batch whose second
+	// entry is blank must return 400 with nothing committed, so an invalid
+	// request never leaves a partial import (the first entry inserted,
+	// probed, and audit-recorded with its ID unreturned).
+	for _, entry := range req.Books {
+		if strings.TrimSpace(entry.SrcPath) == "" {
+			writeError(w, http.StatusBadRequest, "src_path is required")
+			return
+		}
+	}
+
+	// The same source file must not become a second queue item: a re-add
+	// of an already-imported path reuses its existing book instead of
+	// inserting a duplicate row. The lookup compares BOTH spellings of the
+	// incoming path (raw and cleaned) against the stored path in cleaned
+	// form, so a historical row stored with an uncleaned spelling still
+	// matches. The lookup and the insert are atomic per source path: two
+	// overlapping POST /api/books requests for the same path must not both
+	// miss the lookup and insert duplicates, so the intake mutex (the same
+	// idiom the settings persistence uses) serializes concurrent intakes.
+	h.svc.intakeMu.Lock()
+	defer h.svc.intakeMu.Unlock()
+	defer h.svc.intakeHooks.Wait()
+
+	// One historical-path mapping for the whole request (instead of one
+	// full-table scan per entry): a multi-file batch against a large
+	// library reads the books table once, and each insert keeps the map
+	// current so a later entry in the same batch still reuses the row.
+	pathIndex, err := h.loadSrcPathIndex()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, fmt.Sprintf("index book paths: %v", err))
+		return
+	}
+
 	created := make([]models.Book, 0, len(req.Books))
 	// The metadata pass is best-effort: cap its wall clock per request so
 	// a large batch on slow storage cannot hold intake open for hours.
@@ -664,10 +698,30 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 			title = deriveTitle(entry.SrcPath)
 		}
 
+		srcPath := filepath.Clean(entry.SrcPath)
+		existingID, found := pathIndex.lookup(entry.SrcPath, srcPath)
+		if found {
+			book, err := h.getBook(existingID)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, fmt.Sprintf("get existing book: %v", err))
+				return
+			}
+			if book == nil {
+				// The row vanished between the lookup and the read (a
+				// concurrent delete): fall through and insert a fresh one
+				// rather than dereferencing a nil book.
+				pathIndex.remove(srcPath)
+				found = false
+			} else {
+				created = append(created, *book)
+				continue
+			}
+		}
+
 		res, err := h.svc.DB.Exec(
 			`INSERT INTO books (title, src_path, release_date, status, created_at, updated_at)
 			 VALUES (?, ?, '', 'pending', datetime('now'), datetime('now'))`,
-			title, entry.SrcPath,
+			title, srcPath,
 		)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf("create book: %v", err))
@@ -678,23 +732,38 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf("last insert id: %v", err))
 			return
 		}
+		pathIndex.add(srcPath, id)
+		if h.svc.IntakePersistHook != nil {
+			h.svc.intakeHooks.Add(1)
+			go func() {
+				defer h.svc.intakeHooks.Done()
+				if h.svc.IntakePersistDelay != nil {
+					h.svc.IntakePersistDelay()
+				}
+				h.svc.IntakePersistHook()
+			}()
+		}
 		// Intake is the only moment the source is known to exist untouched:
 		// read its own art now so Match can show the original cover beside
-		// catalog candidates instead of an empty placeholder.
-		h.attachSourceCover(r.Context(), id, entry.SrcPath)
+		// catalog candidates instead of an empty placeholder. The stored
+		// and probed path are the SAME spelling (finding 12): a path whose
+		// cleaned form differs lexically from its raw form (a symlink
+		// before a "..") would otherwise have intake snapshot one file
+		// while the stored path identifies another.
+		h.attachSourceCover(r.Context(), id, srcPath)
 		// The deadline is the wall-clock cap, not just a start gate: an
 		// extraction begun just before it must not run its full per-book
 		// budget past it, so the context is bound to it and the probe pass
 		// is canceled when it expires.
 		extractCtx, cancel := context.WithDeadline(r.Context(), metadataDeadline)
 		if time.Now().Before(metadataDeadline) {
-			h.attachSourceMetadata(extractCtx, id, entry.SrcPath)
+			h.attachSourceMetadata(extractCtx, id, srcPath)
 		} else {
 			log.Printf("source metadata for book %d: batch budget exhausted, extraction skipped", id)
 			h.persistSourceMetadata(id, audio.DegradedSourceMetadata("batch wall-clock budget exhausted; extraction not run"))
 		}
 		cancel()
-		h.svc.ProcessingSvc.RecordBookAction(id, "import", entry.SrcPath)
+		h.svc.ProcessingSvc.RecordBookAction(id, "import", srcPath)
 		book, err := h.getBook(id)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf("get created book: %v", err))
@@ -1302,6 +1371,81 @@ func (h *Handler) getPeopleByBookID(bookID int64) ([]models.Person, error) {
 		people = append(people, p)
 	}
 	return people, rows.Err()
+}
+
+// srcPathIndex is the per-request historical-path mapping the queue dedupe
+// reads: one load of (id, src_path) for the whole batch, updated as entries
+// are inserted so a later entry in the same batch still reuses the row.
+// lookup matches the stored path against BOTH spellings of the incoming
+// path (raw and filepath.Clean'd) AND against every stored path in cleaned
+// form, so a historical row saved with an uncleaned spelling still matches
+// a re-add that sends the cleaned form (or vice versa); the cleaned
+// comparison is done in Go because the SQL driver has no filepath function.
+// found is false when no row matches. The FIRST matching row wins (by
+// ascending id, the order the rows are loaded in), so a pre-existing
+// duplicate is never replaced by a newer one.
+type srcPathIndex struct {
+	// byClean maps a cleaned path spelling to its first (lowest) id.
+	byClean map[string]int64
+	// byID holds every row's spelled path, loaded in ascending-id order;
+	// the Go fallback scan (spellings the cleaned map does not cover)
+	// returns the first match it finds, matching the sequential scan.
+	byID map[int64]string
+}
+
+// loadSrcPathIndex builds the index from the current books rows.
+func (h *Handler) loadSrcPathIndex() (*srcPathIndex, error) {
+	rows, err := h.svc.DB.Query("SELECT id, src_path FROM books ORDER BY id")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	index := &srcPathIndex{byID: map[int64]string{}, byClean: map[string]int64{}}
+	for rows.Next() {
+		var id int64
+		var stored string
+		if err := rows.Scan(&id, &stored); err != nil {
+			return nil, err
+		}
+		index.byID[id] = stored
+		clean := filepath.Clean(stored)
+		if _, exists := index.byClean[clean]; !exists {
+			index.byClean[clean] = id
+		}
+	}
+	return index, rows.Err()
+}
+
+// lookup returns the existing book id for the incoming spellings (raw and
+// cleaned) of a source path, or false when no row matches.
+func (ix *srcPathIndex) lookup(rawSrc, cleanSrc string) (int64, bool) {
+	if id, ok := ix.byClean[cleanSrc]; ok {
+		return id, true
+	}
+	for id, stored := range ix.byID {
+		if stored == rawSrc || stored == cleanSrc || filepath.Clean(stored) == cleanSrc {
+			return id, true
+		}
+	}
+	return 0, false
+}
+
+// add records an inserted book so a later entry in the same batch (or a
+// later request reusing the index) matches the fresh row.
+func (ix *srcPathIndex) add(cleanSrc string, id int64) {
+	if _, exists := ix.byClean[cleanSrc]; !exists {
+		ix.byClean[cleanSrc] = id
+	}
+	ix.byID[id] = cleanSrc
+}
+
+// remove drops a vanished row so a fresh insert is not shadowed by its
+// stale id.
+func (ix *srcPathIndex) remove(cleanSrc string) {
+	if id, ok := ix.byClean[cleanSrc]; ok {
+		delete(ix.byClean, cleanSrc)
+		delete(ix.byID, id)
+	}
 }
 
 // scanBooks reads rows from a book query and returns a slice of books.
