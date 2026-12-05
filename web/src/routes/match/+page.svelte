@@ -52,6 +52,7 @@
 	}
 
 	interface MatchCandidate {
+		upstreamOverride: boolean | null;
 		bookId: number;
 		srcPath: string;
 		title: string;
@@ -375,6 +376,7 @@
 	// not overwrite the fresh values. Only the latest request applies.
 	let settingsSeq = 0;
 	let settingsLoading = $state(false);
+	let upstreamDefault = $state(true);
 	// Exported (part of the component's public API, exposed on the Svelte 5
 	// mount() proxy) so the "Retry settings" action and a concurrent reload
 	// share one sequenced path.
@@ -384,6 +386,7 @@
 		try {
 			const settings = await get<Settings>('/settings');
 			if (seq !== settingsSeq) return; // a newer request superseded it
+			upstreamDefault = settings.metadata_upstream_only !== false;
 			outputDir = settings.output_dir || '';
 			outputScheme = settings.output_scheme || '';
 			settingsLoaded = true;
@@ -437,6 +440,7 @@
 					if (books.length >= total || (response.books || []).length === 0) break;
 				}
 				candidates = books.map((book) => ({
+					upstreamOverride: book.upstream_override ?? null,
 					bookId: book.id,
 					srcPath: book.src_path,
 					title: book.title,
@@ -2411,6 +2415,7 @@
 			.filter(Boolean)
 			.join(', ');
 		return {
+			upstream_override: candidate.upstreamOverride,
 			title: release?.title || book?.title || candidate.title,
 			// ALWAYS send both identifiers (never undefined): omission/null
 			// is treated as UNCHANGED by the Go patch handler, so the empty
@@ -2423,7 +2428,11 @@
 			description: book?.description || undefined,
 			release_date: releaseDate,
 			series: series || undefined,
-			publisher: release ? (publisherName(release) ?? '') : undefined,
+			// ALWAYS send both identifiers (never undefined) — same rule as
+			// asin above: omission is UNCHANGED, so a selection whose
+			// release is gone must CLEAR the stale publisher with the empty
+			// string, never leave the previous edition's publisher on the row.
+			publisher: release ? (publisherName(release) ?? '') : '',
 			language: release?.language?.name || undefined,
 			runtime_length_minutes: runtimeMs ? Math.round(runtimeMs / 60000) : undefined,
 			cover_image_url: selectedCover(candidate),
@@ -3240,7 +3249,23 @@
 									aria-label="Include {sourceBase(c)} in this save"
 								/>
 								<span>Include in save</span>
-							</label>{@render sourceMore(c, false)}</div></div>
+							</label>
+							<label class="match__include">
+								<input
+									type="checkbox"
+									checked={c.upstreamOverride ?? upstreamDefault}
+									disabled={c.removing || saving || removingMany}
+									onchange={(e) => {
+										const checked = e.currentTarget.checked;
+										c.upstreamOverride = checked === upstreamDefault ? null : checked;
+									}}
+								/>
+								<span>Match upstream metadata for this book</span>
+							</label>
+							{#if c.upstreamOverride !== null}
+								<button type="button" class="match__text-action" onclick={() => (c.upstreamOverride = null)}>Use the global setting</button>
+							{/if}
+							{@render sourceMore(c, false)}</div></div>
 					{#if c.removing}
 						<!-- Explicit removal confirmation -->
 						<div class="match__removal" role="alert" aria-busy={c.removingConfirming} id={`focused-removal-${c.bookId}`} tabindex="-1">

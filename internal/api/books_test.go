@@ -43,6 +43,7 @@ CREATE TABLE books (
     status TEXT DEFAULT 'pending',
     status_message TEXT DEFAULT '',
     cover_image_url TEXT DEFAULT '',
+    upstream_override INTEGER,
     created_at TEXT DEFAULT (datetime('now')),
     updated_at TEXT DEFAULT (datetime('now')),
     converted BOOLEAN DEFAULT 0
@@ -158,6 +159,66 @@ func TestUpdateBookMissingReturns404(t *testing.T) {
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("update missing book status = %d, want 404 — body: %s", w.Code, w.Body.String())
 	}
+}
+
+func TestUpdateBookUpstreamOverrideTriState(t *testing.T) {
+	h := newTestHandler(t)
+	if _, err := h.svc.DB.Exec(`INSERT INTO books (id, title, status) VALUES (1, 'Book', 'matched')`); err != nil {
+		t.Fatal(err)
+	}
+	put := func(body string) *httptest.ResponseRecorder {
+		t.Helper()
+		ctx := chi.NewRouteContext()
+		ctx.URLParams.Keys = append(ctx.URLParams.Keys, "id")
+		ctx.URLParams.Values = append(ctx.URLParams.Values, "1")
+		req := httptest.NewRequest("PUT", "/api/books/1", strings.NewReader(body))
+		req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, ctx))
+		rec := httptest.NewRecorder()
+		h.UpdateBook(rec, req)
+		return rec
+	}
+	check := func(want *bool) {
+		t.Helper()
+		book, err := h.getBook(1)
+		if err != nil {
+			t.Fatalf("getBook: %v", err)
+		}
+		if book == nil {
+			t.Fatal("getBook returned nil")
+		}
+		if want == nil {
+			if book.UpstreamOverride != nil {
+				t.Fatalf("upstream_override = %v, want nil", *book.UpstreamOverride)
+			}
+			return
+		}
+		if book.UpstreamOverride == nil || *book.UpstreamOverride != *want {
+			t.Fatalf("upstream_override = %v, want %v", book.UpstreamOverride, *want)
+		}
+	}
+
+	check(nil)
+	for _, tc := range []struct {
+		body string
+		want *bool
+	}{
+		{body: `{"upstream_override":false}`, want: func() *bool { v := false; return &v }()},
+		{body: `{"upstream_override":true}`, want: func() *bool { v := true; return &v }()},
+		{body: `{"upstream_override":null}`, want: nil},
+	} {
+		rec := put(tc.body)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("PUT %s = %d: %s", tc.body, rec.Code, rec.Body.String())
+		}
+		check(tc.want)
+	}
+	if rec := put(`{"upstream_override":"false"}`); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "upstream_override") {
+		t.Fatalf("invalid override status/body = %d %q, want field-named 400", rec.Code, rec.Body.String())
+	}
+	if rec := put(`{"title":"Updated"}`); rec.Code != http.StatusOK {
+		t.Fatalf("unrelated PUT = %d: %s", rec.Code, rec.Body.String())
+	}
+	check(nil)
 }
 
 func TestListBooksLimitClamp(t *testing.T) {

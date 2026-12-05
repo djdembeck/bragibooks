@@ -42,6 +42,7 @@ export interface Book {
 	src_path: string;
 	dest_path: string;
 	status: 'pending' | 'matched' | 'processing' | 'done' | 'error';
+	upstream_override?: boolean | null;
 	status_message: string;
 	cover_image_url: string;
 	created_at: string;
@@ -92,6 +93,7 @@ export interface BookWithPeople {
 	src_path: string;
 	dest_path: string;
 	status: 'pending' | 'matched' | 'processing' | 'done' | 'error';
+	upstream_override?: boolean | null;
 	status_message: string;
 	cover_image_url: string;
 	created_at: string;
@@ -130,6 +132,7 @@ export interface UpdateBookRequest {
 	src_path?: string;
 	dest_path?: string;
 	status?: 'pending' | 'matched' | 'processing' | 'done' | 'error';
+	upstream_override?: boolean | null;
 	status_message?: string;
 	cover_image_url?: string;
 	authors?: { name: string; audiobookdb_person_id?: string | null }[];
@@ -218,6 +221,10 @@ export interface Settings {
 	metadata_fields_pinned?: boolean;
 	/** True while PROCESSING_METADATA_CHAPTERS pins the policy deployment-side. */
 	metadata_chapters_pinned?: boolean;
+	metadata_upstream_only?: boolean;
+	metadata_extra_atoms?: string;
+	metadata_upstream_only_pinned?: boolean;
+	metadata_extra_atoms_pinned?: boolean;
 	/** Output file mode (#523): copy | move | hardlink | symlink. */
 	file_mode?: string;
 	/** True while PROCESSING_FILE_MODE sets the deployment mode. */

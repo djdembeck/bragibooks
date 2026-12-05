@@ -369,6 +369,42 @@ describe('match ASIN fast path', () => {
 		return mountTarget?.querySelector<HTMLButtonElement>('.match__output-verify') ?? null;
 	}
 
+	it('shows the upstream override only in focused mode and saves an explicit false', async () => {
+		wireApi();
+		putMock.mockResolvedValue({});
+		await mountAndSettle();
+		expect([...mountTarget!.querySelectorAll('input[type="checkbox"]')].some((el) => el.parentElement?.textContent?.includes('Match upstream metadata for this book'))).toBe(false);
+		await enterFocused();
+		const row = [...mountTarget!.querySelectorAll('label')].find((el) => el.textContent?.includes('Match upstream metadata for this book'))!;
+		const checkbox = row.querySelector<HTMLInputElement>('input')!;
+		expect(checkbox.checked).toBe(true);
+		checkbox.checked = false;
+		checkbox.dispatchEvent(new Event('change', { bubbles: true }));
+		flushSync();
+		await waitSaveEnabled();
+		saveButton()!.click();
+		await vi.waitUntil(() => putMock.mock.calls.length > 0, { timeout: 4000, interval: 5 });
+		expect((putMock.mock.calls[0][1] as Record<string, unknown>).upstream_override).toBe(false);
+	});
+
+	it('resets a focused override to the global setting and saves null', async () => {
+		wireApi({}, {}, { upstream_override: true });
+		putMock.mockResolvedValue({});
+		await mountAndSettle();
+		await enterFocused();
+		const reset = [...mountTarget!.querySelectorAll<HTMLButtonElement>('button')].find((el) => el.textContent?.includes('Use the global setting'))!;
+		expect(reset).toBeTruthy();
+		reset.click();
+		flushSync();
+		const row = [...mountTarget!.querySelectorAll('label')].find((el) => el.textContent?.includes('Match upstream metadata for this book'))!;
+		expect(row.querySelector<HTMLInputElement>('input')?.checked).toBe(true);
+		expect([...mountTarget!.querySelectorAll('button')].some((el) => el.textContent?.includes('Use the global setting'))).toBe(false);
+		await waitSaveEnabled();
+		saveButton()!.click();
+		await vi.waitUntil(() => putMock.mock.calls.length > 0, { timeout: 4000, interval: 5 });
+		expect((putMock.mock.calls[0][1] as Record<string, unknown>).upstream_override).toBe(null);
+	});
+
 	it('resolves a present source ASIN via the by-asin endpoint (no title search)', async () => {
 		wireApi({}, {}, { source_asin: { status: 'present', value: 'B00B5HZGUG' } });
 		await mountAndSettle();
@@ -490,6 +526,30 @@ describe('match ASIN fast path', () => {
 		wireApi(
 			{},
 			{ publishers: [] },
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' }, publisher: 'Old Press' }
+		);
+		await mountAndSettle();
+		const save = mountTarget?.querySelector<HTMLButtonElement>('button.match__save');
+		expect(save).not.toBeNull();
+		await waitSaveEnabled();
+		save!.click();
+		await vi.waitUntil(
+			() => putMock.mock.calls.length > 0,
+			{ timeout: 4000, interval: 5 }
+		);
+		const body = putMock.mock.calls[0][1] as Record<string, unknown>;
+		expect(body.publisher).toBe('');
+	});
+
+	it('sends an empty publisher when the selected release is gone', async () => {
+		// A selection whose release is gone (empty releases) has no
+		// publisher, so buildUpdate must send the explicit empty string:
+		// omission is UNCHANGED, which would leave the book row's
+		// previous edition's publisher standing (the stale-publisher
+		// finding). The empty string clears it, same rule as asin above.
+		wireApi(
+			{ releases: [] },
+			{},
 			{ source_asin: { status: 'present', value: 'B00B5HZGUG' }, publisher: 'Old Press' }
 		);
 		await mountAndSettle();

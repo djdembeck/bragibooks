@@ -53,22 +53,23 @@ type CreateBooksResponse struct {
 
 // UpdateBookRequest is the JSON body accepted by PUT /api/books/:id.
 type UpdateBookRequest struct {
-	Title                *string `json:"title"`
-	ASIN                 *string `json:"asin"`
-	AudiobookdbBookID    *string `json:"audiobookdb_book_id"`
-	AudiobookdbReleaseID *string `json:"audiobookdb_release_id"`
-	Description          *string `json:"description"`
-	ReleaseDate          *string `json:"release_date"`
-	Series               *string `json:"series"`
-	Publisher            *string `json:"publisher"`
-	Language             *string `json:"language"`
-	RuntimeLengthMinutes *int    `json:"runtime_length_minutes"`
-	FormatType           *string `json:"format_type"`
-	SrcPath              *string `json:"src_path"`
-	DestPath             *string `json:"dest_path"`
-	Status               *string `json:"status"`
-	StatusMessage        *string `json:"status_message"`
-	CoverImageURL        *string `json:"cover_image_url"`
+	Title                *string         `json:"title"`
+	ASIN                 *string         `json:"asin"`
+	AudiobookdbBookID    *string         `json:"audiobookdb_book_id"`
+	AudiobookdbReleaseID *string         `json:"audiobookdb_release_id"`
+	Description          *string         `json:"description"`
+	ReleaseDate          *string         `json:"release_date"`
+	Series               *string         `json:"series"`
+	Publisher            *string         `json:"publisher"`
+	Language             *string         `json:"language"`
+	RuntimeLengthMinutes *int            `json:"runtime_length_minutes"`
+	FormatType           *string         `json:"format_type"`
+	SrcPath              *string         `json:"src_path"`
+	DestPath             *string         `json:"dest_path"`
+	Status               *string         `json:"status"`
+	StatusMessage        *string         `json:"status_message"`
+	CoverImageURL        *string         `json:"cover_image_url"`
+	UpstreamOverride     json.RawMessage `json:"upstream_override"`
 	// No omitempty: an empty list ([] = "clear this role") must survive
 	// JSON round-trips as distinct from an absent field (nil = "leave this
 	// role untouched"), which is the F11 replace-vs-keep contract.
@@ -78,7 +79,7 @@ type UpdateBookRequest struct {
 
 // booksColumns is the SELECT column list for the books table, shared by the
 // list and count helpers so the scan column set stays in one place.
-const booksColumns = "id, title, asin, audiobookdb_book_id, audiobookdb_release_id, description, release_date, series, publisher, language, runtime_length_minutes, format_type, src_path, dest_path, status, status_message, cover_image_url, created_at, updated_at"
+const booksColumns = "id, title, asin, audiobookdb_book_id, audiobookdb_release_id, description, release_date, series, publisher, language, runtime_length_minutes, format_type, src_path, dest_path, status, status_message, cover_image_url, created_at, updated_at, upstream_override"
 
 // validBookStatus reports whether s is an accepted book status filter value.
 func validBookStatus(s string) bool {
@@ -496,6 +497,21 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 	if req.CoverImageURL != nil {
 		setters = append(setters, "cover_image_url = ?")
 		args = append(args, *req.CoverImageURL)
+	}
+	if len(req.UpstreamOverride) > 0 {
+		var upstreamOverride *bool
+		if err := json.Unmarshal(req.UpstreamOverride, &upstreamOverride); err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid upstream_override: %v", err))
+			return
+		}
+		setters = append(setters, "upstream_override = ?")
+		if upstreamOverride == nil {
+			args = append(args, nil)
+		} else if *upstreamOverride {
+			args = append(args, 1)
+		} else {
+			args = append(args, 0)
+		}
 	}
 
 	// People fields are valid update fields even when they are the ONLY
@@ -1261,7 +1277,7 @@ func busyBookMessage(bookID int64, activeJobs int) string {
 // getBook returns a single book by ID, or nil if not found.
 func (h *Handler) getBook(id int64) (*models.Book, error) {
 	rows, err := h.svc.DB.Query(
-		"SELECT id, title, asin, audiobookdb_book_id, audiobookdb_release_id, description, release_date, series, publisher, language, runtime_length_minutes, format_type, src_path, dest_path, status, status_message, cover_image_url, created_at, updated_at FROM books WHERE id = ?",
+		"SELECT id, title, asin, audiobookdb_book_id, audiobookdb_release_id, description, release_date, series, publisher, language, runtime_length_minutes, format_type, src_path, dest_path, status, status_message, cover_image_url, created_at, updated_at, upstream_override FROM books WHERE id = ?",
 		id,
 	)
 	if err != nil {
@@ -1310,11 +1326,13 @@ func scanBooks(rows *sql.Rows) ([]models.Book, error) {
 	for rows.Next() {
 		var b models.Book
 		var asin, audiobookdbBookID, audiobookdbReleaseID sql.NullString
+		var upstreamOverride sql.NullInt64
 		err := rows.Scan(
 			&b.ID, &b.Title, &asin, &audiobookdbBookID, &audiobookdbReleaseID,
 			&b.Description, &b.ReleaseDate, &b.Series, &b.Publisher, &b.Language,
 			&b.RuntimeLengthMinutes, &b.FormatType, &b.SrcPath, &b.DestPath,
 			&b.Status, &b.StatusMessage, &b.CoverImageURL, &b.CreatedAt, &b.UpdatedAt,
+			&upstreamOverride,
 		)
 		if err != nil {
 			return nil, err
@@ -1322,6 +1340,10 @@ func scanBooks(rows *sql.Rows) ([]models.Book, error) {
 		b.ASIN = asin
 		b.AudiobookdbBookID = audiobookdbBookID
 		b.AudiobookdbReleaseID = audiobookdbReleaseID
+		if upstreamOverride.Valid {
+			value := upstreamOverride.Int64 != 0
+			b.UpstreamOverride = &value
+		}
 		books = append(books, b)
 	}
 	return books, rows.Err()

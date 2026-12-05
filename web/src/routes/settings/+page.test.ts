@@ -277,7 +277,7 @@ describe('settings metadata write selection rendering', () => {
 	let component: Record<string, any>;
 	const ALL_FIELDS = [
 		'title', 'subtitle', 'authors', 'narrators',
-		'series', 'description', 'genres', 'year', 'cover'
+		'series', 'description', 'genres', 'year', 'publisher', 'cover'
 	];
 
 	beforeEach(async () => {
@@ -401,6 +401,40 @@ describe('settings metadata write selection rendering', () => {
 		await mountWith(null);
 		expect(target.textContent).toContain('does not report per-field write support');
 		expect(target.querySelectorAll('.metadata-field-grid input[type=checkbox]').length).toBe(0);
+	});
+
+	it('renders upstream-only checked by default and enables the field grid when turned off', async () => {
+		await mountWith(null);
+		const upstream = target.querySelector<HTMLInputElement>('#metadata_upstream_only')!;
+		expect(upstream.checked).toBe(true);
+		expect(checkedIds().size).toBe(ALL_FIELDS.length);
+		expect([...target.querySelectorAll<HTMLInputElement>('.metadata-field-grid input')].every((input) => input.disabled)).toBe(true);
+		upstream.checked = false;
+		upstream.dispatchEvent(new Event('change', { bubbles: true }));
+		flushSync();
+		expect([...target.querySelectorAll<HTMLInputElement>('.metadata-field-grid input')].every((input) => !input.disabled)).toBe(true);
+		expect(target.textContent).not.toContain('Upstream metadata only is on, so the field selection below is not applied.');
+	});
+
+	it('saves the clear extra-tags choice', async () => {
+		putMock.mockResolvedValue(settingsFixture());
+		await mountWith(null);
+		const extra = target.querySelector<HTMLInputElement>('#metadata_extra_atoms')!;
+		extra.checked = true;
+		extra.dispatchEvent(new Event('change', { bubbles: true }));
+		flushSync();
+		const save = [...target.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.includes('Save settings'))!;
+		save.click();
+		await vi.advanceTimersByTimeAsync(0);
+		expect((putMock.mock.calls[0][1] as Settings).metadata_extra_atoms).toBe('clear');
+	});
+
+	it('pins upstream controls read-only with deployment hints', async () => {
+		await mountWith(null, { metadata_upstream_only_pinned: true, metadata_extra_atoms_pinned: true });
+		expect(target.querySelector<HTMLInputElement>('#metadata_upstream_only')?.disabled).toBe(true);
+		expect(target.querySelector<HTMLInputElement>('#metadata_extra_atoms')?.disabled).toBe(true);
+		expect(target.textContent).toContain('PROCESSING_METADATA_UPSTREAM_ONLY');
+		expect(target.textContent).toContain('PROCESSING_METADATA_EXTRA_ATOMS');
 	});
 
 	it('renders the pinned controls read-only with a deployment hint', async () => {

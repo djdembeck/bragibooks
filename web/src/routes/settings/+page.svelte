@@ -224,6 +224,9 @@
 		if (settings.metadata_chapters && !['write', 'preserve'].includes(settings.metadata_chapters)) {
 			return `Unsupported chapter policy “${settings.metadata_chapters}”.`;
 		}
+		if (settings.metadata_extra_atoms != null && !['', 'preserve', 'clear'].includes(settings.metadata_extra_atoms)) {
+			return `Unsupported extra-atoms policy “${settings.metadata_extra_atoms}”.`;
+		}
 		return null;
 	}
 
@@ -242,11 +245,12 @@
 		description: 'Description',
 		genres: 'Genre',
 		year: 'Year',
+		publisher: 'Publisher',
 		cover: 'Cover art'
 	};
 	const FIELD_ORDER = [
 		'title', 'subtitle', 'authors', 'narrators', 'series',
-		'description', 'genres', 'year', 'cover'
+		'description', 'genres', 'year', 'publisher', 'cover'
 	];
 	const engineFields = $derived(getEngineCapabilities()?.field_policies?.scalar_fields ?? []);
 	const selectionFields = $derived(FIELD_ORDER.filter((f) => f === 'cover' || engineFields.includes(f)));
@@ -262,6 +266,9 @@
 	// saves of the pinned value, so render those controls read-only.
 	const fieldsPinned = $derived(!!settings?.metadata_fields_pinned);
 	const chaptersPinned = $derived(!!settings?.metadata_chapters_pinned);
+	const upstreamOnlyOn = $derived(settings?.metadata_upstream_only !== false);
+	const upstreamPinned = $derived(!!settings?.metadata_upstream_only_pinned);
+	const extraPinned = $derived(!!settings?.metadata_extra_atoms_pinned);
 	const fileModePinned = $derived(!!settings?.file_mode_pinned);
 	const chapterPolicy = $derived(settings?.metadata_chapters || 'write');
 	function fieldChecked(field: string): boolean {
@@ -1130,6 +1137,22 @@
 						embedded in the source audio. Output naming always uses the selected
 						metadata, selected fields or not.
 					</p>
+					<label class="settings-checkbox-row" for="metadata_upstream_only">
+						<input id="metadata_upstream_only" type="checkbox" checked={upstreamOnlyOn} disabled={upstreamPinned} onchange={(e) => settings && (settings.metadata_upstream_only = e.currentTarget.checked)} />
+						<span>Use upstream metadata only</span>
+					</label>
+					<p class="settings-help">Write the matched AudiobookDB metadata into the finished file and remove any embedded tag the upstream record does not carry. Turn it off to keep whatever is already embedded.</p>
+					{#if upstreamPinned}
+						<p class="settings-help">This setting is set by the deployment (PROCESSING_METADATA_UPSTREAM_ONLY) and cannot be changed here.</p>
+					{/if}
+					<label class="settings-checkbox-row" for="metadata_extra_atoms">
+						<input id="metadata_extra_atoms" type="checkbox" checked={settings.metadata_extra_atoms === 'clear'} disabled={extraPinned} onchange={(e) => settings && (settings.metadata_extra_atoms = e.currentTarget.checked ? 'clear' : 'preserve')} />
+						<span>Also clear extra tags</span>
+					</label>
+					<p class="settings-help">Remove the tags the engine does not own — encoder, lyrics, label, copyright, and the rest — so the file carries only the matched metadata.</p>
+					{#if extraPinned}
+						<p class="settings-help">This setting is set by the deployment (PROCESSING_METADATA_EXTRA_ATOMS) and cannot be changed here.</p>
+					{/if}
 					{#if engineFields.length === 0}
 						<p class="settings-field-error" role="alert">
 							The engine does not report per-field write support (m4b-merge ≥ 2.2.0
@@ -1143,13 +1166,16 @@
 										id="meta_field_{field}"
 										type="checkbox"
 										checked={fieldChecked(field)}
-										disabled={fieldsPinned}
+										disabled={fieldsPinned || upstreamOnlyOn}
 										onchange={(e) => setFieldChecked(field, e.currentTarget.checked)}
 									/>
 									<span>{FIELD_LABELS[field] ?? field}</span>
 								</label>
 							{/each}
 						</div>
+						{#if upstreamOnlyOn}
+							<p class="settings-help">Upstream metadata only is on, so the field selection below is not applied.</p>
+						{/if}
 						<fieldset class="metadata-chapter-policy">
 							<legend class="settings-label">Chapters</legend>
 							{#if fieldsPinned}
