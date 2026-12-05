@@ -13,7 +13,7 @@ COPY . .
 # The processing snapshot requires engine v2.3.1 or newer (schema 1,
 # resolver 3, supplied-mode {book_id}/{metadata_id}/{asin}/{release_id},
 # plural people tokens). Pin the immutable multi-arch index digest.
-COPY --from=ghcr.io/djdembeck/m4b-merge:v2.3.2@sha256:41d52ee2614f8806883fae01bc233b297dcd91dca03c3a118d4f226bd3824955 /usr/local/bin/m4b-merge /usr/local/bin/m4b-merge
+COPY --from=ghcr.io/djdembeck/m4b-merge:v2.4.0@sha256:257c9dedce3cb4675020c8321d34047581e36fc0f32f59af8a30e35d6773ae23 /usr/local/bin/m4b-merge /usr/local/bin/m4b-merge
 
 EXPOSE 8000
 

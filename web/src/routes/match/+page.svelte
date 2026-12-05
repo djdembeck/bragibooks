@@ -52,6 +52,11 @@
 	}
 
 	interface MatchCandidate {
+		upstreamOverride: boolean | null;
+		/** True once focused review edited or reset the override. The PUT
+		 *  sends upstream_override only when this is set, so a batch save
+		 *  (no override control) never restores a stale loaded value. */
+		overrideDirty: boolean;
 		bookId: number;
 		srcPath: string;
 		title: string;
@@ -71,6 +76,10 @@
 		releaseError: CleanedAdbError | null;
 		/** Explicit batch inclusion. Persists across modes and sources. */
 		included: boolean;
+		/** Bumped by every explicit inclusion write (row box, batch bar). A
+		 *  pick still loading when the operator edits inclusion must not
+		 *  override that edit when its response lands. */
+		inclusionRev: number;
 		/** Every book/release request increments this; only the newest may apply. */
 		seq: number;
 		manualPick: boolean;
@@ -231,10 +240,73 @@
 					(outputPreviews[c.bookId] ?? '') !== ''
 			)
 	);
+	// The Save control's disabled state is one aggregate boolean, so the
+	// control must name the rows that hold it. Derive the same blockers
+	// from the same fields `saveReady` reads, scoped to the save set, in the
+	// order the per-row notes present them. A generic "not ready" sentence
+	// would not tell the operator which source to repair.
+	const saveBlockers = $derived.by(() => {
+		const reasons: string[] = [];
+		if (removingMany) reasons.push('A source removal is in progress.');
+		const included = candidates.filter((c) => c.included && !c.removing);
+		if (included.length === 0) {
+			reasons.push('No sources are included in the save.');
+			return reasons;
+		}
+		// The preview effect dispatches nothing without output settings, so
+		// an empty preview path there is not transient: waiting never clears
+		// it. Name the settings recovery once for the whole save set.
+		const previewsBlocked = settingsError != null || outputScheme === '';
+		if (settingsError) {
+			reasons.push('Output settings unavailable; retry settings.');
+		} else if (!outputScheme) {
+			reasons.push(
+				settingsLoaded
+					? 'Output scheme is not set; configure it in Settings.'
+					: 'Output settings are still loading.'
+			);
+		}
+		for (const c of included) {
+			const name = sourceBase(c);
+			if (c.loading || c.releaseLoading) {
+				reasons.push(`Still loading catalog details for ${name}.`);
+			} else if (c.error || c.releaseError) {
+				reasons.push(`Catalog lookup failed for ${name}; retry it.`);
+			} else if (
+				!c.details.book ||
+				c.selectedBookId == null ||
+				c.details.book.id !== c.selectedBookId ||
+				(c.selectedReleaseId != null && c.details.release?.id !== c.selectedReleaseId)
+			) {
+				reasons.push(`No verified catalog record is selected for ${name}.`);
+			} else if (c.bookId in effectiveMetaErrors) {
+				reasons.push(`Could not load saved overrides for ${name}; retry.`);
+			} else if (!c.details.detailLoaded) {
+				reasons.push(`Catalog details unverified for ${name}; verify before saving.`);
+			} else if (c.bookId in previewErrors) {
+				reasons.push(`Output name preview failed for ${name}; retry.`);
+			} else if (!previewsBlocked && (outputPreviews[c.bookId] ?? '') === '') {
+				reasons.push(`Output name preview is not ready for ${name}.`);
+			}
+		}
+		return reasons;
+	});
+	const saveBlocked = $derived(includedReadyCount === 0 || removingMany || !saveReady);
+	// Rows with a removal pending are already outside the save set (saveReady
+	// skips them): they must not flip the bar or be rewritten by the bulk
+	// toggle, or canceling the removal would silently exclude a row that was
+	// included before the confirmation opened.
+	const saveSetRows = $derived(candidates.filter((c) => !c.removing));
+	// "Select all ready" is applied only when the save set IS the ready set:
+	// every ready row included AND every not-ready/failed row excluded. Rows
+	// start included, so a failed lookup leaves the bar indeterminate until
+	// the operator applies the selection rather than claiming it is already on.
 	const allReadyIncluded = $derived(
-		readyCandidates.length > 0 && readyCandidates.every((c) => c.included)
+		readyCandidates.length > 0 && saveSetRows.every((c) => c.included === isReady(c))
 	);
-	const someReadyIncluded = $derived(readyCandidates.some((c) => c.included));
+	// Mixed state: any row in the save set is included while the selection is
+	// not exactly the ready set (including failed rows included on their own).
+	const someIncluded = $derived(saveSetRows.some((c) => c.included));
 
 	const removeCount = $derived(candidates.filter((c) => removePick.has(c.bookId)).length);
 	const allRemovePicked = $derived(
@@ -308,6 +380,7 @@
 	// not overwrite the fresh values. Only the latest request applies.
 	let settingsSeq = 0;
 	let settingsLoading = $state(false);
+	let upstreamDefault = $state(true);
 	// Exported (part of the component's public API, exposed on the Svelte 5
 	// mount() proxy) so the "Retry settings" action and a concurrent reload
 	// share one sequenced path.
@@ -317,6 +390,7 @@
 		try {
 			const settings = await get<Settings>('/settings');
 			if (seq !== settingsSeq) return; // a newer request superseded it
+			upstreamDefault = settings.metadata_upstream_only !== false;
 			outputDir = settings.output_dir || '';
 			outputScheme = settings.output_scheme || '';
 			settingsLoaded = true;
@@ -370,6 +444,8 @@
 					if (books.length >= total || (response.books || []).length === 0) break;
 				}
 				candidates = books.map((book) => ({
+					upstreamOverride: book.upstream_override ?? null,
+					overrideDirty: false,
 					bookId: book.id,
 					srcPath: book.src_path,
 					title: book.title,
@@ -385,6 +461,7 @@
 					releaseLoading: false,
 					releaseError: null,
 					included: true,
+					inclusionRev: 0,
 					seq: 0,
 					manualPick: false,
 					asinPick: false,
@@ -656,15 +733,25 @@
 
 	// Exported (on the Svelte 5 mount() proxy) so tests can drive a pick
 	// directly (the picker UI is focused-mode-only).
+	// `manual` is selection PROVENANCE (the "Selected manually" badge, kept by
+	// a later Retry); `include` is the separate CONFIRMATION intent that may
+	// add the row to the save set. They default together — a picker/search
+	// pick is both — but a Retry/Verify re-fetch is neither a new pick nor a
+	// new confirmation, so it passes `include: false`.
 	export async function selectResult(
 		candidate: MatchCandidate,
 		bookId: string,
-		manual: boolean
+		manual: boolean,
+		include = manual
 	) {
 		// A save in flight preflights and builds payloads from the current
 		// selection; swapping the selection mid-save would let the preflight
 		// restore a stale book onto the new release. Block re-selection.
 		if (saving || removingMany) return;
+		// Inclusion edits made while this pick's fetches are pending win: the
+		// row's box and the batch bar stay live during loading, and this pick
+		// must not silently undo the operator's latest choice.
+		const inclusionRev = candidate.inclusionRev;
 		// Re-picking the already-loaded record keeps its edition: resetting to
 		// the default release would silently discard a deliberate choice.
 		// Errors still fall through to a real retry below. detailLoaded is
@@ -682,6 +769,11 @@
 			if (book) {
 				const release = candidate.details.release;
 				candidate.manualPick = manual || candidate.manualPick;
+				// Re-picking the loaded record is still a manual confirmation:
+				// put it back in the save set. Automatic re-selections never
+				// rewrite inclusion (an explicit exclusion stands). Nothing
+				// awaits here, so no inclusion edit can interleave.
+				if (include) candidate.included = true;
 				// The cached book may be the by-ASIN fallback hit (lacking
 				// `external`), not a canonical detail: carry the candidate's
 				// own detailLoaded, never assume true.
@@ -767,6 +859,13 @@
 			if (seq !== candidate.seq) return;
 			candidate.details = { book, release, detailLoaded };
 			candidate.selectedReleaseId = release?.id ?? null;
+			// A manual pick is the operator's confirmation of this record, so
+			// it joins the save set: repairing an excluded row (for example
+			// one the batch bar dropped after a failed lookup) must not also
+			// require a separate include toggle. Retry/Verify re-fetches pass
+			// `include: false`, and an inclusion edit made while these
+			// fetches were pending (a bumped revision) wins over the pick.
+			if (include && candidate.inclusionRev === inclusionRev) candidate.included = true;
 			// Publish the record actually selected so picker metadata and the
 			// inspector cannot disagree after a recovered or alternate choice.
 			// Carry the SAME detailLoaded the candidate keeps (a cached
@@ -855,7 +954,10 @@
 
 	function retryCandidate(candidate: MatchCandidate) {
 		if (candidate.selectedBookId) {
-			void selectResult(candidate, candidate.selectedBookId, candidate.manualPick);
+			// A Retry/Verify re-fetches the attempted selection; it is not a
+			// new pick, so it must not re-include a row the operator unchecked
+			// (manualPick is provenance, not a fresh confirmation).
+			void selectResult(candidate, candidate.selectedBookId, candidate.manualPick, false);
 		} else {
 			candidate.error = null;
 			candidate.loading = true;
@@ -1810,12 +1912,20 @@
 		return candidate.included && isReady(candidate);
 	}
 
+	/** Apply the ready/not-ready split to every row: checking the bar selects
+	 *  exactly the ready rows and drops not-ready/failed lookups from the save
+	 *  set, so they can never block the counted save. */
 	function toggleAllReady(event: Event) {
 		if (removingMany || saving) return;
 		const input = event.currentTarget as HTMLInputElement;
 		const include = input.checked;
 		for (const candidate of candidates) {
-			if (isReady(candidate)) candidate.included = include;
+			// A pending removal keeps its inclusion for a cancel; the write
+			// applies only to rows that are actually in the save set.
+			if (candidate.removing) continue;
+			candidate.included = include && isReady(candidate);
+			// An explicit bar action supersedes a pick still in flight.
+			candidate.inclusionRev += 1;
 		}
 		removalNotice = '';
 	}
@@ -1825,6 +1935,7 @@
 	function setIncluded(candidate: MatchCandidate, included: boolean) {
 		if (removingMany || saving) return;
 		candidate.included = included;
+		candidate.inclusionRev += 1;
 		removalNotice = '';
 	}
 
@@ -2309,6 +2420,11 @@
 			.filter(Boolean)
 			.join(', ');
 		return {
+			// Send upstream_override only when focused review edited or
+			// reset it this session. An absent field is UNCHANGED by the Go
+			// patch handler, so a batch save (no override control) never
+			// restores a stale loaded value over a newer one.
+			...(candidate.overrideDirty ? { upstream_override: candidate.upstreamOverride } : {}),
 			title: release?.title || book?.title || candidate.title,
 			// ALWAYS send both identifiers (never undefined): omission/null
 			// is treated as UNCHANGED by the Go patch handler, so the empty
@@ -2321,7 +2437,11 @@
 			description: book?.description || undefined,
 			release_date: releaseDate,
 			series: series || undefined,
-			publisher: release ? (publisherName(release) ?? '') : undefined,
+			// ALWAYS send both identifiers (never undefined) — same rule as
+			// asin above: omission is UNCHANGED, so a selection whose
+			// release is gone must CLEAR the stale publisher with the empty
+			// string, never leave the previous edition's publisher on the row.
+			publisher: release ? (publisherName(release) ?? '') : '',
 			language: release?.language?.name || undefined,
 			runtime_length_minutes: runtimeMs ? Math.round(runtimeMs / 60000) : undefined,
 			cover_image_url: selectedCover(candidate),
@@ -2603,20 +2723,42 @@
 							>
 								Remove…
 							</Button>
-						<Button
-							class="match__save"
-							loading={saving}
-							disabled={includedReadyCount === 0 || removingMany || !saveReady}
-							onclick={() => void saveMatches()}
+						<!-- svelte-ignore a11y_no_noninteractive_element_interactions, a11y_no_noninteractive_tabindex: a disabled control emits no pointer or focus events, so the tooltip hangs off its wrapper; while Save is blocked the wrapper is the keyboard stop that names the blocker, and it leaves the tab order once the control is usable -->
+						<span
+							class="match__explanation match__save-explanation"
+							role={saveBlocked ? 'group' : undefined}
+							aria-label={saveBlocked ? 'Save blocked' : undefined}
+							aria-describedby={saveBlocked ? 'match-save-blocked' : undefined}
+							tabindex={saveBlocked ? 0 : undefined}
+							onmouseenter={showEvidenceExplanation}
+							onmouseleave={hideEvidenceExplanation}
+							onfocus={showEvidenceExplanation}
+							onblur={hideEvidenceExplanation}
+							onkeydown={dismissEvidenceExplanation}
 						>
-							{#if saving}
-								Saving…
-							{:else}
-								Save {includedReadyCount}<span class="sr-only">
-									matches to the queue</span
-								><span aria-hidden="true"> → Queue</span>
+							<Button
+								class="match__save"
+								loading={saving}
+								disabled={saveBlocked}
+								onclick={() => void saveMatches()}
+							>
+								{#if saving}
+									Saving…
+								{:else}
+									Save {includedReadyCount}<span class="sr-only">
+										matches to the queue</span
+									><span aria-hidden="true"> → Queue</span>
+								{/if}
+							</Button>
+							{#if saveBlocked}
+								<span id="match-save-blocked" class="match__explanation-popover" popover="auto" role="tooltip">
+									<strong>Save blocked</strong>
+									{#each saveBlockers as blocker}
+										<span class="match__explanation-line">{blocker}</span>
+									{/each}
+								</span>
 							{/if}
-						</Button>
+						</span>
 					</div>
 				</div>
 			{:else if !initialLoadComplete}
@@ -2752,7 +2894,7 @@
 					<input
 						type="checkbox"
 						checked={allReadyIncluded}
-						use:setIndeterminate={someReadyIncluded && !allReadyIncluded}
+						use:setIndeterminate={someIncluded && !allReadyIncluded}
 						disabled={readyCandidates.length === 0 || removingMany || saving}
 						onchange={toggleAllReady}
 					/>
@@ -3116,7 +3258,39 @@
 									aria-label="Include {sourceBase(c)} in this save"
 								/>
 								<span>Include in save</span>
-							</label>{@render sourceMore(c, false)}</div></div>
+							</label>
+							<label class="match__include">
+								<input
+									type="checkbox"
+									checked={c.upstreamOverride ?? upstreamDefault}
+									disabled={c.removing || saving || removingMany}
+									onchange={(e) => {
+										const checked = e.currentTarget.checked;
+										// A direct choice stores an explicit
+										// boolean even when it matches the
+										// current global default, so the book
+										// keeps its preference through a later
+										// global change. null is reserved for
+										// the reset below.
+										c.upstreamOverride = checked;
+										c.overrideDirty = true;
+									}}
+								/>
+								<span>Match upstream metadata for this book</span>
+							</label>
+							{#if c.upstreamOverride !== null}
+								<button
+									type="button"
+									class="match__text-action"
+									onclick={() => {
+										c.upstreamOverride = null;
+										c.overrideDirty = true;
+									}}
+								>
+									Use the global setting
+								</button>
+							{/if}
+							{@render sourceMore(c, false)}</div></div>
 					{#if c.removing}
 						<!-- Explicit removal confirmation -->
 						<div class="match__removal" role="alert" aria-busy={c.removingConfirming} id={`focused-removal-${c.bookId}`} tabindex="-1">
@@ -3301,11 +3475,14 @@
 										<circle cx="10.5" cy="10.5" r="6.5" />
 										<path d="m16 16 4 4" />
 									</svg>
+									<!-- bind:value, not value + oninput: the details' reactive
+									     open assignment is compiled into the same template
+									     effect as this input, so a value prop would re-assert
+									     open on every keystroke and collapse the panel. -->
 									<input
 										id="catalog-search"
 										type="text"
-										value={searchQuery}
-										oninput={(e) => (searchQuery = e.currentTarget.value)}
+										bind:value={searchQuery}
 										onblur={(e) => (searchFormQuery = e.currentTarget.value)}
 										onkeydown={(e) => {
 											if (e.key === 'Enter') {
@@ -3690,6 +3867,14 @@
 		gap: 12px;
 		flex-shrink: 0;
 		flex-wrap: wrap;
+	}
+
+	/* The Save control's tooltip wrapper must not change how the button
+	   sizes inside the commit row (the button keeps its own flex rules). */
+	.match__save-explanation {
+		display: flex;
+		flex: 0 0 auto;
+		min-width: 0;
 	}
 
 	.match__head :global(.match__remove) {
@@ -5167,6 +5352,11 @@
 		}
 
 		.match__commit-row {
+			width: 100%;
+		}
+
+		.match__save-explanation {
+			flex: 1 1 9rem;
 			width: 100%;
 		}
 

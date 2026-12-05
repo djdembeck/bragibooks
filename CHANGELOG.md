@@ -66,6 +66,11 @@ All notable changes to this project will be documented in this file. See [standa
 
 ### Fixed
 
+- Settings path-format example: the preview sample now sends people as the
+  ordered array a job supplies, splitting the plural capability sample at the
+  engine's documented `", "` join. `{author}` and `{narrator}` preview one
+  person instead of the whole joined author/narrator list, while `{authors}`
+  and `{narrators}` still preview the plural sample (#585).
 - The Settings save result now renders beside the Save button. A confirmed
   save shows "Settings saved." in green. A server failure shows "Settings not
   saved." in red, with the message and technical detail directly below the

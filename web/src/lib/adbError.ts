@@ -169,6 +169,16 @@ export function cleanAdbError(message: string): CleanedAdbError {
 	working = working.replace(/^API \d{3}:\s*/, '');
 	working = working.replace(/^audiobookdb [^:]+:\s*/, '');
 
+	// The queue pre-pass rejection (StartProcessing) is already an operator
+	// sentence, and the directory inside it is data. Match the fixed frame
+	// before the heuristics below: a path may contain punctuation or words
+	// such as "permission denied" or "rate limit", and must not be read as
+	// the cause. Keep this in step with the message written in
+	// internal/api/processing.go (StartProcessing).
+	if (/^no audio files found in [\s\S]+: the directory contains no \.mp3, \.m4a, or \.m4b files$/.test(working)) {
+		return { message: working, rateLimited: false, raw };
+	}
+
 	// Backend-native Go errors (os/exec) from the API's {"error": "..."} envelope.
 	// Checked before the rate limit: an ENOENT/permission path that merely
 	// contains "429" is a missing directory, not an upstream limit.
