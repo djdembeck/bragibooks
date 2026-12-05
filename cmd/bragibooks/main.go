@@ -434,12 +434,14 @@ func migrateLegacyAdminToken(database *sql.DB) (bool, string, error) {
 	var markerVal int
 	var indexingEnabled int
 	var metadataFields, metadataChapters, fileMode string
+	var metadataUpstreamOnly, metadataExtraAtoms string
 	err := database.QueryRow(`
 		SELECT m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, audiobookdb_api_key, audiobookdb_base_url,
 		       api_enabled, api_key_digest, COALESCE(legacy_token_migrated, 0), COALESCE(indexing_enabled, 0),
-		       COALESCE(metadata_fields, ''), COALESCE(metadata_chapters, 'write'), COALESCE(file_mode, 'copy')
+		       COALESCE(metadata_fields, ''), COALESCE(metadata_chapters, 'write'), COALESCE(file_mode, 'copy'),
+		       COALESCE(metadata_upstream_only, ''), COALESCE(metadata_extra_atoms, 'preserve')
 		FROM settings WHERE id = 1
-	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &apiEnabled, &digest, &markerVal, &indexingEnabled, &metadataFields, &metadataChapters, &fileMode)
+	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &apiEnabled, &digest, &markerVal, &indexingEnabled, &metadataFields, &metadataChapters, &fileMode, &metadataUpstreamOnly, &metadataExtraAtoms)
 	if err == sql.ErrNoRows {
 		// A new database with no settings row yet: nothing to migrate.
 		return false, "", nil
@@ -472,8 +474,8 @@ func migrateLegacyAdminToken(database *sql.DB) (bool, string, error) {
 	sum := sha256.Sum256([]byte(legacyToken))
 	migratedDigest := hex.EncodeToString(sum[:])
 	if _, err := database.Exec(`
-		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, metadata_fields, metadata_chapters, file_mode, updated_at)
-		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 1, ?, ?, ?, ?, datetime('now'))
+		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, metadata_fields, metadata_chapters, file_mode, metadata_upstream_only, metadata_extra_atoms, updated_at)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 1, ?, ?, ?, ?, ?, ?, datetime('now'))
 	`,
 		apiKey,
 		baseURL,
@@ -489,6 +491,8 @@ func migrateLegacyAdminToken(database *sql.DB) (bool, string, error) {
 		metadataFields,
 		metadataChapters,
 		fileMode,
+		metadataUpstreamOnly,
+		metadataExtraAtoms,
 	); err != nil {
 		// Fail closed: the seed write is what makes the cutover a fact
 		// (row + marker persisted). Retrying on the next boot would
@@ -519,20 +523,22 @@ func consumeLegacyTokenMarkerOnObservation(database *sql.DB, reason string) erro
 	var digest string
 	var marker, indexingEnabled int
 	var metadataFields, metadataChapters, fileMode string
+	var metadataUpstreamOnly, metadataExtraAtoms string
 	if err := database.QueryRow(`
 		SELECT m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, audiobookdb_api_key, audiobookdb_base_url,
 		       api_enabled, api_key_digest, COALESCE(legacy_token_migrated, 0), COALESCE(indexing_enabled, 0), created_at,
-		       COALESCE(metadata_fields, ''), COALESCE(metadata_chapters, 'write'), COALESCE(file_mode, 'copy')
+		       COALESCE(metadata_fields, ''), COALESCE(metadata_chapters, 'write'), COALESCE(file_mode, 'copy'),
+		       COALESCE(metadata_upstream_only, ''), COALESCE(metadata_extra_atoms, 'preserve')
 		FROM settings WHERE id = 1
-	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &apiEnabled, &digest, &marker, &indexingEnabled, &created, &metadataFields, &metadataChapters, &fileMode); err != nil {
+	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &apiEnabled, &digest, &marker, &indexingEnabled, &created, &metadataFields, &metadataChapters, &fileMode, &metadataUpstreamOnly, &metadataExtraAtoms); err != nil {
 		return err
 	}
 	if marker != 0 {
 		return nil // already consumed: no write, no timestamp churn
 	}
 	_, err := database.Exec(`
-		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, created_at, updated_at, metadata_fields, metadata_chapters, file_mode)
-		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, datetime('now'), ?, ?, ?)
+		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, created_at, updated_at, metadata_fields, metadata_chapters, file_mode, metadata_upstream_only, metadata_extra_atoms)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, datetime('now'), ?, ?, ?, ?, ?)
 	`,
 		apiKey,
 		baseURL,
@@ -550,6 +556,8 @@ func consumeLegacyTokenMarkerOnObservation(database *sql.DB, reason string) erro
 		metadataFields,
 		metadataChapters,
 		fileMode,
+		metadataUpstreamOnly,
+		metadataExtraAtoms,
 	)
 	if err != nil {
 		return err

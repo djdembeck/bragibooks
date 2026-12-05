@@ -455,7 +455,7 @@ ALTER TABLE settings ADD COLUMN metadata_extra_atoms TEXT NOT NULL DEFAULT '';
 		version: 25,
 		sql: `
 ALTER TABLE book_snapshots ADD COLUMN publisher TEXT NOT NULL DEFAULT '';
-UPDATE book_snapshots SET publisher = (SELECT publisher FROM books WHERE books.id = book_snapshots.book_id) WHERE publisher = '';
+UPDATE book_snapshots SET publisher = COALESCE((SELECT publisher FROM books WHERE books.id = book_snapshots.book_id), '') WHERE publisher = '';
 `,
 	},
 	{

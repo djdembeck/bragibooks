@@ -877,8 +877,11 @@ func buildEngineJob(ctx context.Context, args jobArgs, jobID string, snap BookSn
 	// mutation); upstream-only means the upstream cover IS written. When
 	// the snapshot carries no cover, the policy becomes "clear" (no cover
 	// in the output) rather than relying on the missing-cover degrade
-	// path. An operator pin (a write_url or a cleared cover) still wins —
-	// a pin is never "preserve", so the condition below is safe.
+	// path. An operator pin's POLICY shape is untouched — a cleared cover
+	// stays clear, a write_url pin stays write_url — but a present
+	// captured cover is still staged and embedded by the engine's write
+	// path: upstream-only makes the captured cover authoritative, and the
+	// pin controls the policy, not the staging.
 	if sel != nil && sel.UpstreamOnly != nil && *sel.UpstreamOnly {
 		hasCover := snap.CoverFile != "" || (sel.CoverURL != "" && sel.Cover != audio.WritePolicyValueClear)
 		switch {
@@ -986,13 +989,6 @@ func buildEngineJob(ctx context.Context, args jobArgs, jobID string, snap BookSn
 	// on the empty-list degrade path. An operator pin (write or clear)
 	// still wins — a pin is never "preserve", so the condition below is
 	// safe.
-	if sel != nil && sel.UpstreamOnly != nil && *sel.UpstreamOnly && sel.Chapters != audio.WritePolicyValueClear {
-		if len(snap.Chapters) > 0 {
-			chapterPolicy = audio.ChaptersPolicyValueWrite
-		} else {
-			chapterPolicy = audio.WritePolicyValueClear
-		}
-	}
 	if sel != nil && sel.UpstreamOnly != nil && *sel.UpstreamOnly && sel.Chapters != audio.WritePolicyValueClear {
 		if len(snap.Chapters) > 0 {
 			chapterPolicy = audio.ChaptersPolicyValueWrite

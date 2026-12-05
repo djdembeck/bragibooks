@@ -95,10 +95,10 @@ type ProcessingConfig struct {
 	MetadataChapters string `mapstructure:"metadata_chapters" yaml:"metadata_chapters" json:"metadata_chapters"`
 	// MetadataUpstreamOnly makes the matched AudiobookDB metadata
 	// authoritative: the finished file carries the upstream metadata and
-	// any embedded tag the upstream record does not carry is removed. Nil
-	// (or a present false) is OFF; a present true is ON. When ON, the
-	// per-field selection (MetadataFields) is inactive. Default ON at
-	// every consumer (an absent key reads as true).
+	// any embedded tag the upstream record does not carry is removed.
+	// Nil is the documented default (ON); a present false is OFF; a
+	// present true is ON. When ON, the per-field selection (MetadataFields)
+	// is inactive.
 	MetadataUpstreamOnly *bool `mapstructure:"metadata_upstream_only" yaml:"metadata_upstream_only" json:"metadata_upstream_only"`
 	// MetadataExtraAtoms is the engine's non-core atom policy: "" or
 	// "preserve" (the default; every mp4ameta-named atom the engine does
