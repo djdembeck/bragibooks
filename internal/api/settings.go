@@ -931,7 +931,7 @@ func (h *Handler) freezePinnedMetadata(snap *config.Config) error {
 		return nil
 	}
 	storedFields, storedChapters, fieldsOK, chaptersOK := h.svc.Config.StoredMetadataSelection()
-	storedUpstream, storedExtra, upstreamOK, extraOK := h.svc.Config.StoredMetadataUpstreamExtra()
+	storedUpstream, storedExtra, storedExtraPresent, upstreamOK, extraOK := h.svc.Config.StoredMetadataUpstreamExtra()
 	fileFieldsPresent, fileChaptersPresent, fileUpstreamPresent, fileExtraPresent := h.svc.Config.StoredMetadataKeyPresent()
 	fieldsCorrupt := f && !fieldsOK && fileFieldsPresent
 	chaptersCorrupt := c && !chaptersOK && fileChaptersPresent
@@ -1011,9 +1011,12 @@ func (h *Handler) freezePinnedMetadata(snap *config.Config) error {
 	if e {
 		// Same precedence as the upstream-only key: a valid YAML value
 		// first, then the durable row when it exists, the env value only
-		// for a missing row.
+		// for a missing row. An explicit empty YAML value is the
+		// documented preserve default (the PUT accepts and persists it),
+		// so it freezes as "" — not as "missing" — and must not fall
+		// through to the env pin.
 		switch {
-		case storedExtra != "" && extraOK && fileExtraPresent:
+		case storedExtraPresent && extraOK:
 			snap.Processing.MetadataExtraAtoms = storedExtra
 		case rowExists:
 			snap.Processing.MetadataExtraAtoms = h.rowExtraAtoms()

@@ -491,9 +491,10 @@ func (cm *ConfigManager) StoredMetadataSelection() (fields *[]string, chapters s
 // present malformed value leaves the value at its default AND its OK flag
 // false, so a caller that freezes a pinned key can preserve the durable
 // row's current value instead of writing a silently converted one.
-func (cm *ConfigManager) StoredMetadataUpstreamExtra() (upstream *bool, extra string, upstreamOK, extraOK bool) {
+func (cm *ConfigManager) StoredMetadataUpstreamExtra() (upstream *bool, extra string, extraPresent bool, upstreamOK, extraOK bool) {
 	upstream = nil
 	extra = ""
+	extraPresent = false
 	upstreamOK = true
 	extraOK = true
 	path := cm.configPath
@@ -525,8 +526,20 @@ func (cm *ConfigManager) StoredMetadataUpstreamExtra() (upstream *bool, extra st
 			}
 		}
 		if v, present := proc["metadata_extra_atoms"]; present {
+			extraPresent = true
 			if s, ok := v.(string); ok {
-				extra = s
+				// Recognize only the supported policies: an explicit ""
+				// is the documented preserve default, and a typo must not
+				// overwrite a valid row (it leaves extraOK false so the
+				// caller freezes the durable value instead).
+				switch strings.TrimSpace(s) {
+				case "", "preserve":
+					extra = strings.TrimSpace(s)
+				case "clear":
+					extra = "clear"
+				default:
+					extraOK = false
+				}
 			} else {
 				extraOK = false
 			}

@@ -458,20 +458,26 @@ describe('settings metadata write selection rendering', () => {
 		expect(target.textContent).toContain('PROCESSING_METADATA_CHAPTERS');
 	});
 
-	it('disables the chapter policy while upstream-only is on and re-enables it when off', async () => {
+	it('keeps the chapter policy editable while upstream-only is on and explains the override', async () => {
 		await mountWith(null);
 		const upstream = target.querySelector<HTMLInputElement>('#metadata_upstream_only')!;
 		expect(upstream.checked).toBe(true);
 		const radios = [...target.querySelectorAll<HTMLInputElement>('input[name=chapters_policy]')];
 		expect(radios.length).toBe(2);
-		for (const r of radios)
-			expect(r.disabled).toBe(true);
-		expect(target.textContent).toContain('Upstream metadata only is on, so the chapter policy is not');
-		upstream.checked = false;
-		upstream.dispatchEvent(new Event('change', { bubbles: true }));
-		flushSync();
+		// Books that opt out of upstream-only still use the saved chapter
+		// policy, so the radios stay editable; the help text explains that
+		// the upstream-only jobs override the choice.
 		for (const r of radios)
 			expect(r.disabled).toBe(false);
+		expect(target.textContent).toContain('Upstream metadata only is on, so jobs write the matched');
+	});
+
+	it('disables the chapter policy when the chapter key is deployment-pinned', async () => {
+		await mountWith(null, { metadata_chapters_pinned: true });
+		const radios = [...target.querySelectorAll<HTMLInputElement>('input[name=chapters_policy]')];
+		expect(radios.length).toBe(2);
+		for (const r of radios)
+			expect(r.disabled).toBe(true);
 	});
 });
 

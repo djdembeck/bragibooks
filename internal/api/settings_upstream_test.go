@@ -187,3 +187,40 @@ func TestSettingsUpstreamPinFreezePrefersYAMLValue(t *testing.T) {
 		t.Fatalf("stored settings = %q/%q, want the YAML values false/preserve (a pinned key the file manages freezes from YAML, not the env pin)", upstream, extra)
 	}
 }
+
+// TestSettingsUpstreamPinFreezeHonorsEmptyYAMLE extra pins the extra-atoms
+// precedence: an explicit empty YAML value is the documented preserve
+// default, so a clear env pin must NOT ride over it on an unrelated save.
+func TestSettingsUpstreamPinFreezeHonorsEmptyYAMLEExtra(t *testing.T) {
+	t.Setenv("PROCESSING_METADATA_EXTRA_ATOMS", "clear")
+	db := newSettingsTestDB(t)
+	h := newSettingsTestService(t, db)
+
+	cfgPath := h.svc.Config.ConfigPath()
+	if cfgPath == "" {
+		t.Fatal("config path empty")
+	}
+	// An explicit empty metadata_extra_atoms means preserve.
+	yaml := "" +
+		"processing:\n" +
+		"  metadata_extra_atoms: \"\"\n"
+	if err := os.WriteFile(cfgPath, []byte(yaml), 0o600); err != nil {
+		t.Fatalf("write config file: %v", err)
+	}
+
+	req := httptest.NewRequest("PUT", "/api/settings", strings.NewReader(`{"region":"ca"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	buildSettingsRouter(h).ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("unrelated pinned save = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var extra string
+	if err := db.QueryRow("SELECT metadata_extra_atoms FROM settings WHERE id = 1").Scan(&extra); err != nil {
+		t.Fatal(err)
+	}
+	if extra != "preserve" {
+		t.Fatalf("stored extra_atoms = %q, want preserve (the explicit empty YAML value freezes as the preserve default, not the clear env pin)", extra)
+	}
+}
