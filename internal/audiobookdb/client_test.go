@@ -299,16 +299,20 @@ func TestAPIKeyStatusOutcomesAndIgnoredResponses(t *testing.T) {
 		{http.StatusUnauthorized, "rejected"},
 		{http.StatusForbidden, "rejected"},
 		{http.StatusTooManyRequests, "rate_limited"},
-		{http.StatusBadGateway, "service_error"},
-		{http.StatusServiceUnavailable, "service_error"},
+		{http.StatusBadGateway, "rate_limited"}, // 5xx keeps the previous observation
+		{http.StatusServiceUnavailable, "rate_limited"},
 		{http.StatusNotFound, "accepted"}, // catalog miss keeps the previous observation
 		{http.StatusBadRequest, "request_rejected"},
 		{http.StatusConflict, "request_rejected"},
 	} {
-		// A 404 records nothing, so pin the previous observation first:
-		// the case then asserts that the 404 left it in place.
+		// A 404 and a 5xx record nothing, so pin the observation each case
+		// expects to survive: 404 keeps the last accepted response, a 5xx
+		// keeps whatever the prior case recorded.
 		if tc.code == http.StatusNotFound {
 			responseCode.Store(int32(http.StatusOK))
+			request(client, server.URL)
+		} else if tc.code >= 500 {
+			responseCode.Store(int32(http.StatusTooManyRequests))
 			request(client, server.URL)
 		}
 		responseCode.Store(int32(tc.code))

@@ -426,11 +426,19 @@
 		}
 
 		const wroteKey = !settings.audiobookdb_api_key_env_managed && settings.audiobookdb_api_key !== undefined;
+		// A key-changing save may fail after the server stores it (a lost
+		// response or a rollback failure), so clear the quota and permission
+		// results before the PUT: they belong to a key the server may no
+		// longer use. The post-save reset keeps them aligned with the saved
+		// key when the save succeeds.
+		if (wroteKey) {
+			resetQuotaCheck();
+		}
 		saving = true;
 		try {
 			const updated = await put<Settings>('/settings', settings);
 			if (updated) {
-				if (wroteKey || updated.audiobookdb_api_key_set !== settings.audiobookdb_api_key_set ||
+				if (updated.audiobookdb_api_key_set !== settings.audiobookdb_api_key_set ||
 					updated.audiobookdb_api_key_env_managed !== settings.audiobookdb_api_key_env_managed ||
 					updated.audiobookdb_base_url !== settings.audiobookdb_base_url) {
 					resetQuotaCheck();

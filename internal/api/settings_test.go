@@ -1450,8 +1450,9 @@ func TestAudiobookDBKeyStatusResponseShapeParity(t *testing.T) {
 	}
 	_, failed := settingsRoundTrip(t, h, http.MethodGet, "/api/settings")
 	failedStatus, ok := failed["audiobookdb_api_key_status"].(map[string]any)
-	if !ok || failedStatus["outcome"] != "service_error" || failedStatus["timestamp"] == nil || len(failedStatus) != 2 {
-		t.Fatalf("GET failed key status = %#v", failed["audiobookdb_api_key_status"])
+	if !ok || failedStatus["outcome"] != "accepted" || failedStatus["timestamp"] != getStatus["timestamp"] ||
+		failedStatus["daily_units_remaining"] != float64(17) || len(failedStatus) != 3 {
+		t.Fatalf("503 changed the key status: GET = %#v, accepted = %#v", failed["audiobookdb_api_key_status"], getStatus)
 	}
 	if strings.Contains(fmt.Sprint(failed), "request-secret") {
 		t.Fatal("GET exposed credential text from the upstream error")

@@ -32,7 +32,8 @@ type Client struct {
 // Outcome is one of accepted, rejected, rate_limited, service_error,
 // request_rejected, connection_error, or unexpected_response; the first
 // three classify the credential, the rest describe how the request failed.
-// A 404 catalog miss records nothing, so the previous observation stays.
+// A 404 catalog miss and any 5xx record nothing, so the previous observation
+// stays (issue #577: 5xx and network errors do not change the status).
 // DailyUnitsRemaining is set only when an accepted response carried the daily
 // rate-limit headers, so a rejected or unkeyed request cannot show a stale
 // balance.
@@ -91,7 +92,9 @@ func classifyOutcome(code int, body []byte) string {
 	case code == http.StatusTooManyRequests:
 		return rateLimitedOutcome
 	case code >= 500:
-		return serviceErrorOutcome
+		// A 5xx is the service's state, not a statement about the key:
+		// the tracker keeps the previous observation (issue #577).
+		return ""
 	case code >= 400 && code != http.StatusNotFound:
 		return requestRejectedOutcome
 	default:
