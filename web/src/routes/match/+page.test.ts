@@ -1155,6 +1155,63 @@ describe('match ASIN fast path', () => {
 		expect(callsWith('/search/books/')).toContain('/search/books/obj-pos?include=releases,people,series,images,external,genres');
 	});
 
+	it('falls back to the label when an object series position carries a nested value', async () => {
+		// The Go flexText decoder keeps a string or number as its literal
+		// text and decodes any other JSON value (object, array, bool, null)
+		// as empty, so an object-shaped value falls through to the label.
+		// The TS normalizer must mirror that rule: {value: {…}, label: "3"}
+		// reads 3, while {value: "3", label: "3"} reads the value.
+		const nestedHit = { id: 'nested-pos', title: 'Starship Tigress', people: [], series: [{ seriesId: 'st', position: { value: { kind: 'range' }, label: '3' } }] };
+		const pendingBook = {
+			id: 7,
+			title: 'Starship Tigress 3',
+			src_path: '/in/st3.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: nestedHit }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return nestedHit;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Starship Tigress', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => getMock.mock.calls.some((c) => (c[0] as string).startsWith('/search/books/')),
+			{ timeout: 4000, interval: 5 }
+		);
+		// The nested object value is unusable, so the label (3) wins and
+		// the numbered source auto-selects the unnumbered-title hit.
+		expect(callsWith('/search/books/')).toContain('/search/books/nested-pos?include=releases,people,series,images,external,genres');
+	});
+
 	it('keeps a retry hit with a different number out of the auto-select', async () => {
 		// The retry's discovery query strips the source's leading ordinal,
 		// but the gate keeps it: source "03 Starship Tigress" (leading
