@@ -568,19 +568,25 @@
 		// ("Micky Carre - Love the Bombshells 2"): the credit must appear at
 		// the start of the source title, so a title word that merely happens
 		// to match an author name ("Love the Bombshells 2" with author
-		// "Love") is not silently dropped from the containment score.
+		// "Love") is not silently dropped from the containment score. The
+		// credit is stripped BEFORE the ordinal read below: a decorated
+		// title ("Micky Carre : Starship Tigress 3") must not mask the
+		// trailing position number from the gate.
+		let strippedSource = ordinalSource;
 		if (sourceAuthors.length > 0) {
 			const prefix = authorPrefix(ordinalSource, sourceAuthors);
 			if (prefix) {
-				srcTokens = titleTokens(ordinalSource.slice(prefix.length));
+				strippedSource = ordinalSource.slice(prefix.length);
+				srcTokens = titleTokens(strippedSource);
 			}
 		}
 		if (srcTokens.size === 0) return null;
 		// The gate's ordinal: the full title's asserted position when
-		// supplied, otherwise the title/query's own read. A 4-digit leading
-		// number is a year (title content), not a position, so the retry's
-		// core query never carries one.
-		const effectiveOrdinal = sourceOrdinal ?? titleOrdinal(ordinalSource);
+		// supplied, otherwise the STRIPPED title's own read (the author
+		// credit is not the position). A 4-digit leading number is a year
+		// (title content), not a position, so the retry's core query never
+		// carries one.
+		const effectiveOrdinal = sourceOrdinal ?? titleOrdinal(strippedSource);
 		let best: AudiobookDBBook | null = null;
 		let bestScore = 0;
 		let bestAuthorOverlap = 0;
@@ -656,7 +662,11 @@
 				if (/^\s[-–—:]/.test(rest)) return trimmed.slice(0, name.length);
 				continue;
 			}
-			if (/^\s/.test(rest)) return trimmed.slice(0, name.length);
+			// A multi-word name is an unambiguous credit, so it is stripped
+			// at a whitespace OR separator boundary ("Micky Carre: Love the
+			// Bombshells 2", "Micky Carre - …"). The single-token rule
+			// above stays unchanged.
+			if (/^\s|[-–—:]/.test(rest)) return trimmed.slice(0, name.length);
 		}
 		return null;
 	}
@@ -748,7 +758,11 @@
 	 *  ("… 3: 24 Hours to Escape") is not scanned: its trailing number is
 	 *  subtitle content, not the position. */
 	function titleOrdinal(title: string): number | null {
-		const mainTitle = title.split(/:\s/)[0] ?? title;
+		// Trim leading separator punctuation first: a stripped author credit
+		// leaves " : Starship Tigress 3", whose leading " : " would become
+		// the subtitle boundary and poison the read (mainTitle = " ").
+		const trimmed = title.replace(/^[\s]+[-–—:]+/, '');
+		const mainTitle = trimmed.split(/:\s/)[0] ?? trimmed;
 		const tokens = mainTitle.toLowerCase().match(/[a-z0-9]+/g);
 		for (let i = tokens ? tokens.length - 1 : -1; i >= 0; i--) {
 			const token = tokens![i];

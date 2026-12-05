@@ -41,21 +41,29 @@ type Services struct {
 	// duplicate row for one file.
 	intakeMu sync.Mutex
 
+	// indexOverride replaces the per-request path index snapshot with a
+	// test-supplied one (nil in production): the F3 scenario needs an
+	// index loaded BEFORE a row is deleted, so the entry's lookup sees
+	// the vanished row. Only the test sets it.
+	indexOverride *srcPathIndex
+
 	// IntakePersistHook is a test hook called inside the intake critical
 	// section after each book is inserted — it widens the window between
 	// the lookup and the insert so an unsynchronized overlapping pair
-	// becomes deterministic. Production wiring leaves it nil.
+	// becomes deterministic. The hook goroutines finish (intakeHooks.Wait)
+	// BEFORE the lock releases and the slow source probes run, so the
+	// critical section's end is observable. Production wiring leaves it nil.
 	IntakePersistHook func()
 
 	// IntakePersistDelay is a test hook run INSIDE the hook's goroutine,
 	// before the hook: the blocking wait in a hook then holds the intake
-	// critical section open while the request's own write loop continues.
-	// Production wiring leaves it nil.
+	// critical section open until the hook is released. Production wiring
+	// leaves it nil.
 	IntakePersistDelay func()
 
 	// intakeHooks tracks the hook goroutines the critical section opened,
-	// so a test can wait for them before asserting (the hook goroutines
-	// outlive the write loop that opened them).
+	// so the request waits for them before releasing the lock (and before
+	// asserting).
 	intakeHooks sync.WaitGroup
 
 	// SettingsPersistDelay is a test hook called, under the settings

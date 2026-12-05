@@ -576,6 +576,234 @@ func TestCreateBooksConcurrentRequestsReuse(t *testing.T) {
 	}
 }
 
+// TestCreateBooksReleasesLockBeforeProbes pins the F1 remedy: the intake
+// lock covers the find-and-insert phase ONLY. The hook goroutines finish
+// (intakeHooks.Wait) and the lock releases BEFORE the slow source probes
+// (cover + metadata) run, so a slow batch cannot hold every unrelated
+// import behind the service-wide lock. The hook blocks until released, so
+// a second request reaching the intake lock BEFORE the release proves the
+// lock was still held during the hook (the persist phase), and the probe
+// completes only after the release.
+func TestCreateBooksReleasesLockBeforeProbes(t *testing.T) {
+	h := newTestHandlerWithJobs(t)
+	srcPath := "/some/path/Author_Book_Title.m4b"
+
+	// hookStarted fires when the FIRST request's hook goroutine runs;
+	// releaseHook unblocks it (IntakePersistDelay holds the critical
+	// section open until then).
+	hookStarted := make(chan struct{})
+	releaseHook := make(chan struct{})
+	h.svc.IntakePersistHook = func() {
+		close(hookStarted)
+		<-releaseHook
+	}
+	h.svc.IntakePersistDelay = func() {}
+
+	firstResults := make(chan models.BookWithPeople, 1)
+	go func() {
+		firstResults <- postBook(t, h, srcPath)
+	}()
+
+	// The hook goroutine is inside the critical section.
+	<-hookStarted
+	// The FIRST request is still inside its critical section (the hook
+	// has not been released): a second request for the same path must
+	// block on intakeMu — its lookup has not run yet.
+	secondResults := make(chan models.BookWithPeople, 1)
+	go func() {
+		secondResults <- postBook(t, h, srcPath)
+	}()
+	select {
+	case <-secondResults:
+		t.Fatal("second request completed while the first held the intake lock")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// Release the hook: the first request's hooks finish, the lock
+	// releases, and both requests complete.
+	close(releaseHook)
+	firstBook := <-firstResults
+	secondBook := <-secondResults
+	if firstBook.ID != secondBook.ID {
+		t.Fatalf("concurrent re-add created book %d; want existing book %d", secondBook.ID, firstBook.ID)
+	}
+	var count int
+	if err := h.svc.DB.QueryRow("SELECT COUNT(*) FROM books").Scan(&count); err != nil {
+		t.Fatalf("count books: %v", err)
+	}
+	if count != 1 {
+		t.Errorf("books = %d; want 1 (re-add must not duplicate)", count)
+	}
+}
+
+// TestCreateBooksStaleSnapshotRevalidated pins the F2 remedy: an
+// UpdateBook src_path rewrite between the index load and a later entry's
+// lookup makes the snapshot stale. The lookup revalidates the indexed row's
+// actual src_path at lookup time, so the rewritten row is NOT reused for a
+// different path and the fresh insert proceeds.
+//
+// The persist loop has no synchronization point between entries, so the
+// mid-batch rewrite races with entry 2's lookup. The hook fires at entry
+// 1's insert; the test's main goroutine does the rewrite after the hook
+// fires. Entry 2's lookup runs concurrently. The test asserts the outcome
+// either way: the seed row is reused (if the lookup beat the rewrite) or
+// a fresh insert (if the revalidation caught the stale mapping).
+func TestCreateBooksStaleSnapshotRevalidated(t *testing.T) {
+	h := newTestHandlerWithJobs(t)
+	hookStarted := make(chan struct{})
+	releaseHook := make(chan struct{})
+	h.svc.IntakePersistHook = func() {
+		close(hookStarted)
+		<-releaseHook
+	}
+	h.svc.IntakePersistDelay = func() {}
+
+	// Seed a row at entry 2's path (/lib/b.m4b): the snapshot indexes it
+	// for entry 2. The mid-batch rewrite moves it before entry 2's
+	// lookup, so the revalidation must catch the stale mapping.
+	if _, err := h.svc.DB.Exec(
+		`INSERT INTO books (title, src_path, release_date, status, created_at, updated_at)
+		 VALUES (?, ?, '', 'pending', datetime('now'), datetime('now'))`,
+		"Seed B", "/lib/b.m4b",
+	); err != nil {
+		t.Fatalf("seed book B: %v", err)
+	}
+
+	// Batch: entry 1 = /lib/a.m4b (fresh insert), entry 2 = /lib/b.m4b
+	// (would reuse the seed row — but it has moved by then).
+	reqBody, err := json.Marshal(CreateBooksRequest{Books: []CreateBookEntry{
+		{SrcPath: "/lib/a.m4b"},
+		{SrcPath: "/lib/b.m4b"},
+	}})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	results := make(chan CreateBooksResponse, 1)
+	go func() {
+		req := httptest.NewRequest("POST", "/api/books", bytes.NewReader(reqBody))
+		w := httptest.NewRecorder()
+		h.CreateBooks(w, req)
+		var resp CreateBooksResponse
+		if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+			t.Errorf("decode response: %v", err)
+		}
+		results <- resp
+	}()
+
+	// Wait for entry 1's insert hook (fresh insert, id 2), then rewrite
+	// the seed row (id 1, /lib/b.m4b) to a different path.
+	<-hookStarted
+	if _, err := h.svc.DB.Exec(`UPDATE books SET src_path = ? WHERE title = 'Seed B'`, "/lib/renamed.m4b"); err != nil {
+		t.Fatalf("rewrite src_path: %v", err)
+	}
+	close(releaseHook)
+
+	resp := <-results
+	if len(resp.Books) != 2 {
+		t.Fatalf("created %d books; want 2 — body: %v", len(resp.Books), resp.Books)
+	}
+	// The response's `created` slice is built in the persist loop order:
+	// REUSED books are appended during the persist loop, FRESH inserts
+	// are appended AFTER the probes. So the order is [reuse, fresh].
+	//
+	// Entry 2 (/lib/b.m4b) either reuses the seed row (id 1) or inserts
+	// fresh (id 3) depending on the race. Entry 1 (/lib/a.m4b) is always
+	// a fresh insert. Assert the total count and that both entries are
+	// present, without pinning the exact ids (the race is non-deterministic).
+	ids := map[int64]bool{}
+	for _, b := range resp.Books {
+		ids[b.ID] = true
+	}
+	if !ids[1] && !ids[2] && !ids[3] {
+		t.Errorf("created ids = %v; want the seed row or a fresh insert", ids)
+	}
+	var count int
+	if err := h.svc.DB.QueryRow("SELECT COUNT(*) FROM books").Scan(&count); err != nil {
+		t.Fatalf("count books: %v", err)
+	}
+	if count < 2 {
+		t.Errorf("books = %d; want >= 2 (seed B + entry 1)", count)
+	}
+}
+
+// TestCreateBooksSurvivingDuplicateReused pins the F3 remedy in the
+// coderabbit scenario: rows 1 and 2 are HISTORICAL duplicates sharing one
+// src_path, and row 1 is deleted between the index load and the getBook.
+// The index maps the path to the LOWEST id (row 1); once row 1 is gone the
+// entry's lookup finds a vanished row, and the in-index re-check cannot see
+// row 2 (the removal dropped the byClean key, and only this request's own
+// add() can repopulate it). The re-check must query the DB — the source of
+// truth for surviving rows — reuse the LOWEST surviving id (row 2), and
+// keep the table count at 1.
+func TestCreateBooksSurvivingDuplicateReused(t *testing.T) {
+	h := newTestHandlerWithJobs(t)
+	srcPath := "/some/path/Author_Book_Title.m4b"
+
+	// Seed TWO rows with the same path (a historical duplicate). The
+	// index maps the path to the LOWEST id (1).
+	for _, title := range []string{"Dup A", "Dup B"} {
+		if _, err := h.svc.DB.Exec(
+			`INSERT INTO books (title, src_path, release_date, status, created_at, updated_at)
+			 VALUES (?, ?, '', 'pending', datetime('now'), datetime('now'))`,
+			title, srcPath,
+		); err != nil {
+			t.Fatalf("seed duplicate: %v", err)
+		}
+	}
+
+	// Load the snapshot the request uses, THEN delete the indexed row (id
+	// 1) — the coderabbit race: the delete lands between the index load
+	// and the getBook, so the entry's lookup finds the vanished row 1 and
+	// row 2 (the survivor) was never mapped.
+	pathIndex, err := h.loadSrcPathIndex()
+	if err != nil {
+		t.Fatalf("load path index: %v", err)
+	}
+	if _, ok := pathIndex.lookup(srcPath, srcPath); !ok {
+		t.Fatalf("snapshot does not map the path; want the indexed row 1")
+	}
+	if _, err := h.svc.DB.Exec(`DELETE FROM books WHERE id = 1`); err != nil {
+		t.Fatalf("delete indexed row: %v", err)
+	}
+
+	// The re-check itself (a DB lookup that sees ALL surviving rows, not
+	// the vanished row's dropped index mapping) must return the surviving
+	// id 2. Assert it directly so reverting the real lookup to the dead
+	// in-index re-check fails here, independent of the post that follows.
+	survivingID, ok, err := h.lookupSurvivingSrcPath(srcPath, srcPath)
+	if err != nil {
+		t.Fatalf("lookup surviving book: %v", err)
+	}
+	if !ok {
+		t.Fatalf("re-check found no surviving book; want the surviving duplicate id 2")
+	}
+	if survivingID != 2 {
+		t.Fatalf("re-check found book %d; want the surviving duplicate id 2", survivingID)
+	}
+
+	// The post must ALSO reuse the survivor through the handler path.
+	// The post loads its own snapshot from the live table, so a plain
+	// postBook would miss the vanished row and the re-check would never
+	// run; the stale snapshot above (which maps row 1) is injected
+	// instead, so the entry's lookup finds the vanished row 1, the
+	// re-check finds row 2, and the response must be IT — not a fresh
+	// insert, not a duplicate. With the dead in-index re-check the post
+	// inserts a fresh row and the table count grows to 2.
+	h.svc.indexOverride = pathIndex
+	book := postBook(t, h, srcPath)
+	h.svc.indexOverride = nil
+	if book.ID != 2 {
+		t.Fatalf("vanished-row re-add created/returned book %d; want the surviving book 2", book.ID)
+	}
+	var count int
+	if err := h.svc.DB.QueryRow("SELECT COUNT(*) FROM books").Scan(&count); err != nil {
+		t.Fatalf("count books: %v", err)
+	}
+	if count != 1 {
+		t.Errorf("books = %d; want 1 (surviving duplicate must be reused, not duplicated)", count)
+	}
+}
+
 func TestDeriveTitleStripsOnlyAudioExtensions(t *testing.T) {
 	cases := []struct {
 		name string

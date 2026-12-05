@@ -585,6 +585,61 @@ describe('match ASIN fast path', () => {
 		expect(callsWith('/search/books/')).toContain('/search/books/EXnC783FJgNw?include=releases,people,series,images,external,genres');
 	});
 
+	it('auto-selects an exact record behind a colon-separated author credit', async () => {
+		// The reported row: "Micky Carre: Love the Bombshells 2.m4b". The
+		// stored title carries the colon separator (deriveTitle keeps it),
+		// so the author guard must recognize the credit at the COLON
+		// boundary, not only at whitespace.
+		const hit = {
+			id: 'colon1',
+			title: 'Love the Bombshells 2: A Post-Apocalyptic Base Building Adventure',
+			people: [{ role: { name: 'Author' }, person: { id: 'p1', name: 'Micky Carre' } }],
+			series: []
+		};
+		const pendingBook = {
+			id: 7,
+			title: 'Micky Carre: Love the Bombshells 2',
+			src_path: '/in/Micky Carre: Love the Bombshells 2.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			source_authors: ['micky carre'],
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: hit }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return hit;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Love the Bombshells 2', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		await mountAndSettle();
+		// The exact record was auto-selected (its detail fetched), not left
+		// at "No close title match": the colon boundary stripped the credit.
+		expect(callsWith('/search/books/')).toContain('/search/books/colon1?include=releases,people,series,images,external,genres');
+	});
+
 	it('scores retry hits against the core query, not the decorated title', async () => {
 		// A longer correct hit ("Apex Shifter Omnibus: A Shifter Romance")
 		// shares only three of four tokens with the decorated title
@@ -1279,6 +1334,61 @@ describe('match ASIN fast path', () => {
 		const queries = callsWith('/search?');
 		expect(queries.some((p) => p.startsWith('/search?query=Starship%20Tigress'))).toBe(true);
 		expect(callsWith('/search/books/')).toEqual([]);
+	});
+
+	it('strips the author credit before the ordinal gate reads the position', async () => {
+		// The reported row: "Micky Carre : Starship Tigress 3". The credit
+		// is read on the DECORATED title, so titleOrdinal reads the credit
+		// and returns null, skipping the gate: a matching-author hit titled
+		// "Starship Tigress" (position 1) scores 1.0 and auto-selects
+		// instead of being rejected by the position gate. Pre-fix the
+		// credit was stripped for the containment score but NOT before the
+		// ordinal read.
+		const st1 = { id: 'st1', title: 'Starship Tigress', people: [], series: [{ seriesId: 'st', position: 1 }] };
+		const st3 = { id: 'st3', title: 'Starship Tigress', people: [], series: [{ seriesId: 'st', position: 3 }] };
+		const pendingBook = {
+			id: 7,
+			title: 'Micky Carre : Starship Tigress 3',
+			src_path: '/in/st03.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			source_authors: ['micky carre'],
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: st1 }, { type: 'books', data: st3 }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return st3;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Starship Tigress', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		await mountAndSettle();
+		// The position-3 hit is eligible (the gate read the STRIPPED title's
+		// position 3); the position-1 hit is rejected by the gate.
+		expect(callsWith('/search/books/')).toContain('/search/books/st3?include=releases,people,series,images,external,genres');
+		expect(callsWith('/search/books/')).not.toContain('/search/books/st1?include=releases,people,series,images,external,genres');
 	});
 
 	it('keeps the first-pass hits when the retry search fails', async () => {
