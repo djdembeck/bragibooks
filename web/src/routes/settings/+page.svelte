@@ -133,6 +133,11 @@
 			// value (see serverConfirmedBinary below).
 			serverConfirmedBinary = settings.m4b_merge_binary;
 		});
+		// The background check runs once per page load so the operator never
+		// has to click for the key's quota and permissions. A key-changing
+		// save resets the results and the manual button re-checks; the
+		// background check does not re-run on its own.
+		if (settings?.audiobookdb_api_key_set) void checkAudiobookDBQuota();
 	}
 
 	$effect(() => {
@@ -431,7 +436,10 @@
 		// results before the PUT: they belong to a key the server may no
 		// longer use. The lookup snapshot goes too — its daily balance and
 		// "Key valid" label describe the old key, and a successful PUT
-		// supplies the current snapshot.
+		// supplies the current snapshot. A 400 is a confirmed pre-write
+		// rejection (UpdateSettings validates before persisting), so the
+		// prior snapshot is restored there instead.
+		const priorStatus = settings.audiobookdb_api_key_status;
 		if (wroteKey) {
 			resetQuotaCheck();
 			settings.audiobookdb_api_key_status = null;
@@ -483,6 +491,13 @@
 			}, 3000);
 		} catch (e) {
 			saveError = toCleanedError(e);
+			// A 400 is a confirmed pre-write rejection: the server validated
+			// and refused before persisting, so the key (and its lookup
+			// snapshot) is unchanged. Restore the snapshot the key-clearing
+			// save had dropped.
+			if (wroteKey && e instanceof ApiError && e.status === 400) {
+				settings.audiobookdb_api_key_status = priorStatus;
+			}
 		} finally {
 			saving = false;
 		}
@@ -1362,65 +1377,71 @@
 				{/if}
 				{#if settings.audiobookdb_api_key_set}
 					{@const status = settings.audiobookdb_api_key_status}
-					<div role="status" data-testid="audiobookdb-api-key-status">
-						<p class="credential-response">
-							{#if status}
-								<span class="credential-outcome" data-outcome={status.outcome}>
-									{#if status.outcome === 'accepted'}<Check size={14} aria-hidden="true" />{/if}
-									{status.outcome === 'accepted' && quotaResult ? 'Lookup succeeded' : credentialOutcomes[status.outcome].label}
-								</span>
-								<span>Last lookup: <time datetime={status.timestamp}>{new Date(status.timestamp).toLocaleString()}</time></span>
+					<div class="credential-panel" role="status" aria-live="polite" data-testid="audiobookdb-key-health">
+						{#if quotaRequest}
+							<p class="credential-panel__state">
+								<Spinner size="0.875rem" />
+								<span>Checking the active key…</span>
+							</p>
+						{:else if quotaResult?.state === 'available'}
+							{@const scopes = quotaResult.granted_scopes}
+							<div class="credential-panel__lead">
+								<span class="credential-outcome" data-outcome="accepted"><Check size={16} aria-hidden="true" /> Key valid</span>
+								{#if quotaCheckedAt}<span class="credential-panel__stamp">Checked <time datetime={quotaCheckedAt.toISOString()}>{new Date(quotaCheckedAt.toISOString()).toLocaleString()}</time></span>{/if}
+							</div>
+							<p class="credential-panel__quota">
+								<strong>{quotaResult.remaining.toLocaleString()}</strong> of {quotaResult.limit.toLocaleString()} cost units left
+								{#if !customAudiobookDBURL}· resets at <time datetime={quotaResult.reset_at}>{new Date(quotaResult.reset_at).toLocaleString(undefined, { timeZoneName: 'short' })}</time>{/if}
+							</p>
+							{#if scopes}
+								<p class="credential-panel__scopes"><strong>Permissions:</strong> {scopes.length ? scopes.map((scope) => scopeLabels.get(scope) ?? scope).join(', ') : 'None'}</p>
+								{#if scopes.some((scope) => scope !== catalogRead && scope !== catalogSearch)}
+									<p class="credential-panel__note credential-warning">
+										<strong>Extra permissions.</strong> Bragibooks only needs catalog read and search.
+										<a href={audiobookDBAPIAccess} target="_blank" rel="noopener noreferrer">Create a more limited key in AudiobookDB</a>.
+									</p>
+								{/if}
+								{#if !scopes.includes(catalogRead) || !scopes.includes(catalogSearch)}
+									<p class="credential-panel__note credential-warning"><strong>Missing catalog permissions.</strong> Use the Catalog read and search preset.</p>
+								{/if}
 							{:else}
-								<span>{quotaResult?.state === 'available' ? 'No catalog lookup yet.' : 'Not used yet since the server started or the key changed.'}</span>
+								<p class="credential-panel__note">AudiobookDB did not report this key's permissions.</p>
+								{#if status?.outcome === 'missing_scope'}
+									<p class="credential-panel__note credential-warning"><strong>Missing catalog permissions.</strong> Use the Catalog read and search preset.</p>
+								{/if}
 							{/if}
-						</p>
-						{#if status}
-							{@const hint = credentialOutcomes[status.outcome].hint}
-							{#if hint}<p class="settings-help">{hint}</p>{/if}
-							{#if status.daily_units_remaining != null && quotaResult?.state !== 'available'}
-								<p class="settings-help">
-									Daily quota: <strong>{status.daily_units_remaining.toLocaleString()} cost units left</strong> at last lookup.
-									{#if !customAudiobookDBURL}Resets at midnight UTC.{/if}
+						{:else if status}
+							{@const outcome = credentialOutcomes[status.outcome]}
+							<div class="credential-panel__lead">
+								<span class="credential-outcome" data-outcome={status.outcome}>
+									{#if status.outcome === 'accepted'}<Check size={16} aria-hidden="true" />{/if}
+									{outcome.label}
+								</span>
+								<span class="credential-panel__stamp">Last lookup <time datetime={status.timestamp}>{new Date(status.timestamp).toLocaleString()}</time></span>
+							</div>
+							{#if outcome.hint}
+								<p class="credential-panel__note">{outcome.hint}</p>
+							{/if}
+							{#if status.daily_units_remaining != null}
+								<p class="credential-panel__quota">
+									<strong>{status.daily_units_remaining.toLocaleString()}</strong> cost units left at last lookup
+									{#if !customAudiobookDBURL}· resets at midnight UTC{/if}
 								</p>
+							{/if}
+							{#if quotaResult}
+								<p class="credential-panel__note">{quotaMessages[quotaResult.state]}</p>
+							{/if}
+						{:else}
+							<span class="credential-outcome" data-outcome="unknown">Not checked yet</span>
+							{#if quotaResult}
+								<p class="credential-panel__note">{quotaMessages[quotaResult.state]}</p>
 							{/if}
 						{/if}
 					</div>
 					<div class="credential-quota">
 						<Button variant="secondary" loading={quotaRequest !== null} disabled={saving} onclick={checkAudiobookDBQuota}>
-							Check key and quota
+							{#if quotaRequest}Checking…{:else}Re-check key and quota{/if}
 						</Button>
-						<p class="settings-help">Checks the active key without using any daily cost units.</p>
-						<div role="status" data-testid="audiobookdb-quota-status">
-							{#if quotaRequest}
-								<p class="credential-response">Checking the active key…</p>
-							{:else if quotaResult?.state === 'available'}
-								{@const scopes = quotaResult.granted_scopes}
-								<p class="credential-response">
-									<span class="credential-outcome" data-outcome="accepted"><Check size={14} aria-hidden="true" /> Key valid</span>
-									{#if quotaCheckedAt}<span>Checked: <time datetime={quotaCheckedAt.toISOString()}>{quotaCheckedAt.toLocaleString()}</time></span>{/if}
-								</p>
-								<p class="settings-help">
-									Daily quota: <strong>{quotaResult.remaining.toLocaleString()} of {quotaResult.limit.toLocaleString()} cost units left</strong>.
-									Resets at <time datetime={quotaResult.reset_at}>{new Date(quotaResult.reset_at).toLocaleString(undefined, { timeZoneName: 'short' })}</time>.
-								</p>
-								{#if scopes}
-									<p class="settings-help credential-scopes"><strong>Key permissions:</strong> {scopes.length ? scopes.map((scope) => scopeLabels.get(scope) ?? scope).join(', ') : 'None'}</p>
-									{#if scopes.some((scope) => scope !== catalogRead && scope !== catalogSearch)}
-										<p class="settings-help credential-warning">
-											<strong>Extra permissions.</strong> Bragibooks only needs catalog read and search.
-											<a href={audiobookDBAPIAccess} target="_blank" rel="noopener noreferrer">Create a more limited key in AudiobookDB</a>.
-										</p>
-									{/if}
-									{#if !scopes.includes(catalogRead) || !scopes.includes(catalogSearch)}
-										<p class="settings-help credential-warning"><strong>Missing catalog permissions.</strong> Use the Catalog read and search preset.</p>
-									{/if}
-								{:else}
-									<p class="settings-help">AudiobookDB did not report this key's permissions.</p>
-								{/if}
-							{:else if quotaResult}
-								<p class="settings-help">{quotaMessages[quotaResult.state]}</p>
-							{/if}
-						</div>
 					</div>
 				{/if}
 				<details class="apikey-help">
@@ -2005,20 +2026,72 @@
 		margin-top: 0.75rem;
 	}
 
-	.credential-response {
+	/* Key health — one framed surface that reads as the answer, not a list of
+	   loose lines. It carries the whole verdict: state, quota, permissions, and
+	   the re-check action sits beside it below. */
+	.credential-panel {
+		margin-top: 0.75rem;
+		padding: 0.75rem 1rem;
+		background: var(--bg-panel);
+		border: 1px solid var(--border);
+		border-radius: var(--radius-sm);
+		display: grid;
+		gap: 0.375rem;
+	}
+
+	.credential-panel__state {
+		display: flex;
+		align-items: center;
+		gap: 0.5rem;
+		margin: 0;
+		font-size: 0.8125rem;
+		color: var(--text-secondary);
+	}
+
+	.credential-panel__lead {
 		display: flex;
 		flex-wrap: wrap;
 		align-items: baseline;
-		gap: 0.125rem 0.625rem;
-		margin-top: 0.5rem;
+		gap: 0.25rem 0.75rem;
+	}
+
+	.credential-panel__stamp {
+		font-size: 0.75rem;
+		color: var(--text-muted);
+	}
+
+	.credential-panel__quota {
+		margin: 0;
+		font-size: 0.875rem;
+		color: var(--text);
+		line-height: 1.45;
+	}
+
+	.credential-panel__quota strong {
+		font-variant-numeric: tabular-nums;
+		font-weight: 700;
+	}
+
+	.credential-panel__scopes {
+		margin: 0;
 		font-size: 0.8125rem;
 		color: var(--text-secondary);
+		overflow-wrap: anywhere;
+	}
+
+	.credential-panel__note {
+		margin: 0;
+		font-size: 0.8125rem;
+		color: var(--text-secondary);
+		line-height: 1.45;
+		text-wrap: pretty;
 	}
 
 	.credential-outcome {
 		display: inline-flex;
 		align-items: center;
-		gap: 0.25rem;
+		gap: 0.375rem;
+		font-size: 0.9375rem;
 		font-weight: 600;
 		color: var(--state-red);
 	}
@@ -2027,13 +2100,16 @@
 		color: var(--state-green);
 	}
 
-	.credential-outcome[data-outcome='rate_limited'],
-	.credential-warning strong {
+	.credential-outcome[data-outcome='rate_limited'] {
 		color: var(--state-amber);
 	}
 
-	.credential-scopes {
-		overflow-wrap: anywhere;
+	.credential-outcome[data-outcome='unknown'] {
+		color: var(--text-secondary);
+	}
+
+	.credential-warning strong {
+		color: var(--state-amber);
 	}
 
 	.credential-warning a {

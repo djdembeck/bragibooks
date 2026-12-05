@@ -16,7 +16,15 @@ vi.mock('#lib/api.js', () => ({
 	post: postMock,
 	put: putMock,
 	del: delMock,
-	ApiError: class ApiError extends Error {}
+	// The settings page branches on ApiError.status (a 400 is a confirmed
+	// pre-write rejection), so the stub must carry it.
+	ApiError: class ApiError extends Error {
+		status: number;
+		constructor(status: number, message: string) {
+			super(message);
+			this.status = status;
+		}
+	}
 }));
 
 // The settings page composes many presentational components; the poll and
@@ -70,6 +78,7 @@ vi.mock('#lib/engineCapabilities.svelte.js', () => ({
 }));
 
 import SettingsPage from './+page.svelte';
+import { ApiError } from '#lib/api.js';
 
 function settingsFixture(): Settings {
 	return {
@@ -727,6 +736,10 @@ describe('settings AudiobookDB API key status', () => {
 		vi.useFakeTimers();
 		getMock.mockReset();
 		putMock.mockReset();
+		// Reset here, not in mountPage: a test that installs a deferred
+		// implementation before mounting keeps it, while a test that does not
+		// starts from a clean mock instead of the previous test's.
+		quotaMock.mockReset();
 		getMock.mockImplementation(async (path: string) => {
 			if (path === '/settings') return settingsFixture();
 			if (path === '/output-profiles') return { profiles: [] };
@@ -743,7 +756,11 @@ describe('settings AudiobookDB API key status', () => {
 	});
 
 	async function mountPage(overrides: Partial<Settings> = {}) {
-		quotaMock.mockReset();
+		// The quota mock is reset in beforeEach, not here: a test that
+		// installs a deferred implementation before mounting keeps it (the
+		// background check fires during the load and must stay in flight
+		// until the save aborts it). Only the call log is cleared.
+		quotaMock.mockClear();
 		postMock.mockReset();
 		postMock.mockImplementation(async (path: string) => {
 			if (path === quotaPath) return quotaMock();
@@ -763,19 +780,18 @@ describe('settings AudiobookDB API key status', () => {
 		await mountPage();
 		expect(target.textContent).toContain('No key saved. Requests use anonymous rate limits.');
 		expect(target.querySelector('#audiobookdb-key-presence')).toBeNull();
-		expect(target.querySelector('[data-testid="audiobookdb-api-key-status"]')).toBeNull();
+		expect(target.querySelector('[data-testid="audiobookdb-key-health"]')).toBeNull();
 	});
 
-	it('marks a saved key next to the label before an upstream response', async () => {
+	it('marks a saved key next to the label and checks the key in the background', async () => {
 		await mountPage({ audiobookdb_api_key_set: true });
 		const input = target.querySelector<HTMLInputElement>('#audiobookdb_api_key');
 		const label = target.querySelector('label[for="audiobookdb_api_key"]');
 		expect(label?.parentElement?.textContent).toContain('Key saved');
 		expect(input?.disabled).toBe(false);
 		expect(input?.value).toBe('');
-		expect(button('Check key and quota').disabled).toBe(false);
-		expect(postMock.mock.calls.some(([path]) => path === quotaPath)).toBe(false);
-		expect(target.querySelector('[data-testid="audiobookdb-api-key-status"]')?.textContent).toContain('Not used yet');
+		// The background check runs on load: the quota POST was sent.
+		expect(postMock.mock.calls.some(([path]) => path === quotaPath)).toBe(true);
 	});
 
 	it.each([undefined, 'https://audiobookdb.org/api', 'https://api.audiobookdb.org/api/'])(
@@ -801,11 +817,11 @@ describe('settings AudiobookDB API key status', () => {
 		const help = target.querySelector('#audiobookdb-key-help')?.textContent;
 		expect(help).toContain('AUDIOBOOKDB_API_KEY');
 		expect(help).toContain('API_KEY_API_KEY');
-		expect(target.textContent).toContain('Not used yet since the server started or the key changed.');
+		expect(quotaStatus()?.textContent).toContain('Not checked yet');
 	});
 
 	it.each([
-		['accepted', 'Key valid', 'Last lookup:'],
+		['accepted', 'Key valid', 'Last lookup'],
 		['rejected', 'Key rejected', 'account email is verified'],
 		['rate_limited', 'Rate limited', 'Try again later'],
 		['connection_error', 'Connection failed', 'connection to AudiobookDB'],
@@ -816,12 +832,11 @@ describe('settings AudiobookDB API key status', () => {
 	] as const)('explains a %s lookup without HTTP codes', async (outcome, label, hint) => {
 		const timestamp = '2026-11-30T15:42:07.123Z';
 		await mountPage({ audiobookdb_api_key_set: true, audiobookdb_api_key_status: { outcome, timestamp } });
-		const status = target.querySelector('[data-testid="audiobookdb-api-key-status"]');
+		const status = target.querySelector('[data-testid="audiobookdb-key-health"]');
 		expect(status?.textContent).toContain(label);
 		expect(status?.textContent).toContain(hint);
 		expect(status?.querySelector('time')?.getAttribute('datetime')).toBe(timestamp);
 		expect(status?.textContent).not.toMatch(/2xx|401|403|429/);
-		expect(status?.textContent).not.toContain('Daily quota');
 	});
 
 	it.each([
@@ -838,9 +853,9 @@ describe('settings AudiobookDB API key status', () => {
 				daily_units_remaining: remaining
 			}
 		});
-		const status = target.querySelector('[data-testid="audiobookdb-api-key-status"]')?.textContent ?? '';
-		expect(status).toContain(`${remaining.toLocaleString()} cost units left at last lookup.`);
-		expect(status.includes('Resets at midnight UTC.')).toBe(showReset);
+		const status = target.querySelector('[data-testid="audiobookdb-key-health"]')?.textContent ?? '';
+		expect(status).toContain(`${remaining.toLocaleString()} cost units left at last lookup`);
+		expect(status.includes('resets at midnight UTC')).toBe(showReset);
 	});
 
 	function button(text: string) {
@@ -850,7 +865,7 @@ describe('settings AudiobookDB API key status', () => {
 	}
 
 	function quotaStatus() {
-		return target.querySelector('[data-testid="audiobookdb-quota-status"]');
+		return target.querySelector('[data-testid="audiobookdb-key-health"]');
 	}
 
 	async function settle() {
@@ -858,7 +873,7 @@ describe('settings AudiobookDB API key status', () => {
 		flushSync();
 	}
 
-	it('recommends a dedicated Catalog read and search key and never checks a key on load', async () => {
+	it('recommends a dedicated Catalog read and search key and never checks a keyless instance on load', async () => {
 		await mountPage();
 		expect(target.textContent).toContain('Catalog read and search');
 		expect(target.querySelector('a[href="https://audiobookdb.org/settings/api-key"]')).not.toBeNull();
@@ -874,12 +889,12 @@ describe('settings AudiobookDB API key status', () => {
 			audiobookdb_api_key_status: { outcome: 'missing_scope', timestamp: '2026-12-02T13:30:00Z' }
 		});
 		quotaMock.mockResolvedValue({ state: 'available', limit: 13861, remaining: 0, reset_at: reset });
-		button('Check key and quota').click();
+		button('Re-check key and quota').click();
 		await settle();
 		expect(quotaStatus()?.textContent).toContain('Key valid');
 		expect(quotaStatus()?.textContent).toContain(`0 of ${(13861).toLocaleString()} cost units left`);
 		expect(quotaStatus()?.querySelector('time[datetime="' + reset + '"]')).not.toBeNull();
-		expect(target.textContent).toContain('Missing catalog permissions');
+		expect(quotaStatus()?.textContent).toContain('Missing catalog permissions');
 	});
 
 	it.each([
@@ -894,11 +909,11 @@ describe('settings AudiobookDB API key status', () => {
 			audiobookdb_api_key_status: { outcome: 'accepted', timestamp: '2026-12-02T13:30:00Z', daily_units_remaining: 12 }
 		});
 		quotaMock.mockResolvedValue({ state });
-		button('Check key and quota').click();
+		button('Re-check key and quota').click();
 		await settle();
 		expect(quotaStatus()?.textContent).toContain(message);
-		expect(quotaStatus()?.textContent).not.toContain('Key valid');
-		expect(target.textContent).toContain('12 cost units left at last lookup.');
+		expect(quotaStatus()?.textContent).toContain('Key valid');
+		expect(target.textContent).toContain('12 cost units left at last lookup');
 	});
 
 	it.each([
@@ -911,7 +926,7 @@ describe('settings AudiobookDB API key status', () => {
 	])('shows grants $scopes and warns only about reported permission gaps or extras', async ({ scopes, label, extra, missing }) => {
 		await mountPage({ audiobookdb_api_key_set: true });
 		quotaMock.mockResolvedValue({ state: 'available', limit: 12, remaining: 8, reset_at: '2026-12-03T00:00:00Z', granted_scopes: scopes });
-		button('Check key and quota').click();
+		button('Re-check key and quota').click();
 		await settle();
 		const status = quotaStatus();
 		expect(status?.textContent).toContain(label);
@@ -922,12 +937,14 @@ describe('settings AudiobookDB API key status', () => {
 	});
 
 	it('discards a late quota check when Settings saves a replacement key', async () => {
-		await mountPage({ audiobookdb_api_key_set: true });
 		let finish!: (value: AudiobookDBQuotaResult) => void;
+		// The deferred promise must exist before mount: the background check
+		// fires during the load and stays in flight until the save aborts it.
 		quotaMock.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
-		button('Check key and quota').click();
-		flushSync();
-		expect(button('Check key and quota').disabled).toBe(true);
+		await mountPage({ audiobookdb_api_key_set: true });
+		// The background check is in flight, so the re-check button reads
+		// "Checking…" and is busy.
+		expect(button('Checking…').disabled).toBe(true);
 		const input = target.querySelector<HTMLInputElement>('#audiobookdb_api_key')!;
 		input.value = 'different-key';
 		input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -936,8 +953,8 @@ describe('settings AudiobookDB API key status', () => {
 		await settle();
 		finish({ state: 'available', limit: 313, remaining: 312, reset_at: '2026-12-03T00:00:00Z' });
 		await settle();
-		expect(quotaStatus()?.textContent?.trim()).toBe('');
-		expect(button('Check key and quota').disabled).toBe(false);
+		expect(quotaStatus()?.textContent).toContain('Not checked yet');
+		expect(button('Re-check key and quota').disabled).toBe(false);
 	});
 
 	it('invalidates the old lookup status when a failed save replaces the key', async () => {
@@ -957,10 +974,31 @@ describe('settings AudiobookDB API key status', () => {
 		putMock.mockRejectedValue(new Error('response lost'));
 		button('Save settings').click();
 		await settle();
-		const status = target.querySelector('[data-testid="audiobookdb-api-key-status"]');
-		expect(status?.textContent).toContain('Not used yet since the server started or the key changed.');
+		const status = target.querySelector('[data-testid="audiobookdb-key-health"]');
+		expect(status?.textContent).toContain('Not checked yet');
 		expect(status?.textContent).not.toContain('12 cost units left');
-		expect(quotaStatus()?.textContent?.trim()).toBe('');
+	});
+
+	it('restores the lookup status when the server rejects the save before writing', async () => {
+		await mountPage({
+			audiobookdb_api_key_set: true,
+			audiobookdb_api_key_status: {
+				outcome: 'accepted',
+				timestamp: '2026-12-02T13:30:00Z',
+				daily_units_remaining: 12
+			}
+		});
+		const input = target.querySelector<HTMLInputElement>('#audiobookdb_api_key')!;
+		input.value = 'different-key';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		// A 400 is a confirmed pre-write rejection: the server validated and
+		// refused before persisting, so the unchanged key keeps its snapshot.
+		putMock.mockRejectedValue(new ApiError(400, 'output directory must not be empty'));
+		button('Save settings').click();
+		await settle();
+		const status = target.querySelector('[data-testid="audiobookdb-key-health"]');
+		expect(status?.textContent).toContain('Key valid');
+		expect(status?.textContent).toContain('12 cost units left');
 	});
 
 	it('applies null status from PUT immediately without reloading', async () => {
@@ -984,8 +1022,13 @@ describe('settings AudiobookDB API key status', () => {
 		save.click();
 		await vi.advanceTimersByTimeAsync(0);
 		flushSync();
-		expect(target.querySelector('[data-testid="audiobookdb-api-key-status"]')?.textContent).toContain(
-			'Not used yet since the server started or the key changed.'
+		// The PUT applied a null status: the panel no longer shows the old
+		// key's verdict. The load's background check has already landed (its
+		// default mock resolves to no result, which the page reads as
+		// unavailable), so the panel shows the not-checked state with that
+		// message rather than the stale "Key valid".
+		expect(target.querySelector('[data-testid="audiobookdb-key-health"]')?.textContent).toContain(
+			'Not checked yet'
 		);
 		expect(getMock.mock.calls.filter((call) => call[0] === '/settings')).toHaveLength(settingsCallsBefore);
 	});
