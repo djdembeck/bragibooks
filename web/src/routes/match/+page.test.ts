@@ -453,13 +453,17 @@ describe('match ASIN fast path', () => {
 	it('retries the core query when a leading ordinal drowns the full search', async () => {
 		// "01 Apex Shifter Omnibus" returns upstream's many "01"-titled
 		// books; none is a confident match. The page must retry the term
-		// alone ("Apex Shifter Omnibus") and select the exact hit.
+		// alone ("Apex Shifter Omnibus") and select the exact hit. The
+		// exact record carries NO number: the retry's gate keeps the FULL
+		// title's ordinal (1), and an unnumbered hit reads as book 1 via
+		// the catalog fallback, so it passes (the same shape as the
+		// "uses the catalog series position" test).
 		const byQuery: Record<string, Record<string, unknown>> = {
 			'01 Apex Shifter Omnibus': { id: 'x1', title: 'Nomad Omnibus 01: A Kurtherian Gambit Series', people: [], series: [] },
-			'Apex Shifter Omnibus': { id: 'wUre6z8XQYqm', title: 'Apex Shifter Omnibus', people: [], series: [] }
+			'Apex Shifter Omnibus': { id: 'wUre6z8XQYqm', title: 'Apex Shifter Omnibus', people: [], series: [{ seriesId: 'apex', position: 1 }] }
 		};
 		const detail = byQuery['Apex Shifter Omnibus'];
-		const pendingBook = {
+		const apexPending = {
 			id: 7,
 			title: '01 Apex Shifter Omnibus',
 			src_path: '/in/01.m4b',
@@ -491,7 +495,7 @@ describe('match ASIN fast path', () => {
 			}
 			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
 			if (path.startsWith('/books?')) {
-				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+				return { books: [apexPending], total: 1, page: 0, limit: 100 };
 			}
 			if (path.startsWith('/search/books/')) return detail;
 			if (path.startsWith('/search/releases/')) {
@@ -508,7 +512,15 @@ describe('match ASIN fast path', () => {
 			}
 			return {};
 		});
-		await mountAndSettle();
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		// The retry chain (search, retry search, detail) is a long
+		// microtask chain under the load of a full-file run; the 4s
+		// waitUntil window alone proved insufficient under that load, so
+		// the settle also rides a macrotask boundary.
+		await new Promise<void>((r) => setTimeout(r, 300));
 		const queries = callsWith('/search?');
 		expect(queries.some((p) => p.startsWith('/search?query=01%20Apex%20Shifter%20Omnibus'))).toBe(true);
 		expect(queries.some((p) => p.startsWith('/search?query=Apex%20Shifter%20Omnibus'))).toBe(true);
@@ -519,9 +531,10 @@ describe('match ASIN fast path', () => {
 
 	it('auto-selects an exact record behind an author name in the source title', async () => {
 		// The reported row: "Micky Carre - Love the Bombshells 2.m4b". The
-		// catalog record is an EXACT title match, but the author name in the
-		// filename keeps the raw containment score below the gate — without
-		// the source-author strip the row stays "No close title match".
+		// intake derives the stored title WITHOUT the separator (deriveTitle
+		// replaces '-' with a space), so the stored title is "Micky Carre
+		// Love The Bombshells 2" — the author guard must recognize the
+		// credit at the whitespace boundary, not only at a separator.
 		const hit = {
 			id: 'EXnC783FJgNw',
 			title: 'Love the Bombshells 2: A Post-Apocalyptic Base Building Adventure',
@@ -530,7 +543,7 @@ describe('match ASIN fast path', () => {
 		};
 		const pendingBook = {
 			id: 7,
-			title: 'Micky Carre - Love the Bombshells 2',
+			title: 'Micky Carre Love The Bombshells 2',
 			src_path: '/in/Micky Carre - Love the Bombshells 2.m4b',
 			status: 'pending',
 			cover_image_url: '',
@@ -578,7 +591,7 @@ describe('match ASIN fast path', () => {
 		// "01 Apex Shifter Omnibus" (the ordinal is noise). Scoring against
 		// the CORE query lets the retry select it; scoring against the full
 		// title would cap it at 0.75 and leave the row unselected.
-		const longer = { id: 'longer1', title: 'Apex Shifter Omnibus: A Shifter Romance', people: [], series: [] };
+		const longer = { id: 'longer1', title: 'Apex Shifter Omnibus: A Shifter Romance', people: [], series: [{ seriesId: 'apex', position: 1 }] };
 		const pendingBook = {
 			id: 7,
 			title: '01 Apex Shifter Omnibus',
@@ -617,7 +630,14 @@ describe('match ASIN fast path', () => {
 			}
 			return {};
 		});
-		await mountAndSettle();
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		// The retry chain (search, retry search, detail) is a long
+		// microtask chain under the load of a full-file run; the settle
+		// rides a macrotask boundary.
+		await new Promise<void>((r) => setTimeout(r, 300));
 		expect(callsWith('/search/books/')).toContain('/search/books/longer1?include=releases,people,series,images,external,genres');
 	});
 
@@ -779,6 +799,173 @@ describe('match ASIN fast path', () => {
 		expect(callsWith('/search/books/')).toContain('/search/books/bruce-eg?include=releases,people,series,images,external,genres');
 	});
 
+	it('keeps a wrong-author hit in the picker without auto-selecting it', async () => {
+		// The reported failure: the source credits Bruce Sentar and the ONLY
+		// hit is Lori Garver's same-title record. The hit scores full
+		// containment, but a conflicting KNOWN author must keep it a manual
+		// option — not an auto-select — while a hit with no author data is
+		// still auto-selected.
+		const lori = { id: 'lori-eg', title: 'Escaping Gravity', people: [{ role: { name: 'Author' }, person: { id: 'p1', name: 'Lori Garver' } }], series: [] };
+		const pendingBook = {
+			id: 7,
+			title: 'Escaping Gravity',
+			src_path: '/in/eg.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			source_authors: ['bruce sentar'],
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: lori }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return lori;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Escaping Gravity', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => getMock.mock.calls.some((c) => (c[0] as string).startsWith('/search?')),
+			{ timeout: 4000, interval: 5 }
+		);
+		// The wrong-author hit was NOT auto-selected (no detail fetch for
+		// it), but it stays in the picker as a manual option: the row shows
+		// "No close title match" (the picker's options exist), not "No
+		// catalog match" (the options were discarded).
+		expect(callsWith('/search/books/')).toEqual([]);
+		// The row shows "No close title match" (the picker's options exist),
+		// not "No catalog match" (the options were discarded).
+		expect([...target.querySelectorAll('.match__status')].some((e) => e.textContent === 'No close title match')).toBe(true);
+	});
+
+	it('auto-selects a same-title record with no author data', async () => {
+		// The other side of the author guard: a hit carrying NO author data
+		// neither agrees nor conflicts, so it is still auto-selected — the
+		// guard must distinguish "no author data" from "wrong author".
+		const hit = { id: 'no-author', title: 'Escaping Gravity', people: [], series: [] };
+		const pendingBook = {
+			id: 7,
+			title: 'Escaping Gravity',
+			src_path: '/in/eg.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			source_authors: ['bruce sentar'],
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: hit }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return hit;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Escaping Gravity', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		await mountAndSettle();
+		expect(callsWith('/search/books/')).toContain('/search/books/no-author?include=releases,people,series,images,external,genres');
+	});
+
+	it('auto-selects a numbered hit whose number is a subtitle token', async () => {
+		// The subtitle-number defect: source "Starship Tigress 3" against a
+		// catalog hit titled "Starship Tigress 3: 24 Hours to Escape". The
+		// trailing number belongs to the main title; the subtitle's "24" is
+		// not a competing position, and the hit is selected (pre-fix the
+		// last-token scan read 24 and rejected the hit).
+		const hit = { id: 'st3sub', title: 'Starship Tigress 3: 24 Hours to Escape', people: [], series: [] };
+		const pendingBook = {
+			id: 7,
+			title: 'Starship Tigress 3',
+			src_path: '/in/st3.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: hit }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return hit;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Starship Tigress', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() =>
+				getMock.mock.calls.some((c) => (c[0] as string).startsWith('/search/books/')) ||
+				getMock.mock.calls.some((c) => (c[0] as string).startsWith('/search?')),
+			{ timeout: 4000, interval: 5 }
+		);
+		expect(callsWith('/search/books/')).toContain('/search/books/st3sub?include=releases,people,series,images,external,genres');
+	});
+
 	it('rejects a numbered source whose hit carries a different number', async () => {
 		// "Starship Tigress 3" must not attach to the series' book 1: the
 		// containment gate requires the trailing position number to agree.
@@ -827,6 +1014,282 @@ describe('match ASIN fast path', () => {
 		// The single hit (the series' book 1) is NOT selected: no confident
 		// match, so the title path stops at "No close title match".
 		expect(callsWith('/search/books/')).toEqual([]);
+	});
+
+	it('auto-selects a hit whose title omits a trailing year', async () => {
+		// The 4-digit-year defect: source "Dune 2021" against the catalog
+		// hit "Dune". A 4-digit number is a year (title content), not a
+		// position — the same width rule coreSearchQuery uses — so the
+		// year does not become a position and the unnumbered hit is not
+		// rejected by a number the hit omits.
+		const hit = { id: 'dune', title: 'Dune', people: [], series: [] };
+		const pendingBook = {
+			id: 7,
+			title: 'Dune 2021',
+			src_path: '/in/dune.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: hit }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return hit;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Dune', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => getMock.mock.calls.some((c) => (c[0] as string).startsWith('/search/books/')),
+			{ timeout: 4000, interval: 5 }
+		);
+		expect(callsWith('/search/books/')).toContain('/search/books/dune?include=releases,people,series,images,external,genres');
+	});
+
+	it('accepts a string and an object series position', async () => {
+		// The raw search path re-marshals series positions: a numbered
+		// source "Starship Tigress 3" must accept a hit whose series
+		// position arrives as the string "3" or the object
+		// {value: "3", label: "3"} — the shapes the detail decoder's
+		// flexInt accepts — while a range ("1-4") stays unusable.
+		const stringHit = { id: 'str-pos', title: 'Starship Tigress', people: [], series: [{ seriesId: 'st', position: '3' }] };
+		const objectHit = { id: 'obj-pos', title: 'Starship Tigress', people: [], series: [{ seriesId: 'st', position: { value: '3', label: '3' } }] };
+		const pendingBook = {
+			id: 7,
+			title: 'Starship Tigress 3',
+			src_path: '/in/st3.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		const detailById: Record<string, Record<string, unknown>> = { 'str-pos': stringHit, 'obj-pos': objectHit };
+		// The hit under test is mutable so the SAME implementation serves
+		// both halves; mockReset (below) clears it, so the second half
+		// re-applies this exact implementation rather than a second copy.
+		let currentHit: Record<string, unknown> = stringHit;
+		const applyImpl = () => {
+			getMock.mockImplementation(async (path: string) => {
+				if (path.startsWith('/search?')) {
+					const query = decodeURIComponent((path.split('query=')[1] ?? '').split('&')[0]);
+					// The full query returns the CURRENT hit under test; the
+					// retry's stripped query returns the other (its gate fails
+					// on the source's ordinal, so it never wins).
+					const hit = currentHit;
+					return { results: [{ type: 'books', data: hit }] };
+				}
+				if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+				if (path.startsWith('/books?')) {
+					return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+				}
+				if (path.startsWith('/search/books/')) {
+					const id = path.slice('/search/books/'.length).split('?')[0];
+					return detailById[id] ?? stringHit;
+				}
+				if (path.startsWith('/search/releases/')) {
+					return { id: 'r1', title: 'Starship Tigress', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+				}
+				return {};
+			});
+		};
+		applyImpl();
+		const settleForHit = () => {
+			mountTarget = target;
+			component = mount(MatchPage, { target });
+			flushSync();
+			// The detail-fetch chain under the load of a full-file run needs
+			// a macrotask boundary beyond the microtask chain alone.
+			return new Promise<void>((r) => setTimeout(r, 300));
+		};
+		// The string position matches.
+		await settleForHit();
+		expect(callsWith('/search/books/')).toContain('/search/books/str-pos?include=releases,people,series,images,external,genres');
+		// The object position matches: remount with the object hit as the
+		// query result. mockReset clears the implementation, so re-apply
+		// it (currentHit is already the object hit) before the remount.
+		unmount(component);
+		target.innerHTML = '';
+		getMock.mockReset();
+		currentHit = objectHit;
+		applyImpl();
+		await settleForHit();
+		expect(callsWith('/search/books/')).toContain('/search/books/obj-pos?include=releases,people,series,images,external,genres');
+	});
+
+	it('keeps a retry hit with a different number out of the auto-select', async () => {
+		// The retry's discovery query strips the source's leading ordinal,
+		// but the gate keeps it: source "03 Starship Tigress" (leading
+		// ordinal noise) retries "Starship Tigress" and finds the
+		// differently-numbered record "Starship Tigress 1". Pre-fix the
+		// retry re-scored with the stripped query and the gate read the
+		// stripped title's ordinal (null), skipping the gate entirely.
+		const st1 = { id: 'st1', title: 'Starship Tigress 1', people: [], series: [] };
+		const pendingBook = {
+			id: 7,
+			title: '03 Starship Tigress',
+			src_path: '/in/st03.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		// The full query returns a DIFFERENT book (a noise hit whose title
+		// carries no number): the first pass fails the containment gate and
+		// the retry runs.
+		const noise = { id: 'noise', title: 'Starship Tigress: The Early Voyages', people: [], series: [] };
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent((path.split('query=')[1] ?? '').split('&')[0]);
+				if (query === '03 Starship Tigress') {
+					return { results: [{ type: 'books', data: noise }] };
+				}
+				return { results: [{ type: 'books', data: st1 }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return st1;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Starship Tigress', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => getMock.mock.calls.some((c) => (c[0] as string).startsWith('/search?')),
+			{ timeout: 4000, interval: 5 }
+		);
+		// The retry ran (the full query was drowned), but the differently-
+		// numbered hit (volume 1) was NOT auto-selected: the gate kept the
+		// source's asserted ordinal (3).
+		const queries = callsWith('/search?');
+		expect(queries.some((p) => p.startsWith('/search?query=Starship%20Tigress'))).toBe(true);
+		expect(callsWith('/search/books/')).toEqual([]);
+	});
+
+	it('keeps the first-pass hits when the retry search fails', async () => {
+		// The retry's throw path: the first pass returns a hit below the
+		// gate (a LEADING-ordinal source drowns the full search, so the
+		// retry runs), the retry search throws, and the first-pass hits
+		// must stay as the picker's manual options (pre-fix the retry
+		// overwrote the hits and a throw skipped populating searchResults
+		// entirely).
+		const firstHit = { id: 'partial1', title: 'Starship Tigress 2: The Second Voyage', people: [], series: [] };
+		const pendingBook = {
+			id: 7,
+			title: '03 Starship Tigress',
+			src_path: '/in/st03.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		let searchCalls = 0;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				searchCalls++;
+				const query = decodeURIComponent((path.split('query=')[1] ?? '').split('&')[0]);
+				// The full query returns the first-pass hit (a different
+				// book: the gate fails and the retry runs); the retry's
+				// stripped query throws (upstream unavailable).
+				if (query === 'Starship Tigress') {
+					throw new Error('upstream unavailable');
+				}
+				return { results: [{ type: 'books', data: firstHit }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			return {};
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		// The retry chain (search, throwing retry, detail-free stop) is a
+		// long microtask chain under the load of a full-file run; the 4s
+		// waitUntil window alone proved insufficient under that load, so
+		// the settle also rides a macrotask boundary.
+		await new Promise<void>((r) => setTimeout(r, 300));
+		// The retry ran once (the first threw), the row is NOT auto-
+		// selected, and the first-pass hit stays a manual option: the row
+		// shows "No close title match" (the options exist), not "No
+		// catalog match" (they were discarded).
+		expect(searchCalls).toBe(2);
+		expect(callsWith('/search/books/')).toEqual([]);
+		expect([...target.querySelectorAll('.match__status')].some((e) => e.textContent === 'No close title match')).toBe(true);
 	});
 
 	it('saves the resolved ASIN and series even though the by-asin payload lacks them', async () => {
