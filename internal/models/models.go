@@ -21,6 +21,7 @@ type Book struct {
 	Status               string         `db:"status" json:"status"`
 	StatusMessage        string         `db:"status_message" json:"status_message"`
 	CoverImageURL        string         `db:"cover_image_url" json:"cover_image_url"`
+	UpstreamOverride     *bool          `db:"upstream_override" json:"upstream_override"`
 	CreatedAt            string         `db:"created_at" json:"created_at"`
 	UpdatedAt            string         `db:"updated_at" json:"updated_at"`
 	// The books.converted column (legacy migration provenance) is

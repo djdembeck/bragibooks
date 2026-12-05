@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS book_snapshots (
     description TEXT NOT NULL DEFAULT '',
     genres TEXT NOT NULL DEFAULT '[]',
     year INTEGER,
+    publisher TEXT NOT NULL DEFAULT '',
     cover_file TEXT NOT NULL DEFAULT '',
     chapters TEXT NOT NULL DEFAULT '[]',
     captured_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -176,7 +177,7 @@ func writeStreamingSleepBinary(t *testing.T, dir string) string {
 	// gate: the mock must report a version at or above the floor and the
 	// schema/resolver identity the test seeded into the processor, or
 	// RunJob refuses to start it.
-	script := "#!/bin/sh\ncase \"$*\" in *--version*) echo 'm4b-merge 2.3.1'; exit 0;; *--capabilities*) echo '{\"schema_version\":1,\"resolver_version\":\"3\",\"default_path_format\":\"{author}/{title}\",\"path_tokens\":[{\"name\":\"metadata_id\",\"value\":\"m\",\"example\":\"M\"},{\"name\":\"book_id\",\"value\":\"b\",\"example\":\"B\"},{\"name\":\"authors\",\"value\":\"a\",\"example\":\"A\"},{\"name\":\"narrators\",\"value\":\"n\",\"example\":\"N\"},{\"name\":\"asin\",\"value\":\"s\",\"example\":\"B08XYZ1234\"},{\"name\":\"release_id\",\"value\":\"r\",\"example\":\"rel123abc456\"},{\"name\":\"title\",\"value\":\"t\",\"example\":\"T\"}],\"field_policies\":{\"values\":[\"write\",\"preserve\",\"clear\"],\"scalar_fields\":[\"title\",\"subtitle\",\"authors\",\"narrators\",\"series\",\"description\",\"genres\",\"year\"]},\"cover_policies\":{\"constraint\":\"str\",\"variants\":[\"write_url\",\"preserve\",\"clear\"]},\"chapter_policies\":{\"constraint\":\"str\",\"variants\":[\"write\",\"preserve\",\"clear\"]}}'; exit 0;; esac\nprintf 'partial live line\\n' 1>&2\nexec sleep 300 1>&- 2>&-\n"
+	script := "#!/bin/sh\ncase \"$*\" in *--version*) echo 'm4b-merge 2.3.1'; exit 0;; *--capabilities*) echo '{\"schema_version\":1,\"resolver_version\":\"3\",\"default_path_format\":\"{author}/{title}\",\"path_tokens\":[{\"name\":\"metadata_id\",\"value\":\"m\",\"example\":\"M\"},{\"name\":\"book_id\",\"value\":\"b\",\"example\":\"B\"},{\"name\":\"authors\",\"value\":\"a\",\"example\":\"A\"},{\"name\":\"narrators\",\"value\":\"n\",\"example\":\"N\"},{\"name\":\"asin\",\"value\":\"s\",\"example\":\"B08XYZ1234\"},{\"name\":\"release_id\",\"value\":\"r\",\"example\":\"rel123abc456\"},{\"name\":\"title\",\"value\":\"t\",\"example\":\"T\"}],\"field_policies\":{\"values\":[\"write\",\"preserve\",\"clear\"],\"scalar_fields\":[\"title\",\"subtitle\",\"authors\",\"narrators\",\"series\",\"description\",\"genres\",\"year\",\"publisher\"]},\"cover_policies\":{\"constraint\":\"str\",\"variants\":[\"write_url\",\"preserve\",\"clear\"]},\"chapter_policies\":{\"constraint\":\"str\",\"variants\":[\"write\",\"preserve\",\"clear\"]}, \"extra_atom_policies\": {\"constraint\": \"str\", \"variants\": [\"preserve\", \"clear\"]}}'; exit 0;; esac\nprintf 'partial live line\\n' 1>&2\nexec sleep 300 1>&- 2>&-\n"
 	if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
 		t.Fatalf("write streaming sleeping binary: %v", err)
 	}
@@ -2167,9 +2168,9 @@ if "--capabilities" in sys.argv:
              "metadata_id", "book_id", "asin", "release_id")],
         "field_policies": {"values": ["write", "preserve", "clear"],
             "scalar_fields": ["title", "subtitle", "authors", "narrators",
-                "series", "description", "genres", "year"]},
+                "series", "description", "genres", "year", "publisher"]},
         "cover_policies": {"constraint": "str", "variants": ["write_url", "preserve", "clear"]},
-        "chapter_policies": {"constraint": "str", "variants": ["write", "preserve", "clear"]}}))
+        "chapter_policies": {"constraint": "str", "variants": ["write", "preserve", "clear"]}, "extra_atom_policies": {"constraint": "str", "variants": ["preserve", "clear"]}}))
     sys.exit(0)
 job = None
 for i, a in enumerate(sys.argv):
@@ -2224,9 +2225,9 @@ if "--capabilities" in sys.argv:
              "metadata_id", "book_id", "asin", "release_id")],
         "field_policies": {"values": ["write", "preserve", "clear"],
             "scalar_fields": ["title", "subtitle", "authors", "narrators",
-                "series", "description", "genres", "year"]},
+                "series", "description", "genres", "year", "publisher"]},
         "cover_policies": {"constraint": "str", "variants": ["write_url", "preserve", "clear"]},
-        "chapter_policies": {"constraint": "str", "variants": ["write", "preserve", "clear"]}}))
+        "chapter_policies": {"constraint": "str", "variants": ["write", "preserve", "clear"]}, "extra_atom_policies": {"constraint": "str", "variants": ["preserve", "clear"]}}))
     sys.exit(0)
 job = None
 for i, a in enumerate(sys.argv):
@@ -3879,6 +3880,49 @@ func TestStartProcessingPreflightRejectsWholeBatch(t *testing.T) {
 	}
 	if n != 0 {
 		t.Errorf("jobs created = %d; want 0 (the preflight rejection must leave no accepted job)", n)
+	}
+}
+
+// Regression: a source directory with no audio files (e.g. sidecars left
+// after the audio moved to the completed directory) must reject the WHOLE
+// batch with a 400 naming the directory. It used to be skipped with only a
+// log line, so the response was 200 with zero jobs for that book and the
+// queue page cleared the selection as if the batch had been accepted.
+func TestStartProcessingRejectsSrcDirWithoutAudio(t *testing.T) {
+	fx := setupProfileSuite(t)
+	srcA := t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcA, "a.m4b"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("seed source A: %v", err)
+	}
+	sidecars := t.TempDir()
+	for _, name := range []string{"book.cue", "book.nfo", "cover.jpg"} {
+		if err := os.WriteFile(filepath.Join(sidecars, name), []byte("x"), 0o644); err != nil {
+			t.Fatalf("seed sidecar %s: %v", name, err)
+		}
+	}
+
+	w := fx.postProcess(t, []string{srcA, sidecars}, nil, 1, 2)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("process status = %d; want 400 (book 2 has no audio) — body: %s", w.Code, w.Body.String())
+	}
+	var envelope struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &envelope); err != nil {
+		t.Fatalf("decode error response: %v — body: %s", err, w.Body.String())
+	}
+	if !strings.HasPrefix(envelope.Error, "no audio files found in ") {
+		t.Errorf("error = %q; want the no-audio rejection", envelope.Error)
+	}
+	if !strings.Contains(envelope.Error, sidecars) {
+		t.Errorf("error = %q; want the offending directory %s", envelope.Error, sidecars)
+	}
+	var n int
+	if err := fx.h.svc.DB.QueryRow("SELECT COUNT(*) FROM processing_jobs").Scan(&n); err != nil {
+		t.Fatalf("count jobs: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("jobs created = %d; want 0 (the whole batch must be rejected)", n)
 	}
 }
 

@@ -527,6 +527,23 @@ func (s *ProcessingService) loadSnapshotForQueue(bookID int64, que audio.QueueSn
 	}
 	eff, pins := applyMetadataOverride(snap, ov)
 	snap = &eff
+	// The book's per-book upstream override (2e) freezes onto the job's
+	// write selection BEFORE the settings-derived selection is built: a
+	// non-NULL override wins over the global setting; NULL falls back to
+	// it. The override column is read once here so the freeze and the
+	// settings freeze below share one value.
+	var bookUpstream *bool
+	var up sql.NullInt64
+	if err := s.db.QueryRow("SELECT upstream_override FROM books WHERE id = ?", bookID).Scan(&up); err != nil {
+		// A query/scan failure is NOT the same as SQL NULL: a book that
+		// explicitly opted out must not silently queue under the global
+		// default-on policy. Stop the enqueue and report the read failure.
+		return nil, fmt.Errorf("read upstream override for book %d: %w", bookID, err)
+	}
+	if up.Valid {
+		b := up.Int64 != 0
+		bookUpstream = &b
+	}
 	// The per-field write selection is FROZEN AT QUEUE TIME (#518): the
 	// saved operator preference at this instant becomes part of the job's
 	// immutable snapshot, exactly like the output destination. A settings
@@ -604,6 +621,49 @@ func (s *ProcessingService) loadSnapshotForQueue(bookID int64, que audio.QueueSn
 			Chapters: chapters,
 		}
 	}
+	// Upstream-only and extra atoms are global settings that must freeze
+	// into the job even when the scalar fields use the default (nil)
+	// selection: with upstream-only defaulting ON, an omitted Selection
+	// would leave buildEngineJob unable to see the frozen policy, and an
+	// unavailable subtitle would stay preserve instead of being cleared.
+	// A non-nil UpstreamOnly (even an explicit false) or a non-default
+	// ExtraAtoms materializes a Selection, keeping Fields nil so the
+	// all-supported-available scalar baseline still applies. Already-
+	// queued jobs carry no upstream_only key, so they keep deriving their
+	// policy the old way — a deployment does not change a queued job's
+	// behavior.
+	// The per-book override wins; otherwise the frozen setting from the
+	// ONE atomic read (que). A settings save that lands between the
+	// snapshot capture and this freeze must not alter the job: the nil
+	// resolution reads ONLY que, never the live processor — reading the
+	// live value here would let a save landing in that window freeze a
+	// newer setting than the captured snapshot generation.
+	upstream := bookUpstream
+	if upstream == nil {
+		upstream = que.UpstreamOnly
+	}
+	// The documented default is ON: a nil setting (no per-book override
+	// and no frozen value) means the effective default, which is true.
+	// Freeze it explicitly so buildEngineJob sees the frozen policy and
+	// an unavailable subtitle is cleared, not preserved.
+	if upstream == nil {
+		t := true
+		upstream = &t
+	}
+	extraClear := que.ExtraAtoms == "clear"
+	if upstream != nil || extraClear {
+		if out.Selection == nil {
+			out.Selection = &WriteSelection{
+				Fields:   nil,
+				Cover:    audio.WritePolicyValueWrite,
+				Chapters: audio.ChaptersPolicyValueWrite,
+			}
+		}
+		out.Selection.UpstreamOnly = upstream
+		if que.ExtraAtoms == "clear" {
+			out.Selection.ExtraAtoms = "clear"
+		}
+	}
 	// The editor's per-book pins (B3) override the settings-derived
 	// selection on the frozen job: a cleared scalar runs under "clear"
 	// regardless of the selection, a custom cover/chapter list forces its
@@ -659,6 +719,9 @@ func (s *ProcessingService) loadSnapshotForQueue(bookID int64, que audio.QueueSn
 			}
 			if s.Year != "" {
 				put("year", s.Year)
+			}
+			if s.Publisher != "" {
+				put("publisher", s.Publisher)
 			}
 		}
 	}
@@ -2143,8 +2206,15 @@ func (h *Handler) StartProcessing(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, fmt.Sprintf("cannot read src_dir %s: %v", srcDir, readErr))
 				return
 			}
-			log.Printf("no audio files found in %s for book %d", srcDir, bookID)
-			continue
+			// A directory that exists but holds no audio, and whose book has
+			// no inputs in the completed directory either, must reject the
+			// whole request. Skipping it returned 200 with zero jobs for
+			// that book, so the queue page cleared the selection as if the
+			// batch had been accepted. Keep the book-scoped log line: the
+			// 400 reaches the caller, not the server log.
+			log.Printf("no audio files found in %q for book %d", srcDir, bookID)
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("no audio files found in %s: the directory contains no .mp3, .m4a, or .m4b files", srcDir))
+			return
 		}
 
 		// Same checks QueueJob runs, before any insert: an unsupported

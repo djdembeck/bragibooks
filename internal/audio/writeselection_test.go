@@ -2,6 +2,7 @@ package audio
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -73,6 +74,7 @@ func TestWritePolicyForWritesSelectedWithValuesPreservesRest(t *testing.T) {
 		Description: WritePolicyValuePreserve,
 		Genres:      WritePolicyValuePreserve,
 		Year:        WritePolicyValuePreserve,
+		Publisher:   WritePolicyValuePreserve,
 	}
 	if got != want {
 		t.Fatalf("WritePolicyFor = %+v, want %+v", got, want)
@@ -139,8 +141,9 @@ func TestValidateCapabilitiesRejectsMissingScalarFields(t *testing.T) {
 		// "write_url" (or the object form in constraint text), never
 		// bare "write". A fixture that invents "write" is why the boot
 		// gate regressed into rejecting the pinned engine.
-		CoverPolicies:   PolicyVariantSet{Variants: []string{"write_url", "preserve", "clear"}},
-		ChapterPolicies: PolicyVariantSet{Variants: []string{"write", "preserve", "clear"}},
+		CoverPolicies:     PolicyVariantSet{Variants: []string{"write_url", "preserve", "clear"}},
+		ChapterPolicies:   PolicyVariantSet{Variants: []string{"write", "preserve", "clear"}},
+		ExtraAtomPolicies: PolicyVariantSet{Variants: []string{"preserve", "clear"}},
 	}
 	if _, err := p.validateCapabilities(good); err != nil {
 		t.Fatalf("valid capabilities rejected: %v", err)
@@ -170,6 +173,16 @@ func TestValidateCapabilitiesRejectsMissingScalarFields(t *testing.T) {
 	noChapterPreserve.ChapterPolicies.Variants = []string{"write", "clear"}
 	if _, err := p.validateCapabilities(&noChapterPreserve); err == nil {
 		t.Fatal("engine without chapter preserve accepted; a preserved chapter list would fail at job time")
+	}
+	noExtraAtoms := *good
+	noExtraAtoms.ExtraAtomPolicies = PolicyVariantSet{}
+	if _, err := p.validateCapabilities(&noExtraAtoms); err == nil || !strings.Contains(err.Error(), "extra_atom_policies") {
+		t.Fatalf("engine without extra_atom_policies accepted or had an unnamed error: %v", err)
+	}
+	noExtraAtomsClear := *good
+	noExtraAtomsClear.ExtraAtomPolicies.Variants = []string{WritePolicyValuePreserve}
+	if _, err := p.validateCapabilities(&noExtraAtomsClear); err == nil {
+		t.Fatal("engine without extra_atom_policies clear accepted; extra tags could not be removed")
 	}
 	// An engine that lists every scalar field but drops one of the policy
 	// VALUES Bragi emits passes the field checks and only rejects the job

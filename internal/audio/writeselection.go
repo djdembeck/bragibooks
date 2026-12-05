@@ -13,6 +13,7 @@ import (
 // ignored by an engine that dropped a field.
 var SupportedWriteFields = []string{
 	"title", "subtitle", "authors", "narrators", "series", "description", "genres", "year",
+	"publisher",
 }
 
 // FieldCover is the selection member for the cover write policy. Cover is a
@@ -138,6 +139,7 @@ func WritePolicyFor(selection []string, m SuppliedMetadata) WritePolicies {
 		Description: WritePolicyValuePreserve,
 		Genres:      WritePolicyValuePreserve,
 		Year:        WritePolicyValuePreserve,
+		Publisher:   WritePolicyValuePreserve,
 	}
 	if selected["title"] && strings.TrimSpace(m.Title) != "" {
 		p.Title = WritePolicyValueWrite
@@ -162,6 +164,9 @@ func WritePolicyFor(selection []string, m SuppliedMetadata) WritePolicies {
 	}
 	if selected["year"] && m.Year != nil {
 		p.Year = WritePolicyValueWrite
+	}
+	if selected["publisher"] && m.Publisher != nil && strings.TrimSpace(*m.Publisher) != "" {
+		p.Publisher = WritePolicyValueWrite
 	}
 	return p
 }
