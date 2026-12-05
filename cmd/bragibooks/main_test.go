@@ -735,6 +735,56 @@ func TestStartupSettingsRowRewritesPreserveIndexingEnabled(t *testing.T) {
 		}
 		assertEnabled(t, dbh)
 	})
+
+	t.Run("fresh-seed-rewrite-preserves-metadata-prefs", func(t *testing.T) {
+		t.Setenv("BRAGIBOOKS_ADMIN_TOKEN", legacy)
+		dbh, _ := newStartupTestEnv(t)
+		if _, err := dbh.Exec("UPDATE settings SET metadata_upstream_only = ?, metadata_extra_atoms = ?, api_enabled = 0, api_key_digest = '', legacy_token_migrated = 0 WHERE id = 1",
+			"false", "clear"); err != nil {
+			t.Fatal(err)
+		}
+
+		migrated, _, err := migrateLegacyAdminToken(dbh)
+		if err != nil {
+			t.Fatalf("fresh seed returned an error: %v", err)
+		}
+		if !migrated {
+			t.Fatal("fresh seed did not migrate — the rewrite path was not exercised")
+		}
+		var upstream, extra string
+		if err := dbh.QueryRow("SELECT metadata_upstream_only, metadata_extra_atoms FROM settings WHERE id = 1").Scan(&upstream, &extra); err != nil {
+			t.Fatal(err)
+		}
+		if upstream != "false" || extra != "clear" {
+			t.Fatalf("metadata prefs after fresh-seed rewrite = (%q, %q), want (\"false\", \"clear\") — the row rewrite reset them", upstream, extra)
+		}
+	})
+
+	t.Run("observation-marker-consumption-preserves-metadata-prefs", func(t *testing.T) {
+		t.Setenv("BRAGIBOOKS_ADMIN_TOKEN", legacy)
+		// A populated row (api state present, marker unconsumed): the
+		// observation consumes the marker, rewriting the whole row.
+		dbh, _ := newStartupTestEnv(t)
+		if _, err := dbh.Exec("UPDATE settings SET metadata_upstream_only = ?, metadata_extra_atoms = ?, api_enabled = 1, api_key_digest = ?, legacy_token_migrated = 0 WHERE id = 1",
+			"true", "clear", sha256hex("preexistingkey")); err != nil {
+			t.Fatal(err)
+		}
+
+		migrated, _, err := migrateLegacyAdminToken(dbh)
+		if err != nil {
+			t.Fatalf("observation returned an error: %v", err)
+		}
+		if migrated {
+			t.Fatal("observation seeded the token — wrong path")
+		}
+		var upstream, extra string
+		if err := dbh.QueryRow("SELECT metadata_upstream_only, metadata_extra_atoms FROM settings WHERE id = 1").Scan(&upstream, &extra); err != nil {
+			t.Fatal(err)
+		}
+		if upstream != "true" || extra != "clear" {
+			t.Fatalf("metadata prefs after observation rewrite = (%q, %q), want (\"true\", \"clear\") — the row rewrite reset them", upstream, extra)
+		}
+	})
 }
 
 // TestLoadSettingsFromFileMode pins the output file mode loader (#523):

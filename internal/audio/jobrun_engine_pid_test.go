@@ -35,9 +35,9 @@ if "--capabilities" in sys.argv:
             {"name": "title", "value": "t", "example": "T"}],
         "field_policies": {"values": ["write", "preserve", "clear"],
             "scalar_fields": ["title", "subtitle", "authors", "narrators",
-                "series", "description", "genres", "year"]},
+                "series", "description", "genres", "year", "publisher"]},
         "cover_policies": {"constraint": "str", "variants": ["write_url", "preserve", "clear"]},
-        "chapter_policies": {"constraint": "str", "variants": ["write", "preserve", "clear"]}}))
+        "chapter_policies": {"constraint": "str", "variants": ["write", "preserve", "clear"]}, "extra_atom_policies": {"constraint": "str", "variants": ["preserve", "clear"]}}))
     sys.exit(0)
 job = None
 for i, a in enumerate(sys.argv):

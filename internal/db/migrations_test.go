@@ -604,6 +604,81 @@ func TestRunMigrationsV21ToV22PinsTheSnapshotASIN(t *testing.T) {
 	}
 }
 
+// TestRunMigrationsV24ToV25BackfillsPublisher pins the snapshot
+// publisher backfill: a book row whose publisher is NULL (the legacy
+// Django import can leave NULL even though the column defaults to ”)
+// makes the backfill subquery yield NULL — a plain assignment would
+// violate book_snapshots.publisher NOT NULL and abort the whole
+// migration. The COALESCE wrap must complete it with ”.
+func TestRunMigrationsV24ToV25BackfillsPublisher(t *testing.T) {
+	// v24 shape: apply the production migrations up to (excluding) v25.
+	old := migrations
+	migrations = migrations[:24]
+	defer func() { migrations = old }()
+
+	db := openTestDB(t)
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations to v24: %v", err)
+	}
+	if hasColumn(t, db, "book_snapshots", "publisher") {
+		t.Fatal("v24 fixture already has the publisher column")
+	}
+	// A book whose publisher is NULL — the plain backfill subquery yields
+	// NULL for it and the NOT NULL column rejects the row.
+	if _, err := db.Exec(`INSERT INTO books (id, title, status, publisher) VALUES (1, 'NULL Pub Book', 'matched', NULL)`); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO book_snapshots (book_id, title, authors, narrators) VALUES (1, 'NULL Pub Book', '[]', '[]')`); err != nil {
+		t.Fatalf("seed snapshot: %v", err)
+	}
+	// A second book carrying a real publisher AND a selected release: its
+	// snapshot backfills (the release filter admits it).
+	if _, err := db.Exec(`INSERT INTO books (id, title, status, publisher) VALUES (2, 'Pub Book', 'matched', 'Royal Guard Publishing LLC')`); err != nil {
+		t.Fatalf("seed book 2: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO book_snapshots (book_id, title, authors, narrators, audiobookdb_release_id) VALUES (2, 'Pub Book', '[]', '[]', 'rel-2')`); err != nil {
+		t.Fatalf("seed snapshot 2: %v", err)
+	}
+	// A third book with a real publisher but NO selected release: its
+	// snapshot stays '' — new captures leave release-less snapshots blank,
+	// so the backfill must not copy a stale book-row publisher into them.
+	if _, err := db.Exec(`INSERT INTO books (id, title, status, publisher) VALUES (3, 'No Release Book', 'matched', 'Stale Publisher')`); err != nil {
+		t.Fatalf("seed book 3: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO book_snapshots (book_id, title, authors, narrators) VALUES (3, 'No Release Book', '[]', '[]')`); err != nil {
+		t.Fatalf("seed snapshot 3: %v", err)
+	}
+
+	// Upgrade: restore the full list; only v25 is pending.
+	migrations = old
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations v24->v25: %v", err)
+	}
+
+	if !hasColumn(t, db, "book_snapshots", "publisher") {
+		t.Fatal("publisher missing after v25")
+	}
+	var pub string
+	if err := db.QueryRow(`SELECT publisher FROM book_snapshots WHERE book_id = 1`).Scan(&pub); err != nil {
+		t.Fatalf("read snapshot publisher: %v", err)
+	}
+	if pub != "" {
+		t.Errorf("NULL-publisher book snapshot publisher = %q, want '' (COALESCE wrap)", pub)
+	}
+	if err := db.QueryRow(`SELECT publisher FROM book_snapshots WHERE book_id = 2`).Scan(&pub); err != nil {
+		t.Fatalf("read snapshot publisher: %v", err)
+	}
+	if pub != "Royal Guard Publishing LLC" {
+		t.Errorf("snapshot publisher = %q, want 'Royal Guard Publishing LLC' (backfilled from the book row)", pub)
+	}
+	if err := db.QueryRow(`SELECT publisher FROM book_snapshots WHERE book_id = 3`).Scan(&pub); err != nil {
+		t.Fatalf("read snapshot 3 publisher: %v", err)
+	}
+	if pub != "" {
+		t.Errorf("release-less snapshot publisher = %q, want '' (the backfill must not copy a stale book-row publisher)", pub)
+	}
+}
+
 // TestMigrationV23FileModeDefault pins the output file mode column (#523):
 // a fresh-DB settings row defaults to 'copy', and a pre-v23 row (no
 // file_mode column) is backfilled to 'copy' on upgrade.

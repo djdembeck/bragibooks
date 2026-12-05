@@ -552,6 +552,10 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 		if g.Error != nil && *g.Error != "" {
 			result.GroupErrors = append(result.GroupErrors, *g.Error)
 		}
+		// The group's non-fatal notices (e.g. a degraded preserved
+		// subtitle) ride into the job's warning list so the operator
+		// sees the diagnosis in the job detail.
+		result.Warnings = append(result.Warnings, g.Warnings...)
 	}
 	if doc.Error != nil && *doc.Error != "" {
 		result.GroupErrors = append([]string{*doc.Error}, result.GroupErrors...)
