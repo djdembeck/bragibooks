@@ -542,6 +542,31 @@ func TestDeriveTitleStripsExtensionsAndASINBrackets(t *testing.T) {
 			path: "/library/Warlock [B0FSN4SLRG] Book Three.m4b",
 			want: "Warlock [B0FSN4SLRG] Book Three",
 		},
+		{
+			name: "ASIN bracket with surrounding whitespace",
+			path: "/library/Warlock [ B0FSN4SLRG ].m4b",
+			want: "Warlock",
+		},
+		{
+			name: "underscore separator before ASIN bracket",
+			path: "/library/Warlock_[B0FSN4SLRG].m4b",
+			want: "Warlock",
+		},
+		{
+			name: "ASIN token findASINs rejects is kept",
+			path: "/library/Warlock [B0FSN4SLRG_].m4b",
+			want: "Warlock [B0FSN4SLRG ]",
+		},
+		{
+			name: "mismatched square-open bracket kept",
+			path: "/library/Warlock [B0FSN4SLRG}.m4b",
+			want: "Warlock [B0FSN4SLRG}",
+		},
+		{
+			name: "mismatched brace-open bracket kept",
+			path: "/library/Warlock {B0FSN4SLRG].m4b",
+			want: "Warlock {B0FSN4SLRG]",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
