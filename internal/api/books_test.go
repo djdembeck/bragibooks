@@ -412,6 +412,70 @@ func TestCreateBooksAttachesSourceCover(t *testing.T) {
 	}
 }
 
+// TestCreateBooksCoverAfterDelete pins the coderabbit F11 addendum: the
+// source-cover publish happens UNDER the per-book cover lock, so a
+// concurrent DeleteBook sweep cannot be raced — when the row is deleted
+// before the publish takes the lock, the cover file is removed and no URL
+// is published for the vanished row.
+func TestCreateBooksCoverAfterDelete(t *testing.T) {
+	srcDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcDir, "cover.jpg"), []byte("source-art"), 0o644); err != nil {
+		t.Fatalf("write sidecar: %v", err)
+	}
+	coversDir := t.TempDir()
+	db := newTestDB(t)
+	h := &Handler{svc: &Services{
+		DB:            db,
+		CoversDir:     coversDir,
+		FFmpeg:        stubFFmpegForCovers(t, filepath.Join(t.TempDir(), "args")),
+		ProcessingSvc: NewProcessingService(db, &audio.Processor{}, 1),
+	}}
+
+	// The book is deleted BEFORE its probe publishes the cover: the
+	// extractor runs (the file lands on disk), then the publish takes the
+	// per-book lock, finds the row gone, and removes the file it wrote.
+	// The delete runs in the probe-hold goroutine, before the publish.
+	h.svc.ProbeHold = func(bookID int64) <-chan struct{} {
+		ch := make(chan struct{})
+		go func() {
+			ctx := chi.NewRouteContext()
+			ctx.URLParams.Keys = append(ctx.URLParams.Keys, "id")
+			ctx.URLParams.Values = append(ctx.URLParams.Values, "1")
+			req := httptest.NewRequest("DELETE", "/api/books/1", nil)
+			req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, ctx))
+			w := httptest.NewRecorder()
+			h.DeleteBook(w, req)
+			close(ch)
+		}()
+		return ch
+	}
+
+	reqBody, err := json.Marshal(CreateBooksRequest{Books: []CreateBookEntry{{SrcPath: srcDir}}})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	req := httptest.NewRequest("POST", "/api/books", bytes.NewReader(reqBody))
+	w := httptest.NewRecorder()
+	h.CreateBooks(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status = %d; want 201 — body: %s", w.Code, w.Body.String())
+	}
+	var resp CreateBooksResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	// The deleted row is absent from the response (the finalized read
+	// drops it).
+	if len(resp.Books) != 0 {
+		t.Fatalf("created %d books; want 0 (the deleted row must be absent) — body: %v", len(resp.Books), resp.Books)
+	}
+	// And the cover file the extractor wrote was swept: no orphan left
+	// behind for a book that no longer exists.
+	if _, err := os.Stat(filepath.Join(coversDir, "1.jpg")); !os.IsNotExist(err) {
+		t.Errorf("cover file left behind after the delete: %v", err)
+	}
+}
+
 func TestCreateBooksWithoutSourceArtKeepsPlaceholder(t *testing.T) {
 	coversDir := t.TempDir()
 	h := &Handler{svc: &Services{
@@ -697,37 +761,36 @@ func TestCreateBooksReleasesLockBeforeProbes(t *testing.T) {
 	}
 }
 
-// TestCreateBooksStaleSnapshotRevalidated pins the F2 remedy: an
-// UpdateBook src_path rewrite between the index load and a later entry's
-// lookup makes the snapshot stale. The lookup revalidates the indexed row's
-// actual src_path at lookup time, so the rewritten row is NOT reused for a
-// different path and the fresh insert proceeds.
+// TestCreateBooksStaleSnapshotRevalidated pins the F2 remedy: a row whose
+// stored src_path was rewritten since the index loaded is NOT reused for
+// the entry's path (the stale snapshot is revalidated at lookup time), the
+// fresh insert proceeds, and the moved seed row is never claimed by the
+// response.
 //
-// The persist loop has no synchronization point between entries, so the
-// mid-batch rewrite races with entry 2's lookup. The hook fires at entry
-// 1's insert; the test's main goroutine does the rewrite after the hook
-// fires. Entry 2's lookup runs concurrently. The test asserts the outcome
-// either way: the seed row is reused (if the lookup beat the rewrite) or
-// a fresh insert (if the revalidation caught the stale mapping).
+// The stale branch is deterministic: the indexOverride injects the
+// PRE-rewrite snapshot directly, so no hook or goroutine timing is needed
+// (the hook variant closed hookStarted on every call — a second insert's
+// hook panicked on the second close).
 func TestCreateBooksStaleSnapshotRevalidated(t *testing.T) {
 	h := newTestHandlerWithJobs(t)
-	hookStarted := make(chan struct{})
-	releaseHook := make(chan struct{})
-	h.svc.IntakePersistHook = func() {
-		close(hookStarted)
-		<-releaseHook
-	}
-	h.svc.IntakePersistDelay = func() {}
 
-	// Seed a row at entry 2's path (/lib/b.m4b): the snapshot indexes it
-	// for entry 2. The mid-batch rewrite moves it before entry 2's
-	// lookup, so the revalidation must catch the stale mapping.
+	// Seed the row at the pre-rewrite path; the injected index maps
+	// entry 2's path to it.
 	if _, err := h.svc.DB.Exec(
 		`INSERT INTO books (title, src_path, release_date, status, created_at, updated_at)
 		 VALUES (?, ?, '', 'pending', datetime('now'), datetime('now'))`,
 		"Seed B", "/lib/b.m4b",
 	); err != nil {
 		t.Fatalf("seed book B: %v", err)
+	}
+	stale := &srcPathIndex{byClean: map[string]int64{"/lib/b.m4b": 1}}
+	h.svc.indexOverride = stale
+
+	// Rewrite the row to a different path BEFORE the request: the entry's
+	// lookup finds the stale mapping and the revalidation rejects the
+	// moved row, so the fresh insert proceeds.
+	if _, err := h.svc.DB.Exec(`UPDATE books SET src_path = ? WHERE title = 'Seed B'`, "/lib/renamed.m4b"); err != nil {
+		t.Fatalf("rewrite src_path: %v", err)
 	}
 
 	// Batch: entry 1 = /lib/a.m4b (fresh insert), entry 2 = /lib/b.m4b
@@ -739,51 +802,42 @@ func TestCreateBooksStaleSnapshotRevalidated(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal request: %v", err)
 	}
-	results := make(chan CreateBooksResponse, 1)
-	go func() {
-		req := httptest.NewRequest("POST", "/api/books", bytes.NewReader(reqBody))
-		w := httptest.NewRecorder()
-		h.CreateBooks(w, req)
-		var resp CreateBooksResponse
-		if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
-			t.Errorf("decode response: %v", err)
-		}
-		results <- resp
-	}()
-
-	// Wait for entry 1's insert hook (fresh insert, id 2), then rewrite
-	// the seed row (id 1, /lib/b.m4b) to a different path.
-	<-hookStarted
-	if _, err := h.svc.DB.Exec(`UPDATE books SET src_path = ? WHERE title = 'Seed B'`, "/lib/renamed.m4b"); err != nil {
-		t.Fatalf("rewrite src_path: %v", err)
+	req := httptest.NewRequest("POST", "/api/books", bytes.NewReader(reqBody))
+	w := httptest.NewRecorder()
+	h.CreateBooks(w, req)
+	h.svc.indexOverride = nil
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create status = %d; want 201 — body: %s", w.Code, w.Body.String())
 	}
-	close(releaseHook)
+	var resp CreateBooksResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
 
-	resp := <-results
+	// Distinct rows for A and B, in request order: A fresh (id 2) and B
+	// fresh (id 3); the moved seed row (id 1, /lib/renamed.m4b) is NOT in
+	// the response.
 	if len(resp.Books) != 2 {
 		t.Fatalf("created %d books; want 2 — body: %v", len(resp.Books), resp.Books)
 	}
-	// The response's `created` slice is built in the persist loop order:
-	// REUSED books are appended during the persist loop, FRESH inserts
-	// are appended AFTER the probes. So the order is [reuse, fresh].
-	//
-	// Entry 2 (/lib/b.m4b) either reuses the seed row (id 1) or inserts
-	// fresh (id 3) depending on the race. Entry 1 (/lib/a.m4b) is always
-	// a fresh insert. Assert the total count and that both entries are
-	// present, without pinning the exact ids (the race is non-deterministic).
+	if resp.Books[0].ID != 2 || resp.Books[1].ID != 3 {
+		t.Errorf("created ids = [%d %d]; want [2 3] (A and B fresh, request order)", resp.Books[0].ID, resp.Books[1].ID)
+	}
 	ids := map[int64]bool{}
 	for _, b := range resp.Books {
 		ids[b.ID] = true
 	}
-	if !ids[1] && !ids[2] && !ids[3] {
-		t.Errorf("created ids = %v; want the seed row or a fresh insert", ids)
+	if ids[1] {
+		t.Errorf("response contains the moved seed row (id 1); want A and B only")
 	}
+
+	// Exactly three rows: seed B (moved) + A + B.
 	var count int
 	if err := h.svc.DB.QueryRow("SELECT COUNT(*) FROM books").Scan(&count); err != nil {
 		t.Fatalf("count books: %v", err)
 	}
-	if count < 2 {
-		t.Errorf("books = %d; want >= 2 (seed B + entry 1)", count)
+	if count != 3 {
+		t.Errorf("books = %d; want 3 (moved seed B + A + B)", count)
 	}
 }
 
@@ -796,17 +850,32 @@ func TestCreateBooksStaleSnapshotRevalidated(t *testing.T) {
 // add() can repopulate it). The re-check must query the DB — the source of
 // truth for surviving rows — reuse the LOWEST surviving id (row 2), and
 // keep the table count at 1.
+//
+// The survivor carries a DIFFERENT historical spelling (the uncleaned
+// "/lib/series/../book.m4b" against the re-add of "/lib/book.m4b"): the
+// SQL two-spelling filter matches neither form of the survivor, so only a
+// Go-side cleaned comparison finds it — the exact-match filter alone would
+// miss it and insert a second duplicate.
 func TestCreateBooksSurvivingDuplicateReused(t *testing.T) {
 	h := newTestHandlerWithJobs(t)
 	srcPath := "/some/path/Author_Book_Title.m4b"
+	uncleaned := "/some/path/../some/path/Author_Book_Title.m4b"
 
-	// Seed TWO rows with the same path (a historical duplicate). The
-	// index maps the path to the LOWEST id (1).
-	for _, title := range []string{"Dup A", "Dup B"} {
+	// Seed THREE rows sharing one path (a historical duplicate set):
+	// rows 1 and 2 use the exact spelling, row 3 the UNCLEANED spelling.
+	// The index maps the path to the LOWEST id (1).
+	for _, row := range []struct {
+		title string
+		path  string
+	}{
+		{"Dup A", srcPath},
+		{"Dup B", srcPath},
+		{"Uncleaned B", uncleaned},
+	} {
 		if _, err := h.svc.DB.Exec(
 			`INSERT INTO books (title, src_path, release_date, status, created_at, updated_at)
 			 VALUES (?, ?, '', 'pending', datetime('now'), datetime('now'))`,
-			title, srcPath,
+			row.title, row.path,
 		); err != nil {
 			t.Fatalf("seed duplicate: %v", err)
 		}
@@ -815,7 +884,7 @@ func TestCreateBooksSurvivingDuplicateReused(t *testing.T) {
 	// Load the snapshot the request uses, THEN delete the indexed row (id
 	// 1) — the coderabbit race: the delete lands between the index load
 	// and the getBook, so the entry's lookup finds the vanished row 1 and
-	// row 2 (the survivor) was never mapped.
+	// the survivor was never mapped.
 	pathIndex, err := h.loadSrcPathIndex()
 	if err != nil {
 		t.Fatalf("load path index: %v", err)
@@ -827,19 +896,20 @@ func TestCreateBooksSurvivingDuplicateReused(t *testing.T) {
 		t.Fatalf("delete indexed row: %v", err)
 	}
 
-	// The re-check itself (a DB lookup that sees ALL surviving rows, not
-	// the vanished row's dropped index mapping) must return the surviving
-	// id 2. Assert it directly so reverting the real lookup to the dead
-	// in-index re-check fails here, independent of the post that follows.
-	survivingID, ok, err := h.lookupSurvivingSrcPath(srcPath, srcPath)
+	// The re-check itself (a DB lookup that sees ALL surviving rows under
+	// the cleaned-path comparison, not just the exact-SQL-spelling rows)
+	// must return the LOWEST surviving id 2. Assert it directly so
+	// reverting the real lookup to the dead in-index re-check fails here,
+	// independent of the post that follows.
+	surviving, ok, err := h.lookupSurvivingBook(srcPath, srcPath)
 	if err != nil {
 		t.Fatalf("lookup surviving book: %v", err)
 	}
 	if !ok {
 		t.Fatalf("re-check found no surviving book; want the surviving duplicate id 2")
 	}
-	if survivingID != 2 {
-		t.Fatalf("re-check found book %d; want the surviving duplicate id 2", survivingID)
+	if surviving.ID != 2 {
+		t.Fatalf("re-check found book %d; want the surviving duplicate id 2", surviving.ID)
 	}
 
 	// The post must ALSO reuse the survivor through the handler path.
@@ -848,20 +918,606 @@ func TestCreateBooksSurvivingDuplicateReused(t *testing.T) {
 	// run; the stale snapshot above (which maps row 1) is injected
 	// instead, so the entry's lookup finds the vanished row 1, the
 	// re-check finds row 2, and the response must be IT — not a fresh
-	// insert, not a duplicate. With the dead in-index re-check the post
-	// inserts a fresh row and the table count grows to 2.
+	// insert, not a duplicate.
+	//
+	// Then the SECOND re-check pins the historical-spelling branch: the
+	// two exact-spelling survivors (ids 2, 3) are deleted, so only the
+	// UNCLEANED row 4 survives. The old two-spelling SQL filter
+	// (src_path = raw OR src_path = cleaned) matches NEITHER form of it,
+	// so an exact-match lookup would miss it and the post would insert a
+	// fresh duplicate; the Go-side cleaned comparison finds it.
+	if _, err := h.svc.DB.Exec(`DELETE FROM books WHERE id IN (2, 3)`); err != nil {
+		t.Fatalf("delete exact-spelling survivors: %v", err)
+	}
+	pathIndex, err = h.loadSrcPathIndex()
+	if err != nil {
+		t.Fatalf("reload path index: %v", err)
+	}
 	h.svc.indexOverride = pathIndex
 	book := postBook(t, h, srcPath)
 	h.svc.indexOverride = nil
-	if book.ID != 2 {
-		t.Fatalf("vanished-row re-add created/returned book %d; want the surviving book 2", book.ID)
+	if book.ID != 4 {
+		t.Fatalf("uncleaned-row re-add created/returned book %d; want the uncleaned surviving book 4", book.ID)
 	}
 	var count int
 	if err := h.svc.DB.QueryRow("SELECT COUNT(*) FROM books").Scan(&count); err != nil {
 		t.Fatalf("count books: %v", err)
 	}
 	if count != 1 {
-		t.Errorf("books = %d; want 1 (surviving duplicate must be reused, not duplicated)", count)
+		t.Errorf("books = %d; want 1 (the uncleaned survivor must be reused, not duplicated)", count)
+	}
+}
+
+// TestCreateBooksSurvivorRestoresPathIndex pins the F6 remedy: when the
+// indexed row is deleted mid-batch and the re-check finds a surviving
+// duplicate, the validated survivor is restored to the request's path
+// index. Without the restore the SECOND entry of the same batch misses
+// the dropped key and inserts a duplicate — the survivor's index mapping
+// must survive its own reuse.
+func TestCreateBooksSurvivorRestoresPathIndex(t *testing.T) {
+	h := newTestHandlerWithJobs(t)
+	srcPath := "/some/path/Author_Book_Title.m4b"
+
+	// Seed TWO rows sharing one path (a historical duplicate set); the
+	// index maps the path to the LOWEST id (1).
+	for _, title := range []string{"Dup A", "Dup B"} {
+		if _, err := h.svc.DB.Exec(
+			`INSERT INTO books (title, src_path, release_date, status, created_at, updated_at)
+			 VALUES (?, ?, '', 'pending', datetime('now'), datetime('now'))`,
+			title, srcPath,
+		); err != nil {
+			t.Fatalf("seed duplicate: %v", err)
+		}
+	}
+	// The race the request runs under: entry 1's lookup finds the indexed
+	// row, the row is deleted between the index load and the read, and
+	// entry 1's re-check finds the survivor (id 2) — which must be
+	// restored to the index so entry 2 (same path, later in the SAME
+	// request) reuses it instead of inserting a third row.
+	pathIndex, err := h.loadSrcPathIndex()
+	if err != nil {
+		t.Fatalf("load path index: %v", err)
+	}
+	if _, err := h.svc.DB.Exec(`DELETE FROM books WHERE id = 1`); err != nil {
+		t.Fatalf("delete indexed row: %v", err)
+	}
+	h.svc.indexOverride = pathIndex
+
+	// A batch that lists the same path TWICE: both entries hit the
+	// vanished-row branch and must reuse the survivor.
+	reqBody, err := json.Marshal(CreateBooksRequest{Books: []CreateBookEntry{
+		{SrcPath: srcPath},
+		{SrcPath: srcPath},
+	}})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	req := httptest.NewRequest("POST", "/api/books", bytes.NewReader(reqBody))
+	w := httptest.NewRecorder()
+	h.CreateBooks(w, req)
+	h.svc.indexOverride = nil
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create status = %d; want 201 — body: %s", w.Code, w.Body.String())
+	}
+	var resp CreateBooksResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	// Both entries resolve to the SAME survivor row (id 2), once each.
+	if len(resp.Books) != 2 {
+		t.Fatalf("created %d books; want 2 — body: %v", len(resp.Books), resp.Books)
+	}
+	for _, b := range resp.Books {
+		if b.ID != 2 {
+			t.Fatalf("entry resolved to book %d; want the survivor book 2", b.ID)
+		}
+	}
+	// Exactly one row in the table: no third row from the index-miss
+	// branch, and the deleted id 1 stays gone.
+	var count int
+	if err := h.svc.DB.QueryRow("SELECT COUNT(*) FROM books").Scan(&count); err != nil {
+		t.Fatalf("count books: %v", err)
+	}
+	if count != 1 {
+		t.Errorf("books = %d; want 1 (the survivor must be restored to the index, not re-inserted)", count)
+	}
+}
+
+// TestCreateBooksStrandedRowsProbed pins the F5 remedy: when a later
+// entry's insert fails, the rows that already committed still finish their
+// source pass (cover + metadata) and their audit rows — the 500 must not
+// strand them unprobed and unaudited (the pre-refactor shape probed each
+// row right after its insert). The insert error is simulated by a unique
+// index violation on src_path: the batch lists the same path twice, so the
+// second INSERT collides with the first row while the first row is still
+// awaiting its probe.
+func TestCreateBooksStrandedRowsProbed(t *testing.T) {
+	srcDir := t.TempDir()
+	src := filepath.Join(srcDir, "book.m4b")
+	if err := os.WriteFile(src, []byte("not really audio"), 0o644); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	coversDir := t.TempDir()
+	db := newTestDB(t)
+	// The INSERT error is simulated with a BEFORE-insert trigger that
+	// fails every INSERT whose src_path is NOT the committed first row's:
+	// the batch lists the first row's path once (it inserts and commits)
+	// plus a second entry at another path (the trigger errors) — the
+	// shape the finding describes (entry A commits, entry B fails). A
+	// UNIQUE index or a same-path duplicate would not work: the second
+	// entry's pathIndex lookup reuses the committed row before the INSERT.
+	if _, err := db.Exec(`CREATE TRIGGER fail_second_insert BEFORE INSERT ON books
+		WHEN NEW.src_path <> '` + strings.ReplaceAll(src, "'", "''") + `'
+		BEGIN
+			SELECT RAISE(FAIL, 'second insert fails');
+		END`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+	h := &Handler{svc: &Services{
+		DB:            db,
+		CoversDir:     coversDir,
+		FFmpeg:        stubFFmpegForCovers(t, filepath.Join(t.TempDir(), "args")),
+		FFprobe:       "ffprobe-missing",
+		ProcessingSvc: NewProcessingService(db, &audio.Processor{}, 1),
+	}}
+
+	reqBody, err := json.Marshal(CreateBooksRequest{Books: []CreateBookEntry{
+		{SrcPath: src},
+		{SrcPath: "/lib/b.m4b"}, // the trigger fails this second INSERT after the first row committed
+	}})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	req := httptest.NewRequest("POST", "/api/books", bytes.NewReader(reqBody))
+	w := httptest.NewRecorder()
+	h.CreateBooks(w, req)
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d; want 500 — body: %s", w.Code, w.Body.String())
+	}
+
+	// The committed first row finished its cover pass: the extractor ran
+	// and its file is on disk (the pre-refactor shape ran the probe right
+	// after the insert; the stranded-row bug dropped it).
+	entries, err := os.ReadDir(coversDir)
+	if err != nil {
+		t.Fatalf("read covers dir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "1.jpg" {
+		t.Errorf("covers dir = %v; want exactly the first book's extracted cover", entries)
+	}
+	// And its audit row exists (the probe's RecordBookAction ran).
+	var audit int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM processing_jobs WHERE book_id = 1 AND action = 'import'`).Scan(&audit); err != nil {
+		t.Fatalf("count audit rows: %v", err)
+	}
+	if audit != 1 {
+		t.Errorf("audit rows = %d; want 1 (the committed row's probe must not be stranded)", audit)
+	}
+}
+
+// TestCreateBooksResponseOrder pins the F4 remedy: the response lists
+// rows in REQUEST order — a batch of [new A, existing B] returns [A, B],
+// never [B, A]. A second batch that lists the same path twice captures
+// ONE copy of the row (the reused entry), so the same ID never appears
+// with two different cover_image_url values (a pre-probe copy and a
+// post-probe copy).
+func TestCreateBooksResponseOrder(t *testing.T) {
+	h := newTestHandlerWithJobs(t)
+
+	// Seed the existing book B (id 1).
+	if _, err := h.svc.DB.Exec(
+		`INSERT INTO books (title, src_path, release_date, status, created_at, updated_at)
+		 VALUES (?, ?, '', 'pending', datetime('now'), datetime('now'))`,
+		"Existing B", "/lib/b.m4b",
+	); err != nil {
+		t.Fatalf("seed book B: %v", err)
+	}
+
+	// Batch [new A, existing B]: request order [fresh, reused].
+	reqBody, err := json.Marshal(CreateBooksRequest{Books: []CreateBookEntry{
+		{SrcPath: "/lib/a.m4b"},
+		{SrcPath: "/lib/b.m4b"},
+	}})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	req := httptest.NewRequest("POST", "/api/books", bytes.NewReader(reqBody))
+	w := httptest.NewRecorder()
+	h.CreateBooks(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status = %d; want 201 — body: %s", w.Code, w.Body.String())
+	}
+	var resp CreateBooksResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(resp.Books) != 2 {
+		t.Fatalf("created %d books; want 2 — body: %v", len(resp.Books), resp.Books)
+	}
+	if resp.Books[0].ID != 2 || resp.Books[1].ID != 1 {
+		t.Errorf("response order = [%d %d]; want [2 1] (request order: new A then existing B)", resp.Books[0].ID, resp.Books[1].ID)
+	}
+
+	// Batch [B, B]: both entries reuse the seeded row — ONE copy, one ID,
+	// no duplicate rows.
+	reqBody, err = json.Marshal(CreateBooksRequest{Books: []CreateBookEntry{
+		{SrcPath: "/lib/b.m4b"},
+		{SrcPath: "/lib/b.m4b"},
+	}})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	req = httptest.NewRequest("POST", "/api/books", bytes.NewReader(reqBody))
+	w = httptest.NewRecorder()
+	h.CreateBooks(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status = %d; want 201 — body: %s", w.Code, w.Body.String())
+	}
+	var dupResp CreateBooksResponse
+	if err := json.NewDecoder(w.Body).Decode(&dupResp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(dupResp.Books) != 2 {
+		t.Fatalf("duplicate batch created %d books; want 2 — body: %v", len(dupResp.Books), dupResp.Books)
+	}
+	if dupResp.Books[0].ID != 1 || dupResp.Books[1].ID != 1 {
+		t.Errorf("duplicate batch ids = [%d %d]; want [1 1]", dupResp.Books[0].ID, dupResp.Books[1].ID)
+	}
+	var count int
+	if err := h.svc.DB.QueryRow("SELECT COUNT(*) FROM books").Scan(&count); err != nil {
+		t.Fatalf("count books: %v", err)
+	}
+	if count != 2 {
+		t.Errorf("books = %d; want 2 (A + B; the duplicate batch must not insert)", count)
+	}
+}
+
+// TestCreateBooksDeletedRowDuringProbe pins the F11 remedy: a fresh row a
+// concurrent DeleteBook removes between its insert and the response read
+// is not dereferenced into a phantom — the response omits it (the
+// remaining rows still come back) instead of panicking on the nil book.
+func TestCreateBooksDeletedRowDuringProbe(t *testing.T) {
+	h := newTestHandlerWithJobs(t)
+
+	// Batch [A, B]: both insert fresh. A's probe deletes B's row (the
+	// concurrent-delete race: DeleteBook lands between B's insert and
+	// B's finalized read, so that read must not dereference the vanished
+	// row). B's probe runs while A's delete is in flight: the hook blocks
+	// B's probe until the delete's goroutine signals completion (the
+	// delete runs in its own goroutine, so the hook never deadlocks),
+	// then B's read sees the row gone.
+	deleteDone := make(chan struct{})
+	h.svc.ProbeHold = func(bookID int64) <-chan struct{} {
+		ch := make(chan struct{})
+		if bookID == 1 {
+			go func() {
+				ctx := chi.NewRouteContext()
+				ctx.URLParams.Keys = append(ctx.URLParams.Keys, "id")
+				ctx.URLParams.Values = append(ctx.URLParams.Values, "2")
+				req := httptest.NewRequest("DELETE", "/api/books/2", nil)
+				req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, ctx))
+				w := httptest.NewRecorder()
+				h.DeleteBook(w, req)
+				close(deleteDone)
+				close(ch)
+			}()
+		} else if bookID == 2 {
+			go func() {
+				<-deleteDone
+				close(ch)
+			}()
+		} else {
+			close(ch)
+		}
+		return ch
+	}
+
+	reqBody, err := json.Marshal(CreateBooksRequest{Books: []CreateBookEntry{
+		{SrcPath: "/lib/a.m4b"},
+		{SrcPath: "/lib/b.m4b"},
+	}})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	req := httptest.NewRequest("POST", "/api/books", bytes.NewReader(reqBody))
+	w := httptest.NewRecorder()
+	h.CreateBooks(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status = %d; want 201 — body: %s", w.Code, w.Body.String())
+	}
+	var resp CreateBooksResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	// The deleted row (B, id 2) is absent; the surviving row (A, id 1) is
+	// present. A phantom copy of the deleted row would make the length 2.
+	if len(resp.Books) != 1 {
+		t.Fatalf("created %d books; want 1 (the deleted row must be omitted, not phantomed) — body: %v", len(resp.Books), resp.Books)
+	}
+	if resp.Books[0].ID != 1 {
+		t.Fatalf("remaining book = %d; want the surviving book 1", resp.Books[0].ID)
+	}
+}
+
+// TestCreateBooksConcurrentProbesBounded pins the F13 remedy: the source
+// probes run OUTSIDE the intake lock, so the service-wide concurrency
+// bound must come from the shared probe semaphore. The stub ffmpeg blocks
+// while the first probe holds a slot, so the second request's probe can
+// only finish after the first releases — with the unbounded shape (or a
+// lock held across the probes) both would complete independently and the
+// overlap assertion would be vacuous.
+func TestCreateBooksConcurrentProbesBounded(t *testing.T) {
+	srcDir := t.TempDir()
+	for _, name := range []string{"a.m4b", "b.m4b"} {
+		if err := os.WriteFile(filepath.Join(srcDir, name), []byte("not really audio"), 0o644); err != nil {
+			t.Fatalf("write source %s: %v", name, err)
+		}
+	}
+	coversDir := t.TempDir()
+	db := newTestDB(t)
+	h := &Handler{svc: &Services{
+		DB:            db,
+		CoversDir:     coversDir,
+		FFmpeg:        stubFFmpegForCovers(t, filepath.Join(t.TempDir(), "args")),
+		FFprobe:       "ffprobe-missing",
+		ProcessingSvc: NewProcessingService(db, &audio.Processor{}, 1),
+	}}
+	// The test pins the shared semaphore's bound: shrink it to ONE slot
+	// so the second request's probe MUST wait for the first to release.
+	// (The capacity itself is pinned by TestCreateBooksProbeSemaphoreShared.)
+	h.svc.probeSem = make(chan struct{}, 1)
+
+	// The first probe (a.m4b) is held; the second (b.m4b) can only start
+	// after the first releases its probe slot. secondStarted fires when
+	// the second probe reaches its hold — the moment the shared semaphore
+	// handed it the slot — so releasing the first probe AFTER that signal
+	// is the proof the semaphore serialized them (an unbounded shape would
+	// have the second probe running concurrently, not waiting).
+	holdA := make(chan struct{})
+	releaseA := make(chan struct{})
+	secondStarted := make(chan struct{})
+	h.svc.ProbeHold = func(bookID int64) <-chan struct{} {
+		ch := make(chan struct{})
+		if bookID == 1 {
+			go func() {
+				<-releaseA
+				close(ch)
+			}()
+		} else if bookID == 2 {
+			go func() {
+				close(secondStarted)
+				close(ch)
+			}()
+		}
+		return ch
+	}
+	h.svc.ProbeStarted = func(bookID int64) {
+		if bookID == 1 {
+			close(holdA)
+		}
+	}
+
+	firstResults := make(chan CreateBooksResponse, 1)
+	go func() {
+		reqBody, _ := json.Marshal(CreateBooksRequest{Books: []CreateBookEntry{{SrcPath: filepath.Join(srcDir, "a.m4b")}}})
+		req := httptest.NewRequest("POST", "/api/books", bytes.NewReader(reqBody))
+		w := httptest.NewRecorder()
+		h.CreateBooks(w, req)
+		var resp CreateBooksResponse
+		_ = json.NewDecoder(w.Body).Decode(&resp)
+		firstResults <- resp
+	}()
+	<-holdA
+
+	secondResults := make(chan CreateBooksResponse, 1)
+	go func() {
+		reqBody, _ := json.Marshal(CreateBooksRequest{Books: []CreateBookEntry{{SrcPath: filepath.Join(srcDir, "b.m4b")}}})
+		req := httptest.NewRequest("POST", "/api/books", bytes.NewReader(reqBody))
+		w := httptest.NewRecorder()
+		h.CreateBooks(w, req)
+		var resp CreateBooksResponse
+		_ = json.NewDecoder(w.Body).Decode(&resp)
+		secondResults <- resp
+	}()
+
+	// While the first probe is held, the second request's probe CANNOT
+	// run (the single shared slot is taken): the second response must not
+	// be built until the first releases. The release fires only when the
+	// SECOND probe reaches the hold — the semaphore proof — so the
+	// assertion never passes by releasing early.
+	select {
+	case <-secondResults:
+		t.Fatal("second request completed while the single probe slot was held")
+	case <-time.After(150 * time.Millisecond):
+	}
+	// The second probe must NOT have reached its hold: the single slot is
+	// still taken by the first probe.
+	select {
+	case <-secondStarted:
+		t.Fatal("second probe started while the first held the single probe slot")
+	default:
+	}
+	// Release the first probe; the second waits for its slot, then runs.
+	close(releaseA)
+	<-secondStarted
+	if first := <-firstResults; len(first.Books) != 1 {
+		t.Fatalf("first response = %d books; want 1", len(first.Books))
+	}
+	if second := <-secondResults; len(second.Books) != 1 {
+		t.Fatalf("second response = %d books; want 1", len(second.Books))
+	}
+}
+
+// TestCreateBooksProbeSemaphoreShared pins the F13 remedy's bound itself:
+// the shared probe semaphore must exist and be shared across requests —
+// the probes run OUTSIDE the intake lock, so without it every concurrent
+// import with distinct paths could start a subprocess.
+func TestCreateBooksProbeSemaphoreShared(t *testing.T) {
+	h := newTestHandlerWithJobs(t)
+	// The semaphore is created on the first probe acquisition: run one
+	// import, then the bound must be the shared intake limit.
+	postBook(t, h, "/some/path/Author_Book_Title.m4b")
+	if slots := h.svc.probeSlotsFor(); slots != intakeProbeConcurrency {
+		t.Fatalf("probe semaphore capacity = %d; want %d (a shared bound on the intake probes)", slots, intakeProbeConcurrency)
+	}
+}
+
+// TestCreateBooksReAddWaitsForProbe pins the F12 remedy: a re-add that
+// reuses a book whose source pass is still in flight does not return 201
+// until that pass completes — the client (Match) reads the book's source
+// ASIN and authors once, so the 201 must not beat the metadata write.
+// The first request's probe is held; the second request (same path) must
+// be blocked on the in-flight probe and finish only after the release.
+func TestCreateBooksReAddWaitsForProbe(t *testing.T) {
+	srcDir := t.TempDir()
+	src := filepath.Join(srcDir, "a.m4b")
+	if err := os.WriteFile(src, []byte("not really audio"), 0o644); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	db := newTestDB(t)
+	h := &Handler{svc: &Services{
+		DB:            db,
+		FFprobe:       "ffprobe-missing",
+		ProcessingSvc: NewProcessingService(db, &audio.Processor{}, 1),
+	}}
+
+	probeEntered := make(chan struct{})
+	releaseProbe := make(chan struct{})
+	h.svc.ProbeStarted = func(bookID int64) {
+		close(probeEntered)
+	}
+	h.svc.ProbeHold = func(bookID int64) <-chan struct{} {
+		ch := make(chan struct{})
+		go func() {
+			<-releaseProbe
+			close(ch)
+		}()
+		return ch
+	}
+
+	firstResults := make(chan CreateBooksResponse, 1)
+	go func() {
+		reqBody, _ := json.Marshal(CreateBooksRequest{Books: []CreateBookEntry{{SrcPath: src}}})
+		req := httptest.NewRequest("POST", "/api/books", bytes.NewReader(reqBody))
+		w := httptest.NewRecorder()
+		h.CreateBooks(w, req)
+		var resp CreateBooksResponse
+		_ = json.NewDecoder(w.Body).Decode(&resp)
+		firstResults <- resp
+	}()
+	<-probeEntered
+
+	// The re-add (same path) must NOT return 201 while the first request's
+	// probe is held: the row is reused, but its in-flight source pass
+	// gates the response.
+	secondResults := make(chan CreateBooksResponse, 1)
+	go func() {
+		reqBody, _ := json.Marshal(CreateBooksRequest{Books: []CreateBookEntry{{SrcPath: src}}})
+		req := httptest.NewRequest("POST", "/api/books", bytes.NewReader(reqBody))
+		w := httptest.NewRecorder()
+		h.CreateBooks(w, req)
+		var resp CreateBooksResponse
+		_ = json.NewDecoder(w.Body).Decode(&resp)
+		secondResults <- resp
+	}()
+	select {
+	case <-secondResults:
+		t.Fatal("re-add returned 201 while the first request's probe was still in flight")
+	case <-time.After(150 * time.Millisecond):
+	}
+	close(releaseProbe)
+	first := <-firstResults
+	second := <-secondResults
+	if len(first.Books) != 1 || len(second.Books) != 1 {
+		t.Fatalf("responses = [%d %d] books; want [1 1]", len(first.Books), len(second.Books))
+	}
+	if first.Books[0].ID != second.Books[0].ID {
+		t.Fatalf("re-add returned book %d; want the same book %d", second.Books[0].ID, first.Books[0].ID)
+	}
+}
+
+// TestCreateBooksUnrelatedImportDuringProbe pins the F14 remedy: a request
+// for a DIFFERENT path completes while the first request's source probe is
+// blocked. The old hook blocked the persistence phase, not a probe, so it
+// passed even when the intake lock was held through extraction; this test
+// blocks INSIDE the first request's probe and asserts the unrelated import
+// finishes before the probe releases.
+func TestCreateBooksUnrelatedImportDuringProbe(t *testing.T) {
+	srcDir := t.TempDir()
+	for _, name := range []string{"a.m4b", "b.m4b"} {
+		if err := os.WriteFile(filepath.Join(srcDir, name), []byte("not really audio"), 0o644); err != nil {
+			t.Fatalf("write source %s: %v", name, err)
+		}
+	}
+	db := newTestDB(t)
+	h := &Handler{svc: &Services{
+		DB:            db,
+		FFprobe:       "ffprobe-missing",
+		ProcessingSvc: NewProcessingService(db, &audio.Processor{}, 1),
+	}}
+
+	probeEntered := make(chan struct{})
+	secondEntered := make(chan struct{})
+	releaseProbe := make(chan struct{})
+	h.svc.ProbeStarted = func(bookID int64) {
+		if bookID == 1 {
+			close(probeEntered)
+		}
+	}
+	h.svc.ProbeHold = func(bookID int64) <-chan struct{} {
+		ch := make(chan struct{})
+		if bookID == 1 {
+			go func() {
+				<-releaseProbe
+				close(ch)
+			}()
+		} else if bookID == 2 {
+			go func() {
+				close(secondEntered)
+				close(ch)
+			}()
+		}
+		return ch
+	}
+
+	firstResults := make(chan CreateBooksResponse, 1)
+	go func() {
+		reqBody, _ := json.Marshal(CreateBooksRequest{Books: []CreateBookEntry{{SrcPath: filepath.Join(srcDir, "a.m4b")}}})
+		req := httptest.NewRequest("POST", "/api/books", bytes.NewReader(reqBody))
+		w := httptest.NewRecorder()
+		h.CreateBooks(w, req)
+		var resp CreateBooksResponse
+		_ = json.NewDecoder(w.Body).Decode(&resp)
+		firstResults <- resp
+	}()
+	<-probeEntered
+
+	// The unrelated import (a different path) completes while the first
+	// request's probe is blocked: its probe enters (the second request is
+	// no longer held by the first request's persistence), and its 201 is
+	// returned — all before the first probe releases.
+	secondResults := make(chan CreateBooksResponse, 1)
+	go func() {
+		reqBody, _ := json.Marshal(CreateBooksRequest{Books: []CreateBookEntry{{SrcPath: filepath.Join(srcDir, "b.m4b")}}})
+		req := httptest.NewRequest("POST", "/api/books", bytes.NewReader(reqBody))
+		w := httptest.NewRecorder()
+		h.CreateBooks(w, req)
+		var resp CreateBooksResponse
+		_ = json.NewDecoder(w.Body).Decode(&resp)
+		secondResults <- resp
+	}()
+	<-secondEntered
+	select {
+	case second := <-secondResults:
+		if len(second.Books) != 1 || second.Books[0].SrcPath != filepath.Join(srcDir, "b.m4b") {
+			t.Fatalf("unrelated import response = %v; want the b.m4b book", second.Books)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("unrelated import did not complete while the first request's probe was blocked")
+	}
+	close(releaseProbe)
+	if first := <-firstResults; len(first.Books) != 1 {
+		t.Fatalf("first response = %d books; want 1", len(first.Books))
 	}
 }
 

@@ -676,6 +676,78 @@ describe('match ASIN fast path', () => {
 		expect(callsWith('/search/books/')).toContain('/search/books/colon1?include=releases,people,series,images,external,genres');
 	});
 
+	it('keeps a partial author name inside the title', async () => {
+		// The negative partial-name case: "John Smith" is a PREFIX of
+		// "Smithson" but not the title's author credit. An unanchored
+		// separator alternative (rest test /^\s|[-–—:]/) would match the
+		// title's colon ANYWHERE in the rest and strip "John Smith" out of
+		// the middle of "Smithson:"; the anchored /^(?:\s|[-–—:])/ requires
+		// the boundary AT the name's end, so the credit is not stripped.
+		// The hit carries a different author (the guard's overlap/conflict
+		// rule), so the row must stay at "No close title match" instead of
+		// auto-selecting the record.
+		const hit = {
+			id: 'partial1',
+			title: 'The Lost World',
+			people: [{ role: { name: 'Author' }, person: { id: 'p2', name: 'Arthur Conan Doyle' } }],
+			series: []
+		};
+		const pendingBook = {
+			id: 8,
+			title: 'John Smithson: The Lost World',
+			src_path: '/in/John Smithson: The Lost World.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			source_authors: ['john smith'],
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: hit }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return hit;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'The Lost World', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		// The row settles WITHOUT a detail fetch: the credit stayed part
+		// of the title, so the gate never saw a clean match. Wait for the
+		// search to have run (the autoMatch chain completed its title
+		// path) instead of a detail fetch that never comes.
+		await vi.waitUntil(
+			() => getMock.mock.calls.some((c) => (c[0] as string).startsWith('/search?')),
+			{ timeout: 4000, interval: 5 }
+		);
+		// The record was NOT auto-selected (no detail fetch): the credit
+		// stayed part of the title, so the gate never saw a clean match.
+		expect(callsWith('/search/books/')).toEqual([]);
+		expect([...target.querySelectorAll('.match__status')].some((e) => e.textContent === 'No close title match')).toBe(true);
+	});
+
 	it('scores retry hits against the core query, not the decorated title', async () => {
 		// A longer correct hit ("Apex Shifter Omnibus: A Shifter Romance")
 		// shares only three of four tokens with the decorated title

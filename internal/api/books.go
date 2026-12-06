@@ -713,7 +713,15 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	created := make([]models.Book, 0, len(req.Books))
+	// The response is built from FINALIZED rows: the IDs are recorded in
+	// request order, then read back AFTER the probes (or the insert-error
+	// drain below). Two consequences the append shape lost:
+	//   - reused and fresh entries come back in request order, so
+	//     [new A, existing B] returns [A, B], never [B, A]; and
+	//   - a batch that lists the same path twice captures ONE row
+	//     (reused), so one ID can never appear with two different
+	//     cover_image_url values (a pre-probe copy and a post-probe copy).
+	var responseIDs []int64
 	// Freshly inserted books whose cover/metadata pass runs AFTER the
 	// unlock: the probes are the slow part of intake, and holding the
 	// service-wide lock across them blocks every unrelated import.
@@ -722,6 +730,19 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 	// a large batch on slow storage cannot hold intake open for hours.
 	// Books after the deadline get a degraded row (the row contract holds).
 	metadataDeadline := time.Now().Add(maxSourceMetadataBatchBudget)
+	// runInsertFailure is the shared 500 path for the insert-phase errors
+	// (INSERT, LastInsertId): the rows committed BEFORE the failure finish
+	// their probes + audits (the pre-refactor shape probed each row right
+	// after its insert, so the 500 must not strand them), then the error
+	// is reported. Probes stay OUTSIDE the intake lock.
+	runInsertFailure := func(status int, format string, args ...any) {
+		h.svc.intakeHooks.Wait()
+		h.svc.intakeMu.Unlock()
+		for _, pb := range pendingProbes {
+			h.probeSource(r.Context(), pb, metadataDeadline)
+		}
+		writeError(w, status, fmt.Sprintf(format, args...))
+	}
 	for _, entry := range req.Books {
 		title := entry.Title
 		if title == "" {
@@ -756,28 +777,22 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 				// truth for surviving rows, and reuse the LOWEST surviving
 				// id instead of inserting a second duplicate. Compare both
 				// spellings the same way the index lookup does.
-				if survivingID, ok, err := h.lookupSurvivingSrcPath(entry.SrcPath, srcPath); err != nil {
+				if survivor, ok, err := h.lookupSurvivingBook(entry.SrcPath, srcPath); err != nil {
 					writeError(w, http.StatusInternalServerError, fmt.Sprintf("find surviving book: %v", err))
 					h.svc.intakeMu.Unlock()
 					return
 				} else if ok {
-					survivor, err := h.getBook(survivingID)
-					if err != nil {
-						writeError(w, http.StatusInternalServerError, fmt.Sprintf("get surviving book: %v", err))
-						h.svc.intakeMu.Unlock()
-						return
-					}
-					if survivor == nil {
-						// The survivor also vanished: drop its stale
-						// mapping and fall through to insert.
-						pathIndex.remove(srcPath)
-					} else {
-						created = append(created, *survivor)
-						continue
-					}
+					responseIDs = append(responseIDs, survivor.ID)
+					// Restore the index mapping: a LATER entry of the same
+					// batch (or a retry) must find the survivor through
+					// the index instead of missing the dropped key and
+					// inserting a duplicate — the validated row IS the
+					// mapping's source of truth.
+					pathIndex.add(srcPath, survivor.ID)
+					continue
 				}
 			} else {
-				created = append(created, *book)
+				responseIDs = append(responseIDs, book.ID)
 				continue
 			}
 		}
@@ -788,14 +803,12 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 			title, srcPath,
 		)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, fmt.Sprintf("create book: %v", err))
-			h.svc.intakeMu.Unlock()
+			runInsertFailure(http.StatusInternalServerError, "create book: %v", err)
 			return
 		}
 		id, err := res.LastInsertId()
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, fmt.Sprintf("last insert id: %v", err))
-			h.svc.intakeMu.Unlock()
+			runInsertFailure(http.StatusInternalServerError, "last insert id: %v", err)
 			return
 		}
 		pathIndex.add(srcPath, id)
@@ -810,6 +823,7 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 			}()
 		}
 		pendingProbes = append(pendingProbes, probeTarget{id: id, srcPath: srcPath})
+		responseIDs = append(responseIDs, id)
 	}
 	// The find-and-insert phase is complete: the persist hook goroutines
 	// finish and the lock releases BEFORE the slow source probes run, so
@@ -820,18 +834,36 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 	// Probes run outside the critical section. The in-request pathIndex is
 	// per-request (not shared), so the batch's own later entries already
 	// saw its updates; concurrent intakes re-serialize only on their own
-	// find/insert.
+	// find/insert. The bounded wait below pins each reused book's
+	// in-flight source pass OUTSIDE the lock, so a same-path re-add does
+	// not return 201 (and the client does not read the Match page) before
+	// the book's source metadata (ASIN, authors) is readable.
+	probeWaiters := h.svc.probeWaitersFor(responseIDs)
 	for _, pb := range pendingProbes {
 		h.probeSource(r.Context(), pb, metadataDeadline)
-		book, err := h.getBook(pb.id)
+	}
+	for _, waiter := range probeWaiters {
+		<-waiter
+	}
+
+	// The response is built from the FINALIZED rows, in request order:
+	// reused entries and fresh inserts both appear once, post-probe. A
+	// fresh row a concurrent DeleteBook removed between its insert and
+	// this read is simply absent — the response lists what survived, not
+	// a phantom entry.
+	finalized := make([]models.Book, 0, len(responseIDs))
+	for _, id := range responseIDs {
+		book, err := h.getBook(id)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf("get created book: %v", err))
 			return
 		}
-		created = append(created, *book)
+		if book != nil {
+			finalized = append(finalized, *book)
+		}
 	}
 
-	enriched, err := h.enrichBooks(created)
+	enriched, err := h.enrichBooks(finalized)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("enrich books: %v", err))
 		return
@@ -848,6 +880,75 @@ type probeTarget struct {
 	srcPath string
 }
 
+// acquireProbeSlot takes one unit of the shared probe semaphore, creating
+// it on first use: a test-built Services (no NewHandler) still gets the
+// bound, and the creation happens once under the lock.
+func (s *Services) acquireProbeSlot() {
+	s.probeMu.Lock()
+	if s.probeSem == nil {
+		s.probeSem = make(chan struct{}, intakeProbeConcurrency)
+	}
+	sem := s.probeSem
+	s.probeMu.Unlock()
+	sem <- struct{}{}
+}
+
+// releaseProbeSlot returns one unit to the shared probe semaphore.
+func (s *Services) releaseProbeSlot() {
+	s.probeMu.Lock()
+	sem := s.probeSem
+	s.probeMu.Unlock()
+	if sem != nil {
+		<-sem
+	}
+}
+
+// probeSlotsFor returns the probe semaphore's capacity: 0 when no probe
+// has run yet (the semaphore is created on first acquisition).
+func (s *Services) probeSlotsFor() int {
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+	if s.probeSem == nil {
+		return 0
+	}
+	return cap(s.probeSem)
+}
+
+// probeWaitersFor registers wait channels for the given book IDs and
+// returns the channels of the books whose source pass is still in flight.
+// A reused book whose probe finished (or never ran) is skipped: the 201
+// must wait for the metadata pass, not for a book that is already
+// readable.
+func (s *Services) probeWaitersFor(ids []int64) []chan struct{} {
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+	if s.probeWaiters == nil {
+		return nil
+	}
+	waiters := make([]chan struct{}, 0, len(ids))
+	for _, id := range ids {
+		ch, ok := s.probeWaiters[id]
+		if !ok {
+			continue
+		}
+		waiters = append(waiters, ch)
+	}
+	return waiters
+}
+
+// waitProbeDone closes a book's wait channel once its probe completes.
+func (s *Services) waitProbeDone(id int64) {
+	if s.probeWaiters == nil {
+		return
+	}
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+	if ch, ok := s.probeWaiters[id]; ok {
+		close(ch)
+		delete(s.probeWaiters, id)
+	}
+}
+
 // probeSource runs one inserted book's slow source pass (cover extraction +
 // metadata snapshot) OUTSIDE the intake critical section, so a slow batch
 // never holds every unrelated import behind the service-wide lock. The
@@ -857,6 +958,27 @@ type probeTarget struct {
 // when it expires. Books after the deadline get a degraded row (the row
 // contract holds).
 func (h *Handler) probeSource(ctx context.Context, target probeTarget, metadataDeadline time.Time) {
+	// The book's source pass is registered for the whole run, so a re-add
+	// that reuses this book waits for it (outside the intake lock) before
+	// returning its 201.
+	h.svc.probeMu.Lock()
+	if h.svc.probeWaiters == nil {
+		h.svc.probeWaiters = make(map[int64]chan struct{})
+	}
+	h.svc.probeWaiters[target.id] = make(chan struct{})
+	h.svc.probeMu.Unlock()
+	defer h.svc.waitProbeDone(target.id)
+	// The service-wide bound the intake lock once gave every subprocess:
+	// concurrent imports with distinct paths must not each start a cover/
+	// metadata pass at once.
+	h.svc.acquireProbeSlot()
+	defer h.svc.releaseProbeSlot()
+	if h.svc.ProbeStarted != nil {
+		h.svc.ProbeStarted(target.id)
+	}
+	if h.svc.ProbeHold != nil {
+		<-h.svc.ProbeHold(target.id)
+	}
 	// Intake is the only moment the source is known to exist untouched:
 	// read its own art now so Match can show the original cover beside
 	// catalog candidates instead of an empty placeholder. The stored
@@ -902,6 +1024,33 @@ func (h *Handler) attachSourceCover(ctx context.Context, bookID int64, srcPath s
 		if !errors.Is(err, audio.ErrNoCover) {
 			log.Printf("extract source cover for book %d: %v", bookID, err)
 		}
+		os.Remove(dest)
+		return
+	}
+	// Publish under the per-book cover lock: DeleteBook sweeps the book's
+	// cover files while holding the SAME lock, so an UPDATE that ran after
+	// the sweep could resurrect the URL of a row the delete just
+	// invalidated. The lock serializes the publish against the sweep, and
+	// the row's existence is checked UNDER the lock: a row deleted before
+	// the lock was acquired publishes nothing and the file it just wrote
+	// is removed (the URL the response read could otherwise name a swept
+	// file).
+	var coverUnlock func()
+	if h.svc.ProcessingSvc != nil {
+		coverUnlock = h.svc.ProcessingSvc.lockBookCover(bookID)
+	}
+	defer func() {
+		if coverUnlock != nil {
+			coverUnlock()
+		}
+	}()
+	var exists int
+	if err := h.svc.DB.QueryRow("SELECT COUNT(*) FROM books WHERE id = ?", bookID).Scan(&exists); err != nil {
+		log.Printf("record source cover for book %d: check row: %v", bookID, err)
+		os.Remove(dest)
+		return
+	}
+	if exists == 0 {
 		os.Remove(dest)
 		return
 	}
@@ -1542,31 +1691,47 @@ func sameSrcPath(stored, rawSrc, cleanSrc string) bool {
 	return stored == rawSrc || filepath.Clean(stored) == cleanSrc
 }
 
-// lookupSurvivingSrcPath queries the books table for the LOWEST surviving
-// row whose src_path matches the entry's path (cleaned comparison, the same
-// spelling semantics as the index lookup: raw OR cleaned). The DB is the
-// source of truth for surviving rows, so a duplicate row that outlives the
-// index mapping is still found.
-func (h *Handler) lookupSurvivingSrcPath(rawSrc, cleanSrc string) (int64, bool, error) {
-	rows, err := h.svc.DB.Query(
-		`SELECT id, src_path FROM books WHERE src_path = ? OR src_path = ? ORDER BY id`,
-		rawSrc, cleanSrc,
-	)
+// lookupSurvivingBook queries the books table for the LOWEST surviving row
+// whose src_path matches the entry's path and returns its COMPLETE row —
+// the selection and the read are ONE database snapshot, so an UpdateBook
+// rewrite landing between them cannot return the row at the wrong path.
+// The SQL filter narrows to the two exact spellings; a historical spelling
+// that differs lexically ("/lib/series/../book.m4b" against a re-add of
+// "/lib/book.m4b") matches NEITHER spelling, so the filter cannot be the
+// only candidate source — every row is fetched and compared with the same
+// cleaned-path semantics loadSrcPathIndex uses (raw OR cleaned). The DB is
+// the source of truth for surviving rows, so a duplicate row that outlives
+// the index mapping is still found.
+func (h *Handler) lookupSurvivingBook(rawSrc, cleanSrc string) (*models.Book, bool, error) {
+	rows, err := h.svc.DB.Query("SELECT id, src_path FROM books ORDER BY id")
 	if err != nil {
-		return 0, false, err
+		return nil, false, err
 	}
 	defer rows.Close()
+	var found *models.Book
 	for rows.Next() {
 		var id int64
 		var stored string
 		if err := rows.Scan(&id, &stored); err != nil {
-			return 0, false, err
+			return nil, false, err
 		}
-		if stored == rawSrc || filepath.Clean(stored) == cleanSrc {
-			return id, true, nil
+		if !sameSrcPath(stored, rawSrc, cleanSrc) {
+			continue
 		}
+		book, err := h.getBook(id)
+		if err != nil {
+			return nil, false, err
+		}
+		if book == nil {
+			continue // vanished between the snapshot and this read
+		}
+		found = book
+		break
 	}
-	return 0, false, rows.Err()
+	if found != nil {
+		return found, true, nil
+	}
+	return nil, false, rows.Err()
 }
 
 // scanBooks reads rows from a book query and returns a slice of books.

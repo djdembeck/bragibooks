@@ -61,10 +61,39 @@ type Services struct {
 	// leaves it nil.
 	IntakePersistDelay func()
 
+	// ProbeStarted (test-only, production nil) fires when a source probe
+	// begins, BEFORE its extraction work: the F14 scenario blocks the
+	// first request inside the probe, so the test can assert an unrelated
+	// import completes while the probe is held. Production wiring leaves
+	// it nil.
+	ProbeStarted func(bookID int64)
+
+	// ProbeHold (test-only, production nil) blocks INSIDE the probe right
+	// after ProbeStarted, until the channel it returns is closed: the
+	// first request's probe is pinned mid-flight so a second request can
+	// be observed against it. Production wiring leaves it nil.
+	ProbeHold func(bookID int64) <-chan struct{}
+
 	// intakeHooks tracks the hook goroutines the critical section opened,
 	// so the request waits for them before releasing the lock (and before
 	// asserting).
 	intakeHooks sync.WaitGroup
+
+	// probeMu guards the probe coordination below.
+	probeMu sync.Mutex
+	// probeWaiters is the per-book in-flight probe registry. A re-add
+	// that reuses a book whose source pass is still running waits on the
+	// registry's channel OUTSIDE the intake lock, so the 201 does not
+	// return before the book's source metadata (ASIN, authors) is
+	// readable — Match reads it once.
+	probeWaiters map[int64]chan struct{}
+
+	// probeSem bounds concurrent source probes service-wide: the probes
+	// run outside the intake lock, so without the shared channel every
+	// concurrent import with distinct paths could start an ffmpeg/ffprobe
+	// subprocess. Created on first acquisition so a test-built Services
+	// (no NewHandler) still gets the bound.
+	probeSem chan struct{}
 
 	// SettingsPersistDelay is a test hook called, under the settings
 	// lock, inside the pre-commit window of the settings persistence
@@ -116,6 +145,12 @@ type Handler struct {
 
 // enginePreviewConcurrency bounds the in-flight engine preview subprocesses.
 const enginePreviewConcurrency = 4
+
+// intakeProbeConcurrency bounds the concurrent source probes (cover +
+// metadata subprocesses) across all intake requests: the probes run
+// outside the service-wide intake lock, so without this shared channel
+// concurrent imports with distinct paths could each start a subprocess.
+const intakeProbeConcurrency = 4
 
 // enginePreviewDeadline bounds a single preview's server-side execution
 // independent of the client's connection: r.Context() only fires when the

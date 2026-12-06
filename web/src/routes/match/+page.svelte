@@ -730,9 +730,12 @@
 			}
 			// A multi-word name is an unambiguous credit, so it is stripped
 			// at a whitespace OR separator boundary ("Micky Carre: Love the
-			// Bombshells 2", "Micky Carre - …"). The single-token rule
-			// above stays unchanged.
-			if (/^\s|[-–—:]/.test(rest)) return trimmed.slice(0, name.length);
+			// Bombshells 2", "Micky Carre - …"). BOTH alternatives are
+			// anchored: an unanchored separator could match later in the
+			// rest ("John Smith" against "John Smithson: The Lost World 3"
+			// would strip the credit out of the middle of "Smithson" at the
+			// colon). The single-token rule above stays unchanged.
+			if (/^(?:\s|[-–—:])/.test(rest)) return trimmed.slice(0, name.length);
 		}
 		return null;
 	}
