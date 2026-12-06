@@ -89,6 +89,13 @@ export interface BookWithPeople {
 	 *  own title, so a metadata row with no source title still carries
 	 *  that title). Never the matched catalog title. */
 	catalog_search_query?: string;
+	/** Populated only by the pending-books list response: the source's
+	 *  TITLE alone (no author/narrator credits), separate from the composed
+	 *  catalog_search_query. Empty only when the book has no stored metadata
+	 *  row (the server then falls back to the book's own title). The
+	 *  auto-match gate scores this string for containment, never the
+	 *  composed query. Never the matched catalog title. */
+	source_title_evidence?: string;
 	id: number;
 	title: string;
 	asin: NullString;

@@ -66,6 +66,15 @@ type BookWithPeople struct {
 	// fallback and its manual "Search catalog" seed; it never writes to
 	// the books table.
 	CatalogSearchQuery string `json:"catalog_search_query,omitempty"`
+	// SourceTitleEvidence is a read-only projection of the source's TITLE
+	// alone (no author/narrator credits), separate from the composed
+	// CatalogSearchQuery, populated only in the pending list view. It lets
+	// the Match page score the source title for containment WITHOUT the
+	// appended credits distorting the score. It falls back to the book's
+	// own title when the source carries no title, so a book with a stored
+	// metadata row always carries it; it is empty only when the book has
+	// no stored metadata row at all. It never writes to the books table.
+	SourceTitleEvidence string `json:"source_title_evidence,omitempty"`
 	// MatchEvidence is the optional Match presentation report. The pending
 	// list carries a source-only report (read status, no selection); the
 	// per-selection report is served by GET /api/books/{id}/match-evidence.
