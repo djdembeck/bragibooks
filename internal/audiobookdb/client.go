@@ -27,10 +27,13 @@ type Client struct {
 }
 
 // StatusError carries an upstream HTTP status code and response body.
-// do() returns one for every response with status >= 400.
+// do() returns one for every response with status >= 400. RetryAfter
+// holds the upstream Retry-After header (seconds, as sent) so the API
+// layer can forward the retry hint on a 429.
 type StatusError struct {
-	Code int
-	Body string
+	Code       int
+	Body       string
+	RetryAfter string
 }
 
 func (e *StatusError) Error() string {
@@ -136,7 +139,11 @@ func (c *Client) do(ctx context.Context, req *http.Request, v interface{}) error
 	}
 
 	if resp.StatusCode >= 400 {
-		return &StatusError{Code: resp.StatusCode, Body: string(body)}
+		return &StatusError{
+			Code:       resp.StatusCode,
+			Body:       string(body),
+			RetryAfter: resp.Header.Get("Retry-After"),
+		}
 	}
 
 	if v == nil {

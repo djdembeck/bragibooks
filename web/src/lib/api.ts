@@ -24,13 +24,18 @@ try {
 export class ApiError extends Error {
 	readonly status: number;
 	readonly cleaned: CleanedAdbError;
+	/** The parsed `Retry-After` value (seconds) when the response carried
+	 *  one, so the match page can honor the upstream retry hint. Null
+	 *  otherwise. */
+	readonly retryAfterMs: number | null;
 
-	constructor(status: number, text: string) {
+	constructor(status: number, text: string, retryAfterMs?: number | null) {
 		const cleaned = cleanAdbError(`API ${status}: ${text}`);
 		super(cleaned.message);
 		this.name = 'ApiError';
 		this.status = status;
 		this.cleaned = cleaned;
+		this.retryAfterMs = retryAfterMs ?? null;
 	}
 }
 
@@ -64,7 +69,13 @@ export async function get<T>(path: string, init?: RequestInit): Promise<T> {
 	});
 	if (!res.ok) {
 		const text = await res.text();
-		throw new ApiError(res.status, text);
+		const retryAfter = res.headers.get('Retry-After');
+		let retryAfterMs: number | null = null;
+		if (retryAfter != null && retryAfter.trim() !== '') {
+			const seconds = Number(retryAfter.trim());
+			if (Number.isFinite(seconds)) retryAfterMs = Math.max(0, seconds * 1000);
+		}
+		throw new ApiError(res.status, text, retryAfterMs);
 	}
 	if (res.status === 204) return undefined as T;
 	return (await res.json()) as T;

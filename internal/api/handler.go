@@ -304,6 +304,18 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
+// writeErrorWithHeaders writes a JSON error response and sets any extra
+// response headers (for example Retry-After, forwarded from upstream)
+// before writing the status.
+func writeErrorWithHeaders(w http.ResponseWriter, status int, msg string, headers map[string]string) {
+	for k, v := range headers {
+		if v != "" {
+			w.Header().Set(k, v)
+		}
+	}
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
 // chiURLParam extracts a URL parameter by key from the chi.Context.
 func chiURLParam(r *http.Request, key string) string {
 	return chi.URLParam(r, key)

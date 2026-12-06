@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
@@ -166,5 +167,138 @@ func TestGetBookByASINHandlerRequiresASIN(t *testing.T) {
 	}
 	if hits != 0 {
 		t.Errorf("upstream hits = %d; want 0 (empty param must be rejected before the request)", hits)
+	}
+}
+
+// searchHandlerRequest builds a GET /api/search request with the given
+// query string.
+func searchHandlerRequest(t *testing.T, rawQuery string) *http.Request {
+	t.Helper()
+	return httptest.NewRequest("GET", "/api/search?"+rawQuery, nil)
+}
+
+// TestSearchAudiobookdbMapsUpstream429 pins the rate-limit mapping: an
+// upstream 429 must surface as a Bragi 429 (not a 502) and forward the
+// upstream Retry-After header, so the match page's lookup queue can
+// honor the hint.
+func TestSearchAudiobookdbMapsUpstream429(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "30")
+		w.WriteHeader(http.StatusTooManyRequests)
+		fmt.Fprint(w, `{"errors":[{"detail":"rate limit reached"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+
+	h := newTestHandler(t)
+	av := &syncValue{}
+	av.Store(audiobookdb.NewClient("k", srv.URL))
+	h.svc.AudiobookDB = av
+
+	w := httptest.NewRecorder()
+	h.SearchAudiobookdb(w, searchHandlerRequest(t, "query=The+Martian"))
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d; want 429: %s", w.Code, w.Body)
+	}
+	if got := w.Header().Get("Retry-After"); got != "30" {
+		t.Errorf("Retry-After = %q; want %q", got, "30")
+	}
+	var errResp map[string]string
+	json.Unmarshal(w.Body.Bytes(), &errResp)
+	if !strings.Contains(errResp["error"], "rate limit reached") {
+		t.Errorf("error = %q; want it to carry the upstream detail", errResp["error"])
+	}
+}
+
+// rateLimitedRequest builds a GET request for the by-id/by-asin handlers,
+// which read their parameter through chi's route context.
+func rateLimitedHandlerRequest(t *testing.T, key, value string) *http.Request {
+	t.Helper()
+	req := httptest.NewRequest("GET", "/api/search/x", nil)
+	ctx := chi.NewRouteContext()
+	ctx.URLParams.Keys = []string{key}
+	ctx.URLParams.Values = []string{value}
+	return req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, ctx))
+}
+
+// TestBookLookupHandlersForwardUpstream429 pins the rate-limit mapping on
+// the ASIN, book, and release lookups: an upstream 429 must surface as a
+// Bragi 429 (not a 502) carrying the upstream Retry-After hint, so a
+// rate-limited row pauses admission and retries automatically — the same
+// contract SearchAudiobookdb already honors.
+func TestBookLookupHandlersForwardUpstream429(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "17")
+		w.WriteHeader(http.StatusTooManyRequests)
+		fmt.Fprint(w, `{"errors":[{"detail":"rate limit reached"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+
+	h := newTestHandler(t)
+	av := &syncValue{}
+	av.Store(audiobookdb.NewClient("k", srv.URL))
+	h.svc.AudiobookDB = av
+
+	t.Run("by ASIN", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		h.GetBookByASIN(w, rateLimitedHandlerRequest(t, "asin", "B00B5HZGUG"))
+		if w.Code != http.StatusTooManyRequests {
+			t.Fatalf("status = %d; want 429: %s", w.Code, w.Body)
+		}
+		if got := w.Header().Get("Retry-After"); got != "17" {
+			t.Errorf("Retry-After = %q; want %q", got, "17")
+		}
+	})
+
+	t.Run("book", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		h.GetBookFromDB(w, rateLimitedHandlerRequest(t, "id", "WQQDcMBQ3qUT"))
+		if w.Code != http.StatusTooManyRequests {
+			t.Fatalf("status = %d; want 429: %s", w.Code, w.Body)
+		}
+		if got := w.Header().Get("Retry-After"); got != "17" {
+			t.Errorf("Retry-After = %q; want %q", got, "17")
+		}
+	})
+
+	t.Run("release", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		h.GetReleaseFromDB(w, rateLimitedHandlerRequest(t, "id", "rQz1"))
+		if w.Code != http.StatusTooManyRequests {
+			t.Fatalf("status = %d; want 429: %s", w.Code, w.Body)
+		}
+		if got := w.Header().Get("Retry-After"); got != "17" {
+			t.Errorf("Retry-After = %q; want %q", got, "17")
+		}
+	})
+}
+
+// TestSearchAudiobookdbKeeps502ForOtherErrors pins the unchanged failure
+// behavior: a non-429 upstream error still answers 502 with no
+// Retry-After header.
+func TestSearchAudiobookdbKeeps502ForOtherErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprint(w, `{"errors":[{"detail":"upstream failure"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+
+	h := newTestHandler(t)
+	av := &syncValue{}
+	av.Store(audiobookdb.NewClient("k", srv.URL))
+	h.svc.AudiobookDB = av
+
+	w := httptest.NewRecorder()
+	h.SearchAudiobookdb(w, searchHandlerRequest(t, "query=The+Martian"))
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d; want 502: %s", w.Code, w.Body)
+	}
+	if got := w.Header().Get("Retry-After"); got != "" {
+		t.Errorf("Retry-After = %q; want empty (no hint on a 502)", got)
 	}
 }

@@ -246,3 +246,38 @@ func TestGetBookByASINRejectsInvalidASIN(t *testing.T) {
 		}
 	}
 }
+
+// TestStatusErrorCarriesRetryAfter pins the error contract the API layer
+// reads: a 429 response must surface its status AND its Retry-After
+// header, so the proxy can forward the retry hint to the client.
+func TestStatusErrorCarriesRetryAfter(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "42")
+		w.WriteHeader(http.StatusTooManyRequests)
+		fmt.Fprint(w, `{"errors":[{"detail":"rate limit reached"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+
+	c := NewClient("k", srv.URL)
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/search", strings.NewReader(`{"q":"x"}`))
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	var out []map[string]json.RawMessage
+	err = c.do(req.Context(), req, &out)
+	if err == nil {
+		t.Fatal("429 response must return an error")
+	}
+	var se *StatusError
+	if !errors.As(err, &se) {
+		t.Fatalf("error type = %T; want *StatusError", err)
+	}
+	if se.Code != http.StatusTooManyRequests {
+		t.Errorf("Code = %d; want 429", se.Code)
+	}
+	if se.RetryAfter != "42" {
+		t.Errorf("RetryAfter = %q; want %q", se.RetryAfter, "42")
+	}
+}

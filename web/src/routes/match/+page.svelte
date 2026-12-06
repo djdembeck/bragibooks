@@ -38,6 +38,12 @@
 	import { delayedLoad, type DelayedLoadState } from '#lib/delayedLoad.svelte.js';
 	import { trimSegment } from '#lib/scheme.js';
 	import { newPreviewBatchState, plan, settle, cancelDispatch } from '#lib/previewBatch.js';
+	import {
+		createLookupQueue,
+		orderRows,
+		defaultBackoffMs,
+		type LookupQueue
+	} from '#lib/lookupQueue.js';
 
 	type ReviewMode = 'batch' | 'focused';
 
@@ -75,6 +81,14 @@
 		 *  title. Drives the auto-match title fallback and the manual
 		 *  "Search catalog" seed. */
 		catalogSearchQuery: string;
+		/** The source's TITLE alone (no author/narrator credits), separate
+		 *  from the composed catalogSearchQuery. Empty when the source
+		 *  carries no title, so callers fall back to the filename-derived
+		 *  title. The auto-match gate scores THIS string for containment,
+		 *  never the composed query: an appended credit must not inflate a
+		 *  wrong hit's score or drag a correct longer-titled hit below the
+		 *  threshold. */
+		sourceTitleEvidence: string;
 		searchResults: AudiobookDBBook[];
 		selectedBookId: string | null;
 		selectedReleaseId: string | null;
@@ -132,6 +146,129 @@
 	// internal state (not a prop, which a SvelteKit page does not receive).
 	export function getCandidates(): MatchCandidate[] {
 		return candidates;
+	}
+
+
+	// ── Lookup queue (issue #597) ─────────────────────────────
+	// Page-local queue for the AudiobookDB lookups: a 76-book import used
+	// to fire every autoMatch at once and burst the upstream free tier
+	// into 429s. The queue admits a fixed number of lookups, pauses
+	// admission on a 429 (one shared cooldown), and retries the affected
+	// row after the delay. The queue resets on reload; a server-side
+	// queue is out of scope for this change.
+	const LOOKUP_CONCURRENCY = 3;
+	let lookupQueue: LookupQueue = createLookupQueue(LOOKUP_CONCURRENCY, {
+		backoffMs: defaultBackoffMs,
+		sleep: (ms) => {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			setTimeout(resolve, ms);
+			return promise;
+		}
+	});
+	// Rows the operator has reviewed or acted on (a manual pick, an
+	// inclusion edit, or a removal). A reviewed row keeps its original
+	// place in the render order; the other rows reorder around it so
+	// ready rows stay visible. The version counter wakes the orderedRows
+	// derivation on a pin: a plain Set is not a reactive store (the same
+	// rule the preview batch's version counter follows).
+	const reviewedRows = new Set<number>();
+	let reviewedVersion = $state(0);
+	function pinRow(bookId: number) {
+		if (reviewedRows.has(bookId)) return;
+		reviewedRows.add(bookId);
+		reviewedVersion++;
+	}
+
+	/** The row state the progress counts and render order derive from. */
+	function rowState(c: MatchCandidate): 'ready' | 'loading' | 'pending' | 'failed' {
+		if (isReady(c)) return 'ready';
+		if (c.loading) return 'loading';
+		if (c.error || c.releaseError) return 'failed';
+		return 'pending';
+	}
+
+	/** The progress counts derived from the row states (no endpoint). */
+	const progressCounts = $derived.by(() => {
+		let ready = 0;
+		let loading = 0;
+		let pending = 0;
+		let failed = 0;
+		for (const c of candidates) {
+			const state = rowState(c);
+			if (state === 'ready') ready++;
+			else if (state === 'loading') loading++;
+			else if (state === 'failed') failed++;
+			else pending++;
+		}
+		return { ready, loading, pending, failed };
+	});
+
+	/** The batch rows in render order: ready first, then loading, pending,
+	 *  failed. A row the operator reviewed or acted on (a manual pick, an
+	 *  inclusion edit, or a removal) is PINNED: it keeps its original
+	 *  position so the list does not jump while they work, and the other
+	 *  rows reorder around it. The save set and every other derivation
+	 *  read `candidates` directly, so the render order never changes what
+	 *  gets saved. */
+	const orderedRows = $derived.by(() => {
+		void reviewedVersion;
+		const pinned = new Set<number>();
+		const movable = candidates.filter((c) => {
+			if (!reviewedRows.has(c.bookId)) return true;
+			pinned.add(c.bookId);
+			return false;
+		});
+		const ordered = orderRows(movable, rowState);
+		// Splice each pinned row back at its original index (ascending, so
+		// every splice sees the row it replaces in the growing list).
+		for (const c of candidates) {
+			if (!pinned.has(c.bookId)) continue;
+			const index = candidates.indexOf(c);
+			ordered.splice(index, 0, c);
+		}
+		return ordered;
+	});
+
+	/** Admit one row's lookup through the queue. A row already in flight
+	 *  is never enqueued twice (the queue's track() rejects the second).
+	 *  A 429 outcome pauses admission and re-runs the row after the
+	 *  shared cooldown; past the attempt limit the row stays failed. */
+	function enqueueLookup(candidate: MatchCandidate) {
+		const id = candidate.bookId;
+		const admitted = lookupQueue.track(id);
+		if (admitted) {
+			// Admitted now: run the lookup under the held slot.
+			void startLookup(candidate);
+			return;
+		}
+		// Queued (the cap is full) or already counted: the queue runs the
+		// lookup when a slot frees (onAdmit) or the row is already
+		// running, so no second fetch starts.
+		lookupQueue.onAdmit(id, () => {
+			void startLookup(candidate);
+		});
+	}
+
+	/** Starts one admitted lookup: fetch, then the 429 retry path. */
+	async function startLookup(candidate: MatchCandidate) {
+		const outcome = await autoMatch(candidate);
+		if (!outcome.rateLimited) return;
+		const paused = lookupQueue.pauseFor(candidate.bookId, outcome.retryAfterMs);
+		if (!paused) {
+			// The attempt limit is reached: the row stays failed with the
+			// rate-limit message and remains retryable by hand.
+			return;
+		}
+		// The queue owns the shared cooldown timer. Register the retry
+		// callback NOW, before that timer fires: the queue admits the
+		// paused row when the cooldown expires, and an unregistered
+		// callback would leave the row in flight with no lookup running.
+		lookupQueue.onAdmit(candidate.bookId, () => {
+			if (!candidates.some((c) => c.bookId === candidate.bookId)) return; // removed
+			candidate.error = null;
+			candidate.loading = true;
+			void startLookup(candidate);
+		});
 	}
 	const dl: DelayedLoadState = delayedLoad({ delay: 200 });
 	let saving = $state(false);
@@ -446,6 +583,10 @@
 			pageRetry = null;
 			pageRetryHidden = false;
 			previewErrors = {};
+			// A reload rebuilds the queue: the old rows' slots, cooldowns,
+			// and retry counts are dead state (the ids are new).
+			lookupQueue.reset();
+			reviewedRows.clear();
 			try {
 				// Naming preview needs the root + scheme (a failure leaves
 				// the previews unresolved with a retry, not a reload).
@@ -474,6 +615,7 @@
 					sourceAsin: book.source_asin ?? null,
 					sourceAuthors: book.source_authors ?? [],
 					catalogSearchQuery: book.catalog_search_query ?? '',
+					sourceTitleEvidence: book.source_title_evidence ?? '',
 					searchResults: [],
 					selectedBookId: null,
 					selectedReleaseId: null,
@@ -496,8 +638,12 @@
 				if (activeId == null || !candidates.some((c) => c.bookId === activeId)) {
 					activeId = candidates[0]?.bookId ?? null;
 				}
+				// Every pending lookup goes through the queue: three run at
+				// once, the rest wait for a slot (an unbounded fan-out
+				// burst the upstream free tier into 429s on a 76-book
+				// import).
 				for (const candidate of candidates) {
-					autoMatch(candidate);
+					enqueueLookup(candidate);
 				}
 			} catch (e) {
 				pageError = toCleanedError(e);
@@ -508,7 +654,26 @@
 		initialLoadComplete = true;
 	}
 
-	async function autoMatch(candidate: MatchCandidate) {
+	/** The outcome of one autoMatch run. A 429 (rate limit) is reported so
+	 *  the queue can pause admission and retry the row after the delay;
+	 *  every other error is permanent for this attempt and the row stays
+	 *  failed with the row's message. */
+	interface AutoMatchOutcome {
+		rateLimited: boolean;
+		retryAfterMs?: number;
+	}
+
+	/** True when a newer generation (a manual pick or a retry) superseded
+	 *  this run. The superseded run still owns the queue slot it was
+	 *  admitted under, so release it; otherwise the slot leaks and the
+	 *  remaining rows wait forever. */
+	function supersededRun(candidate: MatchCandidate, seq: number): boolean {
+		if (seq === candidate.seq) return false;
+		lookupQueue.settle(candidate.bookId);
+		return true;
+	}
+
+	async function autoMatch(candidate: MatchCandidate): Promise<AutoMatchOutcome> {
 		const seq = ++candidate.seq;
 		try {
 			// ASIN fast path: resolve directly when the source carries a
@@ -520,7 +685,7 @@
 				: undefined;
 			if (asin) {
 				const hit = await searchByASIN(asin);
-				if (seq !== candidate.seq) return;
+				if (supersededRun(candidate, seq)) return { rateLimited: false };
 				if (hit) {
 					candidate.selectedBookId = hit.id;
 					candidate.details = { book: null, release: null, detailLoaded: false };
@@ -541,7 +706,7 @@
 					} catch {
 						book = hit;
 					}
-					if (seq !== candidate.seq) return;
+					if (supersededRun(candidate, seq)) return { rateLimited: false };
 					candidate.searchResults = [book];
 					// Read the edition the CATALOG resolved for this ASIN
 					// (matchedReleaseId), captured BEFORE the detail swap: the
@@ -554,13 +719,14 @@
 					// saved the wrong edition's title and runtime.
 					const releaseId = selectReleaseId(book, hit.matchedReleaseId);
 					const release = releaseId ? await getReleaseDetail(releaseId) : null;
-					if (seq !== candidate.seq) return;
+					if (supersededRun(candidate, seq)) return { rateLimited: false };
 					candidate.details = { book, release, detailLoaded };
 					candidate.selectedReleaseId = release?.id ?? null;
 					candidate.manualPick = false;
 					candidate.asinPick = true;
 					void loadEvidence(candidate);
-					return;
+					lookupQueue.settle(candidate.bookId);
+					return { rateLimited: false };
 				}
 			}
 			// Title search fallback. A leading volume ordinal ("01 Apex …")
@@ -578,26 +744,38 @@
 			// must not win).
 			const fullQuery = catalogSeedQuery(candidate);
 			let hits = await searchBooks(fullQuery);
-			if (seq !== candidate.seq) return;
+			if (supersededRun(candidate, seq)) return { rateLimited: false };
 			// Only auto-select a result that clearly IS the source: the
 			// shorter title's tokens must be fully contained in the other
 			// (containment >= 0.9). Blindly taking hits[0] attaches unrelated
 			// books (e.g. a "Ghost Stories" hit on a "Forbidden Grove" folder).
-			// The gate scores THE QUERY'S OWN string, not the filename title:
-			// the composed query embeds the source's title (author/narrator
-			// stripped below), so scoring the filename diverges in exactly the
-			// motivating case — filename "Book 7" with embedded title
-			// "Winter's Lament" — and leaves the row listed but unselected.
-			// authorPrefix strips the query's author credit from the scored
-			// string, and the position gate still reads the FULL title, so a
+			// The gate scores the SOURCE TITLE ALONE (source_title_evidence,
+			// or the filename title when the source carries no embedded
+			// title), NEVER the composed discovery query: the composed string
+			// appends the author/narrator credits, so a hit that merely
+			// repeats an appended credit ("John Smith" against "Winter's
+			// Lament Jane Doe John Smith") would score 1 and win, while a
+			// correct longer-titled hit ("Winter's Lament Chronicles") would
+			// be dragged below the 0.9 threshold. The composed query stays
+			// the discovery string; the title alone is what is scored.
+			// authorPrefix still strips a PREFIXED author credit off the
+			// scored title (a filename-derived title can carry one), and the
+			// position gate reads the FULL source title, so a
 			// different-numbered record never wins on the embedded title.
-			let best = bestContainedHit(fullQuery, hits, candidate.sourceAuthors);
+			const sourceTitle = sourceTitleFor(candidate);
+			let best = bestContainedHit(sourceTitle, hits, candidate.sourceAuthors);
 			if (!best) {
 				const coreQuery = coreSearchQuery(fullQuery);
 				if (coreQuery && coreQuery !== fullQuery) {
 					// The retry's discovery query is broader than the source's
-					// title, so its own ordinal read is meaningless: keep the
-					// FULL title's asserted position for the gate.
+					// title, so its own ordinal read is meaningless: carry the
+					// EMBEDDED search title's asserted position for the gate
+					// (the ordinal the core query stripped), falling back to
+					// the filename title's position when the source carries no
+					// embedded title. sourceTitleFor already implements that
+					// fallback, so its position is the right gate: filename
+					// "Book 7" with embedded title "03 Starship Tigress" keeps
+					// the embedded position 3, never the filename's 7.
 					let retryHits: AudiobookDBBook[];
 					try {
 						retryHits = await searchBooks(coreQuery);
@@ -606,8 +784,8 @@
 						// they stay as the picker's manual options.
 						retryHits = [];
 					}
-					if (seq !== candidate.seq) return;
-					best = bestContainedHit(coreQuery, retryHits, candidate.sourceAuthors, coreQuery, sourcePositionFromText(candidate.title));
+					if (supersededRun(candidate, seq)) return { rateLimited: false };
+					best = bestContainedHit(candidate.title, retryHits, candidate.sourceAuthors, coreQuery, sourcePositionFromText(sourceTitle));
 					if (retryHits.length > 0) {
 						// Merge the retry results into the picker list (by ID,
 						// first pass first) instead of overwriting: the first
@@ -623,10 +801,10 @@
 				candidate.selectedBookId = best.id;
 				candidate.details = { book: null, release: null, detailLoaded: false };
 				const book = await getBookDetail(best.id);
-				if (seq !== candidate.seq) return;
+				if (supersededRun(candidate, seq)) return { rateLimited: false };
 				const releaseId = book.releases?.[0]?.id;
 				const release = releaseId ? await getReleaseDetail(releaseId) : null;
-				if (seq !== candidate.seq) return;
+				if (supersededRun(candidate, seq)) return { rateLimited: false };
 				// The title path's book is ALWAYS the canonical detail (a
 				// fetch failure throws out of autoMatch, so it is not
 				// savable): detailLoaded is true.
@@ -635,8 +813,24 @@
 				candidate.manualPick = false;
 				void loadEvidence(candidate);
 			}
+			// A terminal result (matched, or no confident match): the slot
+			// is free and the next queued lookup may run.
+			lookupQueue.settle(candidate.bookId);
+			return { rateLimited: false };
 		} catch (e) {
-			if (seq === candidate.seq) candidate.error = toCleanedError(e);
+			// A superseded run must not pause the queue for a 429 that
+			// belongs to an older generation. Release its slot and let
+			// the current run own the row.
+			if (supersededRun(candidate, seq)) return { rateLimited: false };
+			const rateLimited = e instanceof ApiError && e.status === 429;
+			candidate.error = toCleanedError(e);
+			// A terminal failure releases the slot. A 429 is not terminal:
+			// startLookup's pauseFor releases it and owns the attempt count.
+			// Settling here would reset the count to zero before pauseFor
+			// increments it, so the row would retry forever instead of
+			// stopping at the attempt limit.
+			if (!rateLimited) lookupQueue.settle(candidate.bookId);
+			return { rateLimited, retryAfterMs: rateLimited ? e.retryAfterMs ?? undefined : undefined };
 		} finally {
 			if (seq === candidate.seq) candidate.loading = false;
 		}
@@ -1177,6 +1371,9 @@
 			if (book) {
 				const release = candidate.details.release;
 				candidate.manualPick = manual || candidate.manualPick;
+				// The operator confirmed this record: pin its render
+				// position so the list does not jump under them.
+				pinRow(candidate.bookId);
 				// Re-picking the loaded record is still a manual confirmation:
 				// put it back in the save set. Automatic re-selections never
 				// rewrite inclusion (an explicit exclusion stands). Nothing
@@ -1198,6 +1395,9 @@
 		}
 
 		const seq = ++candidate.seq;
+		// A manual pick is a review action: pin the row's render position
+		// so the list does not jump while the operator works.
+		if (manual) pinRow(candidate.bookId);
 		// A retry of the same book keeps the chosen edition if the book's
 		// releases list still contains it.
 		const keepReleaseId =
@@ -1362,15 +1562,28 @@
 
 	function retryCandidate(candidate: MatchCandidate) {
 		if (candidate.selectedBookId) {
-			// A Retry/Verify re-fetches the attempted selection; it is not a
-			// new pick, so it must not re-include a row the operator unchecked
+			// A Retry/Verify re-fetches the attempted selection; it is not
+			// a new pick, so it must not re-include a row the operator unchecked
 			// (manualPick is provenance, not a fresh confirmation).
+			// The re-fetch runs selectResult, which never settles: release
+			// the requeued row's slot here, or each Verify click on an
+			// unverified by-ASIN hit leaks one of the three slots and the
+			// remaining rows wait forever.
+			lookupQueue.requeue(candidate.bookId);
+			lookupQueue.settle(candidate.bookId);
 			void selectResult(candidate, candidate.selectedBookId, candidate.manualPick, false);
-		} else {
-			candidate.error = null;
-			candidate.loading = true;
-			void autoMatch(candidate);
+			return;
 		}
+		// A manual retry clears the row's 429 attempt count: the operator
+		// asked for another try, so the attempt limit must not strand the
+		// row after one click.
+		candidate.error = null;
+		candidate.loading = true;
+		// Register the callback BEFORE requeue: requeue may admit the row
+		// immediately under spare capacity, and the queue only runs a
+		// registered callback at admission.
+		lookupQueue.onAdmit(candidate.bookId, () => void startLookup(candidate));
+		lookupQueue.requeue(candidate.bookId);
 	}
 
 	// ── Inline catalog search (active source) ──────────────────
@@ -1465,6 +1678,10 @@
 			candidate.removing = false;
 			candidate.removingConfirming = false;
 			candidates = candidates.filter((c) => c.bookId !== id);
+			// A removed row holds no slot: forget it (in flight, waiting,
+			// or paused out its 429 cooldown) so its slot frees and a
+			// waiting row can be admitted.
+			lookupQueue.forget(id);
 			// The row is gone from every set — a failure report about it is
 			// stale, and per-row deletes never run while a bulk delete is
 			// in flight, so clearing cannot lose a fresh report.
@@ -1849,6 +2066,18 @@
 	 *  autoMatch), so the gate and the query never use different titles. */
 	function catalogSeedQuery(candidate: MatchCandidate): string {
 		return candidate.catalogSearchQuery.trim() || stripExtension(candidate.title);
+	}
+
+	/** The source TITLE the auto-match gate scores for containment: the
+	 *  server's source_title_evidence (the embedded title ALONE, no
+	 *  author/narrator credits) when present, else the filename-derived
+	 *  title with its audio extension stripped. Distinct from
+	 *  catalogSeedQuery, which is the COMPOSED discovery query (title +
+	 *  credits): scoring the composed string would let a hit that merely
+	 *  repeats an appended credit win the gate, and would drag a correct
+	 *  longer-titled hit below the 0.9 threshold. */
+	function sourceTitleFor(candidate: MatchCandidate): string {
+		return candidate.sourceTitleEvidence.trim() || stripExtension(candidate.title);
 	}
 
 	function pathLast(name: string): string {
@@ -2363,6 +2592,8 @@
 		if (removingMany || saving) return;
 		candidate.included = included;
 		candidate.inclusionRev += 1;
+		// An explicit inclusion edit is a review action: pin the row.
+		pinRow(candidate.bookId);
 		removalNotice = '';
 	}
 
@@ -3344,9 +3575,22 @@
 				</span>
 			</div>
 
+			{#if progressCounts.loading > 0 || progressCounts.pending > 0 || progressCounts.failed > 0}
+				<p class="batch__progress" role="status">
+					{#if progressCounts.loading > 0}
+						{progressCounts.loading} loading ·
+					{/if}
+					{progressCounts.pending} pending
+					{progressCounts.pending === 1 ? 'lookup' : 'lookups'} remaining
+					{#if progressCounts.failed > 0}
+						· {progressCounts.failed} failed
+					{/if}
+				</p>
+			{/if}
+
 
 			<ul class="batch__list">
-				{#each candidates as c (c.bookId)}
+				{#each orderedRows as c (c.bookId)}
 					{@const ready = isReady(c)}
 					{@const selected = c.details.book}
 					{@const rowKind = statusKind(c)}
@@ -4380,6 +4624,14 @@
 
 	.batch__count {
 		font-size: 13px;
+		color: var(--m-muted);
+		font-variant-numeric: tabular-nums;
+	}
+
+	.batch__progress {
+		margin: 0;
+		padding: 0 4px 10px;
+		font-size: 12.5px;
 		color: var(--m-muted);
 		font-variant-numeric: tabular-nums;
 	}
