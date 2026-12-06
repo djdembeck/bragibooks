@@ -170,6 +170,42 @@
 		return true;
 	}
 
+	// Pointer path for the same move the Alt/Meta+Arrow handler performs.
+	// Focus stays on the tapped control: a touch user moves several
+	// positions in a row, and yanking focus to the part would drop the
+	// button out from under the next tap (and raise the on-screen keyboard
+	// for a literal text part).
+	function moveSelected(dir: -1 | 1) {
+		if (sel === null) return;
+		const keyboard = document.activeElement?.classList.contains('pbf-action') ?? false;
+		if (!movePart(sel, dir)) return;
+		// At a boundary the activated button disables itself, which would
+		// drop keyboard focus to the document. Hand it to the move control
+		// that stays live on the other side. Deferred: the enabled state
+		// only reaches the DOM after the update, and a disabled button
+		// cannot take focus.
+		if (keyboard && (dir === 1 ? sel === parts.length - 1 : sel === 0)) {
+			const next = dir === 1 ? moveLeftEl : moveRightEl;
+			void tick().then(() => next?.focus());
+		}
+	}
+
+	// Selected-part removal also covers literal text parts, which have no
+	// inline × control (they are inputs, not chips).
+	function removeSelected() {
+		if (sel === null) return;
+		const keyboard = document.activeElement?.classList.contains('pbf-action') ?? false;
+		removeAt(sel);
+		// Removing the final part unmounts the row, and with it the focused
+		// Remove button. Park focus on the palette so the builder keeps a
+		// reachable target instead of falling back to the document.
+		if (keyboard && parts.length === 0) focusPalette();
+	}
+
+	function focusPalette() {
+		paletteEl?.querySelector<HTMLButtonElement>('.pbf-chip')?.focus();
+	}
+
 	function textInput(i: number) {
 		return (e: Event) => {
 			const el = e.currentTarget as HTMLInputElement;
@@ -228,10 +264,13 @@
 	}
 
 	let stripEl: HTMLDivElement | undefined = $state();
+	let paletteEl: HTMLDivElement | undefined = $state();
+	let moveLeftEl: HTMLButtonElement | undefined = $state();
+	let moveRightEl: HTMLButtonElement | undefined = $state();
 </script>
 
 <div class="pbf">
-	<div class="pbf-palette" role="group" aria-label="Insert path parts">
+	<div class="pbf-palette" role="group" aria-label="Insert path parts" bind:this={paletteEl}>
 		{#each $engineTokens as token (token.name)}
 			<button type="button" class="pbf-chip pbf-chip--token" title={token.value} aria-label={`Insert ${token.name}`} onclick={() => insertToken(token.name)}>
 				{token.name}
@@ -264,6 +303,7 @@
 					class="pbf-text"
 					type="text"
 					data-idx={i}
+					data-selected={sel === i ? 'true' : 'false'}
 					value={p.value}
 					aria-label={`Path text ${i + 1} of ${parts.length}`}
 					oninput={textInput(i)}
@@ -275,6 +315,18 @@
 			<span class="pbf-empty">{allowEmpty ? 'Leave empty to inherit the global path format, or click a part above to start.' : 'Click a part above to start.'}</span>
 		{/if}
 	</div>
+
+	<!-- Reorder and removal without a keyboard: the strip's move gesture is
+	     Alt+Arrows, which a touch-only device cannot send. Selecting a part
+	     (tap/focus) exposes the same move plus removal for every part kind,
+	     including literal text inputs that carry no inline ×. -->
+	{#if sel !== null && parts.length > 0}
+		<div class="pbf-actions" role="group" aria-label={`Selected part ${sel + 1} of ${parts.length}`}>
+			<button type="button" class="pbf-action" bind:this={moveLeftEl} disabled={sel === 0} onclick={() => moveSelected(-1)}>Move left</button>
+			<button type="button" class="pbf-action" bind:this={moveRightEl} disabled={sel === parts.length - 1} onclick={() => moveSelected(1)}>Move right</button>
+			<button type="button" class="pbf-action" onclick={removeSelected}>Remove</button>
+		</div>
+	{/if}
 
 	{#if errors.length > 0}
 		<p class="pbf-errors" role="alert">{errors.join(' ')}</p>
@@ -340,6 +392,38 @@
 		border-color: var(--state-red);
 	}
 
+	/* Selected-part actions. Pointer-visible only (the keyboard path is the
+	   strip itself); real buttons so a touch tap lands on the control rather
+	   than the chip underneath. */
+	.pbf-actions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.375rem;
+		align-items: center;
+	}
+
+	.pbf-action {
+		font-size: 12px;
+		font-weight: 600;
+		min-height: 2rem;
+		padding: 0 0.625rem;
+		border: 1px solid var(--border);
+		border-radius: 4px;
+		background: var(--surface);
+		color: var(--text-secondary);
+		cursor: pointer;
+	}
+
+	.pbf-action:hover:not(:disabled) {
+		background: var(--surface-hover);
+		border-color: var(--border-strong);
+	}
+
+	.pbf-action:disabled {
+		opacity: 0.45;
+		cursor: default;
+	}
+
 	.pbf-part {
 		font-family: ui-monospace, 'Cascadia Code', 'JetBrains Mono', 'Fira Code', 'SF Mono', 'Consolas', monospace;
 		font-size: 12.5px;
@@ -386,13 +470,25 @@
 	}
 
 	.pbf-x {
-		font-size: 12px;
+		/* Real hit box: a bare 12px glyph inside the chip means a near-miss
+		   tap selects the part instead of removing it. */
+		display: inline-flex;
+		flex: none;
+		align-items: center;
+		justify-content: center;
+		inline-size: 1.25rem;
+		block-size: 1.25rem;
+		margin-inline-end: -0.25rem;
+		border-radius: 3px;
+		font-size: 14px;
 		color: var(--text-muted);
 		opacity: 0;
 		line-height: 1;
+		cursor: pointer;
 	}
 
 	.pbf-x:hover {
+		background: var(--surface-hover);
 		color: var(--text);
 	}
 
@@ -403,23 +499,34 @@
 		opacity: 1;
 	}
 
-	/* No hover on touch: keep the removal affordance visible. */
 	@media (pointer: coarse) {
+		/* No hover on touch: keep the removal affordance visible, and give
+		   the inline remove a full chip-height box so a tap near the glyph
+		   still removes instead of selecting the part. */
 		.pbf-token .pbf-x,
 		.pbf-sep .pbf-x {
 			opacity: 1;
+		}
+
+		.pbf-x {
+			inline-size: 2rem;
+			block-size: 2rem;
+			margin-inline-end: -0.5rem;
+			font-size: 16px;
 		}
 
 		/* Larger touch geometry on phone-class screens (system 44px floor for
 		   the primary input controls). */
 		.pbf-chip,
 		.pbf-part,
-		.pbf-text {
+		.pbf-text,
+		.pbf-action {
 			min-height: 2.5rem;
 		}
 
 		.pbf-palette,
-		.pbf-strip {
+		.pbf-strip,
+		.pbf-actions {
 			gap: 0.5rem;
 		}
 	}
@@ -434,6 +541,14 @@
 		min-width: 3ch;
 		min-height: 1.75rem;
 		color: var(--text);
+	}
+
+	/* The action row targets `sel`, so a literal text part must keep a
+	   visible mark after focus moves to the row (tokens and separators get
+	   this from aria-pressed). */
+	.pbf-text[data-selected='true'] {
+		border-color: var(--workspace-action);
+		box-shadow: inset 0 0 0 1px var(--workspace-action);
 	}
 
 	.pbf-text:focus {
