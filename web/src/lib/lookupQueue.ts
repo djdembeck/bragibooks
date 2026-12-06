@@ -52,6 +52,19 @@ export interface LookupQueue {
 	settle(id: number): void;
 	/** A retry (manual or the page's requeue) re-admits the row. */
 	requeue(id: number): boolean;
+	/** The row left the queue entirely: its slot, its paused wait, its
+	 *  waiting entry, and its registered start callback are all dropped,
+	 *  and the freed slot admits the next queued row. Unlike `settle` (a
+	 *  paused row keeps its wait and attempt count) or `requeue` (which
+	 *  re-admits), a cancelled row is gone: a later `settle` or `requeue`
+	 *  is a no-op. Use it when a manual action supersedes the row's queued
+	 *  lookup so the paused auto-retry cannot fire later and overwrite what
+	 *  the manual action set. The page's selected-record retry cancels the
+	 *  row's old bookkeeping, then requeues it through the admission path
+	 *  (onAdmit + requeue) so a burst of selected-row retries cannot bypass
+	 *  the three-wide cap; the re-fetch's selectResult settles the slot when
+	 *  it completes, so no slot leaks. */
+	cancel(id: number): void;
 	/** The row no longer exists (removed, or a reload pruned it). */
 	forget(id: number): void;
 	/** How many lookups may run right now. */
@@ -179,6 +192,14 @@ export function createLookupQueue(
 			// A row PAUSED by a 429 keeps its paused slot: the retry
 			// re-entry must not take a second slot while the row waits.
 			if (inFlight.has(id) || waiting.includes(id) || paused.includes(id)) return false;
+			// Admission is open only when no cooldown runs: a 429 pauses
+			// ALL admission until the shared window expires, so a row
+			// tracked mid-cooldown waits with the rest instead of
+			// starting immediately and keeping the upstream burst going.
+			if (cooldownUntil !== null && now() < cooldownUntil) {
+				waiting.push(id);
+				return false;
+			}
 			if (inFlight.size < concurrency) {
 				inFlight.add(id);
 				return true;
@@ -199,6 +220,22 @@ export function createLookupQueue(
 				// the rate-limit message and the operator retries by hand.
 				// The terminal attempt still holds its slot; release it so
 				// the row can be retried and a queued lookup can run.
+				// The shared cooldown still opens: the limit ends THIS
+				// row's retries, not the queue's admission pause, so a
+				// waiting row must not start before the Retry-After
+				// deadline the terminal 429 named.
+				const delay =
+					retryAfterMs != null && retryAfterMs > 0
+						? Math.min(retryAfterMs, MAX_RETRY_AFTER_MS)
+						: delayFor(current);
+				lastDelay = delay;
+				if (cooldownUntil === null || delay > cooldownUntil - now()) {
+					cooldownUntil = now() + delay;
+					const deadline = cooldownUntil;
+					void sleep(delay).then(() => {
+						if (cooldownUntil === deadline) drain();
+					});
+				}
 				releaseSlot(id);
 				drain();
 				return false;
@@ -250,6 +287,22 @@ export function createLookupQueue(
 			drain();
 			return true;
 		},
+		cancel(id: number): void {
+			// A cancelled row leaves every collection AND its start
+			// callback, so a cooldown drain that admits the row later runs
+			// nothing. settle() keeps a paused row's wait and count; forget()
+			// drops the bookkeeping without draining a freed slot. Cancel
+			// releases the slot first, then drains, so the next queued row
+			// is admitted.
+			attempts.delete(id);
+			starts.delete(id);
+			inFlight.delete(id);
+			const wi = waiting.indexOf(id);
+			if (wi >= 0) waiting.splice(wi, 1);
+			const pi = paused.indexOf(id);
+			if (pi >= 0) paused.splice(pi, 1);
+			drain();
+		},
 		forget(id: number): void {
 			attempts.delete(id);
 			starts.delete(id);
@@ -258,12 +311,6 @@ export function createLookupQueue(
 			if (wi >= 0) waiting.splice(wi, 1);
 			const pi = paused.indexOf(id);
 			if (pi >= 0) paused.splice(pi, 1);
-			// Removing the row releases whatever slot it held (in flight,
-			// waiting, or paused). A freed slot must admit the next waiting
-			// row: drain after the release so waiting work does not stall
-			// until the next natural completion, whose settle would be a
-			// no-op for the forgotten id.
-			drain();
 		},
 		inFlight(): number {
 			return inFlight.size;

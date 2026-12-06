@@ -586,18 +586,39 @@ func probeOne(ctx context.Context, ffprobe, path string, f *os.File) (map[string
 	if err != nil {
 		return nil, 0, fmt.Sprintf("probe pipe: %v", err)
 	}
+	// The whole tree: a deadline-cancelled probe must kill the ffprobe
+	// wrapper AND everything it spawned (the process-tree pattern the
+	// intake extractors already use). A wrapper whose descendant retains
+	// the probe pipe would otherwise hold the write end open and block the
+	// pipe read past the deadline, pinning the shared slot.
+	tree, terr := newProcessTree(cmd)
+	if terr != nil {
+		return nil, 0, fmt.Sprintf("process tree: %v", terr)
+	}
+	cmd.Cancel = func() error { return tree.kill() }
+	// Guard against any writer we could not kill: force Wait to return
+	// shortly after cancel instead of blocking on inherited pipes.
+	cmd.WaitDelay = 5 * time.Second
 	if err := cmd.Start(); err != nil {
+		tree.finish()
 		return nil, 0, fmt.Sprintf("start probe: %v", err)
+	}
+	// Constrain the child to the tree NOW, before it can spawn descendants
+	// that would escape a cancel-time assignment.
+	if serr := tree.start(cmd); serr != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		tree.finish()
+		return nil, 0, fmt.Sprintf("start probe: %v", serr)
 	}
 
 	// reap kills the child and reaps it after closing stdout, so an early
 	// return leaves no process blocked on the pipe.
 	reap := func() {
 		_ = stdout.Close()
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
+		_ = tree.kill()
 		_ = cmd.Wait()
+		tree.finish()
 	}
 
 	var out []byte
@@ -620,6 +641,7 @@ func probeOne(ctx context.Context, ffprobe, path string, f *os.File) (map[string
 		}
 	}
 	runErr := cmd.Wait()
+	tree.finish()
 	if runErr != nil {
 		return nil, 0, fmt.Sprintf("ffprobe: %v; stderr: %s", runErr, string(stderr.b))
 	}

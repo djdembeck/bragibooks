@@ -632,55 +632,6 @@ func TestDeriveCatalogSearchQuery(t *testing.T) {
 	})
 }
 
-// TestDeriveSourceTitleEvidence pins the separation the Match page's
-// containment gate depends on: the source TITLE alone (no author/narrator
-// credits) stays distinct from the composed catalog-search query. A hit
-// that merely repeats an appended credit must not win the containment score
-// against the title alone, so the evidence string must never carry the
-// credits.
-func TestDeriveSourceTitleEvidence(t *testing.T) {
-	present := func(values ...string) audio.SourceField {
-		return audio.SourceField{Values: values, Source: audio.SourceEmbedded, Status: audio.StatusPresent}
-	}
-	missing := func(values ...string) audio.SourceField {
-		return audio.SourceField{Values: values, Source: audio.SourceEmbedded, Status: audio.StatusMissing}
-	}
-
-	t.Run("title only", func(t *testing.T) {
-		snap := querySnap(present("Winter's Lament"), missing(), missing())
-		if got := deriveSourceTitleEvidence(snap, "Book 7"); got != "Winter's Lament" {
-			t.Errorf("evidence = %q; want %q", got, "Winter's Lament")
-		}
-	})
-
-	t.Run("credits stay out of the evidence", func(t *testing.T) {
-		snap := querySnap(present("Winter's Lament"), present("Jane Doe"), present("John Smith"))
-		if got := deriveSourceTitleEvidence(snap, "Book 7"); got != "Winter's Lament" {
-			t.Errorf("evidence = %q; want %q", got, "Winter's Lament")
-		}
-	})
-
-	t.Run("missing embedded title falls back to the filename title", func(t *testing.T) {
-		snap := querySnap(missing("Winter's Lament"), present("Jane Doe"), missing())
-		if got := deriveSourceTitleEvidence(snap, "Book 7"); got != "Book 7" {
-			t.Errorf("evidence = %q; want %q", got, "Book 7")
-		}
-	})
-
-	t.Run("nil snapshot falls back to the filename title", func(t *testing.T) {
-		if got := deriveSourceTitleEvidence(nil, "Book 7"); got != "Book 7" {
-			t.Errorf("evidence = %q; want %q", got, "Book 7")
-		}
-	})
-
-	t.Run("the composed query still carries the credits", func(t *testing.T) {
-		snap := querySnap(present("Winter's Lament"), present("Jane Doe"), present("John Smith"))
-		if got := deriveCatalogSearchQuery(snap, "Book 7"); got != "Winter's Lament Jane Doe John Smith" {
-			t.Errorf("query = %q; want %q", got, "Winter's Lament Jane Doe John Smith")
-		}
-	})
-}
-
 // TestListBooksPendingIncludesCatalogSearchQuery pins the wire projection:
 // a pending book's catalog_search_query carries the composed string, and a
 // book whose source carries no title falls back to its own title.
@@ -714,19 +665,6 @@ func TestListBooksPendingIncludesCatalogSearchQuery(t *testing.T) {
 	}
 	if got := byID[2]; got != "Book 2" {
 		t.Errorf("book 2 catalog_search_query = %q; want %q", got, "Book 2")
-	}
-	// The source TITLE alone stays separate from the composed query: the
-	// containment gate scores this string, so the author credit must not
-	// leak into it.
-	evidenceByID := map[int64]string{}
-	for _, book := range resp.Books {
-		evidenceByID[book.ID] = book.SourceTitleEvidence
-	}
-	if got := evidenceByID[1]; got != "Winter's Lament" {
-		t.Errorf("book 1 source_title_evidence = %q; want %q", got, "Winter's Lament")
-	}
-	if got := evidenceByID[2]; got != "Book 2" {
-		t.Errorf("book 2 source_title_evidence = %q; want %q", got, "Book 2")
 	}
 }
 

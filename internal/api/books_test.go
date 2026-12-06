@@ -1837,11 +1837,12 @@ func TestCreateBooksProbeResultsDiscardedWhenRewrittenAfterPrecheck(t *testing.T
 
 // TestCreateBooksProbeResultsRewrittenToSymlink pins the P2 remedy's
 // contract: a rewrite to a SYMLINKED equivalent of the probed path
-// (EvalSymlinks resolves both to the same file) passes the pre-check,
-// but the guarded statement's exact-match WHERE admits the probed
-// spelling ONLY — the snapshot keeps the old-path spelling and the
-// symlink spelling stays unpersisted (the post-statement re-check is a
-// belt-and-braces guard the statement's WHERE decides before it runs).
+// (EvalSymlinks resolves both to the same file) passes the pre-check.
+// The guarded statement's exact-match WHERE rejects the probed spelling
+// for the symlinked row, but the stored-path re-publish (finding:
+// unchanged symlink sources persist their metadata) lands the snapshot
+// under the row's CURRENT stored spelling instead: the same source was
+// read, so the evidence must not be lost to a spelling mismatch.
 func TestCreateBooksProbeResultsRewrittenToSymlink(t *testing.T) {
 	tmp := t.TempDir()
 	real := filepath.Join(tmp, "book.m4b")
@@ -1893,8 +1894,8 @@ func TestCreateBooksProbeResultsRewrittenToSymlink(t *testing.T) {
 	if err := db.QueryRow(`SELECT COUNT(*) FROM book_source_metadata WHERE book_id = 1`).Scan(&meta); err != nil {
 		t.Fatalf("count metadata rows: %v", err)
 	}
-	if meta != 0 {
-		t.Errorf("metadata rows = %d; want 0 (the guarded statement's exact-match WHERE rejects the symlink spelling)", meta)
+	if meta != 1 {
+		t.Errorf("metadata rows = %d; want 1 (the stored-path re-publish lands the snapshot under the symlink spelling)", meta)
 	}
 }
 

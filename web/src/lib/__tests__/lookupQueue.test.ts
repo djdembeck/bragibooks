@@ -132,52 +132,104 @@ describe('lookupQueue', () => {
 		q.track(3);
 		q.track(4);
 		q.forget(2);
-		// Removing an in-flight row frees its slot AND admits the next
-		// waiting row (drain), so the queue stays at capacity.
-		expect(q.inFlight()).toBe(3);
-		expect(q.queued()).toBe(0);
-		q.forget(1);
 		expect(q.inFlight()).toBe(2);
+		expect(q.queued()).toBe(1);
+		q.forget(4);
 		expect(q.queued()).toBe(0);
 	});
 
-	it('forgetting a removed row admits the next waiting row', () => {
-		// The removal path forgets the row it deletes; the freed slot must
-		// start the next waiting lookup, or waiting work stalls until the
-		// next natural completion (whose settle is a no-op for the
-		// forgotten id). Register a start callback for the queued row and
-		// assert it runs on forget.
+	it('cancel drops a paused row, its wait, and its start callback', async () => {
+		// A paused row keeps its wait and attempt count through settle();
+		// cancel must remove it from paused AND drop its registered start,
+		// so the cooldown drain runs nothing when it expires.
+		let started = 0;
 		const q = makeQueue(3);
-		let admitted4 = false;
+		q.track(1);
+		q.onAdmit(1, () => {
+			started += 1;
+		});
+		expect(q.pauseFor(1, 5000)).toBe(true);
+		expect(q.queued()).toBe(1); // the row waits in paused
+		q.cancel(1);
+		expect(q.queued()).toBe(0);
+		expect(q.inFlight()).toBe(0);
+		expect(q.attemptsOf(1)).toBe(0);
+		// The cooldown expires: the drain admits nothing for the cancelled
+		// row, so its start callback never runs.
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(started).toBe(0);
+		// A later settle is a no-op: the row is gone from every collection.
+		q.settle(1);
+		expect(q.queued()).toBe(0);
+		expect(q.inFlight()).toBe(0);
+	});
+
+	it('cancel releases the slot and admits the next queued row', () => {
+		const q = makeQueue(3);
 		q.track(1);
 		q.track(2);
 		q.track(3);
 		q.track(4); // queued behind the cap
-		q.onAdmit(4, () => {
-			admitted4 = true;
-		});
-		q.forget(1); // row 1 removed: frees a slot
+		expect(q.queued()).toBe(1);
+		q.cancel(2);
+		// The freed slot admits the queued row: the queue stays at the cap.
 		expect(q.inFlight()).toBe(3);
 		expect(q.queued()).toBe(0);
-		expect(admitted4).toBe(true);
 	});
 
-	it('forgetting a waiting row keeps the queue consistent', () => {
-		// Removing a row that was still WAITING must not admit anything
-		// (no slot freed) and must not corrupt the waiting order.
+	it('a row tracked during a cooldown waits instead of starting immediately', async () => {
+		// A 429 pauses ALL admission until the shared window expires. A
+		// row tracked mid-cooldown has free capacity (inFlight < cap) but
+		// must wait with the rest — starting it immediately would keep the
+		// upstream burst going through the window the 429 opened.
+		let started = 0;
 		const q = makeQueue(3);
-		let admitted4 = false;
 		q.track(1);
 		q.track(2);
 		q.track(3);
-		q.track(4); // queued
+		expect(q.pauseFor(1, 5000)).toBe(true); // pauses admission, frees slot 1
+		q.track(4); // mid-cooldown: capacity exists, admission is closed
+		expect(q.queued()).toBe(2); // 4 waits; 1 is paused
+		expect(q.inFlight()).toBe(2); // 4 did NOT take a slot
+		// After the cooldown, the queued row is admitted and runs.
+		await vi.advanceTimersByTimeAsync(5000);
 		q.onAdmit(4, () => {
-			admitted4 = true;
+			started += 1;
 		});
-		q.forget(4); // remove the waiting row itself
+		q.settle(2);
+		expect(started).toBe(1);
 		expect(q.inFlight()).toBe(3);
 		expect(q.queued()).toBe(0);
-		expect(admitted4).toBe(false);
+	});
+
+	it('a terminal attempt still opens the shared cooldown', async () => {
+		// The attempt limit ends the failed row's retries, not the queue's
+		// admission pause: a 5th 429 releases the slot but a waiting row
+		// must not start before the response's Retry-After deadline.
+		const q = makeQueue(3);
+		q.track(1);
+		q.track(2);
+		q.track(3);
+		q.track(4); // queued behind the cap
+		// Exhaust row 1's attempt budget: four 429s, the fifth is terminal.
+		// Each pauseFor pushes the row into paused and frees its slot; the
+		// drain during the window admits nothing (cooldown open).
+		for (let i = 1; i < LOOKUP_MAX_ATTEMPTS; i++) {
+			expect(q.pauseFor(1, 5000)).toBe(true);
+		}
+		// Row 4 still waits: admission stayed closed through the window.
+		expect(q.queued()).toBe(2); // row 1 paused + row 4 waiting
+		expect(q.inFlight()).toBe(2);
+		// The terminal 429: the attempt limit refuses the retry, but the
+		// response's Retry-After still opens the shared cooldown — the
+		// released slot does NOT admit the waiting row immediately.
+		expect(q.pauseFor(1, 5000)).toBe(false);
+		expect(q.queued()).toBe(2);
+		expect(q.inFlight()).toBe(2);
+		// After the terminal cooldown expires, the waiting row runs.
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(q.queued()).toBe(1); // row 1 stays paused (terminal, retry refused)
+		expect(q.inFlight()).toBe(3);
 	});
 });
 

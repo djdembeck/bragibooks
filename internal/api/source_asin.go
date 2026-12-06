@@ -96,44 +96,29 @@ func firstPartValue(snap *audio.SourceMetadata, key string) (string, bool) {
 	return "", false
 }
 
-// deriveSourceTitleEvidence returns the source's TITLE alone, free of the
-// author/narrator credits the composed catalog query appends. The Match
-// page scores this title for containment (and reads its position), so the
-// appended credits must stay OUT of the string that is scored: a hit that
-// merely repeats an appended credit would otherwise win the containment
-// score, and a correct longer-titled hit would be dragged below the
-// threshold. When the source carries no embedded title, fallbackTitle (the
-// filename-derived title) stands in.
-func deriveSourceTitleEvidence(snap *audio.SourceMetadata, fallbackTitle string) string {
-	var title string
-	var hasTitle bool
-	if snap != nil {
-		title, hasTitle = firstPartValue(snap, audio.FieldTitle)
-	}
-	if !hasTitle {
-		title = strings.TrimSpace(fallbackTitle)
-	}
-	return title
-}
-
-// deriveCatalogSearchQuery composes the catalog-search string from the
-// source's title evidence (deriveSourceTitleEvidence) plus the author and
-// narrator credits. The composed string drives catalog DISCOVERY; the
-// page scores the source TITLE alone for containment, never this string.
+// deriveCatalogSearchQuery composes one catalog-search string from the
+// source's embedded title, author, and narrator: title first, then author,
+// then narrator. It is a pure projection of the snapshot and never reads or
+// writes the books table.
 //
 // A field joins the query only when it is present and carries a value; the
 // first value of a multi-value field is used. Values deduplicate across
 // parts case-insensitively, and an author or narrator that equals the title
 // verbatim is dropped before adding (the title already names it, so
-// repeating it weakens the query).
+// repeating it weakens the query). When the source carries no title,
+// fallbackTitle (the filename-derived title) stands in.
 func deriveCatalogSearchQuery(snap *audio.SourceMetadata, fallbackTitle string) string {
-	var author, narrator string
-	var hasAuthor, hasNarrator bool
+	var title, author, narrator string
+	var hasTitle, hasAuthor, hasNarrator bool
 	if snap != nil {
+		title, hasTitle = firstPartValue(snap, audio.FieldTitle)
 		author, hasAuthor = firstPartValue(snap, audio.FieldAuthor)
 		narrator, hasNarrator = firstPartValue(snap, audio.FieldNarrator)
 	}
-	title := deriveSourceTitleEvidence(snap, fallbackTitle)
+	if !hasTitle {
+		title = strings.TrimSpace(fallbackTitle)
+		hasTitle = title != ""
+	}
 
 	parts := make([]string, 0, 3)
 	seen := make(map[string]bool, 3)
@@ -152,10 +137,7 @@ func deriveCatalogSearchQuery(snap *audio.SourceMetadata, fallbackTitle string) 
 		parts = append(parts, value)
 	}
 
-	// An empty title (no embedded title AND no fallback) contributes no
-	// part; the page then falls back to the filename-derived title on its
-	// own. A non-empty title is always present, so it joins first.
-	if title != "" {
+	if hasTitle {
 		add(title)
 	}
 	if hasAuthor && !strings.EqualFold(author, title) {
