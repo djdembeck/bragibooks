@@ -783,6 +783,31 @@ describe('settings AudiobookDB API key status', () => {
 		expect(target.querySelector('[data-testid="audiobookdb-key-health"]')).toBeNull();
 	});
 
+	it('does not start the background check when the page unmounts mid-load', async () => {
+		// The settings GET resolves after the component is gone: the
+		// background check must not fire for a page that is already unmounted.
+		const { promise: settingsRead, resolve: resolveSettings } = Promise.withResolvers<Settings>();
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return settingsRead;
+			if (path === '/output-profiles') return { profiles: [] };
+			return {};
+		});
+		postMock.mockReset();
+		postMock.mockImplementation(async (path: string) => {
+			if (path === quotaPath) return quotaMock();
+			throw new Error(`Unexpected POST: ${path}`);
+		});
+		quotaMock.mockResolvedValue({ state: 'available', limit: 10, remaining: 9, reset_at: '2026-12-03T00:00:00Z' });
+		component = mount(SettingsPage, { target });
+		flushSync();
+		unmount(component);
+		component = undefined;
+		resolveSettings({ ...settingsFixture(), audiobookdb_api_key_set: true });
+		await vi.advanceTimersByTimeAsync(250);
+		flushSync();
+		expect(postMock.mock.calls.some(([path]) => path === quotaPath)).toBe(false);
+	});
+
 	it('marks a saved key next to the label and checks the key in the background', async () => {
 		await mountPage({ audiobookdb_api_key_set: true });
 		const input = target.querySelector<HTMLInputElement>('#audiobookdb_api_key');
@@ -898,12 +923,12 @@ describe('settings AudiobookDB API key status', () => {
 	});
 
 	it.each([
-		['unsupported', 'does not offer a quota check yet'],
-		['rejected', 'did not accept the key'],
-		['rate_limited', 'limited quota checks'],
-		['unavailable', 'Could not check the key and quota'],
-		['no_key', 'No active key']
-	] as const)('keeps passive quota on %s without guessing a total', async (state, message) => {
+		['unsupported', 'does not offer a quota check yet', 'Key valid'],
+		['rejected', 'did not accept the key', 'Key rejected'],
+		['rate_limited', 'limited quota checks', 'Key valid'],
+		['unavailable', 'Could not check the key and quota', 'Key valid'],
+		['no_key', 'No active key', 'No active key']
+	] as const)('keeps passive quota on %s without guessing a total', async (state, message, verdict) => {
 		await mountPage({
 			audiobookdb_api_key_set: true,
 			audiobookdb_api_key_status: { outcome: 'accepted', timestamp: '2026-12-02T13:30:00Z', daily_units_remaining: 12 }
@@ -912,8 +937,8 @@ describe('settings AudiobookDB API key status', () => {
 		button('Re-check key and quota').click();
 		await settle();
 		expect(quotaStatus()?.textContent).toContain(message);
-		expect(quotaStatus()?.textContent).toContain('Key valid');
-		expect(target.textContent).toContain('12 cost units left at last lookup');
+		expect(quotaStatus()?.textContent).toContain(verdict);
+		expect(target.textContent).toContain('12 cost units left');
 	});
 
 	it.each([

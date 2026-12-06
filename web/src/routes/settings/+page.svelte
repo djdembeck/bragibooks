@@ -105,7 +105,15 @@
 		quotaCheckedAt = null;
 	}
 
-	onDestroy(resetQuotaCheck);
+	// Set when the component is destroyed: a settings load that resolves
+	// after teardown must not start the background quota check for a page
+	// that is already gone (the operator left while GET /settings was pending).
+	let destroyed = false;
+
+	onDestroy(() => {
+		destroyed = true;
+		resetQuotaCheck();
+	});
 
 	async function checkAudiobookDBQuota() {
 		if (!settings?.audiobookdb_api_key_set || saving || quotaRequest) return;
@@ -136,8 +144,9 @@
 		// The background check runs once per page load so the operator never
 		// has to click for the key's quota and permissions. A key-changing
 		// save resets the results and the manual button re-checks; the
-		// background check does not re-run on its own.
-		if (settings?.audiobookdb_api_key_set) void checkAudiobookDBQuota();
+		// background check does not re-run on its own. A load that resolves
+		// after teardown skips the check: the page is gone.
+		if (!destroyed && settings?.audiobookdb_api_key_set) void checkAudiobookDBQuota();
 	}
 
 	$effect(() => {
@@ -1391,7 +1400,7 @@
 							</div>
 							<p class="credential-panel__quota">
 								<strong>{quotaResult.remaining.toLocaleString()}</strong> of {quotaResult.limit.toLocaleString()} cost units left
-								{#if !customAudiobookDBURL}· resets at <time datetime={quotaResult.reset_at}>{new Date(quotaResult.reset_at).toLocaleString(undefined, { timeZoneName: 'short' })}</time>{/if}
+								· resets at <time datetime={quotaResult.reset_at}>{new Date(quotaResult.reset_at).toLocaleString(undefined, { timeZoneName: 'short' })}</time>
 							</p>
 							{#if scopes}
 								<p class="credential-panel__scopes"><strong>Permissions:</strong> {scopes.length ? scopes.map((scope) => scopeLabels.get(scope) ?? scope).join(', ') : 'None'}</p>
@@ -1409,6 +1418,30 @@
 								{#if status?.outcome === 'missing_scope'}
 									<p class="credential-panel__note credential-warning"><strong>Missing catalog permissions.</strong> Use the Catalog read and search preset.</p>
 								{/if}
+							{/if}
+							{#if status && status.outcome !== 'accepted'}
+								{@const prior = credentialOutcomes[status.outcome]}
+								<p class="credential-panel__note">
+									<strong>Last catalog lookup:</strong> {prior.label}
+									<time datetime={status.timestamp}>{new Date(status.timestamp).toLocaleString()}</time>
+									{#if prior.hint}— {prior.hint}{/if}
+								</p>
+							{/if}
+						{:else if quotaResult?.state === 'rejected' || quotaResult?.state === 'no_key'}
+							{@const current = quotaResult.state === 'rejected' ? 'Key rejected' : 'No active key'}
+							<div class="credential-panel__lead">
+								<span class="credential-outcome" data-outcome={quotaResult.state === 'rejected' ? 'rejected' : 'unknown'}>{current}</span>
+							</div>
+							<p class="credential-panel__note">{quotaMessages[quotaResult.state]}</p>
+							{#if status}
+								{@const prior = credentialOutcomes[status.outcome]}
+								<p class="credential-panel__note">
+									<strong>Last catalog lookup:</strong> {prior.label}
+									<time datetime={status.timestamp}>{new Date(status.timestamp).toLocaleString()}</time>
+									{#if status.daily_units_remaining != null}
+										· <strong>{status.daily_units_remaining.toLocaleString()}</strong> cost units left
+									{/if}
+								</p>
 							{/if}
 						{:else if status}
 							{@const outcome = credentialOutcomes[status.outcome]}
