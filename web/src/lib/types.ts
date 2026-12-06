@@ -78,6 +78,10 @@ export interface BookWithPeople {
 	match_evidence?: MatchEvidenceReport;
 	/** Populated only by the pending-books list response. */
 	source_asin?: SourceASINEvidence | null;
+	/** Populated only by the pending-books list response: the source's
+	 *  own author credits, split into distinct names. Nil/absent = no
+	 *  complete author evidence. Never the matched catalog authors. */
+	source_authors?: string[];
 	id: number;
 	title: string;
 	asin: NullString;
@@ -342,7 +346,10 @@ export interface AudiobookDBBook {
 	images: AudiobookDBImage[];
 	people: AudiobookDBPersonRole[];
 	releases: { id: string; title: string }[];
-	series: { seriesId: string; position: number }[];
+	// Upstream search hits re-marshal raw, so a position arrives as a number,
+	// a numeric string, or a {value,label} object (the same shapes the Go
+	// detail decoder's flexInt accepts).
+	series: { seriesId: string; position: number | string | { value?: unknown; label?: unknown } }[];
 	external: AudiobookDBExternal[];
 	genres: { id: string; title: string }[];
 	tags: { id: string; title: string }[];

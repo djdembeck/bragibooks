@@ -442,6 +442,86 @@ func TestListBooksPendingIncludesSourceASIN(t *testing.T) {
 	}
 }
 
+// TestDeriveSourceAuthors pins the projection: a complete pass with a
+// present credit field splits its multi-credit tag into ordered distinct
+// normalized names; an incomplete pass, a missing field, or a truncated
+// credit list carries no claim and returns nil.
+func TestDeriveSourceAuthors(t *testing.T) {
+	authorSnap := func(values []string, status string, truncated bool) *audio.SourceMetadata {
+		snap := asinSnap([]string{"B123456789"}, audio.StatusPresent, audio.SourceEmbedded)
+		snap.Fields[audio.FieldAuthor] = audio.SourceField{
+			Values: values, Source: audio.SourceEmbedded, Status: status, Truncated: truncated,
+		}
+		return snap
+	}
+
+	got := deriveSourceAuthors(authorSnap([]string{"Jim Swanson, Raya Kane"}, audio.StatusPresent, false))
+	want := []string{"jim swanson", "raya kane"}
+	if len(got) != len(want) {
+		t.Fatalf("authors = %v; want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("authors[%d] = %q; want %q", i, got[i], want[i])
+		}
+	}
+
+	// A single credit stays a single value.
+	if got := deriveSourceAuthors(authorSnap([]string{"Sole Author"}, audio.StatusPresent, false)); len(got) != 1 || got[0] != "sole author" {
+		t.Errorf("single author = %v; want [sole author]", got)
+	}
+	// An incomplete pass cannot claim the field at all.
+	incomplete := authorSnap([]string{"Someone"}, audio.StatusPresent, false)
+	incomplete.Degraded = true
+	if got := deriveSourceAuthors(incomplete); got != nil {
+		t.Errorf("incomplete pass authors = %v; want nil", got)
+	}
+	// A truncated credit list is not complete evidence.
+	if got := deriveSourceAuthors(authorSnap([]string{"Someone"}, audio.StatusPresent, true)); got != nil {
+		t.Errorf("truncated authors = %v; want nil", got)
+	}
+	// A missing author field carries no claim.
+	noAuthor := authorSnap(nil, audio.StatusMissing, false)
+	delete(noAuthor.Fields, audio.FieldAuthor)
+	if got := deriveSourceAuthors(noAuthor); got != nil {
+		t.Errorf("missing-field authors = %v; want nil", got)
+	}
+}
+
+// TestListBooksPendingIncludesSourceAuthors pins the wire projection: a
+// pending book's source_authors carries the split, distinct credit names.
+func TestListBooksPendingIncludesSourceAuthors(t *testing.T) {
+	h := newTestHandler(t)
+	snap := asinSnap([]string{"B123456789"}, audio.StatusPresent, audio.SourceEmbedded)
+	snap.Fields[audio.FieldAuthor] = audio.SourceField{
+		Values: []string{"Jim Swanson, Raya Kane"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent,
+	}
+	seedBookWithASINMetadata(t, h, 1, "pending", "", snap)
+
+	w := httptest.NewRecorder()
+	h.ListBooks(w, httptest.NewRequest("GET", "/api/books?status=pending", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("list status = %d; want 200 — body: %s", w.Code, w.Body.String())
+	}
+	var resp ListBooksResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Books) != 1 {
+		t.Fatalf("books = %d; want 1", len(resp.Books))
+	}
+	got := resp.Books[0].SourceAuthors
+	want := []string{"jim swanson", "raya kane"}
+	if len(got) != len(want) {
+		t.Fatalf("source_authors = %v; want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("source_authors[%d] = %q; want %q", i, got[i], want[i])
+		}
+	}
+}
+
 func TestListBooksDoneOmitsSourceASIN(t *testing.T) {
 	h := newTestHandler(t)
 	seedBookWithASINMetadata(t, h, 1, "done", "",
