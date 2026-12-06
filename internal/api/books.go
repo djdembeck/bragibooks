@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -1004,6 +1005,12 @@ var audioExtensions = map[string]bool{
 	".mka":  true,
 }
 
+// trailingASINBracket matches an Audible ASIN wrapped in a trailing bracket,
+// e.g. "Warlock [B0FSN4SLRG]" or "Warlock {B0FSN4SLRG}". The identifier is
+// already captured in book_source_metadata.asin by findASINs in
+// internal/audio, so it is not part of the derived title.
+var trailingASINBracket = regexp.MustCompile(`(?i)\s*[\[{]\s*B[A-Z0-9]{9}\s*[\]}]\s*$`)
+
 func deriveTitle(path string) string {
 	base := filepath.Base(path)
 	if ext := filepath.Ext(base); audioExtensions[strings.ToLower(ext)] {
@@ -1014,6 +1021,9 @@ func deriveTitle(path string) string {
 	name = strings.ReplaceAll(name, "-", " ")
 	// Collapse the whitespace left behind by those separators.
 	name = strings.Join(strings.Fields(name), " ")
+	// Drop a trailing ASIN bracket: extraction already stores the ASIN, and
+	// an unmatched book should not carry the identifier in its title.
+	name = trailingASINBracket.ReplaceAllString(name, "")
 	if name == "" {
 		name = "Untitled"
 	}

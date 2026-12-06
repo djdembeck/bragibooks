@@ -471,7 +471,7 @@ func TestDeleteBookRemovesExtractedCover(t *testing.T) {
 	}
 }
 
-func TestDeriveTitleStripsOnlyAudioExtensions(t *testing.T) {
+func TestDeriveTitleStripsExtensionsAndASINBrackets(t *testing.T) {
 	cases := []struct {
 		name string
 		path string
@@ -506,6 +506,41 @@ func TestDeriveTitleStripsOnlyAudioExtensions(t *testing.T) {
 			name: "typographic apostrophe contraction",
 			path: "/library/Charlotte’s Web.m4b",
 			want: "Charlotte’s Web",
+		},
+		{
+			name: "trailing ASIN bracket with audio extension",
+			path: "/library/Warlock [B0FSN4SLRG].m4b",
+			want: "Warlock",
+		},
+		{
+			name: "trailing ASIN bracket on long title",
+			path: "/library/Harem University, the Complete Series [B0FRV58T4Z].m4b",
+			want: "Harem University, The Complete Series",
+		},
+		{
+			name: "trailing ASIN brace without audio extension",
+			path: "/library/Warlock {B0FSN4SLRG}",
+			want: "Warlock",
+		},
+		{
+			name: "trailing lowercase ASIN bracket",
+			path: "/library/Warlock [b0fsn4slrg].m4b",
+			want: "Warlock",
+		},
+		{
+			name: "ASIN bracket alone",
+			path: "/library/[B0FSN4SLRG].m4b",
+			want: "Untitled",
+		},
+		{
+			name: "non-ASIN bracket kept",
+			path: "/library/Warlock [Special Edition].m4b",
+			want: "Warlock [Special Edition]",
+		},
+		{
+			name: "non-trailing ASIN bracket kept",
+			path: "/library/Warlock [B0FSN4SLRG] Book Three.m4b",
+			want: "Warlock [B0FSN4SLRG] Book Three",
 		},
 	}
 	for _, tc := range cases {
