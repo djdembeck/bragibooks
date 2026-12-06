@@ -1019,7 +1019,13 @@ func deriveTitle(path string) string {
 	}
 	// Strip the ASIN bracket before separators are normalized: replacing "_"
 	// or "-" first could turn a token findASINs rejects into one this pattern
-	// accepts, dropping an identifier the snapshot never stored.
+	// accepts, dropping an identifier the snapshot never stored. Trailing
+	// padding is trimmed first so a valid bracket stays end-anchored when only
+	// characters that normalization discards follow it
+	// ("Warlock [B0FSN4SLRG]_").
+	base = strings.TrimRightFunc(base, func(r rune) bool {
+		return r == '_' || r == '.' || r == '-' || unicode.IsSpace(r)
+	})
 	base = trailingASINBracket.ReplaceAllString(base, "")
 	name := strings.ReplaceAll(base, "_", " ")
 	name = strings.ReplaceAll(name, ".", " ")

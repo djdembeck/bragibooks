@@ -567,6 +567,21 @@ func TestDeriveTitleStripsExtensionsAndASINBrackets(t *testing.T) {
 			path: "/library/Warlock {B0FSN4SLRG].m4b",
 			want: "Warlock {B0FSN4SLRG]",
 		},
+		{
+			name: "underscore padding after ASIN bracket",
+			path: "/library/Warlock [B0FSN4SLRG]_.m4b",
+			want: "Warlock",
+		},
+		{
+			name: "non-breaking space after ASIN bracket",
+			path: "/library/Warlock [B0FSN4SLRG]\u00a0.m4b",
+			want: "Warlock",
+		},
+		{
+			name: "dash padding after ASIN brace",
+			path: "/library/Warlock {B0FSN4SLRG}-.m4b",
+			want: "Warlock",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
