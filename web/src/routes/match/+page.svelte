@@ -241,6 +241,11 @@
 					c.details.book != null &&
 					c.selectedBookId != null &&
 					c.details.detailLoaded &&
+					// A multi-release book is not savable until an edition
+					// is selected and loaded (isReady's rule); the preview
+					// settles on the book alone, so this keeps the Save
+					// button disabled on the same condition.
+					isReady(c) &&
 					(outputPreviews[c.bookId] ?? '') !== ''
 			)
 	);
@@ -283,6 +288,11 @@
 				(c.selectedReleaseId != null && c.details.release?.id !== c.selectedReleaseId)
 			) {
 				reasons.push(`No verified catalog record is selected for ${name}.`);
+			} else if ((c.details.book.releases?.length ?? 0) > 1 && c.selectedReleaseId == null) {
+				// The ASIN path leaves the edition unselected on purpose:
+				// name the choice the operator must make, not a generic
+				// "no record selected".
+				reasons.push(`Choose an edition for ${name}.`);
 			} else if (c.bookId in effectiveMetaErrors) {
 				reasons.push(`Could not load saved overrides for ${name}; retry.`);
 			} else if (!c.details.detailLoaded) {
@@ -751,17 +761,18 @@
 	};
 
 	/** Reads ONE position from a title or subtitle, in the forms real records
-	 *  use: `3`, `#3`, `Book 3`, `Book Three`, `Volume 3`, `Volume Three`.
-	 *  A bare number is a position on its own; a word form needs its
-	 *  `book`/`volume`/`number` marker, so a number that is not one is not
-	 *  mistaken for a position. Scanning runs right to left, so the LAST
-	 *  assertion wins ("Warlock, Book 3" reads 3, "Book 3, Unabridged" reads
-	 *  nothing). A colon segment ("… Tigress 3: 24 Hours to Escape") is not
-	 *  scanned: its trailing number is subtitle content, not the position.
-	 *  The numeral keeps the 1-3-digit width coreSearchQuery uses: a 4-digit
-	 *  number is a year, not a position, so "Dune 2021" reads as no position.
-	 *  A range ("Books 1-3") asserts two positions, so it reads null and the
-	 *  gate never applies a single-number test to it. */
+	 *  use: `3`, `#3`, `Warlock 3`, `Book 3`, `Book Three`, `Volume 3`,
+	 *  `Volume Three`. A bare number is a position on its own; a WORD form
+	 *  (`one`…`ten`) needs its `book`/`volume`/`number` marker, so a word
+	 *  inside a title ("The Three-Body Problem") is not mistaken for a
+	 *  position. Scanning runs right to left, so the LAST assertion wins
+	 *  ("Warlock, Book 3" reads 3, "Book 3, Unabridged" reads nothing). A
+	 *  colon segment ("… Tigress 3: 24 Hours to Escape") is not scanned: its
+	 *  trailing number is subtitle content, not the position. The numeral
+	 *  keeps the 1-3-digit width coreSearchQuery uses: a 4-digit number is a
+	 *  year, not a position, so "Dune 2021" reads as no position. A range
+	 *  ("Books 1-3") asserts two positions, so it reads null and the gate
+	 *  never applies a single-number test to it. */
 	function positionFromText(text: string | null | undefined): number | null {
 		if (!text) return null;
 		// The subtitle boundary is ": " (a colon WITH a following space), so
@@ -787,7 +798,6 @@
 				return POSITION_WORDS[value] ?? null;
 			}
 			if (/^\d{1,3}$/.test(token)) return parseInt(token, 10);
-			if (POSITION_WORDS[token]) return POSITION_WORDS[token];
 		}
 		return null;
 	}
@@ -2282,7 +2292,12 @@
 	// ── Eligibility — one predicate for counting and saving ────
 
 	/** Loaded and internally consistent for saving. A source pending removal
-	 *  is never ready; inclusion itself is applied by isSavable. */
+	 *  is never ready; inclusion itself is applied by isSavable. A book with
+	 *  SEVERAL releases is not ready until one is selected and loaded: the
+	 *  ASIN path deliberately leaves the edition unselected for the operator
+	 *  to choose, and such a row must not count toward the save set. A book
+	 *  with zero or one release keeps the previous behavior (no edition
+	 *  selected, or exactly the selected one loaded). */
 	function isReady(candidate: MatchCandidate): boolean {
 		if (candidate.removing || candidate.loading || candidate.releaseLoading) return false;
 		if (candidate.error || candidate.releaseError) return false;
@@ -2291,6 +2306,7 @@
 		if (candidate.selectedReleaseId) {
 			return candidate.details.release?.id === candidate.selectedReleaseId;
 		}
+		if ((book.releases?.length ?? 0) > 1) return false;
 		return candidate.details.release == null;
 	}
 
@@ -2447,7 +2463,7 @@
 		}
 	}
 
-	type MatchStateKind = 'auto' | 'manual' | 'none' | 'low' | 'loading' | 'error';
+	type MatchStateKind = 'auto' | 'manual' | 'none' | 'low' | 'loading' | 'choose' | 'error';
 
 	/** The catalog match state — the existing manualPick, details.book,
 	 *  searchResults, error, releaseError, and readiness flags only. No
@@ -2471,7 +2487,15 @@
 				? { kind: 'none', text: 'No catalog match' }
 				: { kind: 'low', text: 'No close title match' };
 		}
-		if (!isReady(candidate)) return { kind: 'loading', text: 'Loading edition…' };
+		if (!isReady(candidate)) {
+			// A multi-release book with no edition chosen is a real state,
+			// not a pending fetch: the row is not "loading" anything, it
+			// waits for the operator. Name it.
+			if ((candidate.details.book.releases?.length ?? 0) > 1) {
+				return { kind: 'choose', text: 'Choose edition' };
+			}
+			return { kind: 'loading', text: 'Loading edition…' };
+		}
 		if (candidate.manualPick) return { kind: 'manual', text: 'Selected manually' };
 		return candidate.asinPick
 			? { kind: 'auto', text: 'Selected by source ASIN' }
@@ -2487,7 +2511,7 @@
 
 	function statusKind(
 		candidate: MatchCandidate
-	): 'auto' | 'manual' | 'none' | 'low' | 'loading' | 'error' | 'excluded' {
+	): MatchStateKind | 'excluded' {
 		if (candidate.details.book && isReady(candidate) && !candidate.included) return 'excluded';
 		return matchState(candidate).kind;
 	}
@@ -3428,7 +3452,7 @@
 									{:else}
 										<span
 											class="match__dot"
-											class:match__dot--amber={kind === 'low'}
+											class:match__dot--amber={kind === 'low' || kind === 'choose'}
 											class:match__dot--red={kind === 'error'}
 											class:match__dot--bare={kind === 'none' || kind === 'excluded'}
 											aria-hidden="true"
@@ -4612,6 +4636,10 @@
 		color: var(--state-amber);
 	}
 
+	.match__src-status[data-kind='choose'] {
+		color: var(--state-amber);
+	}
+
 	.match__dot {
 		width: 7px;
 		height: 7px;
@@ -4919,6 +4947,7 @@
 
 	.match__status { font-size: 12.5px; line-height: 1.5; color: var(--m-muted); }
 	.match__status[data-kind='low'] { color: var(--state-amber); }
+	.match__status[data-kind='choose'] { color: var(--state-amber); }
 	.match__status[data-kind='error'] { color: var(--state-red); }
 
 	.match__record {

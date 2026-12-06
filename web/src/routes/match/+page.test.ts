@@ -211,7 +211,11 @@ function wireApi(
 			return book;
 		}
 		if (path.startsWith('/search/releases/')) {
-			return release;
+			// The catalog answers the REQUESTED release id, not a fixed
+			// record: echo the id from the path so each id gets its own
+			// release, matching the real catalog's shape.
+			const id = path.slice('/search/releases/'.length).split('?')[0];
+			return { ...release, id };
 		}
 		if (path.includes('/match-evidence')) {
 			return {
@@ -592,6 +596,42 @@ describe('match ASIN fast path', () => {
 		expect(component.getCandidates()[0].selectedReleaseId).toBeNull();
 		expect(component.getCandidates()[0].details.release).toBeNull();
 		expect(component.getCandidates()[0].selectedBookId).toBe('b1');
+		// The row is NOT ready and NOT savable: a multi-release book with no
+		// chosen edition waits for the operator, so it must not count toward
+		// the save set or the Save button.
+		expect(component.getCandidates()[0].included).toBe(true);
+		expect([...mountTarget!.querySelectorAll('.match__status')].some((e) => e.textContent === 'Choose edition')).toBe(true);
+		expect(saveButton()?.disabled).toBe(true);
+		const popover = saveButton()!.parentElement?.querySelector<HTMLElement>('.match__explanation-popover');
+		expect(popover?.textContent).toContain('Choose an edition for');
+		// The normal save path cannot include it: clicking Save (a no-op on
+		// the disabled button) puts nothing in the queue.
+		saveButton()!.click();
+		await drain();
+		expect(putMock.mock.calls).toHaveLength(0);
+		// Selecting an edition (chooseRelease) makes the row ready and
+		// savable: the release is fetched and the Save button enables. The
+		// edition picker lives in focused mode, so switch first.
+		await enterFocused();
+		const select = Array.from(mountTarget!.querySelectorAll<HTMLSelectElement>('select')).find((s) =>
+			Array.from(s.options).some((o) => o.value === 'r2')
+		);
+		expect(select).toBeDefined();
+		select!.value = 'r2';
+		select!.dispatchEvent(new Event('change', { bubbles: true }));
+		flushSync();
+		await vi.waitUntil(
+			() => getMock.mock.calls.some((c) => (c[0] as string).startsWith('/search/releases/r2')),
+			{ timeout: 4000, interval: 5 }
+		);
+		expect(component.getCandidates()[0].selectedReleaseId).toBe('r2');
+		await vi.waitUntil(
+			() => component.getCandidates()[0].details.release?.id === 'r2',
+			{ timeout: 4000, interval: 5 }
+		);
+		expect(component.getCandidates()[0].details.release?.id).toBe('r2');
+		await waitSaveEnabled();
+		expect(saveButton()?.disabled).toBe(false);
 	});
 
 	it('skips the ASIN fast path when source_asin is not present', async () => {
