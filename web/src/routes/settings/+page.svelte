@@ -12,8 +12,8 @@
 
 	type PathField = 'input_dir' | 'output_dir' | 'completed_dir';
 
-	const credentialOutcomes: Record<AudiobookDBAPIKeyStatus['outcome'], { label: string; hint?: string }> = {
-		accepted: { label: 'Key valid' },
+	const credentialOutcomes: Record<AudiobookDBAPIKeyStatus['outcome'], { label: string; hint?: string; historyLabel?: string }> = {
+		accepted: { label: 'Key valid', historyLabel: 'Last lookup succeeded' },
 		rejected: { label: 'Key rejected', hint: 'Check the key and make sure your AudiobookDB account email is verified.' },
 		rate_limited: { label: 'Rate limited', hint: 'Try again later. Rate limits can apply even when you have daily units left.' },
 		connection_error: { label: 'Connection failed', hint: "Check your server's connection to AudiobookDB and try again." },
@@ -1436,7 +1436,7 @@
 							{#if status}
 								{@const prior = credentialOutcomes[status.outcome]}
 								<p class="credential-panel__note">
-									<strong>Last catalog lookup:</strong> {prior.label}
+									<strong>Last catalog lookup:</strong> {prior.historyLabel ?? prior.label}
 									<time datetime={status.timestamp}>{new Date(status.timestamp).toLocaleString()}</time>
 									{#if status.daily_units_remaining != null}
 										· <strong>{status.daily_units_remaining.toLocaleString()}</strong> cost units left
