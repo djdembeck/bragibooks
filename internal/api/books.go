@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -1004,11 +1005,28 @@ var audioExtensions = map[string]bool{
 	".mka":  true,
 }
 
+// trailingASINBracket matches an Audible ASIN in a trailing bracket pair,
+// e.g. "Warlock [B0FSN4SLRG]" or "Warlock {B0FSN4SLRG}". It is applied to the
+// raw basename, before separator normalization, so it only drops a token that
+// audio.findASINs also extracts from that same raw name: the derived title
+// never discards an identifier the snapshot did not capture.
+var trailingASINBracket = regexp.MustCompile(`(?i)\s*(?:\[\s*B[A-Z0-9]{9}\s*\]|\{\s*B[A-Z0-9]{9}\s*\})\s*$`)
+
 func deriveTitle(path string) string {
 	base := filepath.Base(path)
 	if ext := filepath.Ext(base); audioExtensions[strings.ToLower(ext)] {
 		base = strings.TrimSuffix(base, ext)
 	}
+	// Strip the ASIN bracket before separators are normalized: replacing "_"
+	// or "-" first could turn a token findASINs rejects into one this pattern
+	// accepts, dropping an identifier the snapshot never stored. Trailing
+	// padding is trimmed first so a valid bracket stays end-anchored when only
+	// characters that normalization discards follow it
+	// ("Warlock [B0FSN4SLRG]_").
+	base = strings.TrimRightFunc(base, func(r rune) bool {
+		return r == '_' || r == '.' || r == '-' || unicode.IsSpace(r)
+	})
+	base = trailingASINBracket.ReplaceAllString(base, "")
 	name := strings.ReplaceAll(base, "_", " ")
 	name = strings.ReplaceAll(name, ".", " ")
 	name = strings.ReplaceAll(name, "-", " ")
