@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { tick, untrack, onDestroy } from 'svelte';
-	import { get, post, put, del } from '#lib/api.js';
+	import { get, post, put, del, ApiError } from '#lib/api.js';
 	import { goto } from '$app/navigation';
 	import type {
 		BookWithPeople,
@@ -65,6 +65,10 @@
 		evidence: MatchEvidenceReport | undefined;
 		/** Read-only ASIN detection from the source, not the matched catalog ASIN. */
 		sourceAsin: SourceASINEvidence | null;
+		/** The source's own author credits (split), read-only: lets the
+		 *  title-selection prefer a record whose authors the source agrees
+		 *  with and keep author names out of the containment score. */
+		sourceAuthors: string[];
 		searchResults: AudiobookDBBook[];
 		selectedBookId: string | null;
 		selectedReleaseId: string | null;
@@ -237,6 +241,11 @@
 					c.details.book != null &&
 					c.selectedBookId != null &&
 					c.details.detailLoaded &&
+					// A multi-release book is not savable until an edition
+					// is selected and loaded (isReady's rule); the preview
+					// settles on the book alone, so this keeps the Save
+					// button disabled on the same condition.
+					isReady(c) &&
 					(outputPreviews[c.bookId] ?? '') !== ''
 			)
 	);
@@ -279,6 +288,11 @@
 				(c.selectedReleaseId != null && c.details.release?.id !== c.selectedReleaseId)
 			) {
 				reasons.push(`No verified catalog record is selected for ${name}.`);
+			} else if ((c.details.book.releases?.length ?? 0) > 1 && c.selectedReleaseId == null) {
+				// The ASIN path leaves the edition unselected on purpose:
+				// name the choice the operator must make, not a generic
+				// "no record selected".
+				reasons.push(`Choose an edition for ${name}.`);
 			} else if (c.bookId in effectiveMetaErrors) {
 				reasons.push(`Could not load saved overrides for ${name}; retry.`);
 			} else if (!c.details.detailLoaded) {
@@ -452,6 +466,7 @@
 					coverUrl: book.cover_image_url || '',
 					evidence: book.match_evidence,
 					sourceAsin: book.source_asin ?? null,
+					sourceAuthors: book.source_authors ?? [],
 					searchResults: [],
 					selectedBookId: null,
 					selectedReleaseId: null,
@@ -521,7 +536,16 @@
 					}
 					if (seq !== candidate.seq) return;
 					candidate.searchResults = [book];
-					const releaseId = book.releases?.[0]?.id;
+					// Read the edition the CATALOG resolved for this ASIN
+					// (matchedReleaseId), captured BEFORE the detail swap: the
+					// canonical detail decoder does not carry the field, so a
+					// later read would always miss it. The selection rule:
+					// the matched release when the book's release list holds
+					// it, the only release when there is exactly one, and NO
+					// edition otherwise (the operator chooses) — never the
+					// first release by default, which is how a two-release book
+					// saved the wrong edition's title and runtime.
+					const releaseId = selectReleaseId(book, hit.matchedReleaseId);
 					const release = releaseId ? await getReleaseDetail(releaseId) : null;
 					if (seq !== candidate.seq) return;
 					candidate.details = { book, release, detailLoaded };
@@ -532,15 +556,54 @@
 					return;
 				}
 			}
-			// Title search fallback (existing path, unchanged below).
-			const hits = await searchBooks(stripExtension(candidate.title));
+			// Title search fallback. A leading volume ordinal ("01 Apex …")
+			// drowns the term in upstream's many "01"-titled books, so when
+			// the full query yields no confident hit, retry with the ordinal
+			// stripped: the term alone searches properly. The retry scores
+			// against the CORE query, not the decorated title: the ordinal
+			// is search noise, not title content, so a longer correct hit
+			// ("Apex Shifter Omnibus: A Shifter Romance") must not lose the
+			// containment gate on the ordinal token. The stripped ordinal is
+			// carried into the retry's gate so the retry never auto-selects a
+			// different-numbered record: "03 Starship Tigress" keeps its
+			// position gate, and a leading number that is title content
+			// ("12 Rules for Life") also stays gated ("21 Rules for Life"
+			// must not win).
+			const fullQuery = stripExtension(candidate.title);
+			let hits = await searchBooks(fullQuery);
 			if (seq !== candidate.seq) return;
-			candidate.searchResults = hits;
 			// Only auto-select a result that clearly IS the source: the
 			// shorter title's tokens must be fully contained in the other
 			// (containment >= 0.9). Blindly taking hits[0] attaches unrelated
 			// books (e.g. a "Ghost Stories" hit on a "Forbidden Grove" folder).
-			const best = bestContainedHit(candidate.title, hits);
+			let best = bestContainedHit(candidate.title, hits, candidate.sourceAuthors);
+			if (!best) {
+				const coreQuery = coreSearchQuery(fullQuery);
+				if (coreQuery && coreQuery !== fullQuery) {
+					// The retry's discovery query is broader than the source's
+					// title, so its own ordinal read is meaningless: keep the
+					// FULL title's asserted position for the gate.
+					let retryHits: AudiobookDBBook[];
+					try {
+						retryHits = await searchBooks(coreQuery);
+					} catch {
+						// A retry failure must not discard the first-pass hits:
+						// they stay as the picker's manual options.
+						retryHits = [];
+					}
+					if (seq !== candidate.seq) return;
+					best = bestContainedHit(candidate.title, retryHits, candidate.sourceAuthors, coreQuery, sourcePositionFromText(candidate.title));
+					if (retryHits.length > 0) {
+						// Merge the retry results into the picker list (by ID,
+						// first pass first) instead of overwriting: the first
+						// pass's options stay available for manual selection
+						// even when no retry hit wins the gate.
+						const seenIds = new Set(hits.map((hit) => hit.id));
+						hits = hits.concat(retryHits.filter((hit) => !seenIds.has(hit.id)));
+					}
+				}
+			}
+			candidate.searchResults = hits;
 			if (best) {
 				candidate.selectedBookId = best.id;
 				candidate.details = { book: null, release: null, detailLoaded: false };
@@ -566,26 +629,331 @@
 
 	// Returns the best hit whose title is near-fully token-contained by (or
 	// contains) the source title, or null when no hit is a confident match.
+	// sourceAuthors (the source's own credits) are sliced off the source
+	// string first: a catalog title never contains them, so "Micky Carre -
+	// Love the Bombshells 2" would otherwise cap at 4/6 containment and the
+	// exact record would never auto-select. Slicing the prefix off the STRING
+	// (not deleting its tokens from a set) keeps a repeated title word ("John
+	// Love - Love the Bombshells 2") in the score.
+	// searchQuery, when supplied, is the query the hits were searched with
+	// (the retry's stripped core query): a hit's position is read against the
+	// query's vocabulary, not the decorated title. sourcePosition is the FULL
+	// title's asserted position ("01 Apex …" → 1) when it differs from what
+	// the search query itself yields.
 	function bestContainedHit(
 		sourceTitle: string,
-		hits: AudiobookDBBook[]
+		hits: AudiobookDBBook[],
+		sourceAuthors: string[] = [],
+		searchQuery?: string,
+		sourcePosition: number | null = null
 	): AudiobookDBBook | null {
-		const srcTokens = titleTokens(sourceTitle);
+		const ordinalSource = searchQuery ?? sourceTitle;
+		let srcTokens = titleTokens(ordinalSource);
+		// Strip an author credit only when it is PREFIXED to the title
+		// ("Micky Carre - Love the Bombshells 2"): the credit must appear at
+		// the start of the source title, so a title word that merely happens
+		// to match an author name ("Love the Bombshells 2" with author
+		// "Love") is not silently dropped from the containment score. The
+		// credit is stripped BEFORE the ordinal read below: a decorated
+		// title ("Micky Carre : Starship Tigress 3") must not mask the
+		// trailing position number from the gate.
+		let strippedSource = ordinalSource;
+		if (sourceAuthors.length > 0) {
+			const prefix = authorPrefix(ordinalSource, sourceAuthors);
+			if (prefix) {
+				strippedSource = ordinalSource.slice(prefix.length);
+				srcTokens = titleTokens(strippedSource);
+			}
+		}
 		if (srcTokens.size === 0) return null;
+		// The gate's position: the full title's asserted position when
+		// supplied, otherwise the STRIPPED title's own read (the author
+		// credit is not the position). A 4-digit leading number is a year
+		// (title content), not a position, so the retry's core query never
+		// carries one.
+		const effectivePosition =
+			sourcePosition ?? sourcePositionFromText(strippedSource) ?? null;
 		let best: AudiobookDBBook | null = null;
 		let bestScore = 0;
+		let bestAuthorOverlap = 0;
 		for (const hit of hits) {
 			const hitTokens = titleTokens(hit.title);
 			if (hitTokens.size === 0) continue;
+			// The position gate comes FIRST: it compares the source's asserted
+			// position against the hit's, and an earlier hit that fails the
+			// gate must not let a later hit replace it (the replacement below
+			// only compares scores and author ties). A source asserting a
+			// position and a hit asserting a DIFFERENT one are not the same
+			// book ("Warlock: Book Three" against "Warlock, Book 1"). A hit
+			// that asserts no position is not rejected for that alone.
+			if (effectivePosition !== null) {
+				const hitPositionRead = hitPosition(hit) ?? catalogSeriesPosition(hit);
+				if (hitPositionRead !== null && hitPositionRead !== effectivePosition) continue;
+			}
 			const inter = setIntersection(srcTokens, hitTokens);
 			const smaller = Math.min(srcTokens.size, hitTokens.size);
 			const score = inter / smaller;
-			if (score >= 0.9 && score > bestScore) {
-				bestScore = score;
+			if (score < 0.9) continue;
+			// A hit whose KNOWN authors disagree with the source's is not
+			// eligible at all ("Escaping Gravity" by Lori Garver vs a source
+			// crediting Bruce Sentar): zero overlap means the source names
+			// none of the hit's authors, so the record is a manual option,
+			// never an auto-select. A hit carrying NO author data stays
+			// eligible (the source cannot be checked against it), and among
+			// eligible hits more overlap still wins the tie.
+			const overlap = authorOverlap(sourceAuthors, hit);
+			if (sourceAuthors.length > 0 && overlap === 0 && hitHasKnownAuthors(hit)) continue;
+			if (best !== null && score < bestScore) continue;
+			if (best === null || score > bestScore) {
 				best = hit;
+				bestScore = score;
+				bestAuthorOverlap = overlap;
+				continue;
 			}
+			// score === bestScore: the author tie-break. A hit with no
+			// overlap never beats one that overlaps.
+			if (overlap <= bestAuthorOverlap) continue;
+			best = hit;
+			bestAuthorOverlap = overlap;
 		}
 		return best;
+	}
+
+	/** The position a catalog record asserts for itself: its title first,
+	 *  then its subtitle, then the catalog's own series position. Null when
+	 *  the record asserts no single position, which is not a rejection: the
+	 *  gate only compares two asserted positions. */
+	function hitPosition(hit: AudiobookDBBook): number | null {
+		return (
+			positionFromText(hit.title) ??
+			positionFromText(hit.subtitle) ??
+			catalogSeriesPosition(hit)
+		);
+	}
+
+	/** The position a SOURCE title asserts, read across the whole string:
+	 *  the main segment first, then the subtitle segment. The subtitle is
+	 *  part of the source's own title ("Warlock: Book Three"), so a word
+	 *  form there still asserts a position. A hit's subtitle is a different
+	 *  matter: its own segment, not the source's. */
+	function sourcePositionFromText(text: string | null | undefined): number | null {
+		if (!text) return null;
+		const trimmed = text.replace(/^\s*[-–—:]+/, '');
+		for (const segment of trimmed.split(/:\s/)) {
+			const position = positionFromText(segment);
+			if (position !== null) return position;
+		}
+		return null;
+	}
+
+	/** Single position words a title or subtitle may spell out. */
+	const POSITION_WORDS: Record<string, number> = {
+		one: 1,
+		two: 2,
+		three: 3,
+		four: 4,
+		five: 5,
+		six: 6,
+		seven: 7,
+		eight: 8,
+		nine: 9,
+		ten: 10
+	};
+
+	/** Reads ONE position from a title or subtitle, in the forms real records
+	 *  use: `3`, `#3`, `Warlock 3`, `Book 3`, `Book Three`, `Volume 3`,
+	 *  `Volume Three`. A bare number is a position on its own; a WORD form
+	 *  (`one`…`ten`) needs its `book`/`volume`/`number` marker, so a word
+	 *  inside a title ("The Three-Body Problem") is not mistaken for a
+	 *  position. Scanning runs right to left, so the LAST assertion wins
+	 *  ("Warlock, Book 3" reads 3, "Book 3, Unabridged" reads nothing). A
+	 *  colon segment ("… Tigress 3: 24 Hours to Escape") is not scanned: its
+	 *  trailing number is subtitle content, not the position. The numeral
+	 *  keeps the 1-3-digit width coreSearchQuery uses: a 4-digit number is a
+	 *  year, not a position, so "Dune 2021" reads as no position. A range
+	 *  ("Books 1-3") asserts two positions, so it reads null and the gate
+	 *  never applies a single-number test to it. */
+	function positionFromText(text: string | null | undefined): number | null {
+		if (!text) return null;
+		// The subtitle boundary is ": " (a colon WITH a following space), so
+		// the colon inside "Carre: Starship" is part of the title. A
+		// stripped author credit leaves " : Starship …", whose leading
+		// separator would poison the read; trim it first.
+		const segment = (text.replace(/^\s*[-–—:]+/, '').split(/:\s/)[0] ?? text).trim();
+		// "#3" tokenizes as one token so the ordinal form is read as a unit;
+		// every other word/number token is alphanumeric.
+		const tokens = segment.toLowerCase().match(/#[0-9]{1,3}|[a-z0-9]+/g);
+		if (!tokens) return null;
+		// Right to left: the last assertion a record makes wins, so
+		// "Warlock, Book 3" reads 3 and "Book 3, Unabridged" reads none. A
+		// 4-digit number is a year (title content), not a position: the scan
+		// keeps looking past it.
+		for (let i = tokens.length - 1; i >= 0; i--) {
+			const token = tokens[i];
+			if (token.startsWith('#')) return parseInt(token.slice(1), 10);
+			if (token === 'book' || token === 'volume' || token === 'number') {
+				const value = tokens[i + 1];
+				if (!value) return null;
+				if (/^\d{1,3}$/.test(value)) return parseInt(value, 10);
+				return POSITION_WORDS[value] ?? null;
+			}
+			if (/^\d{1,3}$/.test(token)) return parseInt(token, 10);
+		}
+		return null;
+	}
+
+	/** The source title's leading author-credit prefix when one of the
+	 *  source's author names opens the title ("Micky Carre - …"), else null.
+	 *  A credit that only appears mid-title is part of the title and is not
+	 *  stripped. The credit ends at a separator (" - ", ": ", " — ") or at a
+	 *  whitespace boundary: an intake-derived title loses the separator
+	 *  ("Micky Carre Love The Bombshells 2" — deriveTitle replaces '-' with
+	 *  a space), so the credit is recognized by the boundary instead of the
+	 *  separator alone. */
+	function authorPrefix(sourceTitle: string, sourceAuthors: string[]): string | null {
+		const trimmed = sourceTitle.trim();
+		for (const author of sourceAuthors) {
+			const name = author.trim().toLowerCase();
+			if (!name) continue;
+			// A SINGLE-token credit is stripped only at an explicit
+			// separator ("Love - The Bombshells 2"): at a bare whitespace
+			// boundary it could be the title's own first word ("Love the
+			// Bombshells 2" with author "Love"), which the containment
+			// score must keep. A multi-word name is an unambiguous credit.
+			const singleToken = !name.includes(' ');
+			if (!trimmed.toLowerCase().startsWith(name)) continue;
+			const rest = trimmed.slice(name.length);
+			// A title that EQUALS the author name has no title content once
+			// the name is stripped: returning the whole string would give
+			// the containment gate zero tokens and reject the exact
+			// catalog hit (finding R6). The name stays part of the title.
+			if (rest === '') return null;
+			if (singleToken) {
+				if (/^\s[-–—:]/.test(rest)) return trimmed.slice(0, name.length);
+				continue;
+			}
+			// A multi-word name is an unambiguous credit, so it is stripped
+			// at a whitespace OR separator boundary ("Micky Carre: Love the
+			// Bombshells 2", "Micky Carre - …"). BOTH alternatives are
+			// anchored: an unanchored separator could match later in the
+			// rest ("John Smith" against "John Smithson: The Lost World 3"
+			// would strip the credit out of the middle of "Smithson" at the
+			// colon). The single-token rule above stays unchanged.
+			if (/^(?:\s|[-–—:])/.test(rest)) return trimmed.slice(0, name.length);
+		}
+		return null;
+	}
+
+	/** The catalog's series position for a hit when its relation carries
+	 *  one; null when the hit has no series relation or no usable position.
+	 *  Upstream sends the relation in two shapes: detail payloads carry
+	 *  `series` as objects ({seriesId, position}), while search hits re-marshal
+	 *  it as the bare NAMES with the objects in `seriesWithId`. A position is
+	 *  a number, a numeric string ("3"), or an object whose value/label is
+	 *  numeric, so all three shapes are normalized here. A range ("1-4") has
+	 *  no single position and stays unusable. */
+	function catalogSeriesPosition(hit: AudiobookDBBook): number | null {
+		for (const entry of seriesEntries(hit)) {
+			const position = normalizeSeriesPosition(
+				typeof entry === 'object' && entry !== null ? (entry as { position?: unknown }).position : null
+			);
+			if (position !== null) return position;
+		}
+		return null;
+	}
+
+	/** Every series relation a record carries, from whichever shape the
+	 *  payload used. Bare-name strings carry no position and are skipped by
+	 *  the caller's normalizer. */
+	function seriesEntries(hit: AudiobookDBBook): unknown[] {
+		return [...(hit.series ?? []), ...(hit.seriesWithId ?? [])];
+	}
+
+	/** Normalizes one raw series position value (number, numeric string, or
+	 *  {value,label} object) to a positive 1-3-digit integer, or null when
+	 *  it is not one (a range like "1-4", a 4-digit year, a blank, or an
+	 *  unexpected shape). The 1-3-digit width matches coreSearchQuery: a
+	 *  4-digit number is a year, not a position. */
+	function normalizeSeriesPosition(value: unknown): number | null {
+		let text: string;
+		if (typeof value === 'number') {
+			text = String(value);
+		} else if (typeof value === 'string') {
+			text = value.trim();
+		} else if (value !== null && typeof value === 'object') {
+			const record = value as Record<string, unknown>;
+			// value wins over label; an unusable value falls through to the
+			// label ({"value": 1.0, "label": "1"}). Mirror the Go flexText
+			// decoder: only a string or number is a usable candidate, so an
+			// object-shaped value (or a bool/array) is skipped and the label
+			// is tried instead — the same rule flexInt applies.
+			const candidates = [record.value, record.label];
+			text = '';
+			for (const cand of candidates) {
+				if (typeof cand === 'number' || typeof cand === 'string') {
+					text = String(cand).trim();
+					if (text !== '') break;
+				}
+			}
+		} else {
+			return null;
+		}
+		if (!/^\d{1,3}$/.test(text)) return null;
+		const n = parseInt(text, 10);
+		return n > 0 ? n : null;
+	}
+
+	/** How many of the source's author credits the hit's author credits
+	 *  name (0 when either side has none). A catalog author name may carry
+	 *  a MULTI-CREDIT tag ("Alice Smith, Bob Jones", "Alice & Bob") — the
+	 *  Go side splits credits on `,`/`;`/`&`/`and` (creditSeparator) — so
+	 *  each hit name is split the same way and its parts normalized before
+	 *  comparing (finding R7): a source credit "Alice Smith" then overlaps
+	 *  the combined hit name, while a hit with no overlapping part stays
+	 *  at zero overlap. */
+	function authorOverlap(sourceAuthors: string[], hit: AudiobookDBBook): number {
+		if (sourceAuthors.length === 0) return 0;
+		const hitAuthors = new Set<string>();
+		for (const person of rolePeople(hit, null, 'author')) {
+			for (const part of splitCreditNames(person.name)) {
+				hitAuthors.add(part);
+			}
+		}
+		let n = 0;
+		for (const author of sourceAuthors) {
+			if (hitAuthors.has(author.toLowerCase())) n++;
+		}
+		return n;
+	}
+
+	/** Splits one author-credit tag into normalized names: `,`/`;`/`&`/
+	 *  `and` separators (the Go creditSeparator), whitespace-trimmed and
+	 *  lowercased. Mirrors the Go splitCreditNames so the TS overlap
+	 *  check and the Go projection agree on what a credit name is. */
+	function splitCreditNames(value: string): string[] {
+		const parts = value.split(/\s*(?:,|;|&|\band\b)\s*/i);
+		const out: string[] = [];
+		for (const part of parts) {
+			const name = part.trim().toLowerCase();
+			if (name && !out.includes(name)) out.push(name);
+		}
+		return out;
+	}
+
+	/** True when the hit carries at least one author credit: the hit HAS
+	 *  author data that can disagree with the source's, as opposed to no
+	 *  author data at all (which neither agrees nor conflicts). */
+	function hitHasKnownAuthors(hit: AudiobookDBBook): boolean {
+		return rolePeople(hit, null, 'author').length > 0;
+	}
+
+	/** Drops a leading volume ordinal ("01 ", "1 ") from a search query:
+	 *  upstream ranks its many "01"-titled books above the real title, and
+	 *  the term alone searches properly. A four-digit leading number
+	 *  ("1984") is part of the title, not an ordinal, so it stays. */
+	function coreSearchQuery(query: string): string {
+		const stripped = query.replace(/^\s*\d{1,3}(?=\s)/, '').trim();
+		return stripped || query;
 	}
 
 	function titleTokens(s: string): Set<string> {
@@ -604,13 +972,38 @@
 		return n;
 	}
 
+	/** The edition a book selection resolves to: the release the catalog
+	 *  matched (matchedReleaseId) when the book's own release list holds
+	 *  it, the book's only release when there is exactly one, and no
+	 *  edition otherwise — the operator picks one. A matched release the
+	 *  list does not carry is not selected (a stale id points nowhere).
+	 *  `matched` is the by-ASIN payload's answer, which the canonical
+	 *  detail payload does not repeat, so the caller captures it first. */
+	function selectReleaseId(
+		book: AudiobookDBBook,
+		matched: string | null | undefined
+	): string | null {
+		const releases = book.releases ?? [];
+		const matchedId = matched?.trim();
+		if (matchedId && releases.some((option) => option.id === matchedId)) return matchedId;
+		return releases.length === 1 ? releases[0].id : null;
+	}
+
+	/** Resolves an ASIN to its catalog book. Returns null ONLY for a 404
+	 *  (the ASIN is not in the catalog, so the title search is the next
+	 *  honest attempt); every other failure is re-thrown, because a 429,
+	 *  a 500, or a timeout says nothing about the title and must not turn
+	 *  into a title guess. */
 	async function searchByASIN(asin: string): Promise<AudiobookDBBook | null> {
 		try {
 			return await get<AudiobookDBBook>(`/search/by-asin/${encodeURIComponent(asin)}`);
-		} catch {
-			// 404 = ASIN not in catalog; any other error = network/upstream
-			// failure. Both fall back to title search.
-			return null;
+		} catch (e) {
+			// The status decides the fallback: 404 means "not in the
+			// catalog", so the title search is the next honest attempt.
+			// Any other failure says nothing about the title and is
+			// re-thrown as the row's error.
+			if (e instanceof ApiError && e.status === 404) return null;
+			throw e;
 		}
 	}
 
@@ -1330,8 +1723,11 @@
 	}
 
 	/** Series records carry IDs and positions only. A display name is used
-	 *  solely when upstream actually provides one — never the ID. */
+	 *  solely when upstream actually provides one — never the ID. Search-hit
+	 *  payloads re-marshal the relation as a bare NAME string, which is the
+	 *  name itself. */
 	function seriesRecordName(series: unknown): string {
+		if (typeof series === 'string') return series.trim();
 		if (!series || typeof series !== 'object') return '';
 		const record = series as Record<string, unknown>;
 		for (const key of ['name', 'title', 'label']) {
@@ -1841,11 +2237,12 @@
 			meta.metadata_id = book.id;
 		}
 		// The identifiers the save captures: the selection's external ASIN
-		// (the same extractAsin buildUpdate sends) and the selected release
-		// id. Included only when non-empty so the preview payload matches
-		// the snapshot (absent = no segment), and a {asin}/{release_id}
-		// scheme renders the same path here as the queued job will.
-		const asin = extractAsin(book.external) ?? '';
+		// (the same extractAsin buildUpdate sends, book first then the
+		// release's own external relations) and the selected release id.
+		// Included only when non-empty so the preview payload matches the
+		// snapshot (absent = no segment), and a {asin}/{release_id} scheme
+		// renders the same path here as the queued job will.
+		const asin = extractAsin(book.external) ?? extractAsin(release?.external) ?? '';
 		if (asin) meta.asin = asin;
 		if (release?.id) meta.release_id = release.id;
 		const year = Number(yearOf(releaseDate));
@@ -1895,7 +2292,12 @@
 	// ── Eligibility — one predicate for counting and saving ────
 
 	/** Loaded and internally consistent for saving. A source pending removal
-	 *  is never ready; inclusion itself is applied by isSavable. */
+	 *  is never ready; inclusion itself is applied by isSavable. A book with
+	 *  SEVERAL releases is not ready until one is selected and loaded: the
+	 *  ASIN path deliberately leaves the edition unselected for the operator
+	 *  to choose, and such a row must not count toward the save set. A book
+	 *  with zero or one release keeps the previous behavior (no edition
+	 *  selected, or exactly the selected one loaded). */
 	function isReady(candidate: MatchCandidate): boolean {
 		if (candidate.removing || candidate.loading || candidate.releaseLoading) return false;
 		if (candidate.error || candidate.releaseError) return false;
@@ -1904,6 +2306,7 @@
 		if (candidate.selectedReleaseId) {
 			return candidate.details.release?.id === candidate.selectedReleaseId;
 		}
+		if ((book.releases?.length ?? 0) > 1) return false;
 		return candidate.details.release == null;
 	}
 
@@ -2060,7 +2463,7 @@
 		}
 	}
 
-	type MatchStateKind = 'auto' | 'manual' | 'none' | 'low' | 'loading' | 'error';
+	type MatchStateKind = 'auto' | 'manual' | 'none' | 'low' | 'loading' | 'choose' | 'error';
 
 	/** The catalog match state — the existing manualPick, details.book,
 	 *  searchResults, error, releaseError, and readiness flags only. No
@@ -2084,7 +2487,15 @@
 				? { kind: 'none', text: 'No catalog match' }
 				: { kind: 'low', text: 'No close title match' };
 		}
-		if (!isReady(candidate)) return { kind: 'loading', text: 'Loading edition…' };
+		if (!isReady(candidate)) {
+			// A multi-release book with no edition chosen is a real state,
+			// not a pending fetch: the row is not "loading" anything, it
+			// waits for the operator. Name it.
+			if ((candidate.details.book.releases?.length ?? 0) > 1) {
+				return { kind: 'choose', text: 'Choose edition' };
+			}
+			return { kind: 'loading', text: 'Loading edition…' };
+		}
 		if (candidate.manualPick) return { kind: 'manual', text: 'Selected manually' };
 		return candidate.asinPick
 			? { kind: 'auto', text: 'Selected by source ASIN' }
@@ -2100,7 +2511,7 @@
 
 	function statusKind(
 		candidate: MatchCandidate
-	): 'auto' | 'manual' | 'none' | 'low' | 'loading' | 'error' | 'excluded' {
+	): MatchStateKind | 'excluded' {
 		if (candidate.details.book && isReady(candidate) && !candidate.included) return 'excluded';
 		return matchState(candidate).kind;
 	}
@@ -2431,7 +2842,10 @@
 			// string is what clears a stale value when this selection has
 			// no ASIN (or no release) — the snapshot's ASIN follows the
 			// selection, and the release id must match the book saved.
-			asin: extractAsin(book?.external) ?? '',
+			// Every production AudiobookDB Audible link is release-scoped, so
+			// a book whose `external` array is empty falls back to the
+			// selected release's own external relations.
+			asin: extractAsin(book?.external) ?? extractAsin(release?.external) ?? '',
 			audiobookdb_book_id: book?.id,
 			audiobookdb_release_id: release?.id ?? '',
 			description: book?.description || undefined,
@@ -3038,7 +3452,7 @@
 									{:else}
 										<span
 											class="match__dot"
-											class:match__dot--amber={kind === 'low'}
+											class:match__dot--amber={kind === 'low' || kind === 'choose'}
 											class:match__dot--red={kind === 'error'}
 											class:match__dot--bare={kind === 'none' || kind === 'excluded'}
 											aria-hidden="true"
@@ -4222,6 +4636,10 @@
 		color: var(--state-amber);
 	}
 
+	.match__src-status[data-kind='choose'] {
+		color: var(--state-amber);
+	}
+
 	.match__dot {
 		width: 7px;
 		height: 7px;
@@ -4529,6 +4947,7 @@
 
 	.match__status { font-size: 12.5px; line-height: 1.5; color: var(--m-muted); }
 	.match__status[data-kind='low'] { color: var(--state-amber); }
+	.match__status[data-kind='choose'] { color: var(--state-amber); }
 	.match__status[data-kind='error'] { color: var(--state-red); }
 
 	.match__record {
