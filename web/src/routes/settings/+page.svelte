@@ -500,6 +500,23 @@
 			}, 3000);
 		} catch (e) {
 			saveError = toCleanedError(e);
+			// A 400 is a confirmed pre-write rejection, but the response does
+			// not say which key the server holds. Re-read the server's
+			// credential indicators so the panel recovers the live snapshot
+			// (the manual re-check cannot on legacy endpoints without quota
+			// support). The draft settings stay; only the credential fields
+			// are updated, and a failed read leaves them cleared.
+			if (wroteKey && e instanceof ApiError && e.status === 400) {
+				try {
+					const fresh = await get<Settings>('/settings', {});
+					settings.audiobookdb_api_key_set = fresh.audiobookdb_api_key_set;
+					settings.audiobookdb_api_key_env_managed = fresh.audiobookdb_api_key_env_managed;
+					settings.audiobookdb_api_key_status = fresh.audiobookdb_api_key_status ?? null;
+					settings.audiobookdb_base_url = fresh.audiobookdb_base_url;
+				} catch {
+					// The read failed: the verdict stays cleared.
+				}
+			}
 		} finally {
 			saving = false;
 		}

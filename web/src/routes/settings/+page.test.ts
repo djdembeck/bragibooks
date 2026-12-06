@@ -1004,7 +1004,8 @@ describe('settings AudiobookDB API key status', () => {
 		expect(status?.textContent).not.toContain('12 cost units left');
 	});
 
-	it('clears the lookup status when the server rejects the save before writing', async () => {
+	it('recovers the live lookup snapshot when the server rejects the save before writing', async () => {
+		// The draft's snapshot is stale; the server holds a different key.
 		await mountPage({
 			audiobookdb_api_key_set: true,
 			audiobookdb_api_key_status: {
@@ -1017,14 +1018,25 @@ describe('settings AudiobookDB API key status', () => {
 		input.value = 'different-key';
 		input.dispatchEvent(new Event('input', { bubbles: true }));
 		// A 400 is a confirmed pre-write rejection, but the response does not
-		// say which key the server holds, so the verdict stays cleared until
-		// a check runs (the manual re-check recovers the live status).
+		// say which key the server holds, so the page re-reads the credential
+		// indicators. The fresh snapshot (a different, rejected key) replaces
+		// the stale draft one.
 		putMock.mockRejectedValue(new ApiError(400, 'output directory must not be empty'));
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings')
+				return {
+					...settingsFixture(),
+					audiobookdb_api_key_set: true,
+					audiobookdb_api_key_status: { outcome: 'rejected', timestamp: '2026-12-03T00:00:00Z' }
+				};
+			if (path === '/output-profiles') return { profiles: [] };
+			return {};
+		});
 		button('Save settings').click();
 		await settle();
 		const status = target.querySelector('[data-testid="audiobookdb-key-health"]');
-		expect(status?.textContent).toContain('Not checked yet');
-		expect(status?.textContent).not.toContain('Key valid');
+		expect(status?.textContent).toContain('Key rejected');
+		expect(status?.textContent).not.toContain('12 cost units left');
 	});
 
 	it('applies null status from PUT immediately without reloading', async () => {
