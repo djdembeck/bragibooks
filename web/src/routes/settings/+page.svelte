@@ -36,7 +36,7 @@
 	]);
 	const quotaMessages: Record<Exclude<AudiobookDBQuotaResult['state'], 'available'>, string> = {
 		unsupported: 'This AudiobookDB endpoint does not offer a quota check yet. Catalog lookups are unchanged.',
-		rejected: 'AudiobookDB did not accept the key. Check the key and verify your account email.',
+		rejected: 'AudiobookDB did not accept this quota check. Catalog lookups may still work. Check the key and verify your account email.',
 		rate_limited: 'AudiobookDB limited quota checks. Try again later. This does not tell you how many daily units are left.',
 		unavailable: 'Could not check the key and quota. Try again later.',
 		no_key: 'No active key. Reload Settings to see the current key status.'
@@ -1445,7 +1445,7 @@
 								</p>
 							{/if}
 						{:else if quotaResult?.state === 'rejected' || quotaResult?.state === 'no_key'}
-							{@const current = quotaResult.state === 'rejected' ? 'Key rejected' : 'No active key'}
+							{@const current = quotaResult.state === 'rejected' ? 'Quota check rejected' : 'No active key'}
 							<div class="credential-panel__lead">
 								<span class="credential-outcome" data-outcome={quotaResult.state === 'rejected' ? 'rejected' : 'unknown'}>{current}</span>
 							</div>

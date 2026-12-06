@@ -924,7 +924,7 @@ describe('settings AudiobookDB API key status', () => {
 
 	it.each([
 		['unsupported', 'does not offer a quota check yet', 'Key valid'],
-		['rejected', 'did not accept the key', 'Key rejected'],
+		['rejected', 'did not accept this quota check', 'Quota check rejected'],
 		['rate_limited', 'limited quota checks', 'Key valid'],
 		['unavailable', 'Could not check the key and quota', 'Key valid'],
 		['no_key', 'No active key', 'No active key']
