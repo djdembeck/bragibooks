@@ -61,6 +61,21 @@ type Services struct {
 	// leaves it nil.
 	IntakePersistDelay func()
 
+	// IntakeLookupPause is a test hook run INSIDE the intake critical
+	// section when a batch entry's lookup misses, BEFORE its insert: a
+	// blocking hook then holds the critical section open across the
+	// lookup→insert window, so a competing request's find-and-insert can
+	// be observed against the window (the R2 race shape). Production
+	// wiring leaves it nil.
+	IntakeLookupPause func()
+
+	// SurvivorRewriteHook is a test hook run in lookupSurvivingBook BEFORE
+	// the cursor opens: a test rewrites the candidate row's src_path there,
+	// simulating the WAL commit that lands between the cursor's selection
+	// and the full-row read (finding R11 — the fallback must compare the
+	// same row version it returns). Production wiring leaves it nil.
+	SurvivorRewriteHook func(canonicalSrc string)
+
 	// ProbeStarted (test-only, production nil) fires when a source probe
 	// begins, BEFORE its extraction work: the F14 scenario blocks the
 	// first request inside the probe, so the test can assert an unrelated

@@ -723,7 +723,11 @@
 			const singleToken = !name.includes(' ');
 			if (!trimmed.toLowerCase().startsWith(name)) continue;
 			const rest = trimmed.slice(name.length);
-			if (rest === '') return trimmed.slice(0, name.length);
+			// A title that EQUALS the author name has no title content once
+			// the name is stripped: returning the whole string would give
+			// the containment gate zero tokens and reject the exact
+			// catalog hit (finding R6). The name stays part of the title.
+			if (rest === '') return null;
 			if (singleToken) {
 				if (/^\s[-–—:]/.test(rest)) return trimmed.slice(0, name.length);
 				continue;
@@ -790,17 +794,40 @@
 	}
 
 	/** How many of the source's author credits the hit's author credits
-	 *  name (0 when either side has none). */
+	 *  name (0 when either side has none). A catalog author name may carry
+	 *  a MULTI-CREDIT tag ("Alice Smith, Bob Jones", "Alice & Bob") — the
+	 *  Go side splits credits on `,`/`;`/`&`/`and` (creditSeparator) — so
+	 *  each hit name is split the same way and its parts normalized before
+	 *  comparing (finding R7): a source credit "Alice Smith" then overlaps
+	 *  the combined hit name, while a hit with no overlapping part stays
+	 *  at zero overlap. */
 	function authorOverlap(sourceAuthors: string[], hit: AudiobookDBBook): number {
 		if (sourceAuthors.length === 0) return 0;
-		const hitAuthors = new Set(
-			rolePeople(hit, null, 'author').map((p) => p.name.toLowerCase())
-		);
+		const hitAuthors = new Set<string>();
+		for (const person of rolePeople(hit, null, 'author')) {
+			for (const part of splitCreditNames(person.name)) {
+				hitAuthors.add(part);
+			}
+		}
 		let n = 0;
 		for (const author of sourceAuthors) {
 			if (hitAuthors.has(author.toLowerCase())) n++;
 		}
 		return n;
+	}
+
+	/** Splits one author-credit tag into normalized names: `,`/`;`/`&`/
+	 *  `and` separators (the Go creditSeparator), whitespace-trimmed and
+	 *  lowercased. Mirrors the Go splitCreditNames so the TS overlap
+	 *  check and the Go projection agree on what a credit name is. */
+	function splitCreditNames(value: string): string[] {
+		const parts = value.split(/\s*(?:,|;|&|\band\b)\s*/i);
+		const out: string[] = [];
+		for (const part of parts) {
+			const name = part.trim().toLowerCase();
+			if (name && !out.includes(name)) out.push(name);
+		}
+		return out;
 	}
 
 	/** True when the hit carries at least one author credit: the hit HAS
@@ -829,8 +856,13 @@
 	function titleOrdinal(title: string): number | null {
 		// Trim leading separator punctuation first: a stripped author credit
 		// leaves " : Starship Tigress 3", whose leading " : " would become
-		// the subtitle boundary and poison the read (mainTitle = " ").
-		const trimmed = title.replace(/^[\s]+[-–—:]+/, '');
+		// the subtitle boundary and poison the read (mainTitle = " "). The
+		// trim allows ZERO leading whitespace so a credit stripped WITHOUT
+		// its separator ("Carre: Starship Tigress 3" → ": Starship …") also
+		// trims (finding R8). The subtitle boundary is ": " (a colon WITH a
+		// following space): the colon inside "Carre: Starship" has no
+		// following space, so the boundary is the REAL subtitle split.
+		const trimmed = title.replace(/^\s*[-–—:]+/, '');
 		const mainTitle = trimmed.split(/:\s/)[0] ?? trimmed;
 		const tokens = mainTitle.toLowerCase().match(/[a-z0-9]+/g);
 		for (let i = tokens ? tokens.length - 1 : -1; i >= 0; i--) {

@@ -1499,6 +1499,165 @@ describe('match ASIN fast path', () => {
 		expect(callsWith('/search/books/')).not.toContain('/search/books/st1?include=releases,people,series,images,external,genres');
 	});
 
+	it('keeps a title that equals the author name in the containment score', async () => {
+		// The reported row: title "Love" with author "Love". The credit strip
+		// would return the entire title as a prefix (rest === ''), leaving
+		// zero tokens and rejecting the exact catalog hit. The name stays
+		// part of the title, so the exact hit auto-selects (finding R6).
+		const hit = { id: 'love-only', title: 'Love', people: [{ role: { name: 'Author' }, person: { id: 'p1', name: 'Love' } }], series: [] };
+		const pendingBook = {
+			id: 7,
+			title: 'Love',
+			src_path: '/in/love.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			source_authors: ['love'],
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: hit }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return hit;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Love', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		await mountAndSettle();
+		expect(callsWith('/search/books/')).toContain('/search/books/love-only?include=releases,people,series,images,external,genres');
+	});
+
+	it('splits a multi-credit catalog author name like the source credits', async () => {
+		// The catalog author carries a COMBINED credit tag ("Micky Carre,
+		// Love") while the source credits one name ("micky carre"): the Go
+		// side splits credits on `,`/`;`/`&`/`and`, so the TS overlap check
+		// must split each catalog name the same way — the source credit
+		// overlaps the first part and the hit auto-selects. The second hit
+		// carries a NO-OVERLAP part set ("Love") and stays a manual option
+		// (finding R7).
+		const withOverlap = { id: 'combined', title: 'Love the Bombshells 2', people: [{ role: { name: 'Author' }, person: { id: 'p1', name: 'Micky Carre, Love' } }], series: [] };
+		const noOverlap = { id: 'combined2', title: 'Love the Bombshells 2', people: [{ role: { name: 'Author' }, person: { id: 'p2', name: 'Love' } }], series: [] };
+		const pendingBook = {
+			id: 7,
+			title: 'Love the Bombshells 2',
+			src_path: '/in/l2.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			source_authors: ['micky carre'],
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: noOverlap }, { type: 'books', data: withOverlap }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) {
+				return path.includes('combined') ? withOverlap : noOverlap;
+			}
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Love the Bombshells 2', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		await mountAndSettle();
+		// The split overlap wins: the combined-credit hit (containing
+		// "micky carre") is auto-selected; the no-overlap hit is not.
+		expect(callsWith('/search/books/')).toContain('/search/books/combined?include=releases,people,series,images,external,genres');
+		expect(callsWith('/search/books/')).not.toContain('/search/books/combined2?include=releases,people,series,images,external,genres');
+	});
+
+	it('parses the ordinal after a bare-colon author credit', async () => {
+		// The reported row: "Micky Carre: Starship Tigress 3". The credit
+		// is stripped at the COLON boundary, leaving ": Starship Tigress 3"
+		// — a leading colon with NO preceding space. The leading-separator
+		// trim must handle that case (zero leading whitespace) so the
+		// ordinal parses as 3 and the gate selects the position-3 hit
+		// instead of the position-1 hit (finding R8).
+		const st1 = { id: 'st1', title: 'Starship Tigress', people: [], series: [{ seriesId: 'st', position: 1 }] };
+		const st3 = { id: 'st3', title: 'Starship Tigress', people: [], series: [{ seriesId: 'st', position: 3 }] };
+		const pendingBook = {
+			id: 7,
+			title: 'Micky Carre: Starship Tigress 3',
+			src_path: '/in/st03.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			source_authors: ['micky carre'],
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: st1 }, { type: 'books', data: st3 }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return st3;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Starship Tigress', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		await mountAndSettle();
+		// The position-3 hit is eligible (the gate read the STRIPPED title's
+		// position 3); the position-1 hit is rejected by the gate.
+		expect(callsWith('/search/books/')).toContain('/search/books/st3?include=releases,people,series,images,external,genres');
+		expect(callsWith('/search/books/')).not.toContain('/search/books/st1?include=releases,people,series,images,external,genres');
+	});
+
 	it('keeps the first-pass hits when the retry search fails', async () => {
 		// The retry's throw path: the first pass returns a hit below the
 		// gate (a LEADING-ordinal source drowns the full search, so the
