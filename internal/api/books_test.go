@@ -1776,6 +1776,128 @@ func TestCreateBooksProbeResultsDiscardedOnRewrite(t *testing.T) {
 	}
 }
 
+// TestCreateBooksProbeResultsDiscardedWhenRewrittenAfterPrecheck pins the
+// R14 remedy: the persist's path check is ATOMIC with the publish — a
+// rewrite landing AFTER the pre-check but BEFORE the INSERT must still
+// leave the snapshot unpersisted. The pre-fix shape checked the path in
+// one statement and INSERTed in the next; the rewrite between them
+// published the old-path snapshot under the moved book's ID.
+func TestCreateBooksProbeResultsDiscardedWhenRewrittenAfterPrecheck(t *testing.T) {
+	srcDir := t.TempDir()
+	src := filepath.Join(srcDir, "book.m4b")
+	if err := os.WriteFile(src, []byte("not really audio"), 0o644); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	coversDir := t.TempDir()
+	db := newTestDB(t)
+	h := &Handler{svc: &Services{
+		DB:            db,
+		CoversDir:     coversDir,
+		FFmpeg:        stubFFmpegForCovers(t, filepath.Join(t.TempDir(), "args")),
+		FFprobe:       "ffprobe-missing",
+		ProcessingSvc: NewProcessingService(db, &audio.Processor{}, 1),
+	}}
+
+	// The rewrite lands WHILE the cover pass is held: CoverStarted fires
+	// when the probe reaches the cover pass (the row exists by then) and
+	// performs the rewrite on the request's own goroutine — a goroutine
+	// spawned from INSIDE the hook would run AFTER the hook returns, so
+	// the release would close before the rewrite landed. When the cover's
+	// publish guard runs (after the hold) the row is MOVED, and the
+	// persist's pre-check rejects the old-path snapshot under the new
+	// statement.
+	releaseCover := make(chan struct{})
+	h.svc.CoverStarted = func(bookID int64) {
+		if _, err := db.Exec(`UPDATE books SET src_path = '/lib/moved.m4b' WHERE id = 1`); err != nil {
+			t.Errorf("rewrite src_path: %v", err)
+		}
+		<-releaseCover
+	}
+	go func() {
+		// The release runs only after the rewrite has landed: the cover
+		// hook performs it synchronously before blocking on this channel.
+		time.Sleep(100 * time.Millisecond)
+		close(releaseCover)
+	}()
+	book := postBook(t, h, src)
+	if book.CoverImageURL != "" {
+		t.Errorf("cover_image_url = %q; want empty (the probe read the OLD path)", book.CoverImageURL)
+	}
+	var meta int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM book_source_metadata WHERE book_id = 1`).Scan(&meta); err != nil {
+		t.Fatalf("count metadata rows: %v", err)
+	}
+	if meta != 0 {
+		t.Errorf("metadata rows = %d; want 0 (the snapshot belongs to the old path)", meta)
+	}
+	if _, err := os.Stat(filepath.Join(coversDir, "1.jpg")); !os.IsNotExist(err) {
+		t.Errorf("cover file left behind after the rewrite: %v", err)
+	}
+}
+
+// TestCreateBooksProbeResultsRewrittenToSymlink pins the P2 remedy's
+// contract: a rewrite to a SYMLINKED equivalent of the probed path
+// (EvalSymlinks resolves both to the same file) passes the pre-check,
+// but the guarded statement's exact-match WHERE admits the probed
+// spelling ONLY — the snapshot keeps the old-path spelling and the
+// symlink spelling stays unpersisted (the post-statement re-check is a
+// belt-and-braces guard the statement's WHERE decides before it runs).
+func TestCreateBooksProbeResultsRewrittenToSymlink(t *testing.T) {
+	tmp := t.TempDir()
+	real := filepath.Join(tmp, "book.m4b")
+	if err := os.WriteFile(real, []byte("not really audio"), 0o644); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	lnk := filepath.Join(tmp, "link.m4b")
+	if err := os.Symlink(real, lnk); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	coversDir := t.TempDir()
+	db := newTestDB(t)
+	h := &Handler{svc: &Services{
+		DB:            db,
+		CoversDir:     coversDir,
+		FFmpeg:        stubFFmpegForCovers(t, filepath.Join(t.TempDir(), "args")),
+		FFprobe:       "ffprobe-missing",
+		ProcessingSvc: NewProcessingService(db, &audio.Processor{}, 1),
+	}}
+
+	// The probe is held at the cover pass; the row's src_path is rewritten
+	// to the symlinked equivalent of the source it read. EvalSymlinks
+	// resolves both to the same file, so the pre-check's bookStillAtProbedPath
+	// accepts the rewrite and the persist proceeds — but the guarded
+	// statement's exact-match WHERE (id = ? AND src_path = probedPath)
+	// compares spellings, not resolved paths, so the symlinked row misses
+	// it and the snapshot never lands under it. The post-statement
+	// re-check re-reads the symlinked row, re-runs the comparison, and
+	// agrees the source is the same file: it is a belt-and-braces guard,
+	// not the decider.
+	releaseCover := make(chan struct{})
+	h.svc.CoverStarted = func(bookID int64) {
+		if _, err := db.Exec(`UPDATE books SET src_path = ? WHERE id = 1`, lnk); err != nil {
+			t.Errorf("rewrite src_path to symlink: %v", err)
+		}
+		<-releaseCover
+	}
+	go func() {
+		// The release runs only after the rewrite has landed: the cover
+		// hook performs it synchronously before blocking on this channel.
+		time.Sleep(100 * time.Millisecond)
+		close(releaseCover)
+	}()
+	book := postBook(t, h, lnk)
+	if book.CoverImageURL != "/covers/1.jpg" {
+		t.Errorf("cover_image_url = %q; want /covers/1.jpg (the symlinked equivalent is the same source)", book.CoverImageURL)
+	}
+	var meta int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM book_source_metadata WHERE book_id = 1`).Scan(&meta); err != nil {
+		t.Fatalf("count metadata rows: %v", err)
+	}
+	if meta != 0 {
+		t.Errorf("metadata rows = %d; want 0 (the guarded statement's exact-match WHERE rejects the symlink spelling)", meta)
+	}
+}
+
 // TestCreateBooksProbeResultsPublishedWhenUnchanged pins the R5 remedy's
 // positive side: an unchanged row publishes its probe results (the cover
 // URL and the metadata row both land).
@@ -1885,16 +2007,17 @@ func TestCreateBooksBatchReAddWaitsForInsertedProbe(t *testing.T) {
 
 // TestCreateBooksSurvivorRevalidatedAgainstRewrittenRow pins the R11
 // remedy: the survivor re-check reads the row inside the SAME cursor, and
-// an UpdateBook rewrite landing between the cursor's read and the full-row
-// read makes the fallback SKIP the moved book instead of returning it for
-// the old path (the old two-query shape returned the moved book).
+// an UpdateBook rewrite landing between the cursor's selection and the
+// revalidation makes the fallback SKIP the moved book instead of
+// returning it for the old path (the old two-query shape returned the
+// moved book).
 func TestCreateBooksSurvivorRevalidatedAgainstRewrittenRow(t *testing.T) {
 	h := newTestHandlerWithJobs(t)
 	srcPath := "/some/path/Author_Book_Title.m4b"
 
 	// Seed TWO rows at the entry's path: the index maps the LOWEST id, and
 	// the re-check runs on the vanished row — the cursor reads the SURVIVING
-	// row and the hook moves it before the full-row read, so the fallback
+	// row and the hook moves it before the revalidation, so the fallback
 	// must SKIP the moved row and insert fresh instead of returning it.
 	for _, title := range []string{"Dup A", "Dup B"} {
 		if _, err := h.svc.DB.Exec(
@@ -1932,6 +2055,115 @@ func TestCreateBooksSurvivorRevalidatedAgainstRewrittenRow(t *testing.T) {
 	}
 	if ok {
 		t.Fatalf("survivor re-check returned book %d; want the moved row skipped (fresh insert)", book.ID)
+	}
+}
+
+// TestCreateBooksSurvivorCompletedDuringProbe pins the R15 remedy: the
+// survivor is the row the cursor CHECKED — a worker that completed the
+// indexed book between the index load and the survivor lookup (the path
+// never changes) leaves the completed row as history, so the re-add must
+// NOT reuse it; with another pending survivor the re-check finds THAT
+// row, and with no survivor it inserts a fresh row. The pre-fix shape
+// reloaded the row by id and returned the full row; the re-check now
+// returns the cursor's OWN checked row — a PARTIAL model carrying the
+// cursor's id/src_path/status and nothing else (finding R15).
+func TestCreateBooksSurvivorCompletedDuringProbe(t *testing.T) {
+	h := newTestHandlerWithJobs(t)
+	srcPath := "/some/path/Author_Book_Title.m4b"
+
+	// Seed THREE rows sharing one path (a historical duplicate set): the
+	// index maps the path to the LOWEST id (1).
+	for _, title := range []string{"Dup A", "Dup B", "Dup C"} {
+		if _, err := h.svc.DB.Exec(
+			`INSERT INTO books (title, src_path, release_date, status, created_at, updated_at)
+			 VALUES (?, ?, '', 'pending', datetime('now'), datetime('now'))`,
+			title, srcPath,
+		); err != nil {
+			t.Fatalf("seed duplicate: %v", err)
+		}
+	}
+	pathIndex, err := h.loadSrcPathIndex()
+	if err != nil {
+		t.Fatalf("load path index: %v", err)
+	}
+	if _, ok := pathIndex.lookup(srcPath); !ok {
+		t.Fatalf("snapshot does not map the path; want the indexed row 1")
+	}
+
+	// The provenance pin (finding R15): the returned survivor IS the row
+	// the cursor checked — a PARTIAL model carrying the cursor's own
+	// id/src_path/status and NOTHING else. The pre-fix shape reloaded the
+	// full row through getBook; a full re-read is the race itself (it
+	// hands back a LATER row version whose status may have gone
+	// completed/failed without a path change). A title-only re-read would
+	// surface here: the partial model leaves Title empty.
+	surviving, ok, err := h.lookupSurvivingBook(srcPath)
+	if err != nil {
+		t.Fatalf("lookup surviving book: %v", err)
+	}
+	if !ok {
+		t.Fatalf("re-check found no survivor; want book 1")
+	}
+	if surviving.ID != 1 || surviving.SrcPath != srcPath || surviving.Status != bookStatusPending {
+		t.Fatalf("survivor = %d %q %q; want the cursor's own row 1 %q %q",
+			surviving.ID, surviving.SrcPath, surviving.Status, srcPath, bookStatusPending)
+	}
+	if surviving.Title != "" {
+		t.Errorf("survivor title = %q; want empty — the returned row is the cursor's partial row, not a full re-read", surviving.Title)
+	}
+
+	// The race shape: row 1 (the LOWEST row, the one the cursor checks)
+	// completes WITHOUT its path changing (a worker finished the book),
+	// the index mapping is dropped, and the entry's lookup misses.
+	if _, err := h.svc.DB.Exec(`UPDATE books SET status = 'done' WHERE id = 1`); err != nil {
+		t.Fatalf("complete indexed row: %v", err)
+	}
+	pathIndex.remove(srcPath)
+	h.svc.indexOverride = pathIndex
+
+	// The completed row 1 must NOT be the returned survivor: the cursor
+	// skips it (its status is history) and the pending survivor 2 is
+	// returned with ITS checked values.
+	surviving, ok, err = h.lookupSurvivingBook(srcPath)
+	if err != nil {
+		t.Fatalf("lookup surviving book: %v", err)
+	}
+	if !ok {
+		t.Fatalf("re-check found no survivor; want the pending book 2")
+	}
+	if surviving.ID != 2 || surviving.Status != bookStatusPending {
+		t.Fatalf("re-check found book %d status %q; want the pending survivor book 2 %q", surviving.ID, surviving.Status, bookStatusPending)
+	}
+
+	// The post must reuse the pending survivor through the handler path:
+	// the mapping is restored (the shape a survivor reuse leaves behind),
+	// and the completed history row 1 is not reused.
+	pathIndex.add(srcPath, surviving.ID)
+	reused := postBook(t, h, srcPath)
+	h.svc.indexOverride = nil
+	if reused.ID != 2 {
+		t.Fatalf("re-add created/returned book %d; want the pending survivor book 2", reused.ID)
+	}
+
+	// The negative half: row 2 completes too, so NO pending row survives.
+	// The re-add must insert a fresh row instead of reusing the completed
+	// history.
+	if _, err := h.svc.DB.Exec(`UPDATE books SET status = 'done' WHERE id = 2`); err != nil {
+		t.Fatalf("complete survivor: %v", err)
+	}
+	pathIndex.remove(srcPath)
+	h.svc.indexOverride = pathIndex
+	created := postBook(t, h, srcPath)
+	h.svc.indexOverride = nil
+	if created.ID <= 2 {
+		t.Fatalf("re-add reused the completed history (book %d); want a fresh row", created.ID)
+	}
+	var count int
+	if err := h.svc.DB.QueryRow("SELECT COUNT(*) FROM books").Scan(&count); err != nil {
+		t.Fatalf("count books: %v", err)
+	}
+	if count != 4 {
+		t.Errorf("books = %d; want 4 (2 completed history rows + 1 fresh row + the untouched row 3)", count)
 	}
 }
 

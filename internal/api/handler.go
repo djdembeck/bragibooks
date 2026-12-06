@@ -69,10 +69,17 @@ type Services struct {
 	// wiring leaves it nil.
 	IntakeLookupPause func()
 
+	// CoverStarted (test-only, production nil) fires at the TOP of
+	// attachSourceCover, before the cover extraction: a blocking hook
+	// pins the cover pass, so a rewrite landing while it is held is
+	// observed against the publish guard (finding R5). Production wiring
+	// leaves it nil.
+	CoverStarted func(bookID int64)
+
 	// SurvivorRewriteHook is a test hook run in lookupSurvivingBook BEFORE
 	// the cursor opens: a test rewrites the candidate row's src_path there,
 	// simulating the WAL commit that lands between the cursor's selection
-	// and the full-row read (finding R11 — the fallback must compare the
+	// and the revalidation (finding R11 — the fallback must compare the
 	// same row version it returns). Production wiring leaves it nil.
 	SurvivorRewriteHook func(canonicalSrc string)
 

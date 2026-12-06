@@ -1079,12 +1079,29 @@ func (h *Handler) probeSource(ctx context.Context, target probeTarget, metadataD
 // spelling (raw or cleaned), OR it resolves to the same file through its
 // symlinks (an UpdateBook rewrite to a symlinked equivalent names the
 // same source). A rewrite to ANOTHER file invalidates the probe results
-// (finding R5): the cover and metadata belong to the OLD path.
+// (finding R5): the cover and metadata belong to the OLD path. The read
+// is a separate statement from the cover/metadata publish, so the two are
+// guarded SEPARATELY: attachSourceCover checks under the cover lock (the
+// sweep it races is the sweep), and persistSourceMetadata re-validates
+// through the atomic statement below (finding R14).
 func (h *Handler) bookStillAtProbedPath(bookID int64, probedPath string) bool {
 	var current string
 	if err := h.svc.DB.QueryRow("SELECT src_path FROM books WHERE id = ?", bookID).Scan(&current); err != nil {
 		return false
 	}
+	return stillAtProbedPath(current, probedPath)
+}
+
+// stillAtProbedPath is the path comparison bookStillAtProbedPath runs
+// against a loaded src_path: the stored spelling matches the probed
+// spelling (raw or cleaned), OR both resolve to the same file through
+// their symlinks. persistSourceMetadata's guarded statement re-checks
+// the probed spelling EXACTLY, so the symlink branch never decides
+// there (a symlinked-equivalent rewrite misses the statement's WHERE);
+// the branch serves the symlink-aware comparisons instead — the pre-check
+// and cover guard (via bookStillAtProbedPath) and the persist's
+// belt-and-braces post-write re-check.
+func stillAtProbedPath(current, probedPath string) bool {
 	if current == probedPath || filepath.Clean(current) == probedPath {
 		return true
 	}
@@ -1117,6 +1134,9 @@ var maxSourceMetadataBatchBudget = 10 * time.Minute
 // UpdateBook rewrite landing before the publish moves the book to another
 // source and the art belongs to the OLD path (finding R5).
 func (h *Handler) attachSourceCover(ctx context.Context, bookID int64, srcPath, probedPath string) {
+	if h.svc.CoverStarted != nil {
+		h.svc.CoverStarted(bookID)
+	}
 	if h.svc.CoversDir == "" || h.svc.FFmpeg == "" {
 		return
 	}
@@ -1381,12 +1401,22 @@ func (h *Handler) folderPayloadFilesStored(dirPath string, files []audio.SourceF
 
 // persistSourceMetadata writes one book's snapshot row; failures are
 // log-only so the row never fails intake. The write is guarded by
-// probedPath: the row's CURRENT src_path must still name the probed
-// spelling (or a symlinked equivalent) — a rewrite landing before the
-// persist moves the book to another source and the snapshot belongs to
-// the OLD path (finding R5). probedPath "" writes unguarded.
+// probedPath: the row's src_path must still name the probed spelling
+// (or a symlinked equivalent) — a rewrite landing before the persist
+// moves the book to another source and the snapshot belongs to the OLD
+// path (finding R5). The check is ATOMIC with the publish (finding R14):
+// the guarded write is one statement —
+//
+//	INSERT ... SELECT ... WHERE id = ? AND src_path = ? ... DO UPDATE
+//
+// — so a rewrite landing between the row's last load and this write is
+// re-read by SQLite and the snapshot publishes only under the still
+// stored path. The pre-check (bookStillAtProbedPath) keeps the common
+// moved case off the write; the statement's own guard is the atomicity.
+// probedPath "" writes unguarded.
 func (h *Handler) persistSourceMetadata(bookID int64, snap *audio.SourceMetadata, probedPath string) {
-	if probedPath != "" && !h.bookStillAtProbedPath(bookID, probedPath) {
+	unguarded := probedPath == ""
+	if !unguarded && !h.bookStillAtProbedPath(bookID, probedPath) {
 		log.Printf("persist source metadata for book %d: src_path moved before persist; snapshot kept for the old path only", bookID)
 		return
 	}
@@ -1395,11 +1425,47 @@ func (h *Handler) persistSourceMetadata(bookID int64, snap *audio.SourceMetadata
 		log.Printf("marshal source metadata for book %d: %v", bookID, marshalErr)
 		return
 	}
-	if _, insertErr := h.svc.DB.Exec(
-		"INSERT INTO book_source_metadata (book_id, payload) VALUES (?, ?)",
-		bookID, payload,
-	); insertErr != nil {
-		log.Printf("persist source metadata for book %d: %v", bookID, insertErr)
+	if unguarded {
+		if _, insertErr := h.svc.DB.Exec(
+			"INSERT INTO book_source_metadata (book_id, payload) VALUES (?, ?)",
+			bookID, payload,
+		); insertErr != nil {
+			log.Printf("persist source metadata for book %d: %v", bookID, insertErr)
+		}
+		return
+	}
+	// The guarded statement re-checks the row's CURRENT src_path inside
+	// the write: the INSERT..SELECT's WHERE (id = ? AND src_path = the
+	// probed spelling) admits only a row that still names the probed
+	// spelling EXACTLY. A row whose src_path changed to ANOTHER path (or
+	// was deleted) fails the WHERE: the upsert is a no-op and the
+	// snapshot never lands under the moved book.
+	const guardedQuery = `INSERT INTO book_source_metadata (book_id, payload)
+		SELECT ?, ?
+		WHERE EXISTS (SELECT 1 FROM books WHERE id = ? AND src_path = ?)
+		ON CONFLICT(book_id) DO UPDATE SET payload = excluded.payload`
+	if _, err := h.svc.DB.Exec(guardedQuery, bookID, payload, bookID, probedPath); err != nil {
+		log.Printf("persist source metadata for book %d: %v", bookID, err)
+		return
+	}
+	// belt-and-braces: the guarded statement above admits the PROBED
+	// spelling EXACTLY, so it lands only for a row whose src_path MATCHES
+	// probedPath — a row rewritten to a SYMLINKED equivalent (EvalSymlinks
+	// agrees it names the same file) misses the statement's WHERE and
+	// keeps the old-path snapshot unpersisted. This re-check re-runs the
+	// symlink-aware comparison the pre-check ran against the row the
+	// statement left behind: it re-reads and re-validates, but it cannot
+	// un-write the statement (a landed snapshot stays landed, a rejected
+	// one was never written), so it is a guard against a regression in
+	// the statement's WHERE, not a second decider.
+	var current string
+	if err := h.svc.DB.QueryRow("SELECT src_path FROM books WHERE id = ?", bookID).Scan(&current); err != nil {
+		log.Printf("persist source metadata for book %d: verify current path: %v", bookID, err)
+		return
+	}
+	if !stillAtProbedPath(current, probedPath) {
+		log.Printf("persist source metadata for book %d: src_path moved before persist; snapshot kept for the old path only", bookID)
+		return
 	}
 }
 
@@ -1862,17 +1928,24 @@ const bookStatusPending = "pending"
 // lookupSurvivingBook queries the books table for the LOWEST surviving row
 // whose src_path matches the entry's canonical path AND is still a pending
 // source (a completed/failed duplicate at the same path is history, not a
-// reuse — finding R4) and returns its COMPLETE row. The selection and the
-// read are ONE database snapshot: the cursor's own row values (id,
-// src_path, status) are the version checked and returned — a full-row
-// re-read by a separate query would race a concurrent UpdateBook rewrite
-// and hand back the row at the WRONG path (finding R11). The DB is the
-// source of truth for surviving rows, so a duplicate row that outlives the
-// index mapping is still found.
+// reuse — finding R4) and returns the row IT checked. The selection and
+// the returned row are ONE database snapshot: the cursor's own row values
+// (id, src_path, status) are the version checked AND the version returned
+// — no second query. A separate full-row re-read by getBook would race a
+// concurrent UpdateBook rewrite: it hand-backs a LATER row version whose
+// path is revalidated, while the checked version's status could have gone
+// completed/failed in between without a path change — the caller would
+// reuse the finished history row instead of finding another pending match
+// or inserting one (finding R15). The revalidation below re-checks the
+// row's path against the cursor's OWN selection (finding R11), so the
+// rewrite shape the hook simulates still skips the moved row. The DB is
+// the source of truth for surviving rows, so a duplicate row that outlives
+// the index mapping is still found. The caller consumes the survivor's ID
+// only; nothing else in the request needs the full row.
 func (h *Handler) lookupSurvivingBook(canonicalSrc string) (*models.Book, bool, error) {
 	if h.svc.SurvivorRewriteHook != nil {
 		// The hook simulates the WAL rewrite landing between the cursor's
-		// selection and the full-row read; it runs BEFORE the cursor opens
+		// selection and the revalidation; it runs BEFORE the cursor opens
 		// (a shared-cache DB cannot write while a read cursor is open), so
 		// the cursor's read sees the REWRITTEN row — the version the
 		// fallback compares and returns.
@@ -1892,21 +1965,15 @@ func (h *Handler) lookupSurvivingBook(canonicalSrc string) (*models.Book, bool, 
 		if status != bookStatusPending || !sameSrcPath(stored, canonicalSrc) {
 			continue
 		}
-		book, err := h.getBook(id)
-		if err != nil {
-			return nil, false, err
-		}
-		if book == nil {
-			continue // vanished between the snapshot and this read
-		}
-		// Compare the cursor's OWN row version (finding R11): the full
-		// row must name the same path the cursor selected, or a rewrite
-		// landing between the two reads would return the moved book for
-		// the old path.
-		if !sameSrcPath(book.SrcPath, canonicalSrc) {
-			continue
-		}
-		return book, true, nil
+		// The RETURNED row IS the cursor's own checked row (finding R15):
+		// a worker that finished the book between the selection and this
+		// return never touched its path, and the pre-fix second query
+		// would have returned the COMPLETED row as a live survivor. The
+		// path was compared against the entry's canonical spelling ABOVE,
+		// so a rewrite landing before the cursor's read makes the moved
+		// row fail sameSrcPath and skip here (finding R11 — the
+		// pre-fix shape revalidated the row's path in a SECOND query).
+		return &models.Book{ID: id, SrcPath: stored, Status: status}, true, nil
 	}
 	return nil, false, rows.Err()
 }
