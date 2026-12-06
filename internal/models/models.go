@@ -56,6 +56,16 @@ type BookWithPeople struct {
 	// lets the Match selection prefer a catalog record whose authors the
 	// source agrees with, and never writes to the people table.
 	SourceAuthors []string `json:"source_authors,omitempty"`
+	// CatalogSearchQuery is a read-only projection composing the source's
+	// embedded title, author, and narrator into one catalog-search string
+	// (title first, then author, then narrator), populated only in the
+	// pending list view. It falls back to the book's own title when the
+	// source carries no title, so a book with a stored metadata row always
+	// carries the query; it is empty only when the book has no stored
+	// metadata row at all. It drives the Match page's automatic title
+	// fallback and its manual "Search catalog" seed; it never writes to
+	// the books table.
+	CatalogSearchQuery string `json:"catalog_search_query,omitempty"`
 	// MatchEvidence is the optional Match presentation report. The pending
 	// list carries a source-only report (read status, no selection); the
 	// per-selection report is served by GET /api/books/{id}/match-evidence.

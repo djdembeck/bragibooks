@@ -522,6 +522,152 @@ func TestListBooksPendingIncludesSourceAuthors(t *testing.T) {
 	}
 }
 
+// querySnap builds a complete single-file snapshot carrying the title,
+// author, and narrator fields at the given values/status. An empty value
+// slice with a present status models a present-but-empty field.
+func querySnap(title, author, narrator audio.SourceField) *audio.SourceMetadata {
+	snap := asinSnap(nil, audio.StatusMissing, audio.SourceEmbedded)
+	snap.Fields[audio.FieldTitle] = title
+	snap.Fields[audio.FieldAuthor] = author
+	snap.Fields[audio.FieldNarrator] = narrator
+	return snap
+}
+
+// TestDeriveCatalogSearchQuery pins the composition: the embedded title,
+// author, and narrator join in that order, one value per part, deduped
+// case-insensitively, with a credit that equals the title skipped, and the
+// filename-derived title standing in when the source carries no title.
+func TestDeriveCatalogSearchQuery(t *testing.T) {
+	present := func(values ...string) audio.SourceField {
+		return audio.SourceField{Values: values, Source: audio.SourceEmbedded, Status: audio.StatusPresent}
+	}
+	missing := func(values ...string) audio.SourceField {
+		return audio.SourceField{Values: values, Source: audio.SourceEmbedded, Status: audio.StatusMissing}
+	}
+	empty := audio.SourceField{Values: []string{}, Source: audio.SourceEmbedded, Status: audio.StatusPresent}
+
+	t.Run("title only", func(t *testing.T) {
+		snap := querySnap(present("Winter's Lament"), missing(), missing())
+		if got := deriveCatalogSearchQuery(snap, "Book 7"); got != "Winter's Lament" {
+			t.Errorf("query = %q; want %q", got, "Winter's Lament")
+		}
+	})
+
+	t.Run("title plus author", func(t *testing.T) {
+		snap := querySnap(present("Winter's Lament"), present("Jane Doe"), missing())
+		if got := deriveCatalogSearchQuery(snap, "Book 7"); got != "Winter's Lament Jane Doe" {
+			t.Errorf("query = %q; want %q", got, "Winter's Lament Jane Doe")
+		}
+	})
+
+	t.Run("title plus author and narrator", func(t *testing.T) {
+		snap := querySnap(present("Winter's Lament"), present("Jane Doe"), present("John Smith"))
+		if got := deriveCatalogSearchQuery(snap, "Book 7"); got != "Winter's Lament Jane Doe John Smith" {
+			t.Errorf("query = %q; want %q", got, "Winter's Lament Jane Doe John Smith")
+		}
+	})
+
+	t.Run("missing title falls back to the filename title", func(t *testing.T) {
+		snap := querySnap(missing("Winter's Lament"), present("Jane Doe"), missing())
+		if got := deriveCatalogSearchQuery(snap, "Book 7"); got != "Book 7 Jane Doe" {
+			t.Errorf("query = %q; want %q", got, "Book 7 Jane Doe")
+		}
+	})
+
+	t.Run("present-but-empty title falls back to the filename title", func(t *testing.T) {
+		snap := querySnap(empty, present("Jane Doe"), missing())
+		if got := deriveCatalogSearchQuery(snap, "Book 7"); got != "Book 7 Jane Doe" {
+			t.Errorf("query = %q; want %q", got, "Book 7 Jane Doe")
+		}
+	})
+
+	t.Run("missing status or empty values are ignored", func(t *testing.T) {
+		// A present-but-empty author carries no claim.
+		snap := querySnap(present("Winter's Lament"), empty, missing())
+		if got := deriveCatalogSearchQuery(snap, "Book 7"); got != "Winter's Lament" {
+			t.Errorf("query = %q; want %q", got, "Winter's Lament")
+		}
+		// A missing author field carries no claim.
+		snap = querySnap(present("Winter's Lament"), missing("Jane Doe"), missing())
+		if got := deriveCatalogSearchQuery(snap, "Book 7"); got != "Winter's Lament" {
+			t.Errorf("query = %q; want %q", got, "Winter's Lament")
+		}
+	})
+
+	t.Run("multiple values use the first value per part", func(t *testing.T) {
+		snap := querySnap(present("First Title", "Second Title"), present("First Author", "Second Author"), present("First Narrator", "Second Narrator"))
+		if got := deriveCatalogSearchQuery(snap, "Book 7"); got != "First Title First Author First Narrator" {
+			t.Errorf("query = %q; want %q", got, "First Title First Author First Narrator")
+		}
+	})
+
+	t.Run("author equal to the title is skipped", func(t *testing.T) {
+		snap := querySnap(present("Winter's Lament"), present("Winter's Lament"), missing())
+		if got := deriveCatalogSearchQuery(snap, "Book 7"); got != "Winter's Lament" {
+			t.Errorf("query = %q; want %q", got, "Winter's Lament")
+		}
+	})
+
+	t.Run("narrator equal to the title is skipped", func(t *testing.T) {
+		snap := querySnap(present("Winter's Lament"), missing(), present("Winter's Lament"))
+		if got := deriveCatalogSearchQuery(snap, "Book 7"); got != "Winter's Lament" {
+			t.Errorf("query = %q; want %q", got, "Winter's Lament")
+		}
+	})
+
+	t.Run("author and narrator resolving to the same credit appear once", func(t *testing.T) {
+		// FieldAuthor and FieldNarrator both accept the "artist" alias, so a
+		// source that carries only "artist" yields the same credit in both
+		// parts. The query must name it once, not twice.
+		snap := querySnap(present("Winter's Lament"), present("Same Credit"), present("Same Credit"))
+		if got := deriveCatalogSearchQuery(snap, "Book 7"); got != "Winter's Lament Same Credit" {
+			t.Errorf("query = %q; want %q", got, "Winter's Lament Same Credit")
+		}
+	})
+
+	t.Run("nil snapshot falls back to the filename title", func(t *testing.T) {
+		if got := deriveCatalogSearchQuery(nil, "Book 7"); got != "Book 7" {
+			t.Errorf("query = %q; want %q", got, "Book 7")
+		}
+	})
+}
+
+// TestListBooksPendingIncludesCatalogSearchQuery pins the wire projection:
+// a pending book's catalog_search_query carries the composed string, and a
+// book whose source carries no title falls back to its own title.
+func TestListBooksPendingIncludesCatalogSearchQuery(t *testing.T) {
+	h := newTestHandler(t)
+	snap := asinSnap(nil, audio.StatusMissing, audio.SourceEmbedded)
+	snap.Fields[audio.FieldTitle] = audio.SourceField{Values: []string{"Winter's Lament"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent}
+	snap.Fields[audio.FieldAuthor] = audio.SourceField{Values: []string{"Jane Doe"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent}
+	seedBookWithASINMetadata(t, h, 1, "pending", "", snap)
+	// Book 2's source carries no title: its query falls back to its title.
+	seedBookWithASINMetadata(t, h, 2, "pending", "", asinSnap(nil, audio.StatusMissing, audio.SourceEmbedded))
+
+	w := httptest.NewRecorder()
+	h.ListBooks(w, httptest.NewRequest("GET", "/api/books?status=pending", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("list status = %d; want 200 — body: %s", w.Code, w.Body.String())
+	}
+	var resp ListBooksResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Books) != 2 {
+		t.Fatalf("books = %d; want 2", len(resp.Books))
+	}
+	byID := map[int64]string{}
+	for _, book := range resp.Books {
+		byID[book.ID] = book.CatalogSearchQuery
+	}
+	if got := byID[1]; got != "Winter's Lament Jane Doe" {
+		t.Errorf("book 1 catalog_search_query = %q; want %q", got, "Winter's Lament Jane Doe")
+	}
+	if got := byID[2]; got != "Book 2" {
+		t.Errorf("book 2 catalog_search_query = %q; want %q", got, "Book 2")
+	}
+}
+
 func TestListBooksDoneOmitsSourceASIN(t *testing.T) {
 	h := newTestHandler(t)
 	seedBookWithASINMetadata(t, h, 1, "done", "",

@@ -82,6 +82,13 @@ export interface BookWithPeople {
 	 *  own author credits, split into distinct names. Nil/absent = no
 	 *  complete author evidence. Never the matched catalog authors. */
 	source_authors?: string[];
+	/** Populated only by the pending-books list response: one composed
+	 *  catalog-search string built from the source's embedded title,
+	 *  author, and narrator (title first). Empty only when the book has
+	 *  no stored metadata row (the server then falls back to the book's
+	 *  own title, so a metadata row with no source title still carries
+	 *  that title). Never the matched catalog title. */
+	catalog_search_query?: string;
 	id: number;
 	title: string;
 	asin: NullString;
