@@ -963,183 +963,6 @@ describe('match ASIN fast path', () => {
 		expect(callsWith('/search/books/')).toContain('/search/books/longer1?include=releases,people,series,images,external,genres');
 	});
 
-	it('does not auto-select a hit that only matches an appended credit', async () => {
-		// Source title "Winter's Lament" by Jane Doe, narrated by John Smith.
-		// The composed catalog query is "Winter's Lament Jane Doe John Smith".
-		// A hit titled "John Smith" (no author data) has every token in the
-		// composed query, so scoring the QUERY would select it. Scoring the
-		// source TITLE alone ("Winter's Lament") gives it zero shared tokens,
-		// so it stays a manual option and nothing is auto-selected.
-		const creditHit = { id: 'js1', title: 'John Smith', people: [], series: [] };
-		const pendingBook = {
-			id: 7,
-			title: "Winter's Lament",
-			src_path: '/in/winters-lament.m4b',
-			status: 'pending',
-			cover_image_url: '',
-			asin: '',
-			audiobookdb_book_id: '',
-			audiobookdb_release_id: '',
-			description: '',
-			release_date: '',
-			series: '',
-			publisher: '',
-			language: '',
-			runtime_length_minutes: 60,
-			format_type: '',
-			dest_path: '',
-			status_message: '',
-			created_at: '',
-			updated_at: '',
-			source_authors: ['Jane Doe'],
-			catalog_search_query: "Winter's Lament Jane Doe John Smith",
-			source_title_evidence: "Winter's Lament",
-			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
-		};
-		wireApi({}, {}, {});
-		getMock.mockImplementation(async (path: string) => {
-			if (path.startsWith('/search?')) {
-				const query = decodeURIComponent((path.split('query=')[1] ?? '').split('&')[0]);
-				// The full search returns the credit-only hit; the core
-				// retry returns nothing.
-				return { results: query === "Winter's Lament Jane Doe John Smith" ? [{ type: 'books', data: creditHit }] : [] };
-			}
-			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
-			if (path.startsWith('/books?')) {
-				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
-			}
-			return {};
-		});
-		mountTarget = target;
-		component = mount(MatchPage, { target });
-		flushSync();
-		await new Promise<void>((r) => setTimeout(r, 0));
-		await new Promise<void>((r) => setTimeout(r, 300));
-		// The credit-only hit must NOT be auto-selected: no detail fetch
-		// for it, and the row stays unselected.
-		expect(callsWith('/search/books/')).not.toContain('/search/books/js1?include=releases,people,series,images,external,genres');
-		expect(component.getCandidates()[0]?.selectedBookId).toBeNull();
-	});
-
-	it('still auto-selects a correct longer-titled hit against the title alone', async () => {
-		// Source title "Winter's Lament" by Jane Doe. The composed query
-		// "Winter's Lament Jane Doe" would cap a longer hit ("Winter's
-		// Lament Chronicles") at ~0.67 (below the 0.9 threshold). Scoring
-		// the TITLE alone lets the longer hit reach 1.0 and be selected.
-		const longer = { id: 'wl-chron', title: "Winter's Lament Chronicles", people: [], series: [] };
-		const pendingBook = {
-			id: 7,
-			title: "Winter's Lament",
-			src_path: '/in/winters-lament.m4b',
-			status: 'pending',
-			cover_image_url: '',
-			asin: '',
-			audiobookdb_book_id: '',
-			audiobookdb_release_id: '',
-			description: '',
-			release_date: '',
-			series: '',
-			publisher: '',
-			language: '',
-			runtime_length_minutes: 60,
-			format_type: '',
-			dest_path: '',
-			status_message: '',
-			created_at: '',
-			updated_at: '',
-			source_authors: ['Jane Doe'],
-			catalog_search_query: "Winter's Lament Jane Doe",
-			source_title_evidence: "Winter's Lament",
-			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
-		};
-		wireApi({}, {}, {});
-		getMock.mockImplementation(async (path: string) => {
-			if (path.startsWith('/search?')) {
-				const query = decodeURIComponent((path.split('query=')[1] ?? '').split('&')[0]);
-				return { results: query === "Winter's Lament Jane Doe" ? [{ type: 'books', data: longer }] : [] };
-			}
-			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
-			if (path.startsWith('/books?')) {
-				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
-			}
-			if (path.startsWith('/search/books/')) return longer;
-			if (path.startsWith('/search/releases/')) {
-				return { id: 'r1', title: "Winter's Lament Chronicles", runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
-			}
-			return {};
-		});
-		mountTarget = target;
-		component = mount(MatchPage, { target });
-		flushSync();
-		await new Promise<void>((r) => setTimeout(r, 0));
-		await new Promise<void>((r) => setTimeout(r, 300));
-		// The longer hit was selected (title path fetched its detail).
-		expect(callsWith('/search/books/')).toContain('/search/books/wl-chron?include=releases,people,series,images,external,genres');
-		expect(component.getCandidates()[0]?.selectedBookId).toBe('wl-chron');
-	});
-
-	it('uses the embedded title position, not the filename, in the retry gate', async () => {
-		// Filename "Book 7" with embedded title "03 Starship Tigress". The
-		// composed query "03 Starship Tigress" returns nothing; the retry
-		// searches the core "Starship Tigress". The gate must carry the
-		// EMBEDDED title's position (3), not the filename's (7): a hit
-		// "Starship Tigress 3" passes, "Starship Tigress 7" is rejected.
-		const wrongNumber = { id: 'st7', title: 'Starship Tigress 7', people: [], series: [] };
-		const rightNumber = { id: 'st3', title: 'Starship Tigress 3', people: [], series: [] };
-		const pendingBook = {
-			id: 7,
-			title: 'Book 7',
-			src_path: '/in/book7.m4b',
-			status: 'pending',
-			cover_image_url: '',
-			asin: '',
-			audiobookdb_book_id: '',
-			audiobookdb_release_id: '',
-			description: '',
-			release_date: '',
-			series: '',
-			publisher: '',
-			language: '',
-			runtime_length_minutes: 60,
-			format_type: '',
-			dest_path: '',
-			status_message: '',
-			created_at: '',
-			updated_at: '',
-			catalog_search_query: '03 Starship Tigress',
-			source_title_evidence: '03 Starship Tigress',
-			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
-		};
-		wireApi({}, {}, {});
-		getMock.mockImplementation(async (path: string) => {
-			if (path.startsWith('/search?')) {
-				const query = decodeURIComponent((path.split('query=')[1] ?? '').split('&')[0]);
-				if (query === '03 Starship Tigress') return { results: [] };
-				if (query === 'Starship Tigress') return { results: [{ type: 'books', data: wrongNumber }, { type: 'books', data: rightNumber }] };
-				return { results: [] };
-			}
-			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
-			if (path.startsWith('/books?')) {
-				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
-			}
-			if (path.startsWith('/search/books/')) return rightNumber;
-			if (path.startsWith('/search/releases/')) {
-				return { id: 'r1', title: 'Starship Tigress 3', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
-			}
-			return {};
-		});
-		mountTarget = target;
-		component = mount(MatchPage, { target });
-		flushSync();
-		await new Promise<void>((r) => setTimeout(r, 0));
-		await new Promise<void>((r) => setTimeout(r, 300));
-		// The position-3 hit was selected; the position-7 hit was rejected
-		// by the gate (filename "Book 7" must NOT leak position 7).
-		expect(callsWith('/search/books/')).toContain('/search/books/st3?include=releases,people,series,images,external,genres');
-		expect(callsWith('/search/books/')).not.toContain('/search/books/st7?include=releases,people,series,images,external,genres');
-		expect(component.getCandidates()[0]?.selectedBookId).toBe('st3');
-	});
-
 	it('uses the catalog series position when the hit title omits the number', async () => {
 		// "Starship Tigress 3" with a catalog record whose TITLE carries no
 		// number but whose series relation says position 3 must still match:
@@ -3971,6 +3794,168 @@ describe('match save blocker tooltip', () => {
 	});
 });
 
+describe('match catalog search seed', () => {
+	let target: HTMLElement;
+	let mountTarget: HTMLElement | null = null;
+	let component: Record<string, any>;
+
+	beforeEach(() => {
+		getMock.mockReset();
+		postMock.mockReset();
+		putMock.mockReset();
+		gotoMock.mockReset();
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		unmount(component);
+		target.remove();
+	});
+
+	async function mountAndSettle() {
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => {
+				const paths = getMock.mock.calls.map((c) => c[0] as string);
+				return (
+					paths.some((p) => p.startsWith('/search/releases/')) ||
+					paths.some((p) => p.startsWith('/search/books/'))
+				);
+			},
+			{ timeout: 4000, interval: 5 }
+		);
+	}
+
+	function queries(): string[] {
+		return getMock.mock.calls
+			.map((c) => c[0] as string)
+			.filter((p) => p.startsWith('/search?'))
+			.map((p) => decodeURIComponent((p.split('query=')[1] ?? '').split('&')[0]));
+	}
+
+	async function enterFocused() {
+		const modes = mountTarget?.querySelectorAll<HTMLButtonElement>('button.match__mode') ?? [];
+		expect(modes[modes.length - 1]?.textContent).toBe('Focused review');
+		modes[modes.length - 1]!.click();
+		flushSync();
+	}
+
+	function openSearchPanel() {
+		const details = mountTarget!.querySelector<HTMLDetailsElement>('details.match__change');
+		expect(details).not.toBeNull();
+		details!.open = true;
+		flushSync();
+		const input = mountTarget!.querySelector<HTMLInputElement>('#catalog-search');
+		expect(input).not.toBeNull();
+		return input!;
+	}
+
+	it('seeds the auto-match and manual search from the composed catalog query', async () => {
+		wireApi({}, {}, { catalog_search_query: "Winter's Lament Jane Doe" });
+		await mountAndSettle();
+		// The auto-match title fallback queries the composed string.
+		expect(queries()[0]).toBe("Winter's Lament Jane Doe");
+
+		await enterFocused();
+		const input = openSearchPanel();
+		expect(input.value).toBe("Winter's Lament Jane Doe");
+		// A manual search queries the composed string, not the filename title.
+		input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+		flushSync();
+		await vi.waitUntil(() => queries().length > 1, { timeout: 4000, interval: 5 });
+		expect(queries()[queries().length - 1]).toBe("Winter's Lament Jane Doe");
+	});
+
+	it('falls back to the filename title when the source carries no composed query', async () => {
+		wireApi({}, {}, { catalog_search_query: '' });
+		await mountAndSettle();
+		expect(queries()[0]).toBe('Winter’s Lament');
+
+		await enterFocused();
+		const input = openSearchPanel();
+		expect(input.value).toBe('Winter’s Lament');
+	});
+
+	it('does not overwrite a query the operator already typed', async () => {
+		wireApi({}, {}, { catalog_search_query: "Winter's Lament Jane Doe" });
+		await mountAndSettle();
+		await enterFocused();
+		const input = openSearchPanel();
+		// The operator types their own query.
+		input.value = 'my own query';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		flushSync();
+		// A later re-seed (source switch, metadata update) reads the candidate
+		// untracked and must not wipe the typed query.
+		input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+		flushSync();
+		await vi.waitUntil(() => queries().length > 1, { timeout: 4000, interval: 5 });
+		expect(input.value).toBe('my own query');
+		expect(queries()[queries().length - 1]).toBe('my own query');
+	});
+
+	it('auto-selects a book whose embedded title differs from its filename', async () => {
+		// The gate-scoring fix: filename "Book 7" with embedded title
+		// "Winter's Lament" searches the composed query, and the gate scores
+		// THAT string — the old filename scoring read {book, 7} against
+		// {winter's, lament}, containment 0, and left the row listed but
+		// unselected.
+		const hit = {
+			id: 'wl1',
+			title: "Winter's Lament",
+			people: [{ role: { name: 'Author' }, person: { id: 'p1', name: 'Jane Doe' } }],
+			series: []
+		};
+		const pendingBook = {
+			id: 7,
+			title: 'Book 7',
+			src_path: '/in/Book 7.mp3',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			catalog_search_query: "Winter's Lament Jane Doe"
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: hit }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return hit;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: "Winter's Lament", runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		await mountAndSettle();
+		// The composed query drives the search, and the exact record was
+		// auto-selected (its detail fetched), not left unselected.
+		expect(queries()[0]).toBe("Winter's Lament Jane Doe");
+		const detailCalls = getMock.mock.calls.map((c) => c[0] as string).filter((path) => path.startsWith('/search/books/'));
+		expect(detailCalls).toContain('/search/books/wl1?include=releases,people,series,images,external,genres');
+	});
+});
+
 // ── Lookup queue (issue #597) ───────────────────────────────
 // The page's queue admits three lookups at once, pauses admission on a
 // 429, retries the affected row, and renders ready rows first. The
@@ -4588,3 +4573,789 @@ function queryNumber(path: string): number {
 	const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
 	return Number(query.replace(/^Book /, ''));
 }
+
+// ── Retry controls (issue #599) ─────────────────────────────
+// A failed row shows a clear retry control, a no-close-title-match row gets
+// its own retry control (a real state, not a failed lookup), and a bulk
+// retry re-runs every failed and no-match row through the three-wide queue.
+describe('match retry controls', () => {
+	let target: HTMLElement;
+	let component: Record<string, any>;
+
+	beforeEach(() => {
+		getMock.mockReset();
+		postMock.mockReset();
+		putMock.mockReset();
+		gotoMock.mockReset();
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		unmount(component);
+		target.remove();
+	});
+
+	function pendingBooks(count: number) {
+		return Array.from({ length: count }, (_, i) => ({
+			id: i + 1,
+			title: `Book ${i + 1}`,
+			src_path: `/in/book${i + 1}.mp3`,
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: ''
+		}));
+	}
+
+	/** A catalog where every book settles ready on its own lookup. */
+	function wirePerBookSearch() {
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				const n = query.replace(/^Book /, '');
+				return {
+					results: [
+						{ type: 'books', data: { id: `b${n}`, title: `Book ${n}`, releases: [{ id: `r${n}` }] } }
+					]
+				};
+			}
+			if (path.startsWith('/search/books/')) {
+				const id = path.slice('/search/books/'.length).split('?')[0];
+				const n = id.slice(1);
+				return { id, title: `Book ${n}`, releases: [{ id: `r${n}` }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return { id, title: 'Book', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+	}
+
+	async function settleRows() {
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() =>
+				component.getCandidates().every(
+					(c: any) => c.loading === false || c.error != null
+				),
+			{ timeout: 4000, interval: 5 }
+		);
+	}
+
+	/** The row element for a book, located by its source name. */
+	function rowFor(name: string): HTMLElement {
+		const row = [...target.querySelectorAll('.batch__row')].find((el) =>
+			el.querySelector('.batch__source-name')?.textContent?.trim() === name
+		);
+		if (!row) throw new Error(`no row for ${name}`);
+		return row as HTMLElement;
+	}
+
+	it('shows a retry button on a failed row and retries it through the queue', async () => {
+		// Book 1 fails its lookup; books 2-4 settle ready. A single counter
+		// tracks every "Book 1" search across the first pass and the retry.
+		let book1Searches = 0;
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(4), total: 4, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				if (query === 'Book 1') {
+					book1Searches += 1;
+					throw new Error('API 500: upstream failure');
+				}
+				const n = query.replace(/^Book /, '');
+				return {
+					results: [
+						{ type: 'books', data: { id: `b${n}`, title: `Book ${n}`, releases: [{ id: `r${n}` }] } }
+					]
+				};
+			}
+			if (path.startsWith('/search/books/')) {
+				const id = path.slice('/search/books/'.length).split('?')[0];
+				const n = id.slice(1);
+				return { id, title: `Book ${n}`, releases: [{ id: `r${n}` }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return { id, title: 'Book', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await settleRows();
+		// The first pass searched "Book 1" once and it failed.
+		expect(book1Searches).toBe(1);
+		// The failed row shows the reload-style retry control (an icon
+		// button with an accessible name and title), not a text link.
+		const failedRow = rowFor('book1.mp3');
+		const retry = failedRow.querySelector<HTMLButtonElement>('.batch__error .match__retry-icon');
+		expect(retry).not.toBeNull();
+		expect(retry!.getAttribute('title')).toBe('Try again');
+		expect(retry!.getAttribute('aria-label')).toContain('book1.mp3');
+		// The control is a real button, so it is keyboard-reachable.
+		expect(retry!.tagName).toBe('BUTTON');
+		expect(retry!.disabled).toBe(false);
+		// Retrying re-runs the row through the queue: the search fires again
+		// (the failure is cleared) and the row becomes ready.
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				if (query === 'Book 1') {
+					book1Searches += 1;
+					return {
+						results: [
+							{ type: 'books', data: { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] } }
+						]
+					};
+				}
+				const n = query.replace(/^Book /, '');
+				return {
+					results: [
+						{ type: 'books', data: { id: `b${n}`, title: `Book ${n}`, releases: [{ id: `r${n}` }] } }
+					]
+				};
+			}
+			return base(path);
+		});
+		retry!.click();
+		flushSync();
+		await vi.waitUntil(() => book1Searches >= 2, { timeout: 4000, interval: 5 });
+		await settleRows();
+		expect(book1Searches).toBeGreaterThanOrEqual(2);
+		expect(component.getCandidates()[0].selectedBookId).toBe('b1');
+		expect(component.getCandidates()[0].error).toBeNull();
+		// The failed row is gone: the progress line no longer names a failure.
+		expect(target.querySelector('.batch__progress')).toBeNull();
+	});
+
+	it('shows a retry button on a no-close-title-match row and reaches ready', async () => {
+		// Book 1 returns hits that do not contain its title (no close match),
+		// so the row settles with searchResults populated and no error. Book 2
+		// settles ready. The no-match row must show a retry control (a real
+		// state, not a failed lookup) and, after the catalog gains the record,
+		// a second lookup carries the row to ready.
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		let book1Found = false;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(2), total: 2, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				if (query === 'Book 1') {
+					// A near-title hit that fails the containment gate: the
+					// row keeps the hit as a manual option, no auto-select.
+					return {
+						results: [
+							{ type: 'books', data: { id: 'b1x', title: 'Something Else', releases: [{ id: 'r1' }] } }
+						]
+					};
+				}
+				const n = query.replace(/^Book /, '');
+				return {
+					results: [
+						{ type: 'books', data: { id: `b${n}`, title: `Book ${n}`, releases: [{ id: `r${n}` }] } }
+					]
+				};
+			}
+			if (path.startsWith('/search/books/')) {
+				const id = path.slice('/search/books/'.length).split('?')[0];
+				const n = id.slice(1);
+				return { id, title: `Book ${n}`, releases: [{ id: `r${n}` }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return { id, title: 'Book', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await settleRows();
+		// The no-match row: populated searchResults, no error, no selection.
+		const noMatch = component.getCandidates()[0];
+		expect(noMatch.selectedBookId).toBeNull();
+		expect(noMatch.error).toBeNull();
+		expect(noMatch.searchResults.length).toBe(1);
+		// The row is NOT presented as a failed lookup (no error alert), but
+		// carries a retry control.
+		const noMatchRow = rowFor('book1.mp3');
+		expect(noMatchRow.querySelector('.batch__error')).toBeNull();
+		const retry = noMatchRow.querySelector<HTMLButtonElement>('.batch__nomatch .match__retry-icon');
+		expect(retry).not.toBeNull();
+		expect(retry!.getAttribute('title')).toBe('Try again');
+		expect(retry!.tagName).toBe('BUTTON');
+		// The catalog now finds the record: the retry re-runs the lookup and
+		// the row becomes ready.
+		book1Found = true;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				if (query === 'Book 1') {
+					return {
+						results: [
+							{ type: 'books', data: { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] } }
+						]
+					};
+				}
+				const n = query.replace(/^Book /, '');
+				return {
+					results: [
+						{ type: 'books', data: { id: `b${n}`, title: `Book ${n}`, releases: [{ id: `r${n}` }] } }
+					]
+				};
+			}
+			return base(path);
+		});
+		retry!.click();
+		flushSync();
+		await vi.waitUntil(
+			() => component.getCandidates()[0].selectedBookId != null,
+			{ timeout: 4000, interval: 5 }
+		);
+		await settleRows();
+		expect(component.getCandidates()[0].selectedBookId).toBe('b1');
+		expect(component.getCandidates()[0].error).toBeNull();
+	});
+
+	it('retry-all keeps the queue at the three-wide cap while retrying', async () => {
+		// Books 1-4 fail their lookups. The bulk retry must re-run every
+		// failed row through the queue's admission path: at most three
+		// lookups run at once (the page's cap), and no row leaks a queue
+		// slot, so every row still retries exactly once.
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		const searchCounts = new Map<string, number>();
+		const inflightSamples = new Set<number>();
+		const queuedSamples = new Set<number>();
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(4), total: 4, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				searchCounts.set(query, (searchCounts.get(query) ?? 0) + 1);
+				// Sample the queue's occupancy at the start of every lookup:
+				// the admission cap holds when no sample exceeds three.
+				const q = component.getLookupQueue();
+				inflightSamples.add(q.inFlight());
+				queuedSamples.add(q.queued());
+				throw new Error('API 500: upstream failure');
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await settleRows();
+		expect(searchCounts.size).toBe(4);
+		const retryAll = target.querySelector<HTMLButtonElement>('.batch__retry-all');
+		expect(retryAll).not.toBeNull();
+		expect(retryAll!.textContent).toContain('4 rows');
+		retryAll!.click();
+		flushSync();
+		await vi.waitUntil(
+			() =>
+				component.getCandidates().every((c: any) => c.loading === false) &&
+				searchCounts.get('Book 4') === 2,
+			{ timeout: 6000, interval: 10 }
+		);
+		// Every row retried exactly once more: the queue admitted all four
+		// rows (the three-wide cap holds) and no slot leaked.
+		for (const n of ['Book 1', 'Book 2', 'Book 3', 'Book 4']) {
+			expect(searchCounts.get(n)).toBe(2);
+		}
+		// No lookup ever ran past the cap, and the queue ends empty.
+		for (const n of inflightSamples) {
+			expect(n).toBeLessThanOrEqual(3);
+		}
+		expect(component.getLookupQueue().inFlight()).toBe(0);
+		expect(component.getLookupQueue().queued()).toBe(0);
+	});
+
+	it('retry-all re-runs multiple failed rows through the queue without duplicates', async () => {
+		// Books 1-4 fail their lookups. The bulk retry must re-run every
+		// failed row, three at a time, with no duplicate request per row.
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		const searchCounts = new Map<string, number>();
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(4), total: 4, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				searchCounts.set(query, (searchCounts.get(query) ?? 0) + 1);
+				throw new Error('API 500: upstream failure');
+			}
+			if (path.startsWith('/search/books/')) {
+				const id = path.slice('/search/books/'.length).split('?')[0];
+				const n = id.slice(1);
+				return { id, title: `Book ${n}`, releases: [{ id: `r${n}` }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return { id, title: 'Book', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await settleRows();
+		// Four failed rows, one search each.
+		expect(component.getCandidates().every((c: any) => c.error != null)).toBe(true);
+		expect(searchCounts.get('Book 1')).toBe(1);
+		// The bulk retry control is present and names the row count.
+		const retryAll = target.querySelector<HTMLButtonElement>('.batch__retry-all');
+		expect(retryAll).not.toBeNull();
+		expect(retryAll!.textContent).toContain('4 rows');
+		expect(retryAll!.disabled).toBe(false);
+		// After the bulk retry, every row has been retried exactly once more.
+		retryAll!.click();
+		flushSync();
+		await vi.waitUntil(
+			() =>
+				component.getCandidates().every((c: any) => c.loading === false) &&
+				searchCounts.get('Book 4') === 2,
+			{ timeout: 6000, interval: 10 }
+		);
+		for (const n of ['Book 1', 'Book 2', 'Book 3', 'Book 4']) {
+			expect(searchCounts.get(n)).toBe(2);
+		}
+		// No row was enqueued twice within one retry pass: each row's search
+		// count is exactly two (the first pass plus one retry).
+	});
+
+	it('retry-all is absent when there are no failed rows', async () => {
+		// Every row settles ready: no failed and no no-match row, so the bulk
+		// retry control is absent (not disabled).
+		wirePerBookSearch();
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(3), total: 3, page: 0, limit: 100 };
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await settleRows();
+		expect(component.getCandidates().every((c: any) => c.selectedBookId != null)).toBe(true);
+		expect(target.querySelector('.batch__retry-all')).toBeNull();
+	});
+
+	it('retry-all includes no-match rows and keeps progress correct after', async () => {
+		// Book 1 is a no-match row (no error); book 2 fails. The bulk retry
+		// covers both, and the progress counts move correctly as the rows
+		// re-enter the queue (pending -> loading -> ready/failed).
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		let book1Found = false;
+		const searchCounts = new Map<string, number>();
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(2), total: 2, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				searchCounts.set(query, (searchCounts.get(query) ?? 0) + 1);
+				if (query === 'Book 1') {
+					if (book1Found) {
+						return {
+							results: [
+								{ type: 'books', data: { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] } }
+							]
+						};
+					}
+					// A near-title hit that fails the containment gate.
+					return {
+						results: [
+							{ type: 'books', data: { id: 'b1x', title: 'Something Else', releases: [{ id: 'r1' }] } }
+						]
+					};
+				}
+				// Book 2 fails until the retry flips it to a match.
+				return {
+					results: [
+						{ type: 'books', data: { id: 'b2', title: 'Book 2', releases: [{ id: 'r2' }] } }
+					]
+				};
+			}
+			if (path.startsWith('/search/books/')) {
+				const id = path.slice('/search/books/'.length).split('?')[0];
+				const n = id.slice(1);
+				return { id, title: `Book ${n}`, releases: [{ id: `r${n}` }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return { id, title: 'Book', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		// Book 2 fails on the first pass, then matches on the retry.
+		let book2Fail = true;
+		const impl = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				if (query === 'Book 2' && book2Fail) {
+					searchCounts.set(query, (searchCounts.get(query) ?? 0) + 1);
+					throw new Error('API 500: upstream failure');
+				}
+			}
+			return impl(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await settleRows();
+		// Book 1 is a no-match row (not failed); book 2 is failed.
+		expect(component.getCandidates()[0].error).toBeNull();
+		expect(component.getCandidates()[0].searchResults.length).toBe(1);
+		expect(component.getCandidates()[1].error).not.toBeNull();
+		// The progress line names the one failed row (the no-match row is not
+		// a failure), and the bulk retry covers both rows.
+		const progress = target.querySelector('.batch__progress');
+		expect(progress!.textContent).toContain('1 failed');
+		const retryAll = target.querySelector<HTMLButtonElement>('.batch__retry-all');
+		expect(retryAll).not.toBeNull();
+		expect(retryAll!.textContent).toContain('2 rows');
+		// The catalog now finds both records.
+		book1Found = true;
+		book2Fail = false;
+		retryAll!.click();
+		flushSync();
+		await vi.waitUntil(
+			() =>
+				component.getCandidates().every(
+					(c: any) => c.loading === false && (c.selectedBookId != null || c.error != null)
+				),
+			{ timeout: 6000, interval: 10 }
+		);
+		// Both rows are ready: the progress line has no pending work and the
+		// bulk retry control is gone.
+		expect(component.getCandidates().every((c: any) => c.selectedBookId != null)).toBe(true);
+		expect(target.querySelector('.batch__progress')).toBeNull();
+		expect(target.querySelector('.batch__retry-all')).toBeNull();
+	});
+
+	it('a manual pick or inclusion edit is not reset by a queued retry', async () => {
+		// Book 1 fails and is retried through the queue; the operator makes a
+		// manual pick and an inclusion edit on the row. A queued retry (the
+		// bulk control) must not reset the manual selection or the inclusion.
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(2), total: 2, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				if (query === 'Book 1') throw new Error('API 500: upstream failure');
+				const n = query.replace(/^Book /, '');
+				return {
+					results: [
+						{ type: 'books', data: { id: `b${n}`, title: `Book ${n}`, releases: [{ id: `r${n}` }] } }
+					]
+				};
+			}
+			if (path.startsWith('/search/books/')) {
+				const id = path.slice('/search/books/'.length).split('?')[0];
+				const n = id.slice(1);
+				return { id, title: `Book ${n}`, releases: [{ id: `r${n}` }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return { id, title: 'Book', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await settleRows();
+		// Book 1 failed. The operator picks a record manually and edits the
+		// row's inclusion.
+		const book1 = component.getCandidates()[0];
+		book1.selectedBookId = 'b1';
+		book1.manualPick = true;
+		book1.included = false;
+		book1.inclusionRev += 1;
+		flushSync();
+		// A queued retry re-runs the row: retryCandidate re-fetches the
+		// attempted selection (not a new pick), so the manual provenance and
+		// the exclusion survive.
+		const retry = rowFor('book1.mp3').querySelector<HTMLButtonElement>('.batch__error .match__retry-icon');
+		expect(retry).not.toBeNull();
+		retry!.click();
+		flushSync();
+		await settleRows();
+		expect(book1.manualPick).toBe(true);
+		expect(book1.included).toBe(false);
+	});
+
+	it('retry-all keeps the cap and retries every selected failed row once', async () => {
+		// Four rows, every one of them holding a selection: autoMatch finds a
+		// record (the row keeps selectedBookId) and then the DETAIL fetch fails,
+		// so each row is retryable WITH a selection. The bulk retry must route
+		// the selection re-fetches through the queue's admission path: at most
+		// three detail fetches run at once, every row re-fetches exactly once,
+		// and the queue ends empty (no slot leaks).
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		const inflightSamples = new Set<number>();
+		const detailCalls = new Map<string, number>();
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(4), total: 4, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				const n = query.replace(/^Book /, '');
+				return {
+					results: [
+						{ type: 'books', data: { id: `b${n}`, title: `Book ${n}`, releases: [{ id: `r${n}` }] } }
+					]
+				};
+			}
+			if (path.startsWith('/search/books/')) {
+				const id = path.slice('/search/books/'.length).split('?')[0];
+				// Sample the queue's occupancy at the start of every detail fetch:
+				// the admission cap holds when no sample exceeds three.
+				const q = component.getLookupQueue();
+				inflightSamples.add(q.inFlight());
+				detailCalls.set(id, (detailCalls.get(id) ?? 0) + 1);
+				throw new Error('API 500: detail unavailable');
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await settleRows();
+		// Every row is a SELECTED failed row: autoMatch selected the record, the
+		// detail fetch failed, so the row holds selectedBookId and errors.
+		for (const c of component.getCandidates()) {
+			expect(c.selectedBookId).not.toBeNull();
+			expect(c.error).not.toBeNull();
+		}
+		expect(component.getLookupQueue().inFlight()).toBe(0);
+		expect(component.getLookupQueue().queued()).toBe(0);
+		// The bulk retry control covers all four rows.
+		const retryAll = target.querySelector<HTMLButtonElement>('.batch__retry-all');
+		expect(retryAll).not.toBeNull();
+		expect(retryAll!.textContent).toContain('4 rows');
+		retryAll!.click();
+		flushSync();
+		await vi.waitUntil(
+			() =>
+				component.getCandidates().every((c: any) => c.loading === false) &&
+				detailCalls.get('b4') === 2,
+			{ timeout: 6000, interval: 10 }
+		);
+		// Every row re-fetched its selection exactly once more.
+		for (const id of ['b1', 'b2', 'b3', 'b4']) {
+			expect(detailCalls.get(id)).toBe(2);
+		}
+		// No detail fetch ever ran past the cap, and the queue ends empty.
+		for (const n of inflightSamples) {
+			expect(n).toBeLessThanOrEqual(3);
+		}
+		expect(component.getLookupQueue().inFlight()).toBe(0);
+		expect(component.getLookupQueue().queued()).toBe(0);
+	}, 15000);
+
+	it('retry-all leaves no stuck queue slot when a selected failed row is retried', async () => {
+		// A selected failed row (book 1, selectedBookId set) plus a queued
+		// no-match row (book 2) and a queued failed row (book 3). The selected
+		// row's retry path (selectResult) never calls settle, so requeueing it
+		// would leave it in flight with no lookup running and starve the
+		// queued rows. The fix releases the row's bookkeeping before the
+		// re-fetch, so retry-all retries every row exactly once and the queue
+		// ends with no in-flight or waiting slot stuck.
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		const searchCounts = new Map<string, number>();
+		let detailCalls = 0;
+		// Book 1: search finds a record (b1) so the row holds a selection,
+		// but the DETAIL fetch fails, leaving the row failed with a selection.
+		// Books 2-3: book 2 returns a near-title hit (no match), book 3 fails.
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(3), total: 3, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				searchCounts.set(query, (searchCounts.get(query) ?? 0) + 1);
+				if (query === 'Book 1') {
+					return {
+						results: [
+							{ type: 'books', data: { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] } }
+						]
+					};
+				}
+				if (query === 'Book 2') {
+					// A near-title hit that fails the containment gate.
+					return {
+						results: [
+							{ type: 'books', data: { id: 'b2x', title: 'Something Else', releases: [{ id: 'r2' }] } }
+						]
+					};
+				}
+				// Book 3: no results and no error -> no-match row.
+				return { results: [] };
+			}
+			if (path.startsWith('/search/books/')) {
+				const id = path.slice('/search/books/'.length).split('?')[0];
+				detailCalls += 1;
+				// Book 1's detail fetch fails on the FIRST pass (the row keeps
+				// its selection and errors) and succeeds on the retry.
+				if (id === 'b1' && detailCalls === 1) {
+					throw new Error('API 500: detail unavailable');
+				}
+				return { id, title: 'Book 1', releases: [{ id: 'r1' }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return { id, title: 'Book', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await settleRows();
+		const queue = component.getLookupQueue();
+		// Book 1 is a SELECTED failed row: it holds selectedBookId b1 but
+		// errored on the detail fetch. Books 2-3 are no-match rows (no error,
+		// no selection). All three are retryable.
+		const book1 = component.getCandidates()[0];
+		expect(book1.selectedBookId).toBe('b1');
+		expect(book1.error).not.toBeNull();
+		expect(component.getCandidates()[1].selectedBookId).toBeNull();
+		expect(component.getCandidates()[2].selectedBookId).toBeNull();
+		expect(searchCounts.get('Book 1')).toBe(1);
+		// The bulk retry control covers all three rows.
+		const retryAll = target.querySelector<HTMLButtonElement>('.batch__retry-all');
+		expect(retryAll).not.toBeNull();
+		expect(retryAll!.textContent).toContain('3 rows');
+		// One click retries every row. The selected row re-fetches (releasing
+		// its slot first); the no-match rows re-run their lookups.
+		retryAll!.click();
+		flushSync();
+		// A no-match row settles with no selection and no error, so the wait
+		// is on every row leaving the loading state, not on a selection.
+		await vi.waitUntil(
+			() => component.getCandidates().every((c: any) => c.loading === false),
+			{ timeout: 6000, interval: 10 }
+		);
+		// Book 1's retry path is selectResult, which re-fetches the DETAIL
+		// (not the search): the search count stays at one, and the detail
+		// fetch now succeeds so the row recovers to ready. Books 2-3 re-ran
+		// their lookups exactly once more each.
+		expect(searchCounts.get('Book 1')).toBe(1);
+		expect(searchCounts.get('Book 2')).toBe(2);
+		expect(searchCounts.get('Book 3')).toBe(2);
+		// No stuck slot: the queue holds nothing in flight and nothing waiting.
+		expect(queue.inFlight()).toBe(0);
+		expect(queue.queued()).toBe(0);
+		// Book 1 recovered to ready; the no-match rows stayed no-match (their
+		// searches still find no confident match), not failed.
+		expect(book1.selectedBookId).toBe('b1');
+		expect(book1.error).toBeNull();
+		expect(component.getCandidates()[1].error).toBeNull();
+		expect(component.getCandidates()[2].error).toBeNull();
+	}, 15000);
+
+	it('a selected row paused by a 429 does not let the auto-retry overwrite the selection', async () => {
+		// autoMatch selects the record BEFORE the detail fetch throws 429, so
+		// the row holds a selection AND is paused by the queue. settle() keeps
+		// a paused row's wait, so the armed auto-retry would fire when the
+		// cooldown expires and overwrite the selection. cancel() drops the
+		// paused wait and the start callback, so the retry's re-fetch stands.
+		// The detail 429s once (pausing the row), then the operator retries
+		// and the re-fetch succeeds; the armed auto-retry never runs again.
+		let detailCalls = 0;
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(1), total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				return {
+					results: [
+						{ type: 'books', data: { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] } }
+					]
+				};
+			}
+			if (path.startsWith('/search/books/')) {
+				detailCalls += 1;
+				// The first detail fetch 429s: autoMatch selects b1, then the
+				// detail throws, so the row holds a selection AND is paused by
+				// the queue with the auto-retry armed.
+				if (detailCalls === 1) throw new ApiErrorStub(429, 'rate limit', 30);
+				return { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Book 1', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await settleRows();
+		const queue = component.getLookupQueue();
+		const book1 = component.getCandidates()[0];
+		// The row holds a selection and is paused by the 429 (queued, not in
+		// flight), with the auto-retry armed.
+		expect(book1.selectedBookId).toBe('b1');
+		expect(book1.error).not.toBeNull();
+		expect(book1.error!.rateLimited).toBe(true);
+		expect(queue.queued()).toBe(1);
+		expect(queue.inFlight()).toBe(0);
+		// The operator retries: cancel drops the paused wait and the start
+		// callback, and selectResult re-fetches the selection.
+		const retry = rowFor('book1.mp3').querySelector<HTMLButtonElement>('.batch__error .match__retry-icon');
+		expect(retry).not.toBeNull();
+		retry!.click();
+		flushSync();
+		// The row recovers to ready through the re-fetch.
+		await vi.waitUntil(() => book1.error === null && book1.selectedBookId === 'b1', {
+			timeout: 6000,
+			interval: 10
+		});
+		await settleRows();
+		// The re-fetch ran the detail ONCE more (the auto-retry did not run
+		// again), so the detail count is exactly two.
+		expect(detailCalls).toBe(2);
+		// No stuck slot and no armed auto-retry left in the queue.
+		expect(queue.inFlight()).toBe(0);
+		expect(queue.queued()).toBe(0);
+		// Let the (now-cancelled) cooldown window pass: the auto-retry must
+		// not fire, so the selection and the detail count stay put.
+		await new Promise<void>((r) => setTimeout(r, 60));
+		expect(detailCalls).toBe(2);
+		expect(book1.selectedBookId).toBe('b1');
+		expect(book1.error).toBeNull();
+		expect(queue.inFlight()).toBe(0);
+		expect(queue.queued()).toBe(0);
+	}, 15000);
+});

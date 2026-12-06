@@ -534,6 +534,26 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf("update book: %v", err))
 			return
 		}
+		// A source-path rewrite names a DIFFERENT file, so the row's
+		// stored source snapshot (ASIN, authors, embedded title) belongs
+		// to the OLD path: Match reads book_source_metadata by book_id
+		// alone, so the stale evidence would surface under the new path.
+		// Delete it with the rewrite under the same per-book lock, and
+		// re-probe the new source so the row gains evidence for the file
+		// it now names (finding: a stored snapshot must not be shown for
+		// a book whose src_path no longer names the file that was probed).
+		if req.SrcPath != nil {
+			if _, derr := h.svc.DB.Exec("DELETE FROM book_source_metadata WHERE book_id = ?", bookID); derr != nil {
+				log.Printf("update book %d: src_path rewritten — invalidate source metadata: %v", bookID, derr)
+			}
+			h.svc.registerProbeWaiter(bookID)
+			stalePath := resolveSymlinkedDir(*req.SrcPath)
+			probedPath := stalePath
+			if resolved, rerr := filepath.EvalSymlinks(stalePath); rerr == nil {
+				probedPath = resolved
+			}
+			h.probeSource(r.Context(), probeTarget{id: bookID, srcPath: stalePath, probedPath: probedPath}, time.Now().Add(maxSourceMetadataBatchBudget))
+		}
 	}
 
 	if req.Authors != nil || req.Narrators != nil {
@@ -808,6 +828,32 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 			} else {
+				// A REUSED pending row (the index still maps it, its
+				// stored path is unchanged, and it is still pending). A
+				// MIGRATED row can carry no book_source_metadata and no
+				// in-flight waiter: re-adding it would return the row's
+				// ID without probing it, and the import would open Match
+				// with no source ASIN or author evidence. Register one
+				// probe for that row before releasing the intake lock
+				// (finding: probe reused pending books with no snapshot);
+				// rows WITH a snapshot and rows whose probe is already in
+				// flight keep the immediate-reuse behavior.
+				var hasSnapshot int
+				if err := h.svc.DB.QueryRow(
+					"SELECT COUNT(*) FROM book_source_metadata WHERE book_id = ?", book.ID,
+				).Scan(&hasSnapshot); err != nil {
+					runInsertFailure(http.StatusInternalServerError, "count source metadata: %v", err)
+					return
+				}
+				if hasSnapshot == 0 && h.svc.probeWaitersFor([]int64{book.ID}) == nil {
+					h.svc.registerProbeWaiter(book.ID)
+					reusePath := intakeSrcPath
+					reuseProbed := reusePath
+					if resolved, rerr := filepath.EvalSymlinks(reusePath); rerr == nil {
+						reuseProbed = resolved
+					}
+					pendingProbes = append(pendingProbes, probeTarget{id: book.ID, srcPath: reusePath, probedPath: reuseProbed})
+				}
 				responseIDs = append(responseIDs, book.ID)
 				continue
 			}
@@ -938,7 +984,11 @@ type probeTarget struct {
 // canceled) must not occupy a slot the moment one opens — a backlog of
 // expired probes would otherwise keep every slot busy with rows whose
 // extraction was never going to run (finding R13).
-func (s *Services) acquireProbeSlot(ctx context.Context) {
+// acquireProbeSlot takes one unit of the shared probe semaphore, creating
+// it on first use. It reports whether it TOOK the token: a canceled wait
+// (client disconnect, expired request) takes nothing, so the caller must
+// not release one it never acquired (finding R13).
+func (s *Services) acquireProbeSlot(ctx context.Context) bool {
 	s.probeMu.Lock()
 	if s.probeSem == nil {
 		s.probeSem = make(chan struct{}, intakeProbeConcurrency)
@@ -947,7 +997,9 @@ func (s *Services) acquireProbeSlot(ctx context.Context) {
 	s.probeMu.Unlock()
 	select {
 	case sem <- struct{}{}:
+		return true
 	case <-ctx.Done():
+		return false
 	}
 }
 
@@ -1041,9 +1093,17 @@ func (h *Handler) probeSource(ctx context.Context, target probeTarget, metadataD
 	// was never going to run — an expired batch (or a canceled request)
 	// writes its degraded row and its audit record WITHOUT taking a slot,
 	// so a backlog cannot keep every slot busy with dead rows.
-	expired := !time.Now().Before(metadataDeadline)
-	if !expired {
-		h.svc.acquireProbeSlot(ctx)
+	//
+	// The wait is bounded by the batch deadline itself (finding: the
+	// deadline must apply while waiting): a probe that joins the wait just
+	// before the deadline must not occupy a slot past it and start a fresh
+	// 30-second extraction. A canceled or deadline-exhausted wait takes
+	// nothing, so the degraded path runs WITHOUT releasing a token it
+	// never acquired.
+	slotCtx, stopSlot := context.WithDeadline(ctx, metadataDeadline)
+	acquired := h.svc.acquireProbeSlot(slotCtx)
+	stopSlot()
+	if acquired {
 		defer h.svc.releaseProbeSlot()
 	}
 	if h.svc.ProbeStarted != nil {
@@ -1052,7 +1112,7 @@ func (h *Handler) probeSource(ctx context.Context, target probeTarget, metadataD
 	if h.svc.ProbeHold != nil {
 		<-h.svc.ProbeHold(target.id)
 	}
-	if expired {
+	if !acquired || !time.Now().Before(metadataDeadline) {
 		log.Printf("source metadata for book %d: batch budget exhausted, extraction skipped", target.id)
 		h.persistSourceMetadata(target.id, audio.DegradedSourceMetadata("batch wall-clock budget exhausted; extraction not run"), target.probedPath)
 		h.svc.ProcessingSvc.RecordBookAction(target.id, "import", target.srcPath)
@@ -1069,8 +1129,17 @@ func (h *Handler) probeSource(ctx context.Context, target probeTarget, metadataD
 	// R5): a rewrite landing before the publish invalidates the results.
 	h.attachSourceCover(ctx, target.id, target.srcPath, target.probedPath)
 	extractCtx, cancel := context.WithDeadline(ctx, metadataDeadline)
-	h.attachSourceMetadata(extractCtx, target.id, target.srcPath, target.probedPath)
+	snap := h.attachSourceMetadata(extractCtx, target.id, target.srcPath, target.probedPath)
 	cancel()
+	// Re-publish under the row's stored spelling: the guarded statement
+	// above binds the probed spelling, and an unchanged symlink
+	// (link.m4b → real.m4b) validates the pre-check (EvalSymlinks agrees)
+	// yet misses the statement's exact-match WHERE — zero rows land and
+	// Match has no source ASIN or author evidence. Re-read the row's
+	// current src_path and bind THAT to the same guarded write: the
+	// pre-check already proved the stored spelling names the source that
+	// was read, and a later rewrite still fails the WHERE.
+	h.publishSnapshotUnderStoredPath(target.id, snap, target.probedPath)
 	h.svc.ProcessingSvc.RecordBookAction(target.id, "import", target.srcPath)
 }
 
@@ -1144,7 +1213,11 @@ func (h *Handler) attachSourceCover(ctx context.Context, bookID int64, srcPath, 
 	dest := filepath.Join(h.svc.CoversDir, name)
 	extractCtx, cancel := context.WithTimeout(ctx, sourceCoverTimeout)
 	defer cancel()
-	if err := audio.ExtractCover(extractCtx, h.svc.FFmpeg, srcPath, dest); err != nil {
+	// Read the CAPTURED TARGET (probedPath), not the mutable name: a
+	// rewrite of the name to a different target mid-extraction would
+	// otherwise open the wrong file while the publish guards compare the
+	// captured spelling.
+	if err := audio.ExtractCover(extractCtx, h.svc.FFmpeg, probedPath, dest); err != nil {
 		if !errors.Is(err, audio.ErrNoCover) {
 			log.Printf("extract source cover for book %d: %v", bookID, err)
 		}
@@ -1200,7 +1273,15 @@ func (h *Handler) attachSourceCover(ctx context.Context, bookID int64, srcPath, 
 // probed spelling (or a symlinked equivalent) — an UpdateBook rewrite
 // landing before the persist moves the book to another source and the
 // snapshot belongs to the OLD path (finding R5).
-func (h *Handler) attachSourceMetadata(ctx context.Context, bookID int64, srcPath, probedPath string) {
+//
+// It returns the snapshot it produced (nil only when nothing was read),
+// so the caller can re-publish the SAME snapshot under the row's stored
+// spelling when the guarded statement's exact-match WHERE rejects the
+// probed spelling — an unchanged symlink link.m4b → real.m4b validates
+// the pre-check (EvalSymlinks agrees) yet misses the WHERE and would
+// otherwise leave Match with no source ASIN or author evidence (finding:
+// unchanged symlink sources persist their metadata).
+func (h *Handler) attachSourceMetadata(ctx context.Context, bookID int64, srcPath, probedPath string) *audio.SourceMetadata {
 	// Fast path: an indexed folder's snapshot is already stored in the
 	// source index — reuse it and skip the ffprobe pass entirely. Gated on
 	// the LIVE flag: after a toggle-off the rows survive, so the live
@@ -1210,7 +1291,7 @@ func (h *Handler) attachSourceMetadata(ctx context.Context, bookID int64, srcPat
 		if snap := h.storedIndexMetadata(srcPath); snap != nil {
 			log.Printf("attach source metadata for book %d: reusing indexed snapshot for %s", bookID, srcPath)
 			h.persistSourceMetadata(bookID, snap, probedPath)
-			return
+			return snap
 		}
 	}
 	var snap *audio.SourceMetadata
@@ -1218,13 +1299,20 @@ func (h *Handler) attachSourceMetadata(ctx context.Context, bookID int64, srcPat
 	if h.svc.FFprobe == "" {
 		snap = audio.DegradedSourceMetadata("ffprobe binary unavailable; extraction not run")
 	} else {
-		snap, err = audio.ExtractSourceMetadata(ctx, h.svc.FFprobe, srcPath, srcPath, "unknown", nil, nil)
+		// Read the CAPTURED TARGET (probedPath), not the mutable name:
+		// intake recorded probedPath as the spelling the guards validate,
+		// and a rewrite of the name to a different target mid-extraction
+		// would otherwise read the wrong file while the publish guards
+		// compare the captured spelling. srcName stays the source's
+		// identity (the ASIN filename fallback and naming evidence).
+		snap, err = audio.ExtractSourceMetadata(ctx, h.svc.FFprobe, srcPath, probedPath, "unknown", nil, nil)
 		if err != nil || snap == nil {
 			log.Printf("extract source metadata for book %d: %v", bookID, err)
 			snap = audio.DegradedSourceMetadata(fmt.Sprintf("extraction failed: %v", err))
 		}
 	}
 	h.persistSourceMetadata(bookID, snap, probedPath)
+	return snap
 }
 
 // storedIndexMetadata returns the index's stored snapshot for srcPath when
@@ -1467,6 +1555,38 @@ func (h *Handler) persistSourceMetadata(bookID int64, snap *audio.SourceMetadata
 		log.Printf("persist source metadata for book %d: src_path moved before persist; snapshot kept for the old path only", bookID)
 		return
 	}
+}
+
+// publishSnapshotUnderStoredPath re-publishes an extraction's snapshot
+// under the row's CURRENT stored spelling (finding: unchanged symlink
+// sources). persistSourceMetadata's guarded statement binds the PROBED
+// spelling, and an unchanged symlink row (link.m4b → real.m4b) validates
+// the pre-check (EvalSymlinks agrees) yet misses the statement's
+// exact-match WHERE — zero rows land and Match has no source ASIN or
+// author evidence. This variant re-reads the row's current src_path and
+// binds THAT to the same guarded write: the pre-check already proved the
+// stored spelling names the source that was read, and a later rewrite
+// still fails the WHERE.
+func (h *Handler) publishSnapshotUnderStoredPath(bookID int64, snap *audio.SourceMetadata, probedPath string) {
+	if snap == nil {
+		return
+	}
+	var current string
+	if err := h.svc.DB.QueryRow("SELECT src_path FROM books WHERE id = ?", bookID).Scan(&current); err != nil {
+		log.Printf("persist source metadata for book %d: read stored path: %v", bookID, err)
+		return
+	}
+	if current == "" || current == probedPath {
+		return // the row vanished, or the guarded statement already landed it
+	}
+	// The stored spelling must still name the source that was read. The
+	// symlink-aware comparison decides; a rewrite to ANOTHER file leaves
+	// the snapshot unpersisted (the old-path result).
+	if !stillAtProbedPath(current, probedPath) {
+		log.Printf("persist source metadata for book %d: src_path moved before persist; snapshot kept for the old path only", bookID)
+		return
+	}
+	h.persistSourceMetadata(bookID, snap, current)
 }
 
 // audioExtensions are the containers a single-file source may use. Only these

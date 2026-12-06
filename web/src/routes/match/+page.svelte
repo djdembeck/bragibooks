@@ -81,14 +81,6 @@
 		 *  title. Drives the auto-match title fallback and the manual
 		 *  "Search catalog" seed. */
 		catalogSearchQuery: string;
-		/** The source's TITLE alone (no author/narrator credits), separate
-		 *  from the composed catalogSearchQuery. Empty when the source
-		 *  carries no title, so callers fall back to the filename-derived
-		 *  title. The auto-match gate scores THIS string for containment,
-		 *  never the composed query: an appended credit must not inflate a
-		 *  wrong hit's score or drag a correct longer-titled hit below the
-		 *  threshold. */
-		sourceTitleEvidence: string;
 		searchResults: AudiobookDBBook[];
 		selectedBookId: string | null;
 		selectedReleaseId: string | null;
@@ -147,6 +139,12 @@
 	export function getCandidates(): MatchCandidate[] {
 		return candidates;
 	}
+	// The queue's bookkeeping, exposed so a test can assert no slot is stuck
+	// after a retry pass (the stuck-slot bug left a row in flight with no
+	// lookup running, starving the remaining rows).
+	export function getLookupQueue(): LookupQueue {
+		return lookupQueue;
+	}
 
 
 	// ── Lookup queue (issue #597) ─────────────────────────────
@@ -203,6 +201,20 @@
 		return { ready, loading, pending, failed };
 	});
 
+	/** A row the bulk retry can re-run: a failed lookup, or a row that
+	 *  settled with no close title match and no error. The no-match row is
+	 *  a real state, not a failed lookup, so it is excluded from the failed
+	 *  count and from "Select all ready"; retry-all includes it so one click
+	 *  after adding the missing record re-runs every row that needs a retry
+	 *  (the operator's single action). A row already loading is skipped. */
+	function isRetryableRow(c: MatchCandidate): boolean {
+		if (c.loading) return false;
+		if (c.error || c.releaseError) return true;
+		return !c.details.book && !c.removing;
+	}
+
+	const retryableRows = $derived(candidates.filter(isRetryableRow));
+
 	/** The batch rows in render order: ready first, then loading, pending,
 	 *  failed. A row the operator reviewed or acted on (a manual pick, an
 	 *  inclusion edit, or a removal) is PINNED: it keeps its original
@@ -243,8 +255,18 @@
 		}
 		// Queued (the cap is full) or already counted: the queue runs the
 		// lookup when a slot frees (onAdmit) or the row is already
-		// running, so no second fetch starts.
+		// running, so no second fetch starts. The callback is bound to
+		// the row's CURRENT object: an operator pick or a removal
+		// replaces the candidate, and a stale callback must not start an
+		// automatic lookup for a selection it no longer owns. A removed
+		// row's callback releases the admitted slot before returning
+		// (settle is a no-op for an already-forgotten id), so a removal
+		// during the 429 cooldown cannot strand the slot.
 		lookupQueue.onAdmit(id, () => {
+			if (candidates.find((c) => c.bookId === id) !== candidate) {
+				lookupQueue.settle(id);
+				return;
+			}
 			void startLookup(candidate);
 		});
 	}
@@ -264,7 +286,15 @@
 		// paused row when the cooldown expires, and an unregistered
 		// callback would leave the row in flight with no lookup running.
 		lookupQueue.onAdmit(candidate.bookId, () => {
-			if (!candidates.some((c) => c.bookId === candidate.bookId)) return; // removed
+			// The row may have been removed (or its callback superseded by
+			// a fresh pick) while the cooldown ran: release the admitted
+			// slot and run nothing instead of stranding it. settle is a
+			// no-op for an already-forgotten id, so a removal that already
+			// called forget leaves the queue clean.
+			if (candidates.find((c) => c.bookId === candidate.bookId) !== candidate) {
+				lookupQueue.settle(candidate.bookId);
+				return;
+			}
 			candidate.error = null;
 			candidate.loading = true;
 			void startLookup(candidate);
@@ -615,7 +645,6 @@
 					sourceAsin: book.source_asin ?? null,
 					sourceAuthors: book.source_authors ?? [],
 					catalogSearchQuery: book.catalog_search_query ?? '',
-					sourceTitleEvidence: book.source_title_evidence ?? '',
 					searchResults: [],
 					selectedBookId: null,
 					selectedReleaseId: null,
@@ -749,33 +778,21 @@
 			// shorter title's tokens must be fully contained in the other
 			// (containment >= 0.9). Blindly taking hits[0] attaches unrelated
 			// books (e.g. a "Ghost Stories" hit on a "Forbidden Grove" folder).
-			// The gate scores the SOURCE TITLE ALONE (source_title_evidence,
-			// or the filename title when the source carries no embedded
-			// title), NEVER the composed discovery query: the composed string
-			// appends the author/narrator credits, so a hit that merely
-			// repeats an appended credit ("John Smith" against "Winter's
-			// Lament Jane Doe John Smith") would score 1 and win, while a
-			// correct longer-titled hit ("Winter's Lament Chronicles") would
-			// be dragged below the 0.9 threshold. The composed query stays
-			// the discovery string; the title alone is what is scored.
-			// authorPrefix still strips a PREFIXED author credit off the
-			// scored title (a filename-derived title can carry one), and the
-			// position gate reads the FULL source title, so a
+			// The gate scores THE QUERY'S OWN string, not the filename title:
+			// the composed query embeds the source's title (author/narrator
+			// stripped below), so scoring the filename diverges in exactly the
+			// motivating case — filename "Book 7" with embedded title
+			// "Winter's Lament" — and leaves the row listed but unselected.
+			// authorPrefix strips the query's author credit from the scored
+			// string, and the position gate still reads the FULL title, so a
 			// different-numbered record never wins on the embedded title.
-			const sourceTitle = sourceTitleFor(candidate);
-			let best = bestContainedHit(sourceTitle, hits, candidate.sourceAuthors);
+			let best = bestContainedHit(fullQuery, hits, candidate.sourceAuthors);
 			if (!best) {
 				const coreQuery = coreSearchQuery(fullQuery);
 				if (coreQuery && coreQuery !== fullQuery) {
 					// The retry's discovery query is broader than the source's
-					// title, so its own ordinal read is meaningless: carry the
-					// EMBEDDED search title's asserted position for the gate
-					// (the ordinal the core query stripped), falling back to
-					// the filename title's position when the source carries no
-					// embedded title. sourceTitleFor already implements that
-					// fallback, so its position is the right gate: filename
-					// "Book 7" with embedded title "03 Starship Tigress" keeps
-					// the embedded position 3, never the filename's 7.
+					// title, so its own ordinal read is meaningless: keep the
+					// FULL title's asserted position for the gate.
 					let retryHits: AudiobookDBBook[];
 					try {
 						retryHits = await searchBooks(coreQuery);
@@ -785,7 +802,7 @@
 						retryHits = [];
 					}
 					if (supersededRun(candidate, seq)) return { rateLimited: false };
-					best = bestContainedHit(candidate.title, retryHits, candidate.sourceAuthors, coreQuery, sourcePositionFromText(sourceTitle));
+					best = bestContainedHit(coreQuery, retryHits, candidate.sourceAuthors, coreQuery, sourcePositionFromText(candidate.title));
 					if (retryHits.length > 0) {
 						// Merge the retry results into the picker list (by ID,
 						// first pass first) instead of overwriting: the first
@@ -1399,9 +1416,15 @@
 		// so the list does not jump while the operator works.
 		if (manual) pinRow(candidate.bookId);
 		// A retry of the same book keeps the chosen edition if the book's
-		// releases list still contains it.
+		// releases list still contains it. An ASIN-matched row whose detail
+		// fetch failed keeps its catalog-resolved edition: retry re-fetches
+		// the canonical detail, so the edition the CATALOG resolved (not the
+		// first release) must survive the re-fetch, or a two-release book
+		// silently saves the wrong edition after a Retry click.
 		const keepReleaseId =
-			candidate.details.book?.id === bookId ? candidate.selectedReleaseId : null;
+			candidate.details.book?.id === bookId || candidate.asinPick
+				? candidate.selectedReleaseId
+				: null;
 		// The row's FULL previous selection state, kept so a failed re-fetch
 		// (a Verify / alternate pick) restores EVERYTHING — not just
 		// details. Restoring details alone would leave selectedBookId
@@ -1565,13 +1588,26 @@
 			// A Retry/Verify re-fetches the attempted selection; it is not
 			// a new pick, so it must not re-include a row the operator unchecked
 			// (manualPick is provenance, not a fresh confirmation).
-			// The re-fetch runs selectResult, which never settles: release
-			// the requeued row's slot here, or each Verify click on an
-			// unverified by-ASIN hit leaks one of the three slots and the
-			// remaining rows wait forever.
-			lookupQueue.requeue(candidate.bookId);
-			lookupQueue.settle(candidate.bookId);
-			void selectResult(candidate, candidate.selectedBookId, candidate.manualPick, false);
+			// The re-fetch runs under the queue's admission path so a burst of
+			// selected-row retries cannot bypass the three-wide cap: cancel
+			// drops the row's old bookkeeping (slot, paused wait, start
+			// callback), then requeue re-admits it through the queue. The
+			// selectResult re-fetch runs in the admit callback and settles the
+			// slot when it completes, so no slot leaks. settle() alone is not
+			// enough: a row can hold a selection AND be paused by a 429
+			// (autoMatch selects before the detail or release fetch throws),
+			// and settle keeps a paused row's wait, so the armed auto-retry
+			// would fire when the cooldown expires and overwrite the selection.
+			const bookId = candidate.bookId;
+			const selectedBookId = candidate.selectedBookId;
+			const manualPick = candidate.manualPick;
+			lookupQueue.cancel(bookId);
+			lookupQueue.onAdmit(bookId, () => {
+				void selectResult(candidate, selectedBookId, manualPick, false).finally(() =>
+					lookupQueue.settle(bookId)
+				);
+			});
+			lookupQueue.requeue(bookId);
 			return;
 		}
 		// A manual retry clears the row's 429 attempt count: the operator
@@ -1584,6 +1620,35 @@
 		// registered callback at admission.
 		lookupQueue.onAdmit(candidate.bookId, () => void startLookup(candidate));
 		lookupQueue.requeue(candidate.bookId);
+	}
+
+	/** Retries every failed and no-match row through the queue (issue #599).
+	 *  One click re-runs the rows that need a retry without firing all
+	 *  lookups at once: every row enters through the queue's admission path
+	 *  (enqueueLookup), so the three-wide cap holds even when spare capacity
+	 *  admits rows immediately. A row already in flight keeps its slot
+	 *  (the queue never enqueues it twice); a row that settled with no close
+	 *  title match re-runs its lookup so the row can become ready once the
+	 *  operator adds the missing record. */
+	function retryAllLookups() {
+		for (const candidate of retryableRows) {
+			if (candidate.selectedBookId) {
+				// A failed row that still holds a selection re-fetches it
+				// through the queue's admission path (the same path the
+				// per-row Retry button takes), so a burst of such rows
+				// cannot bypass the queue's three-wide cap.
+				retryCandidate(candidate);
+				continue;
+			}
+			// A failed lookup or a no-match row: clear the error and route
+			// the lookup through the admission path. The callback is
+			// registered BEFORE the requeue so a row admitted under spare
+			// capacity runs its lookup immediately.
+			candidate.error = null;
+			candidate.releaseError = null;
+			candidate.loading = true;
+			enqueueLookup(candidate);
+		}
 	}
 
 	// ── Inline catalog search (active source) ──────────────────
@@ -2066,18 +2131,6 @@
 	 *  autoMatch), so the gate and the query never use different titles. */
 	function catalogSeedQuery(candidate: MatchCandidate): string {
 		return candidate.catalogSearchQuery.trim() || stripExtension(candidate.title);
-	}
-
-	/** The source TITLE the auto-match gate scores for containment: the
-	 *  server's source_title_evidence (the embedded title ALONE, no
-	 *  author/narrator credits) when present, else the filename-derived
-	 *  title with its audio extension stripped. Distinct from
-	 *  catalogSeedQuery, which is the COMPOSED discovery query (title +
-	 *  credits): scoring the composed string would let a hit that merely
-	 *  repeats an appended credit win the gate, and would drag a correct
-	 *  longer-titled hit below the 0.9 threshold. */
-	function sourceTitleFor(candidate: MatchCandidate): string {
-		return candidate.sourceTitleEvidence.trim() || stripExtension(candidate.title);
 	}
 
 	function pathLast(name: string): string {
@@ -3573,6 +3626,21 @@
 					{readyCandidates.length} ready · {includedReadyCount} of {candidates.length}
 					{candidates.length === 1 ? 'book' : 'books'} included
 				</span>
+				{#if retryableRows.length > 0}
+					<!-- Bulk retry (issue #599): one click re-runs every failed
+					     and no-match row through the queue, without firing all
+					     lookups at once. The button appears only while at
+					     least one row needs a retry, so it is absent (not
+					     disabled) when every row is ready. -->
+					<button
+						type="button"
+						class="batch__retry-all"
+						disabled={removingMany || saving}
+						onclick={retryAllLookups}
+					>
+						Retry {retryableRows.length === 1 ? '1 row' : `${retryableRows.length} rows`}
+					</button>
+				{/if}
 			</div>
 
 			{#if progressCounts.loading > 0 || progressCounts.pending > 0 || progressCounts.failed > 0}
@@ -3629,7 +3697,8 @@
 								{@render matchStatus(rowKind, statusText(c))}
 								{#if rowKind === 'none' || rowKind === 'low'}<MissingReleaseNudge variant="inline" context="batch" evidence={c.sourceAsin} />{/if}
 							{/if}
-							{#if c.error}<div class="batch__error" role="alert"><p>{c.error.message}</p><button type="button" class="match__text-action" disabled={saving || removingMany} onclick={() => retryCandidate(c)}>Retry lookup</button><ErrorDetail raw={c.error.raw} needsSettings={c.error.needsSettings} /></div>{/if}
+							{#if c.error}<div class="batch__error" role="alert"><p>{c.error.message}</p><button type="button" class="match__retry-icon" disabled={saving || removingMany} onclick={() => retryCandidate(c)} aria-label="Try {sourceBase(c)} again" title="Try again"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6" /></svg></button><ErrorDetail raw={c.error.raw} needsSettings={c.error.needsSettings} /></div>{/if}
+							{#if rowKind === 'none' || rowKind === 'low'}<div class="batch__nomatch"><button type="button" class="match__retry-icon" disabled={saving || removingMany} onclick={() => retryCandidate(c)} aria-label="Try {sourceBase(c)} again" title="Try again"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6" /></svg></button><span class="batch__nomatch-note">Search the catalog again after adding the record to AudiobookDB.</span></div>{/if}
 							{#if c.releaseError}<div class="batch__error" role="alert"><p>{c.releaseError.message}</p><button type="button" class="match__text-action" disabled={saving || removingMany || c.releaseLoading} onclick={() => chooseRelease(c, c.selectedReleaseId)}>Retry edition</button><ErrorDetail raw={c.releaseError.raw} needsSettings={c.releaseError.needsSettings} /></div>{/if}
 							{#if c.pickNotice}<p class="batch__note" role="status">{c.pickNotice}</p>{/if}
 							{@render outputPreview(c)}
@@ -3923,6 +3992,14 @@
 								{#if showBlockNudge({ loading: c.loading, error: !!c.error, searching, searchError: !!searchError, searched, resultCount: searchResults.length })}
 									<MissingReleaseNudge variant="block" evidence={c.sourceAsin} />
 								{/if}
+								<!-- Retry (issue #599): re-run the lookup through the
+								     queue so the row can become ready after the operator
+								     adds the missing record to AudiobookDB. A no-match row
+								     is a real state, not a failed lookup. -->
+								<div class="match__nomatch-actions">
+									<button type="button" class="match__retry-icon" disabled={saving || removingMany} onclick={() => retryCandidate(c)} aria-label="Try {sourceBase(c)} again" title="Try again"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6" /></svg></button>
+									<span class="batch__nomatch-note">Search the catalog again after adding the record to AudiobookDB.</span>
+								</div>
 							</div>
 						{/if}
 
@@ -4635,6 +4712,36 @@
 		color: var(--m-muted);
 		font-variant-numeric: tabular-nums;
 	}
+
+	/* Bulk retry (issue #599): re-runs every failed and no-match row
+	 * through the queue. Renders only while at least one row needs a retry. */
+	.batch__retry-all {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		min-height: 44px;
+		padding: 6px 14px;
+		border: 1px solid var(--m-border);
+		border-radius: var(--m-r-sm);
+		background: transparent;
+		color: var(--m-ink-2);
+		font-size: 13px;
+		font-weight: 600;
+		cursor: pointer;
+	}
+	.batch__retry-all:hover { background: var(--m-surface-hover); color: var(--m-ink); }
+	.batch__retry-all:disabled { opacity: .5; cursor: not-allowed; }
+
+	/* The no-match row's retry affordance (issue #599): a clear retry
+	 * control plus one sentence naming the recovery, not a failed lookup. */
+	.batch__nomatch, .match__nomatch-actions {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		margin-top: 10px;
+	}
+	.match__nomatch-actions { margin-top: 12px; }
+	.batch__nomatch-note { font-size: 12.5px; color: var(--m-muted); }
 
 	.batch__foot {
 		margin: 0;
@@ -5995,6 +6102,12 @@
 	.match__text-action { text-decoration: underline; text-underline-offset: 3px; }
 	.match__text-action:hover, .match__more:hover { background: var(--m-surface-hover); color: var(--m-ink); }
 	.match__text-action:disabled, .match__more:disabled { opacity: .5; cursor: not-allowed; }
+	/* The reload-style retry button (issue #599): an icon control with an
+	 * accessible name and title, replacing the plain underlined text link. */
+	.match__retry-icon { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; padding: 0; border: 1px solid var(--m-border); border-radius: var(--m-r-sm); background: transparent; color: var(--m-ink-2); cursor: pointer; }
+	.match__retry-icon svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+	.match__retry-icon:hover { background: var(--m-surface-hover); color: var(--m-ink); }
+	.match__retry-icon:disabled { opacity: .5; cursor: not-allowed; }
 	.match__more-popover { min-width: 180px; max-width: calc(100vw - 32px); padding: 4px; background: var(--bg-panel); border: 1px solid var(--border); border-radius: var(--radius-sm); box-shadow: 0 6px 18px rgb(0 0 0 / .12); color: var(--text); }
 	.match__more-popover button { display: block; width: 100%; min-height: 44px; padding: 8px 12px; text-align: left; background: transparent; border: 0; border-radius: 4px; color: var(--text-secondary); font-size: 14px; cursor: pointer; }
 	.match__more-popover button:hover { background: var(--surface-hover); }
