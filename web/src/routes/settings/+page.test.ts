@@ -1039,6 +1039,34 @@ describe('settings AudiobookDB API key status', () => {
 		expect(status?.textContent).not.toContain('12 cost units left');
 	});
 
+	it('clears a stale verdict when the server reports a cross-tab credential change', async () => {
+		// Another tab replaced the key between this tab's load and its
+		// save: the server's presence flags and endpoint cannot tell this
+		// save from a no-op, but the identity signal can. The verdict and
+		// quota result must clear even though the flags match the draft.
+		await mountPage({
+			audiobookdb_api_key_set: true,
+			audiobookdb_api_key_status: {
+				outcome: 'accepted',
+				timestamp: '2026-12-02T13:30:00Z',
+				daily_units_remaining: 12
+			}
+		});
+		putMock.mockResolvedValue({
+			...settingsFixture(),
+			audiobookdb_api_key_set: true,
+			audiobookdb_api_key_env_managed: false,
+			audiobookdb_api_key_status: { outcome: 'rejected', timestamp: '2026-12-03T00:00:00Z' },
+			audiobookdb_api_key_id_changed: true
+		});
+		button('Save settings').click();
+		await settle();
+		const status = quotaStatus();
+		expect(status?.textContent).toContain('Key rejected');
+		expect(status?.textContent).not.toContain('12 cost units left');
+		expect(button('Re-check key and quota').disabled).toBe(false);
+	});
+
 	it('applies null status from PUT immediately without reloading', async () => {
 		await mountPage({
 			audiobookdb_api_key_set: true,

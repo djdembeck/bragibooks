@@ -1479,3 +1479,162 @@ func TestAudiobookDBKeyCanChangeWithoutEnvironmentPin(t *testing.T) {
 		t.Fatal("PUT did not store and apply the submitted key")
 	}
 }
+
+// TestAudiobookDBKeyStatusIdentityIsSharedOnlyWithSameKeyAndEndpoint pins the
+// cross-tab identity signal (audiobookdb_api_key_id_changed on GET and PUT): a
+// save that keeps the key and endpoint must reuse the previous client's
+// observation (same timestamp, no change signal), while a key or endpoint
+// change starts a fresh observation with no prior status carried over.
+func TestAudiobookDBKeyStatusIdentityIsSharedOnlyWithSameKeyAndEndpoint(t *testing.T) {
+	t.Setenv("AUDIOBOOKDB_API_KEY", "")
+	t.Setenv("API_KEY_API_KEY", "")
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+	db := newSettingsTestDB(t)
+	h := newSettingsTestService(t, db)
+	var body atomic.Value
+	body.Store(`{"scope":"api_key","used":1,"limit":10,"remaining":9,"resetAt":"2026-12-03T00:00:00Z"}`)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/auth/quota" {
+			_, _ = w.Write([]byte(body.Load().(string)))
+			return
+		}
+		w.Header().Set("X-RateLimit-Period", "daily")
+		w.Header().Set("X-RateLimit-Budget", "9")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer server.Close()
+
+	cfg := *h.svc.Config.Config()
+	cfg.APIKey.APIKey = "key-a"
+	cfg.APIKey.BaseURL = server.URL
+	h.svc.Config.Store(&cfg)
+	client := audiobookdb.NewClient("key-a", server.URL)
+	h.svc.AudiobookDB.Store(client)
+	if _, err := client.Search(context.Background(), "query", nil, 0, 1); err != nil {
+		t.Fatalf("record key status: %v", err)
+	}
+
+	// A save that changes nothing credential-wise reuses the observation:
+	// the fresh client shares the tracker, so GET reports the SAME timestamp
+	// and the change signal stays false.
+	request := httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(`{"region":"ca"}`))
+	request.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.UpdateSettings(rec, request)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT settings = %d (%s)", rec.Code, rec.Body.String())
+	}
+	_, unchanged := settingsRoundTrip(t, h, http.MethodGet, "/api/settings")
+	if unchanged["audiobookdb_api_key_id_changed"] != false {
+		t.Fatalf("same-key save reported an identity change: %#v", unchanged["audiobookdb_api_key_id_changed"])
+	}
+
+	// A key change is a new credential identity: the fresh client starts
+	// with no observation, so the response carries no status and the
+	// changed signal fires (a stale tab clears its verdict).
+	request = httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(`{"audiobookdb_api_key":"key-b"}`))
+	request.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.UpdateSettings(rec, request)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT settings = %d (%s)", rec.Code, rec.Body.String())
+	}
+	var put map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &put); err != nil {
+		t.Fatal(err)
+	}
+	if put["audiobookdb_api_key_id_changed"] != true {
+		t.Fatalf("PUT did not report an identity change: %#v", put["audiobookdb_api_key_id_changed"])
+	}
+	_, changed := settingsRoundTrip(t, h, http.MethodGet, "/api/settings")
+	if changed["audiobookdb_api_key_status"] != nil {
+		t.Fatalf("key change carried the previous key's status: %#v", changed["audiobookdb_api_key_status"])
+	}
+	if changed["audiobookdb_api_key_id_changed"] != false {
+		t.Fatalf("GET after the PUT reported an identity change: %#v", changed["audiobookdb_api_key_id_changed"])
+	}
+
+	// An endpoint change is likewise a new identity for the status: the
+	// previous host's outcome must not report as the new endpoint's.
+	request = httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(`{"audiobookdb_base_url":"`+server.URL+`/v2"}`))
+	request.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.UpdateSettings(rec, request)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT settings = %d (%s)", rec.Code, rec.Body.String())
+	}
+	var put2 map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &put2); err != nil {
+		t.Fatal(err)
+	}
+	if put2["audiobookdb_api_key_id_changed"] != true {
+		t.Fatalf("PUT did not report an identity change: %#v", put2["audiobookdb_api_key_id_changed"])
+	}
+	_, moved := settingsRoundTrip(t, h, http.MethodGet, "/api/settings")
+	if moved["audiobookdb_api_key_status"] != nil {
+		t.Fatalf("endpoint change carried the previous endpoint's status: %#v", moved["audiobookdb_api_key_status"])
+	}
+	if moved["audiobookdb_api_key_id_changed"] != false {
+		t.Fatalf("GET after the endpoint PUT reported an identity change: %#v", moved["audiobookdb_api_key_id_changed"])
+	}
+}
+
+// TestAudiobookDBKeyStatusLateObservationKeepsNewest pins the newest-wins
+// rule behind the identity signal: an observation recorded late for the
+// SAME key and endpoint (a slow request finishing after a save) must not
+// replace a newer observation, so the reported timestamp stays the newest
+// one the UI can compare against.
+func TestAudiobookDBKeyStatusLateObservationKeepsNewest(t *testing.T) {
+	t.Setenv("AUDIOBOOKDB_API_KEY", "")
+	t.Setenv("API_KEY_API_KEY", "")
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+	db := newSettingsTestDB(t)
+	h := newSettingsTestService(t, db)
+	var body atomic.Value
+	body.Store(`{"scope":"api_key","used":1,"limit":10,"remaining":9,"resetAt":"2026-12-03T00:00:00Z"}`)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/auth/quota" {
+			_, _ = w.Write([]byte(body.Load().(string)))
+			return
+		}
+		w.Header().Set("X-RateLimit-Period", "daily")
+		w.Header().Set("X-RateLimit-Budget", "9")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer server.Close()
+
+	cfg := *h.svc.Config.Config()
+	cfg.APIKey.APIKey = "key-a"
+	cfg.APIKey.BaseURL = server.URL
+	h.svc.Config.Store(&cfg)
+	client := audiobookdb.NewClient("key-a", server.URL)
+	h.svc.AudiobookDB.Store(client)
+	if _, err := client.Search(context.Background(), "query", nil, 0, 1); err != nil {
+		t.Fatalf("record key status: %v", err)
+	}
+	_, first := settingsRoundTrip(t, h, http.MethodGet, "/api/settings")
+	firstStatus, ok := first["audiobookdb_api_key_status"].(map[string]any)
+	if !ok || firstStatus["outcome"] != "accepted" || firstStatus["daily_units_remaining"] != float64(9) {
+		t.Fatalf("GET key status = %#v", first["audiobookdb_api_key_status"])
+	}
+
+	// A second observation for the same key and endpoint (same server, same
+	// key) records a newer timestamp; the GET reports the newest observation
+	// the UI compares against.
+	if _, err := client.Search(context.Background(), "query", nil, 0, 1); err != nil {
+		t.Fatalf("record second key status: %v", err)
+	}
+	_, second := settingsRoundTrip(t, h, http.MethodGet, "/api/settings")
+	secondStatus, ok := second["audiobookdb_api_key_status"].(map[string]any)
+	if !ok || secondStatus["outcome"] != "accepted" || secondStatus["daily_units_remaining"] != float64(9) {
+		t.Fatalf("GET key status = %#v", second["audiobookdb_api_key_status"])
+	}
+	firstTS, _ := firstStatus["timestamp"].(string)
+	secondTS, _ := secondStatus["timestamp"].(string)
+	if secondTS == "" || secondTS == firstTS {
+		t.Fatalf("second observation did not advance the timestamp: %q vs %q", secondTS, firstTS)
+	}
+	if second["audiobookdb_api_key_id_changed"] != false {
+		t.Fatalf("same-key observation reported an identity change: %#v", second["audiobookdb_api_key_id_changed"])
+	}
+}

@@ -459,7 +459,8 @@
 			if (updated) {
 				if (updated.audiobookdb_api_key_set !== settings.audiobookdb_api_key_set ||
 					updated.audiobookdb_api_key_env_managed !== settings.audiobookdb_api_key_env_managed ||
-					updated.audiobookdb_base_url !== settings.audiobookdb_base_url) {
+					updated.audiobookdb_base_url !== settings.audiobookdb_base_url ||
+					updated.audiobookdb_api_key_id_changed) {
 					resetQuotaCheck();
 				}
 				settings.audiobookdb_base_url = updated.audiobookdb_base_url;
@@ -518,6 +519,9 @@
 					settings.audiobookdb_api_key_env_managed = fresh.audiobookdb_api_key_env_managed;
 					settings.audiobookdb_api_key_status = fresh.audiobookdb_api_key_status ?? null;
 					settings.audiobookdb_base_url = fresh.audiobookdb_base_url;
+					if (fresh.audiobookdb_api_key_id_changed) {
+						resetQuotaCheck();
+					}
 				} catch {
 					// The read failed or timed out: the verdict stays cleared.
 				} finally {

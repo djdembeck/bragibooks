@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -66,8 +67,11 @@ func (c *Client) GetQuota(ctx context.Context) *Quota {
 
 	// The base URL is blanked at construction when it fails the
 	// trusted-origin policy, so an untrusted target fails here as a
-	// refused URL rather than a network call.
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/auth/quota", nil)
+	// refused URL rather than a network call. Trailing slashes are
+	// trimmed: a configured base URL ending in "/" would otherwise
+	// produce "/api//auth/quota", a doubled-slash path the quota
+	// client deliberately does not follow.
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(c.baseURL, "/")+"/auth/quota", nil)
 	if err != nil {
 		return &Quota{State: QuotaUnavailable}
 	}

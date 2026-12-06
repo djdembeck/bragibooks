@@ -31,12 +31,27 @@ func audiobookdbKeySnapshot(client *audiobookdb.Client) (bool, *audiobookdb.APIK
 	return client.APIKeySet(), client.APIKeyStatus()
 }
 
+// audiobookdbKeyIdentityChanged reports the non-secret key-identity signal
+// for the live client (a hash of the key and endpoint — distinct whenever a
+// save built a new client with a different key or target, identical only
+// when a save reused the previous client's observation) and whether the
+// identity changed since the last read. The key itself is never exposed.
+func (h *Handler) audiobookdbKeyIdentityChanged(client *audiobookdb.Client) (string, bool) {
+	id := client.KeyIdentity()
+	h.keyIdentityMu.Lock()
+	defer h.keyIdentityMu.Unlock()
+	changed := h.keyIdentitySeen != id
+	h.keyIdentitySeen = id
+	return id, changed
+}
+
 // GetSettings handles GET /api/settings.
 // Returns the current settings without the API key.
 func (h *Handler) GetSettings(w http.ResponseWriter, r *http.Request) {
 	cfg := h.svc.Config.Config()
 	client, _ := h.svc.AudiobookDB.Load().(*audiobookdb.Client)
 	apiKeySet, apiKeyStatus := audiobookdbKeySnapshot(client)
+	keyID, keyChanged := h.audiobookdbKeyIdentityChanged(client)
 
 	// The API key digest is never exposed by any read path.
 	settings := map[string]any{
@@ -51,11 +66,17 @@ func (h *Handler) GetSettings(w http.ResponseWriter, r *http.Request) {
 		"audiobookdb_api_key_set":         apiKeySet,
 		"audiobookdb_api_key_env_managed": h.svc.Config.APIKeyEnvManaged(),
 		"audiobookdb_api_key_status":      apiKeyStatus,
-		"api_endpoint_enabled":            cfg.Server.APIEndpoint.Enabled,
-		"indexing_enabled":                cfg.Directories.IndexingEnabled,
-		"api_endpoint_env_managed":        h.svc.Config.APIEndpointEnvManaged(),
-		"bragibooks_version":              version.Version,
-		"m4b_merge_version":               h.svc.Processor.ReadVersion(),
+		// The cross-tab credential-identity signal: true only when this
+		// read first reports the live client's identity (a save replaced
+		// the key or endpoint since the last read). The Settings page
+		// clears a stale quota verdict on a true signal it has not seen.
+		"audiobookdb_api_key_id":         keyID,
+		"audiobookdb_api_key_id_changed": keyChanged,
+		"api_endpoint_enabled":           cfg.Server.APIEndpoint.Enabled,
+		"indexing_enabled":               cfg.Directories.IndexingEnabled,
+		"api_endpoint_env_managed":       h.svc.Config.APIEndpointEnvManaged(),
+		"bragibooks_version":             version.Version,
+		"m4b_merge_version":              h.svc.Processor.ReadVersion(),
 		// The nil (default all) vs explicit-list distinction must reach the
 		// UI: null renders every checkbox checked (the default), [] renders
 		// none checked (write nothing).
@@ -376,16 +397,14 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// A deployment pin (AUDIOBOOKDB_API_KEY, with the legacy
-	// API_KEY_API_KEY as the fallback — one effective value per
-	// APIKeyEnvManaged) outranks the settings stores: it stays
-	// authoritative for the live AudiobookDB client while present
-	// (applyEnvPriority re-asserts it), so a submitted key is dropped from
-	// this save BEFORE validation — a stale client posting a malformed key
-	// cannot 400 unrelated settings in the same PUT — and the saved DB/YAML
-	// keys are preserved on the full-row write. GET reports the pin so the
-	// UI renders the field read-only. Same env-managed contract as the API
-	// endpoint.
+	// A stale client cannot re-key a deployment-pinned key: the submitted
+	// key is dropped from this save BEFORE validation (a malformed key
+	// cannot 400 unrelated settings in the same PUT), and the saved
+	// DB/YAML keys are preserved on the full-row write. GET reports the
+	// pin so the UI renders the field read-only. The pin itself
+	// (AUDIOBOOKDB_API_KEY, with the legacy API_KEY_API_KEY fallback) is
+	// re-asserted by applyEnvPriority — the same env-managed contract as
+	// the API endpoint.
 	if h.svc.Config.APIKeyEnvManaged() {
 		req.AudiobookdbAPIKey = nil
 	}
@@ -790,6 +809,10 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	m4bMergeVersion := h.svc.Processor.UpdateVersion()
 
 	apiKeySet, apiKeyStatus := audiobookdbKeySnapshot(newAdbClient)
+	// A save always builds a new client, so this read reports whether the
+	// credential identity changed (a key or endpoint change) against the
+	// last GET: the Settings page clears a stale verdict on the signal.
+	keyID, keyChanged := h.audiobookdbKeyIdentityChanged(newAdbClient)
 	settings := map[string]any{
 		"m4b_merge_binary": live.M4bMerge.Binary,
 		// Included so the client's draft-vs-saved tracking (the index
@@ -806,6 +829,8 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		"audiobookdb_api_key_set":         apiKeySet,
 		"audiobookdb_api_key_env_managed": h.svc.Config.APIKeyEnvManaged(),
 		"audiobookdb_api_key_status":      apiKeyStatus,
+		"audiobookdb_api_key_id":          keyID,
+		"audiobookdb_api_key_id_changed":  keyChanged,
 		"bragibooks_version":              version.Version,
 		"m4b_merge_version":               m4bMergeVersion,
 		"metadata_fields":                 live.Processing.MetadataFields,

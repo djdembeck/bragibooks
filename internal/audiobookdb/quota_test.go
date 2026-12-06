@@ -297,3 +297,22 @@ func TestGetBookMissingScopeRecorded(t *testing.T) {
 		t.Fatalf("status = %#v, want missing_scope", status)
 	}
 }
+
+func TestGetQuotaTrimsTrailingSlashBaseURL(t *testing.T) {
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+	var seenPath atomic.Value
+	seenPath.Store("")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPath.Store(r.URL.Path)
+		_, _ = w.Write([]byte(`{"scope":"api_key","used":1,"limit":10,"remaining":9,"resetAt":"2026-12-03T00:00:00Z"}`))
+	}))
+	defer server.Close()
+
+	client := NewClient("secret-key", server.URL+"/")
+	if q := client.GetQuota(context.Background()); q.State != QuotaAvailable {
+		t.Fatalf("quota = %#v, want available", q)
+	}
+	if got := seenPath.Load().(string); got != "/auth/quota" {
+		t.Fatalf("quota request path = %q, want /auth/quota", got)
+	}
+}

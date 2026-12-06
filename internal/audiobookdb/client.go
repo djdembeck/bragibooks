@@ -3,6 +3,8 @@ package audiobookdb
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -185,6 +187,30 @@ func (s *keyStatusTracker) snapshot() *APIKeyStatus {
 
 // APIKeySet reports whether this client sends an API key.
 func (c *Client) APIKeySet() bool { return c != nil && c.APIKey != "" }
+
+// KeyIdentity is the non-secret key-identity signal for the Settings UI: a
+// short hash of the key and the client's EFFECTIVE endpoint (the base URL
+// it actually sends requests to, blanked when it fails the trusted-origin
+// policy), distinct whenever a save built a new client with a different key
+// or target, and identical only when a save reused the previous client's
+// observation. The key itself is never exposed; the digest is.
+func (c *Client) KeyIdentity() string {
+	if c == nil {
+		return ""
+	}
+	effective := c.baseURL
+	if effective == "" {
+		// The saved base URL failed the trusted-origin policy and was
+		// blanked: every request fails the same client-side error, so the
+		// effective target is the empty endpoint for any such save.
+		effective = "<untrusted>"
+	}
+	h := sha256.New()
+	_, _ = h.Write([]byte(c.APIKey))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(effective))
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
 
 // APIKeyStatus returns a copy of the latest tracked keyed-request outcome.
 func (c *Client) APIKeyStatus() *APIKeyStatus {
