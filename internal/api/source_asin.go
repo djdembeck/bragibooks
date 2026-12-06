@@ -104,8 +104,9 @@ func firstPartValue(snap *audio.SourceMetadata, key string) (string, bool) {
 // A field joins the query only when it is present and carries a value; the
 // first value of a multi-value field is used. Values deduplicate across
 // parts case-insensitively, and an author or narrator that equals the title
-// verbatim is skipped (the title already names it). When the source carries
-// no title, fallbackTitle (the filename-derived title) stands in.
+// verbatim is dropped before adding (the title already names it, so
+// repeating it weakens the query). When the source carries no title,
+// fallbackTitle (the filename-derived title) stands in.
 func deriveCatalogSearchQuery(snap *audio.SourceMetadata, fallbackTitle string) string {
 	var title, author, narrator string
 	var hasTitle, hasAuthor, hasNarrator bool
@@ -121,10 +122,10 @@ func deriveCatalogSearchQuery(snap *audio.SourceMetadata, fallbackTitle string) 
 
 	parts := make([]string, 0, 3)
 	seen := make(map[string]bool, 3)
-	// add appends a part once: dedupe across parts case-insensitively, and
-	// skip a credit that equals the title verbatim (the title already
-	// names it, so repeating it weakens the query).
-	add := func(value string, equalTitle bool) {
+	// add appends a part once: dedupe across parts case-insensitively, so a
+	// credit that repeats an earlier part (including a credit equal to the
+	// title, checked at the call sites) is named only once.
+	add := func(value string) {
 		if value == "" {
 			return
 		}
@@ -137,13 +138,13 @@ func deriveCatalogSearchQuery(snap *audio.SourceMetadata, fallbackTitle string) 
 	}
 
 	if hasTitle {
-		add(title, false)
+		add(title)
 	}
 	if hasAuthor && !strings.EqualFold(author, title) {
-		add(author, true)
+		add(author)
 	}
 	if hasNarrator && !strings.EqualFold(narrator, title) {
-		add(narrator, true)
+		add(narrator)
 	}
 	return strings.Join(parts, " ")
 }

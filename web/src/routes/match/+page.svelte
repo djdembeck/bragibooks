@@ -583,7 +583,15 @@
 			// shorter title's tokens must be fully contained in the other
 			// (containment >= 0.9). Blindly taking hits[0] attaches unrelated
 			// books (e.g. a "Ghost Stories" hit on a "Forbidden Grove" folder).
-			let best = bestContainedHit(candidate.title, hits, candidate.sourceAuthors);
+			// The gate scores THE QUERY'S OWN string, not the filename title:
+			// the composed query embeds the source's title (author/narrator
+			// stripped below), so scoring the filename diverges in exactly the
+			// motivating case — filename "Book 7" with embedded title
+			// "Winter's Lament" — and leaves the row listed but unselected.
+			// authorPrefix strips the query's author credit from the scored
+			// string, and the position gate still reads the FULL title, so a
+			// different-numbered record never wins on the embedded title.
+			let best = bestContainedHit(fullQuery, hits, candidate.sourceAuthors);
 			if (!best) {
 				const coreQuery = coreSearchQuery(fullQuery);
 				if (coreQuery && coreQuery !== fullQuery) {
@@ -599,7 +607,7 @@
 						retryHits = [];
 					}
 					if (seq !== candidate.seq) return;
-					best = bestContainedHit(candidate.title, retryHits, candidate.sourceAuthors, coreQuery, sourcePositionFromText(candidate.title));
+					best = bestContainedHit(coreQuery, retryHits, candidate.sourceAuthors, coreQuery, sourcePositionFromText(candidate.title));
 					if (retryHits.length > 0) {
 						// Merge the retry results into the picker list (by ID,
 						// first pass first) instead of overwriting: the first
@@ -1837,7 +1845,8 @@
 	/** The catalog-search string a candidate seeds its searches with: the
 	 *  server-composed embedded-title/author/narrator query when the source
 	 *  carries one, else the filename-derived title with its audio
-	 *  extension stripped. */
+	 *  extension stripped. The auto-match GATE scores this same string (see
+	 *  autoMatch), so the gate and the query never use different titles. */
 	function catalogSeedQuery(candidate: MatchCandidate): string {
 		return candidate.catalogSearchQuery.trim() || stripExtension(candidate.title);
 	}

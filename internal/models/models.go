@@ -60,9 +60,11 @@ type BookWithPeople struct {
 	// embedded title, author, and narrator into one catalog-search string
 	// (title first, then author, then narrator), populated only in the
 	// pending list view. It falls back to the book's own title when the
-	// source carries no title, so it is never empty for a book with a
-	// title. It drives the Match page's automatic title fallback and its
-	// manual "Search catalog" seed; it never writes to the books table.
+	// source carries no title, so a book with a stored metadata row always
+	// carries the query; it is empty only when the book has no stored
+	// metadata row at all. It drives the Match page's automatic title
+	// fallback and its manual "Search catalog" seed; it never writes to
+	// the books table.
 	CatalogSearchQuery string `json:"catalog_search_query,omitempty"`
 	// MatchEvidence is the optional Match presentation report. The pending
 	// list carries a source-only report (read status, no selection); the

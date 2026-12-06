@@ -3894,4 +3894,61 @@ describe('match catalog search seed', () => {
 		expect(input.value).toBe('my own query');
 		expect(queries()[queries().length - 1]).toBe('my own query');
 	});
+
+	it('auto-selects a book whose embedded title differs from its filename', async () => {
+		// The gate-scoring fix: filename "Book 7" with embedded title
+		// "Winter's Lament" searches the composed query, and the gate scores
+		// THAT string — the old filename scoring read {book, 7} against
+		// {winter's, lament}, containment 0, and left the row listed but
+		// unselected.
+		const hit = {
+			id: 'wl1',
+			title: "Winter's Lament",
+			people: [{ role: { name: 'Author' }, person: { id: 'p1', name: 'Jane Doe' } }],
+			series: []
+		};
+		const pendingBook = {
+			id: 7,
+			title: 'Book 7',
+			src_path: '/in/Book 7.mp3',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			catalog_search_query: "Winter's Lament Jane Doe"
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: hit }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return hit;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: "Winter's Lament", runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		await mountAndSettle();
+		// The composed query drives the search, and the exact record was
+		// auto-selected (its detail fetched), not left unselected.
+		expect(queries()[0]).toBe("Winter's Lament Jane Doe");
+		const detailCalls = getMock.mock.calls.map((c) => c[0] as string).filter((path) => path.startsWith('/search/books/'));
+		expect(detailCalls).toContain('/search/books/wl1?include=releases,people,series,images,external,genres');
+	});
 });

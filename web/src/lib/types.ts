@@ -84,9 +84,10 @@ export interface BookWithPeople {
 	source_authors?: string[];
 	/** Populated only by the pending-books list response: one composed
 	 *  catalog-search string built from the source's embedded title,
-	 *  author, and narrator (title first). Absent/empty when the source
-	 *  carries no title, so the caller falls back to its own derived
-	 *  title. Never the matched catalog title. */
+	 *  author, and narrator (title first). Empty only when the book has
+	 *  no stored metadata row (the server then falls back to the book's
+	 *  own title, so a metadata row with no source title still carries
+	 *  that title). Never the matched catalog title. */
 	catalog_search_query?: string;
 	id: number;
 	title: string;
