@@ -322,9 +322,14 @@ export interface AudiobookDBPersonRole {
 }
 
 export interface AudiobookDBExternal {
-	type: string;
-	id: string;
-	url: string;
+	type?: string;
+	id?: string;
+	url?: string;
+	/** The identifier the external category stores (Audible's ASIN).
+	 *  Upstream sends the category label and the identifier here instead
+	 *  of a flat `type`/`id` pair; `extractAsin` reads both shapes. */
+	itemId?: string;
+	category?: { title?: string; url?: string } | null;
 }
 
 export interface AudiobookDBBook {
@@ -343,13 +348,39 @@ export interface AudiobookDBBook {
 	disambiguation: string | null;
 	type?: string;
 	originallyPublishedAt?: string;
+	/** The release the catalog resolved from the requested ASIN (the
+	 *  by-ASIN endpoint's answer to "which edition is this file"). The
+	 *  Match page selects it instead of the book's first release. */
+	matchedReleaseId?: string | null;
 	images: AudiobookDBImage[];
 	people: AudiobookDBPersonRole[];
 	releases: { id: string; title: string }[];
-	// Upstream search hits re-marshal raw, so a position arrives as a number,
-	// a numeric string, or a {value,label} object (the same shapes the Go
-	// detail decoder's flexInt accepts).
-	series: { seriesId: string; position: number | string | { value?: unknown; label?: unknown } }[];
+	/** Upstream sends two shapes. Detail payloads carry `series` as objects
+	 *  ({seriesId, position}). Search hits re-marshal raw: `series` is the
+	 *  bare NAMES and `seriesWithId` carries the objects. A position is a
+	 *  number, a numeric string, or a {value,label} object (the same shapes
+	 *  the Go detail decoder's flexInt accepts). */
+	series: (
+		| string
+		| {
+				seriesId?: string;
+				id?: string;
+				ordinal?: string;
+				title?: string;
+				position?: number | string | { value?: unknown; label?: unknown; sortKey?: unknown };
+		  }
+	)[];
+	/** Search-hit-only sibling of `series`: the same records with their IDs. */
+	seriesWithId?: (
+		| {
+				id?: string;
+				seriesId?: string;
+				ordinal?: string;
+				title?: string;
+				position?: number | string | { value?: unknown; label?: unknown; sortKey?: unknown };
+		  }
+		| string
+	)[];
 	external: AudiobookDBExternal[];
 	genres: { id: string; title: string }[];
 	tags: { id: string; title: string }[];
@@ -372,6 +403,9 @@ export interface AudiobookDBRelease {
 	people: AudiobookDBPersonRole[];
 	publishers: { id: string; name: string }[];
 	language: { name: string };
+	/** The release's own external relations. Every production AudiobookDB
+	 *  Audible link is release-scoped, so this is where the ASIN lives. */
+	external?: AudiobookDBExternal[];
 	images: AudiobookDBImage[];
 }
 
@@ -599,10 +633,20 @@ export function pickCover(images: AudiobookDBImage[] | undefined): string {
 
 export function extractAsin(external: AudiobookDBExternal[] | undefined): string | null {
 	if (!external) return null;
-	const amazon = external.find((e) => e.type === 'amazon' || e.type === 'asin');
-	if (amazon?.id) return amazon.id;
+	const amazon = external.find(
+		(e) => e.type === 'amazon' || e.type === 'asin' || e.category?.title === 'Audible'
+	);
+	if (!amazon) return null;
+	// The identifier is the value, in whichever shape upstream sent it: a
+	// flat `id`, or an Audible relation whose `id` is the relation's own
+	// storage key and whose `itemId` carries the ASIN.
+	if (amazon.type === 'amazon' || amazon.type === 'asin') {
+		if (amazon.id) return amazon.id;
+	} else if (amazon.itemId) {
+		return amazon.itemId;
+	}
 	// Fallback: extract an ASIN-looking string from the URL path.
-	if (amazon?.url) {
+	if (amazon.url) {
 		const m = amazon.url.match(/(?:dp|gp\/product)\/([A-Z0-9]{10})/);
 		if (m) return m[1];
 	}

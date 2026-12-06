@@ -138,3 +138,61 @@ func TestFlexIntDecodesUpstreamPositionForms(t *testing.T) {
 		})
 	}
 }
+
+// TestBookDecodesMatchedReleaseID pins the by-ASIN endpoint's edition
+// answer: the release the catalog resolved from the requested ASIN rides
+// in `matchedReleaseId`. Bragi dropped the field, so a two-release book
+// saved releases[0] instead of the edition the file is.
+func TestBookDecodesMatchedReleaseID(t *testing.T) {
+	payload := []byte(`{
+		"id": "wxwi3QxXeGqF",
+		"title": "Gears & Girls",
+		"matchedReleaseId": "gzbPTrJ3trHy",
+		"releases": [
+			{"id": "BfexmzQ4Rzqb", "title": "Gears & Girls"},
+			{"id": "gzbPTrJ3trHy", "title": "Gears & Girls, Book 3"}
+		]
+	}`)
+
+	var book Book
+	if err := json.Unmarshal(payload, &book); err != nil {
+		t.Fatalf("unmarshal book: %v", err)
+	}
+	if book.MatchedReleaseID != "gzbPTrJ3trHy" {
+		t.Errorf("matchedReleaseId = %q; want gzbPTrJ3trHy", book.MatchedReleaseID)
+	}
+}
+
+// TestReleaseDecodesExternal pins the release-scoped Audible link: the
+// relation carries the identifier in `itemId` under an `Audible` category,
+// and the book's own `external` array is empty for these records.
+func TestReleaseDecodesExternal(t *testing.T) {
+	payload := []byte(`{
+		"id": "gzbPTrJ3trHy",
+		"title": "Gears & Girls, Book 3",
+		"external": [
+			{
+				"id": "GKgA3gWCABNx",
+				"itemId": "B0HM1TJ6L1",
+				"category": {"title": "Audible", "url": "https://www.audible.com"}
+			}
+		]
+	}`)
+
+	var release Release
+	if err := json.Unmarshal(payload, &release); err != nil {
+		t.Fatalf("unmarshal release: %v", err)
+	}
+	if len(release.External) != 1 {
+		t.Fatalf("external entries = %d; want 1", len(release.External))
+	}
+	if release.External[0].ID != "GKgA3gWCABNx" {
+		t.Errorf("relation id = %q; want GKgA3gWCABNx", release.External[0].ID)
+	}
+	if release.External[0].ItemID != "B0HM1TJ6L1" {
+		t.Errorf("itemId = %q; want B0HM1TJ6L1", release.External[0].ItemID)
+	}
+	if release.External[0].Category.Title != "Audible" {
+		t.Errorf("category = %q; want Audible", release.External[0].Category.Title)
+	}
+}

@@ -12,12 +12,36 @@ const { getMock, postMock, putMock } = vi.hoisted(() => ({
 	putMock: vi.fn()
 }));
 
+// The page branches on the ASIN failure's status (a 404 means "not in the
+// catalog"; any other failure is a real error), so the stub carries a status
+// and the cleaned payload. The class is ALSO published as a global: the
+// page's compiled scope does not keep its own import of the module under this
+// test's mock, and the global binding is what the component's
+// `instanceof ApiError` resolves against.
+const { ApiError, ApiErrorStub } = vi.hoisted(() => {
+	class ApiErrorStub extends Error {
+		readonly status: number;
+		readonly cleaned: { message: string; rateLimited: boolean; raw: string };
+		constructor(status: number, text: string) {
+			super(`API ${status}: ${text}`);
+			this.name = 'ApiError';
+			this.status = status;
+			this.cleaned = {
+				message: `API ${status}: ${text}`,
+				rateLimited: status === 429,
+				raw: text
+			};
+		}
+	}
+	return { ApiError: ApiErrorStub, ApiErrorStub };
+});
+vi.stubGlobal('ApiError', ApiErrorStub);
 vi.mock('#lib/api.js', () => ({
 	get: getMock,
 	post: postMock,
 	put: putMock,
 	del: vi.fn(),
-	ApiError: class ApiError extends Error {}
+	ApiError: ApiErrorStub
 }));
 const { gotoMock } = vi.hoisted(() => ({ gotoMock: vi.fn() }));
 vi.mock('$app/navigation', () => ({ goto: gotoMock }));
@@ -456,7 +480,9 @@ describe('match ASIN fast path', () => {
 			{},
 			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } },
 			() => {
-				throw new Error('API 404: no catalog record for this ASIN');
+				// The real ApiError carries the status: 404 is the only
+				// ASIN failure that means "not in the catalog".
+				throw new ApiError(404, 'no catalog record for this ASIN');
 			}
 		);
 		await mountAndSettle();
@@ -464,18 +490,108 @@ describe('match ASIN fast path', () => {
 		expect(callsWith('/search?')).toHaveLength(1);
 	});
 
-	it('falls back to title search when the ASIN lookup 502s', async () => {
+	it('stops on a failed ASIN lookup instead of guessing the title', async () => {
+		// Only a 404 means "not in the catalog". A 502 (or any other failure)
+		// says nothing about the title, so the row errors and the title search
+		// never runs: a lookup failure must not become a title guess.
 		wireApi(
 			{},
 			{},
 			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } },
 			() => {
-				throw new Error('API 502: audiobookdb ASIN lookup: boom');
+				throw new ApiError(502, 'audiobookdb ASIN lookup: boom');
 			}
 		);
-		await mountAndSettle();
+		// The failed lookup fetches no book/release detail, so
+		// mountAndSettle's settle condition never lands: settle the
+		// autoMatch chain directly.
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => getMock.mock.calls.some((c) => (c[0] as string).startsWith('/search/by-asin/')),
+			{ timeout: 4000, interval: 5 }
+		);
 		expect(callsWith('/search/by-asin/')).toHaveLength(1);
-		expect(callsWith('/search?')).toHaveLength(1);
+		expect(callsWith('/search?')).toEqual([]);
+		// The row carries the failure, and no record was auto-selected.
+		expect(component.getCandidates()[0].error).not.toBeNull();
+		expect(component.getCandidates()[0].selectedBookId).toBeNull();
+		expect([...mountTarget!.querySelectorAll('.match__status')].some((e) => e.textContent === 'Catalog lookup failed')).toBe(true);
+	});
+
+	it('selects the release the catalog matched (matchedReleaseId)', async () => {
+		// The reported failure: ASIN B0HM1TJ6L1 resolves to "Gears & Girls"
+		// with two releases, and AudiobookDB answers matchedReleaseId
+		// "gzbPTrJ3trHy" (Book 3). Bragi dropped the field and saved
+		// releases[0] (Book 2), writing the wrong edition's title and
+		// runtime. The matched release must win when the book lists it.
+		const gearsBook = {
+			id: 'wxwi3QxXeGqF',
+			title: 'Gears & Girls',
+			subtitle: 'Book 2',
+			people: [],
+			releases: [
+				{ id: 'BfexmzQ4Rzqb', title: 'Gears & Girls' },
+				{ id: 'gzbPTrJ3trHy', title: 'Gears & Girls, Book 3' }
+			],
+			matchedReleaseId: 'gzbPTrJ3trHy',
+			series: [],
+			external: []
+		};
+		const releaseById: Record<string, Record<string, unknown>> = {
+			BfexmzQ4Rzqb: { id: 'BfexmzQ4Rzqb', title: 'Gears & Girls', runtimeLengthMs: 54029000, runtimeLengthSec: 54029 },
+			gzbPTrJ3trHy: { id: 'gzbPTrJ3trHy', title: 'Gears & Girls, Book 3', runtimeLengthMs: 54029000, runtimeLengthSec: 54029 }
+		};
+		wireApi({}, {}, { source_asin: { status: 'present', value: 'B0HM1TJ6L1' } }, () => gearsBook);
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search/books/')) return gearsBook;
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return releaseById[id] ?? releaseById.BfexmzQ4Rzqb;
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		// The matched release was selected, not releases[0].
+		expect(callsWith('/search/releases/')).toEqual([
+			'/search/releases/gzbPTrJ3trHy?include=book,chapterDetail,external,images,language,people,publishers'
+		]);
+		expect(component.getCandidates()[0].selectedReleaseId).toBe('gzbPTrJ3trHy');
+	});
+
+	it('leaves the edition unselected when a multi-release book has no matched release', async () => {
+		// No matchedReleaseId and more than one release: the book is
+		// selected but NO edition is, so the operator must choose. The old
+		// releases[0] default saved the wrong edition's title and runtime.
+		const multiRelease = {
+			...BOOK,
+			releases: [
+				{ id: 'r1', title: 'Winter’s Lament (2021)' },
+				{ id: 'r2', title: 'Winter’s Lament (2022)' }
+			]
+		};
+		// The canonical detail carries the same two releases: the edition
+		// rule must hold for the SAVED book, not only the by-ASIN hit.
+		wireApi(
+			{
+				releases: [
+					{ id: 'r1', title: 'Winter’s Lament (2021)' },
+					{ id: 'r2', title: 'Winter’s Lament (2022)' }
+				]
+			},
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } },
+			() => multiRelease
+		);
+		await mountAndSettle();
+		// No release detail was fetched: the edition is unselected.
+		expect(callsWith('/search/releases/')).toEqual([]);
+		expect(component.getCandidates()[0].selectedReleaseId).toBeNull();
+		expect(component.getCandidates()[0].details.release).toBeNull();
+		expect(component.getCandidates()[0].selectedBookId).toBe('b1');
 	});
 
 	it('skips the ASIN fast path when source_asin is not present', async () => {
@@ -1072,6 +1188,66 @@ describe('match ASIN fast path', () => {
 		expect(callsWith('/search/books/')).toContain('/search/books/no-author?include=releases,people,series,images,external,genres');
 	});
 
+	it('rejects a zero-author hit when the source carries authors', async () => {
+		// The reported failure: the source "Escaping Gravity Bruce Sentar"
+		// auto-selected the unrelated "Escaping Gravity" by Lori Garver. The
+		// title is a token subset and the scores tie, so the gate now needs
+		// the author check itself: a source author with a hit whose KNOWN
+		// authors share none of them is not eligible, even as the only hit.
+		const lori = {
+			id: 'lori-eg',
+			title: 'Escaping Gravity',
+			people: [{ role: { name: 'Author' }, person: { id: 'p1', name: 'Lori Garver' } }],
+			series: []
+		};
+		const pendingBook = {
+			id: 7,
+			title: 'Escaping Gravity Bruce Sentar',
+			src_path: '/in/eg.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			source_authors: ['bruce sentar'],
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: lori }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			return {};
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => getMock.mock.calls.some((c) => (c[0] as string).startsWith('/search?')),
+			{ timeout: 4000, interval: 5 }
+		);
+		// No auto-selection: the wrong-author hit stays a manual option.
+		expect(callsWith('/search/books/')).toEqual([]);
+		expect(component.getCandidates()[0].selectedBookId).toBeNull();
+		expect([...target.querySelectorAll('.match__status')].some((e) => e.textContent === 'No close title match')).toBe(true);
+	});
+
 	it('auto-selects a numbered hit whose number is a subtitle token', async () => {
 		// The subtitle-number defect: source "Starship Tigress 3" against a
 		// catalog hit titled "Starship Tigress 3: 24 Hours to Escape". The
@@ -1131,8 +1307,15 @@ describe('match ASIN fast path', () => {
 
 	it('rejects a numbered source whose hit carries a different number', async () => {
 		// "Starship Tigress 3" must not attach to the series' book 1: the
-		// containment gate requires the trailing position number to agree.
-		const hit = { id: '6RznBNJPgRp7', title: 'Starship Tigress', people: [], series: [] };
+		// containment gate requires the asserted position to agree, and the
+		// book-1 record asserts position 1 through its catalog series
+		// relation (a hit that asserts NO position is not rejected).
+		const hit = {
+			id: '6RznBNJPgRp7',
+			title: 'Starship Tigress',
+			people: [],
+			series: [{ seriesId: 'st', position: 1 }]
+		};
 		const pendingBook = {
 			id: 7,
 			title: 'Starship Tigress 3',
@@ -1177,6 +1360,160 @@ describe('match ASIN fast path', () => {
 		// The single hit (the series' book 1) is NOT selected: no confident
 		// match, so the title path stops at "No close title match".
 		expect(callsWith('/search/books/')).toEqual([]);
+	});
+
+	it('reads a word-form series position from the title', async () => {
+		// The reported failure: a source whose embedded title is
+		// "Warlock: Book Three" auto-selected "Warlock, Book 1". The title
+		// is a token subset and every "Warlock" hit scores as a subset, so
+		// the position gate must read the WORD form ("Book Three") from the
+		// source and reject the differently-numbered hit.
+		const bookOne = {
+			id: 'Pqx9EwmjiPE4',
+			title: 'Warlock',
+			subtitle: 'Warlock, Book 1',
+			people: [],
+			series: ['Warlock'],
+			seriesWithId: [
+				{
+					id: 'He3dttgfUXUL',
+					ordinal: '1',
+					position: { kind: 'point', label: '1', sortKey: 1, status: 'complete', value: '1' },
+					title: 'Warlock'
+				}
+			]
+		};
+		const bookThree = {
+			id: 'znTDrjgFWgjx',
+			title: 'Warlock',
+			subtitle: 'Book Three',
+			people: [],
+			series: ['Warlock'],
+			seriesWithId: [
+				{
+					id: 'He3dttgfUXUL',
+					ordinal: '3',
+					position: { kind: 'point', label: '3', sortKey: 3, status: 'complete', value: '3' },
+					title: 'Warlock'
+				}
+			]
+		};
+		const pendingBook = {
+			id: 7,
+			title: 'Warlock: Book Three',
+			src_path: '/in/warlock.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: bookOne }, { type: 'books', data: bookThree }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) {
+				return path.includes('znTDrjgFWgjx') ? bookThree : bookOne;
+			}
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Warlock', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => getMock.mock.calls.some((c) => (c[0] as string).startsWith('/search/books/')),
+			{ timeout: 4000, interval: 5 }
+		);
+		// The position-3 record wins; the position-1 record is rejected by
+		// the gate even though its subtitle is a token subset.
+		expect(callsWith('/search/books/')).toContain('/search/books/znTDrjgFWgjx?include=releases,people,series,images,external,genres');
+		expect(callsWith('/search/books/')).not.toContain('/search/books/Pqx9EwmjiPE4?include=releases,people,series,images,external,genres');
+	});
+
+	it('stops at no auto-selection when the asserted position is absent', async () => {
+		// The other half: "Warlock: Book Three" with only a Book 1 hit must
+		// NOT auto-select. The gate rejects the differently-numbered record,
+		// and the row stays a manual option.
+		const bookOne = {
+			id: 'Pqx9EwmjiPE4',
+			title: 'Warlock',
+			subtitle: 'Warlock, Book 1',
+			people: [],
+			series: ['Warlock'],
+			seriesWithId: [
+				{
+					id: 'He3dttgfUXUL',
+					ordinal: '1',
+					position: { kind: 'point', label: '1', sortKey: 1, status: 'complete', value: '1' },
+					title: 'Warlock'
+				}
+			]
+		};
+		const pendingBook = {
+			id: 7,
+			title: 'Warlock: Book Three',
+			src_path: '/in/warlock.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: bookOne }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			return {};
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => getMock.mock.calls.some((c) => (c[0] as string).startsWith('/search?')),
+			{ timeout: 4000, interval: 5 }
+		);
+		expect(callsWith('/search/books/')).toEqual([]);
+		expect(component.getCandidates()[0].selectedBookId).toBeNull();
+		expect([...target.querySelectorAll('.match__status')].some((e) => e.textContent === 'No close title match')).toBe(true);
 	});
 
 	it('auto-selects a hit whose title omits a trailing year', async () => {
@@ -2237,6 +2574,44 @@ describe('match ASIN fast path', () => {
 		await new Promise<void>((r) => setTimeout(r, 300));
 		expect(saveButton()?.disabled).toBe(true);
 		expect(putMock.mock.calls).toHaveLength(0);
+	});
+
+	it('saves the ASIN from the selected release when the book has none', async () => {
+		// Every production AudiobookDB Audible link is release-scoped: the
+		// book's `external` array is empty and the release carries the
+		// relation. The save (and the preview payload) must fall back to the
+		// release's external instead of writing an empty ASIN.
+		wireApi(
+			{ external: [] },
+			{
+				external: [
+					{
+						id: '4xhfUwmVfH44',
+						itemId: 'B0G7NRN516',
+						category: { title: 'Audible', url: 'https://www.audible.com' }
+					}
+				]
+			},
+			{ source_asin: { status: 'present', value: 'B0G7NRN516' } },
+			() => ({ ...BOOK, external: [] })
+		);
+		await mountAndSettle();
+		// The preview payload carries the release's ASIN too, so a {asin}
+		// scheme resolves the same path in the preview and the queued job.
+		await vi.waitUntil(
+			() => {
+				const body = postMock.mock.calls
+					.map((c) => c[1] as { metadata?: Record<string, unknown> })
+					.find((b) => b.metadata && b.metadata.asin !== undefined);
+				return body !== undefined;
+			},
+			{ timeout: 4000, interval: 5 }
+		);
+		await waitSaveEnabled();
+		saveButton()!.click();
+		await vi.waitUntil(() => putMock.mock.calls.length > 0, { timeout: 4000, interval: 5 });
+		const body = putMock.mock.calls[0][1] as Record<string, unknown>;
+		expect(body.asin).toBe('B0G7NRN516');
 	});
 
 	it('saves a verified row with a {title} scheme even when the detail adds an unused ASIN', async () => {
