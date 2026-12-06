@@ -446,9 +446,9 @@
 		// longer use. The lookup snapshot goes too — its daily balance and
 		// "Key valid" label describe the old key, and a successful PUT
 		// supplies the current snapshot. A 400 is a confirmed pre-write
-		// rejection (UpdateSettings validates before persisting), so the
-		// prior snapshot is restored there instead.
-		const priorStatus = settings.audiobookdb_api_key_status;
+		// rejection, but the response does not say which key the server
+		// holds, so the verdict stays cleared until a check runs; the manual
+		// re-check recovers the live status.
 		if (wroteKey) {
 			resetQuotaCheck();
 			settings.audiobookdb_api_key_status = null;
@@ -500,13 +500,6 @@
 			}, 3000);
 		} catch (e) {
 			saveError = toCleanedError(e);
-			// A 400 is a confirmed pre-write rejection: the server validated
-			// and refused before persisting, so the key (and its lookup
-			// snapshot) is unchanged. Restore the snapshot the key-clearing
-			// save had dropped.
-			if (wroteKey && e instanceof ApiError && e.status === 400) {
-				settings.audiobookdb_api_key_status = priorStatus;
-			}
 		} finally {
 			saving = false;
 		}

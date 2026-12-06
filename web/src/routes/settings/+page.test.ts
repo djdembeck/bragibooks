@@ -1004,7 +1004,7 @@ describe('settings AudiobookDB API key status', () => {
 		expect(status?.textContent).not.toContain('12 cost units left');
 	});
 
-	it('restores the lookup status when the server rejects the save before writing', async () => {
+	it('clears the lookup status when the server rejects the save before writing', async () => {
 		await mountPage({
 			audiobookdb_api_key_set: true,
 			audiobookdb_api_key_status: {
@@ -1016,14 +1016,15 @@ describe('settings AudiobookDB API key status', () => {
 		const input = target.querySelector<HTMLInputElement>('#audiobookdb_api_key')!;
 		input.value = 'different-key';
 		input.dispatchEvent(new Event('input', { bubbles: true }));
-		// A 400 is a confirmed pre-write rejection: the server validated and
-		// refused before persisting, so the unchanged key keeps its snapshot.
+		// A 400 is a confirmed pre-write rejection, but the response does not
+		// say which key the server holds, so the verdict stays cleared until
+		// a check runs (the manual re-check recovers the live status).
 		putMock.mockRejectedValue(new ApiError(400, 'output directory must not be empty'));
 		button('Save settings').click();
 		await settle();
 		const status = target.querySelector('[data-testid="audiobookdb-key-health"]');
-		expect(status?.textContent).toContain('Key valid');
-		expect(status?.textContent).toContain('12 cost units left');
+		expect(status?.textContent).toContain('Not checked yet');
+		expect(status?.textContent).not.toContain('Key valid');
 	});
 
 	it('applies null status from PUT immediately without reloading', async () => {
