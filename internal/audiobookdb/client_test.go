@@ -5,10 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // TestValidateTargetPolicy covers the trusted-origin policy (finding: SSRF
@@ -244,5 +249,541 @@ func TestGetBookByASINRejectsInvalidASIN(t *testing.T) {
 		if _, err := c.GetBookByASIN(context.Background(), asin); !errors.Is(err, ErrInvalidASIN) {
 			t.Errorf("GetBookByASIN(%q) err = %v; want ErrInvalidASIN", asin, err)
 		}
+	}
+}
+
+type failingBody struct{}
+
+func (failingBody) Read([]byte) (int, error) { return 0, errors.New("read failed") }
+func (failingBody) Close() error             { return nil }
+
+type responseTransport struct{ response *http.Response }
+
+func (t responseTransport) RoundTrip(*http.Request) (*http.Response, error) { return t.response, nil }
+
+// failingTransport fails every request, so a transport error is asserted
+// deterministically without a server.
+type failingTransport struct{}
+
+func (failingTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("dial failed")
+}
+
+// contextTransport blocks on the request context, so a cancelled request
+// fails the transport deterministically without a server.
+type contextTransport struct{}
+
+func (contextTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	<-req.Context().Done()
+	return nil, req.Context().Err()
+}
+
+func TestAPIKeyStatusOutcomesAndIgnoredResponses(t *testing.T) {
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+	// The response code is swapped per case through an atomic: the server's
+	// connection goroutine reads the handler per request, so reassigning
+	// server.Config.Handler after start would race with it under -race.
+	var responseCode atomic.Int32
+	responseCode.Store(http.StatusAccepted)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(int(responseCode.Load()))
+	}))
+	defer server.Close()
+	client := NewClient("secret", server.URL)
+	request := func(c *Client, target string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, target, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.do(req.Context(), req, nil)
+	}
+	for _, tc := range []struct {
+		code int
+		want string
+	}{
+		{http.StatusOK, "accepted"},
+		{http.StatusAccepted, "accepted"},
+		{http.StatusUnauthorized, "rejected"},
+		{http.StatusForbidden, "rejected"},
+		{http.StatusTooManyRequests, "rate_limited"},
+		{http.StatusBadGateway, "rate_limited"}, // 5xx keeps the previous observation
+		{http.StatusServiceUnavailable, "rate_limited"},
+		{http.StatusNotFound, "accepted"}, // catalog miss keeps the previous observation
+		{http.StatusBadRequest, "request_rejected"},
+		{http.StatusConflict, "request_rejected"},
+	} {
+		// A 404 and a 5xx record nothing, so pin the observation each case
+		// expects to survive: 404 keeps the last accepted response, a 5xx
+		// keeps whatever the prior case recorded.
+		if tc.code == http.StatusNotFound {
+			responseCode.Store(int32(http.StatusOK))
+			request(client, server.URL)
+		} else if tc.code >= 500 {
+			responseCode.Store(int32(http.StatusTooManyRequests))
+			request(client, server.URL)
+		}
+		responseCode.Store(int32(tc.code))
+		request(client, server.URL)
+		status := client.APIKeyStatus()
+		if status == nil || status.Outcome != tc.want || status.Timestamp.IsZero() {
+			t.Fatalf("status after %d = %#v, want %q with timestamp", tc.code, status, tc.want)
+		}
+	}
+
+	keyless := NewClient("", server.URL)
+	request(keyless, server.URL)
+	if got := keyless.APIKeyStatus(); got != nil {
+		t.Errorf("keyless request recorded status %#v", got)
+	}
+
+	readFailure := NewClient("secret", server.URL)
+	readFailure.http.Transport = responseTransport{response: &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       failingBody{},
+		Header:     make(http.Header),
+		Request:    &http.Request{URL: mustURL(t, server.URL)},
+	}}
+	request(readFailure, server.URL)
+	if got := readFailure.APIKeyStatus(); got == nil || got.Outcome != "unexpected_response" {
+		t.Errorf("response-read error recorded status %#v, want unexpected_response", got)
+	}
+
+	// A transport failure records nothing: the previous observation stays
+	// (issue #577: network errors do not change the status).
+	responseCode.Store(http.StatusOK)
+	networkFailure := NewClient("secret", server.URL)
+	request(networkFailure, server.URL)
+	if got := networkFailure.APIKeyStatus(); got == nil || got.Outcome != "accepted" {
+		t.Fatalf("pre-network status = %#v, want accepted", got)
+	}
+	networkFailure.http.Transport = failingTransport{}
+	request(networkFailure, "http://127.0.0.1:0")
+	if got := networkFailure.APIKeyStatus(); got == nil || got.Outcome != "accepted" {
+		t.Errorf("network error changed status to %#v, want accepted", got)
+	}
+}
+
+func TestAPIKeyStatusDailyUnitsRemaining(t *testing.T) {
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+	for _, tc := range []struct {
+		name    string
+		headers map[string]string
+		want    *int64
+	}{
+		{
+			name:    "daily budget",
+			headers: map[string]string{"X-RateLimit-Period": "daily", "X-RateLimit-Budget": "42"},
+			want:    new(int64(42)),
+		},
+		{
+			name:    "period is case and space insensitive",
+			headers: map[string]string{"X-RateLimit-Period": " Daily ", "X-RateLimit-Budget": "42"},
+			want:    new(int64(42)),
+		},
+		{
+			name:    "zero remaining is a value",
+			headers: map[string]string{"X-RateLimit-Period": "daily", "X-RateLimit-Budget": "0"},
+			want:    new(int64(0)),
+		},
+		{name: "missing headers"},
+		{name: "short-term bucket only", headers: map[string]string{"RateLimit-Remaining": "3"}},
+		{name: "budget without period", headers: map[string]string{"X-RateLimit-Budget": "42"}},
+		{name: "period without budget", headers: map[string]string{"X-RateLimit-Period": "daily"}},
+		{
+			name:    "wrong period",
+			headers: map[string]string{"X-RateLimit-Period": "hourly", "X-RateLimit-Budget": "42"},
+		},
+		{
+			name:    "negative budget",
+			headers: map[string]string{"X-RateLimit-Period": "daily", "X-RateLimit-Budget": "-1"},
+		},
+		{
+			name:    "malformed budget",
+			headers: map[string]string{"X-RateLimit-Period": "daily", "X-RateLimit-Budget": "12x"},
+		},
+		{
+			name:    "cap to safe JS integer",
+			headers: map[string]string{"X-RateLimit-Period": "daily", "X-RateLimit-Budget": "9007199254740993"},
+			want:    new(int64(maxSafeJSInt)),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				for key, value := range tc.headers {
+					w.Header().Set(key, value)
+				}
+				_, _ = w.Write([]byte(`{}`))
+			}))
+			defer server.Close()
+			client := NewClient("secret", server.URL)
+			request(t, client, server.URL)
+			status := client.APIKeyStatus()
+			if status == nil || status.Outcome != "accepted" || status.Timestamp.IsZero() {
+				t.Fatalf("status = %#v, want accepted with timestamp", status)
+			}
+			if !sameDailyUnits(status.DailyUnitsRemaining, tc.want) {
+				t.Fatalf("daily units = %v, want %v", status.DailyUnitsRemaining, tc.want)
+			}
+			encoded, err := json.Marshal(status)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if present := strings.Contains(string(encoded), `"daily_units_remaining"`); present != (tc.want != nil) {
+				t.Fatalf("status JSON = %s, want daily_units_remaining present=%v", encoded, tc.want != nil)
+			}
+		})
+	}
+}
+
+// TestAPIKeyStatusDailyUnitsTrackNewestResponse covers the balance living on
+// the same newest-wins record as the outcome: a valid reading is cleared by a
+// newer accepted response without the headers, and cannot leak into a newer
+// rejected or rate-limited outcome.
+func TestAPIKeyStatusDailyUnitsTrackNewestResponse(t *testing.T) {
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+	var responseCode atomic.Int32
+	responseCode.Store(http.StatusOK)
+	var budget atomic.Value
+	budget.Store("9")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if raw := budget.Load().(string); raw != "" {
+			w.Header().Set("X-RateLimit-Period", "daily")
+			w.Header().Set("X-RateLimit-Budget", raw)
+		}
+		w.WriteHeader(int(responseCode.Load()))
+	}))
+	defer server.Close()
+	client := NewClient("secret", server.URL)
+
+	request(t, client, server.URL)
+	status := client.APIKeyStatus()
+	if status == nil || status.DailyUnitsRemaining == nil || *status.DailyUnitsRemaining != 9 {
+		t.Fatalf("initial daily units = %#v, want 9", status)
+	}
+
+	budget.Store("")
+	request(t, client, server.URL)
+	status = client.APIKeyStatus()
+	if status == nil || status.Outcome != "accepted" || status.DailyUnitsRemaining != nil {
+		t.Fatalf("accepted response without headers kept a stale balance: %#v", status)
+	}
+
+	// A 429's secondary daily balance is contextual to that request. It must
+	// not replace the daily quota reading.
+	budget.Store("9")
+	responseCode.Store(http.StatusTooManyRequests)
+	request(t, client, server.URL)
+	status = client.APIKeyStatus()
+	if status == nil || status.Outcome != "rate_limited" || status.DailyUnitsRemaining != nil {
+		t.Fatalf("429 status = %#v, want rate_limited without a balance", status)
+	}
+
+	responseCode.Store(http.StatusUnauthorized)
+	request(t, client, server.URL)
+	status = client.APIKeyStatus()
+	if status == nil || status.Outcome != "rejected" || status.DailyUnitsRemaining != nil {
+		t.Fatalf("401 status = %#v, want rejected without a balance", status)
+	}
+}
+
+// TestAPIKeyStatusDailyUnitsOnlyForKeyedRequests keeps anonymous requests out
+// of the tracker even when the response carries a valid daily budget.
+func TestAPIKeyStatusDailyUnitsOnlyForKeyedRequests(t *testing.T) {
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-RateLimit-Period", "daily")
+		w.Header().Set("X-RateLimit-Budget", "5")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+	keyless := NewClient("", server.URL)
+	request(t, keyless, server.URL)
+	if got := keyless.APIKeyStatus(); got != nil {
+		t.Fatalf("keyless request recorded status %#v", got)
+	}
+}
+
+func sameDailyUnits(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+// sameAPIKeyStatus compares snapshots by value: DailyUnitsRemaining is a
+// pointer, so a struct comparison would compare addresses.
+func sameAPIKeyStatus(a, b *APIKeyStatus) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Outcome == b.Outcome && a.Timestamp.Equal(b.Timestamp) &&
+		sameDailyUnits(a.DailyUnitsRemaining, b.DailyUnitsRemaining)
+}
+
+func request(t *testing.T, c *Client, target string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, target, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c.do(req.Context(), req, nil)
+}
+
+func TestAPIKeyStatusKeepsNewestObservation(t *testing.T) {
+	// A stale response (earlier observation) that is written after a newer
+	// one must not overwrite it: the tracker keeps the newest observation.
+	s := &keyStatusTracker{}
+	newer := time.Now().UTC()
+	older := newer.Add(-time.Second)
+	units := int64(12)
+	s.record(acceptedOutcome, newer, &units)    // accepted at `newer`
+	s.record(rejectedOutcome, older, nil)       // stale 401 observed earlier
+	s.record("", newer.Add(2*time.Second), nil) // no outcome: never records
+	if got := s.snapshot(); got == nil || got.Outcome != "accepted" || !got.Timestamp.Equal(newer) ||
+		got.DailyUnitsRemaining == nil || *got.DailyUnitsRemaining != units {
+		t.Fatalf("stale observation overwrote newer status: %#v", got)
+	}
+	// A genuinely newer observation replaces the status, and an accepted
+	// response without the daily headers clears the previous balance instead
+	// of inheriting it.
+	latest := newer.Add(time.Second)
+	s.record(rejectedOutcome, latest, nil)
+	if got := s.snapshot(); got == nil || got.Outcome != "rejected" || !got.Timestamp.Equal(latest) || got.DailyUnitsRemaining != nil {
+		t.Fatalf("newer observation not applied: %#v", got)
+	}
+	s.record(acceptedOutcome, latest.Add(time.Second), nil)
+	if got := s.snapshot(); got == nil || got.Outcome != "accepted" || got.DailyUnitsRemaining != nil {
+		t.Fatalf("accepted response without headers inherited a balance: %#v", got)
+	}
+}
+
+func TestAPIKeyStatusTracksLateSameKeyRequestOnly(t *testing.T) {
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+	started, release := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(started)
+		<-release
+		w.Header().Set("X-RateLimit-Period", "daily")
+		w.Header().Set("X-RateLimit-Budget", "11")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	old := NewClient("same-key", server.URL)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		req, _ := http.NewRequest(http.MethodGet, server.URL, nil)
+		_ = old.do(req.Context(), req, nil)
+	}()
+	<-started
+	sameKey := NewClient("same-key", server.URL)
+	sameKey.ShareStatusFrom(old)
+	changedKey := NewClient("new-key", server.URL)
+	changedKey.ShareStatusFrom(old)
+	changedURL := NewClient("same-key", server.URL+"/other")
+	changedURL.ShareStatusFrom(old)
+	close(release)
+	<-done
+	if got := sameKey.APIKeyStatus(); got == nil || got.Outcome != "accepted" ||
+		got.DailyUnitsRemaining == nil || *got.DailyUnitsRemaining != 11 {
+		t.Fatalf("same-key replacement missed late response: %#v", got)
+	}
+	if got := changedKey.APIKeyStatus(); got != nil {
+		t.Fatalf("changed-key replacement inherited old status: %#v", got)
+	}
+	if got := changedURL.APIKeyStatus(); got != nil {
+		t.Fatalf("base-URL-only change inherited old endpoint's status: %#v", got)
+	}
+}
+
+// TestAPIKeyStatusIgnoredAndFailureOutcomes pins the edge cases: a 404
+// catalog miss and a cancelled request must not erase a previous credential
+// observation, a 401 with an unreadable body keeps the authoritative
+// rejection, and the stored status never carries the key, the body, or the
+// URL.
+func TestAPIKeyStatusIgnoredAndFailureOutcomes(t *testing.T) {
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+	var responseCode atomic.Int32
+	responseCode.Store(http.StatusOK)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(int(responseCode.Load()))
+		_, _ = w.Write([]byte("secret-body-marker"))
+	}))
+	client := NewClient("top-secret-key", server.URL)
+	request(t, client, server.URL)
+	if got := client.APIKeyStatus(); got == nil || got.Outcome != "accepted" {
+		t.Fatalf("initial status = %#v, want accepted", got)
+	}
+	accepted := *client.APIKeyStatus()
+
+	// A 404 is a catalog miss, not a statement about the credential.
+	responseCode.Store(http.StatusNotFound)
+	request(t, client, server.URL)
+	if got := client.APIKeyStatus(); !sameAPIKeyStatus(got, &accepted) {
+		t.Errorf("404 erased the accepted observation: got %#v, want %#v", got, accepted)
+	}
+
+	// A cancelled in-flight request must not erase the observation either.
+	// The transport blocks on the request context, so cancellation is
+	// deterministic: no server, no timing.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	canceledClient := NewClient("top-secret-key", server.URL)
+	canceledClient.ShareStatusFrom(client) // same tracker, so it erases `accepted`
+	canceledClient.http.Transport = contextTransport{}
+	req, _ := http.NewRequestWithContext(cancelCtx, http.MethodGet, server.URL, nil)
+	_ = canceledClient.do(req.Context(), req, nil)
+	if got := canceledClient.APIKeyStatus(); !sameAPIKeyStatus(got, &accepted) {
+		t.Errorf("cancellation erased the accepted observation: got %#v, want %#v", got, accepted)
+	}
+
+	// A 401 whose body cannot be read is still an authoritative rejection:
+	// the status line decides, not the body.
+	readFailure := NewClient("top-secret-key", server.URL)
+	readFailure.http.Transport = responseTransport{response: &http.Response{
+		StatusCode: http.StatusUnauthorized,
+		Body:       failingBody{},
+		Header:     make(http.Header),
+		Request:    &http.Request{URL: mustURL(t, server.URL)},
+	}}
+	request(t, readFailure, server.URL)
+	if got := readFailure.APIKeyStatus(); got == nil || got.Outcome != "rejected" {
+		t.Errorf("401 with unreadable body recorded status %#v, want rejected", got)
+	}
+
+	// A 2xx whose body is unreadable is an unexpected response, not an
+	// acceptance: the credential could not be confirmed.
+	decodeFailure := NewClient("top-secret-key", server.URL)
+	decodeFailure.http.Transport = responseTransport{response: &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       failingBody{},
+		Header:     make(http.Header),
+		Request:    &http.Request{URL: mustURL(t, server.URL)},
+	}}
+	request(t, decodeFailure, server.URL)
+	if got := decodeFailure.APIKeyStatus(); got == nil || got.Outcome != "unexpected_response" {
+		t.Errorf("2xx with unreadable body recorded status %#v, want unexpected_response", got)
+	}
+
+	// A 2xx body that is not the expected JSON is an unexpected response.
+	decodeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("not-json"))
+	}))
+	defer decodeServer.Close()
+	decodeClient := NewClient("top-secret-key", decodeServer.URL)
+	decodeReq, _ := http.NewRequest(http.MethodGet, decodeServer.URL, nil)
+	var out int
+	_ = decodeClient.do(decodeReq.Context(), decodeReq, &out)
+	if got := decodeClient.APIKeyStatus(); got == nil || got.Outcome != "unexpected_response" {
+		t.Errorf("non-JSON 2xx body recorded status %#v, want unexpected_response", got)
+	}
+
+	// The stored status must not leak the key, the body, or the URL.
+	encoded, err := json.Marshal(client.APIKeyStatus())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"top-secret-key", "secret-body-marker", server.URL} {
+		if strings.Contains(string(encoded), secret) {
+			t.Errorf("status JSON %s leaks %q", encoded, secret)
+		}
+	}
+}
+
+func mustURL(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u
+}
+
+type cancelOnRead struct{ cancel context.CancelFunc }
+
+func (b cancelOnRead) Read([]byte) (int, error) {
+	b.cancel()
+	return 0, context.Canceled
+}
+func (cancelOnRead) Close() error { return nil }
+
+func TestAPIKeyStatusCancelledReadPreservesPrevious(t *testing.T) {
+	client := NewClient("test-key", "")
+	const endpoint = "https://audiobookdb.org/search"
+	client.http.Transport = responseTransport{&http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"X-Ratelimit-Period": {"daily"}, "X-Ratelimit-Budget": {"42"}},
+		Body:       io.NopCloser(strings.NewReader("[]")),
+	}}
+	request(t, client, endpoint)
+	before := client.APIKeyStatus()
+	if before == nil || before.Outcome != acceptedOutcome || before.DailyUnitsRemaining == nil || *before.DailyUnitsRemaining != 42 {
+		t.Fatalf("initial status = %#v, want accepted with a balance of 42", before)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	client.http.Transport = responseTransport{&http.Response{
+		StatusCode: http.StatusOK,
+		Body:       cancelOnRead{cancel},
+	}}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err := client.do(ctx, req, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("read error = %v, want context cancellation", err)
+	}
+	if got := client.APIKeyStatus(); !sameAPIKeyStatus(got, before) {
+		t.Errorf("cancelled read changed the observation: got %#v, want %#v", got, before)
+	}
+}
+
+type blockingUnmarshaler struct {
+	started, release chan struct{}
+	err              error
+}
+
+func (b *blockingUnmarshaler) UnmarshalJSON([]byte) error {
+	close(b.started)
+	<-b.release
+	return b.err
+}
+
+func TestAPIKeyStatusInterleavingDecode(t *testing.T) {
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-RateLimit-Period", "daily")
+		w.Header().Set("X-RateLimit-Budget", "42")
+		_, _ = w.Write([]byte("[]"))
+	}))
+	t.Cleanup(server.Close)
+	client := NewClient("test-key", server.URL)
+	decodeErr := errors.New("decode failed")
+	slow := &blockingUnmarshaler{make(chan struct{}), make(chan struct{}), decodeErr}
+	release := sync.OnceFunc(func() { close(slow.release) })
+	defer release()
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL, nil)
+	done := make(chan error, 1)
+	go func() { done <- client.do(req.Context(), req, slow) }()
+
+	select {
+	case <-slow.started:
+	case err := <-done:
+		t.Fatalf("lookup returned before decode: %v", err)
+	}
+	if got := client.APIKeyStatus(); got != nil {
+		t.Errorf("incomplete decode published an observation: %#v", got)
+	}
+	request(t, client, server.URL)
+	newer := client.APIKeyStatus()
+	if newer == nil || newer.Outcome != acceptedOutcome || newer.DailyUnitsRemaining == nil || *newer.DailyUnitsRemaining != 42 {
+		t.Fatalf("newer status = %#v, want accepted with a balance of 42", newer)
+	}
+
+	release()
+	if err := <-done; !errors.Is(err, decodeErr) {
+		t.Errorf("slow lookup error = %v, want %v", err, decodeErr)
+	}
+	if got := client.APIKeyStatus(); !sameAPIKeyStatus(got, newer) {
+		t.Errorf("older decode changed the newest observation: got %#v, want %#v", got, newer)
 	}
 }

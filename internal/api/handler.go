@@ -80,6 +80,12 @@ type Handler struct {
 	// access (including the LAN path) can exhaust process/memory resources
 	// with concurrent previews, especially while the engine is slow or stuck.
 	previewSlots chan struct{}
+
+	// keyIdentityMu guards keyIdentitySeen: the last key-identity signal
+	// this handler reported on GET /api/settings, so a repeated read of an
+	// unchanged client does not re-fire the cross-tab status-change signal.
+	keyIdentityMu   sync.Mutex
+	keyIdentitySeen string
 }
 
 // enginePreviewConcurrency bounds the in-flight engine preview subprocesses.
@@ -160,6 +166,8 @@ func (h *Handler) RegisterRoutes(r chi.Router, auth func(http.Handler) http.Hand
 
 		// Settings
 		r.Get("/settings", h.GetSettings)
+		// On-demand quota check for the active AudiobookDB key.
+		r.Post("/settings/audiobookdb/quota", h.GetAudiobookdbQuota)
 		r.Put("/settings", h.UpdateSettings)
 		r.Post("/settings/api-endpoint/enable", h.EnableAPIEndpoint)
 		r.Post("/settings/api-endpoint/disable", h.DisableAPIEndpoint)
