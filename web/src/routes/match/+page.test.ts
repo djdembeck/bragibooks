@@ -3790,3 +3790,108 @@ describe('match save blocker tooltip', () => {
 		expect(trigger.hasAttribute('role')).toBe(false);
 	});
 });
+
+describe('match catalog search seed', () => {
+	let target: HTMLElement;
+	let mountTarget: HTMLElement | null = null;
+	let component: Record<string, any>;
+
+	beforeEach(() => {
+		getMock.mockReset();
+		postMock.mockReset();
+		putMock.mockReset();
+		gotoMock.mockReset();
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		unmount(component);
+		target.remove();
+	});
+
+	async function mountAndSettle() {
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => {
+				const paths = getMock.mock.calls.map((c) => c[0] as string);
+				return (
+					paths.some((p) => p.startsWith('/search/releases/')) ||
+					paths.some((p) => p.startsWith('/search/books/'))
+				);
+			},
+			{ timeout: 4000, interval: 5 }
+		);
+	}
+
+	function queries(): string[] {
+		return getMock.mock.calls
+			.map((c) => c[0] as string)
+			.filter((p) => p.startsWith('/search?'))
+			.map((p) => decodeURIComponent((p.split('query=')[1] ?? '').split('&')[0]));
+	}
+
+	async function enterFocused() {
+		const modes = mountTarget?.querySelectorAll<HTMLButtonElement>('button.match__mode') ?? [];
+		expect(modes[modes.length - 1]?.textContent).toBe('Focused review');
+		modes[modes.length - 1]!.click();
+		flushSync();
+	}
+
+	function openSearchPanel() {
+		const details = mountTarget!.querySelector<HTMLDetailsElement>('details.match__change');
+		expect(details).not.toBeNull();
+		details!.open = true;
+		flushSync();
+		const input = mountTarget!.querySelector<HTMLInputElement>('#catalog-search');
+		expect(input).not.toBeNull();
+		return input!;
+	}
+
+	it('seeds the auto-match and manual search from the composed catalog query', async () => {
+		wireApi({}, {}, { catalog_search_query: "Winter's Lament Jane Doe" });
+		await mountAndSettle();
+		// The auto-match title fallback queries the composed string.
+		expect(queries()[0]).toBe("Winter's Lament Jane Doe");
+
+		await enterFocused();
+		const input = openSearchPanel();
+		expect(input.value).toBe("Winter's Lament Jane Doe");
+		// A manual search queries the composed string, not the filename title.
+		input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+		flushSync();
+		await vi.waitUntil(() => queries().length > 1, { timeout: 4000, interval: 5 });
+		expect(queries()[queries().length - 1]).toBe("Winter's Lament Jane Doe");
+	});
+
+	it('falls back to the filename title when the source carries no composed query', async () => {
+		wireApi({}, {}, { catalog_search_query: '' });
+		await mountAndSettle();
+		expect(queries()[0]).toBe('Winter’s Lament');
+
+		await enterFocused();
+		const input = openSearchPanel();
+		expect(input.value).toBe('Winter’s Lament');
+	});
+
+	it('does not overwrite a query the operator already typed', async () => {
+		wireApi({}, {}, { catalog_search_query: "Winter's Lament Jane Doe" });
+		await mountAndSettle();
+		await enterFocused();
+		const input = openSearchPanel();
+		// The operator types their own query.
+		input.value = 'my own query';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		flushSync();
+		// A later re-seed (source switch, metadata update) reads the candidate
+		// untracked and must not wipe the typed query.
+		input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+		flushSync();
+		await vi.waitUntil(() => queries().length > 1, { timeout: 4000, interval: 5 });
+		expect(input.value).toBe('my own query');
+		expect(queries()[queries().length - 1]).toBe('my own query');
+	});
+});

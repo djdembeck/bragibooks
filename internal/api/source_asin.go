@@ -77,6 +77,77 @@ func deriveSourceAuthors(snap *audio.SourceMetadata) []string {
 	return splitCreditNames(distinctValues(field.Values))
 }
 
+// firstPartValue returns the first non-empty, trimmed value of a present
+// field. A missing field, a non-present status, or an empty value list
+// carries no claim and reports false, so a caller can fall back. Only the
+// FIRST value is read: a multi-part source keeps its contradiction in the
+// snapshot, but a search query names one title, one author, and one
+// narrator.
+func firstPartValue(snap *audio.SourceMetadata, key string) (string, bool) {
+	field, ok := snap.Fields[key]
+	if !ok || field.Status != audio.StatusPresent {
+		return "", false
+	}
+	for _, value := range field.Values {
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			return trimmed, true
+		}
+	}
+	return "", false
+}
+
+// deriveCatalogSearchQuery composes one catalog-search string from the
+// source's embedded title, author, and narrator: title first, then author,
+// then narrator. It is a pure projection of the snapshot and never reads or
+// writes the books table.
+//
+// A field joins the query only when it is present and carries a value; the
+// first value of a multi-value field is used. Values deduplicate across
+// parts case-insensitively, and an author or narrator that equals the title
+// verbatim is skipped (the title already names it). When the source carries
+// no title, fallbackTitle (the filename-derived title) stands in.
+func deriveCatalogSearchQuery(snap *audio.SourceMetadata, fallbackTitle string) string {
+	var title, author, narrator string
+	var hasTitle, hasAuthor, hasNarrator bool
+	if snap != nil {
+		title, hasTitle = firstPartValue(snap, audio.FieldTitle)
+		author, hasAuthor = firstPartValue(snap, audio.FieldAuthor)
+		narrator, hasNarrator = firstPartValue(snap, audio.FieldNarrator)
+	}
+	if !hasTitle {
+		title = strings.TrimSpace(fallbackTitle)
+		hasTitle = title != ""
+	}
+
+	parts := make([]string, 0, 3)
+	seen := make(map[string]bool, 3)
+	// add appends a part once: dedupe across parts case-insensitively, and
+	// skip a credit that equals the title verbatim (the title already
+	// names it, so repeating it weakens the query).
+	add := func(value string, equalTitle bool) {
+		if value == "" {
+			return
+		}
+		key := strings.ToLower(value)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		parts = append(parts, value)
+	}
+
+	if hasTitle {
+		add(title, false)
+	}
+	if hasAuthor && !strings.EqualFold(author, title) {
+		add(author, true)
+	}
+	if hasNarrator && !strings.EqualFold(narrator, title) {
+		add(narrator, true)
+	}
+	return strings.Join(parts, " ")
+}
+
 // splitCreditNames splits multi-credit tag values ("A, B", "A & B") into
 // ordered, normalized, distinct names — the same split the evidence
 // comparison runs, so a projection and a comparison agree on what the

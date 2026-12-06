@@ -69,6 +69,12 @@
 		 *  title-selection prefer a record whose authors the source agrees
 		 *  with and keep author names out of the containment score. */
 		sourceAuthors: string[];
+		/** The composed catalog-search string from the source's embedded
+		 *  title, author, and narrator (title first). Empty when the source
+		 *  carries no title, so callers fall back to the filename-derived
+		 *  title. Drives the auto-match title fallback and the manual
+		 *  "Search catalog" seed. */
+		catalogSearchQuery: string;
 		searchResults: AudiobookDBBook[];
 		selectedBookId: string | null;
 		selectedReleaseId: string | null;
@@ -467,6 +473,7 @@
 					evidence: book.match_evidence,
 					sourceAsin: book.source_asin ?? null,
 					sourceAuthors: book.source_authors ?? [],
+					catalogSearchQuery: book.catalog_search_query ?? '',
 					searchResults: [],
 					selectedBookId: null,
 					selectedReleaseId: null,
@@ -569,7 +576,7 @@
 			// position gate, and a leading number that is title content
 			// ("12 Rules for Life") also stays gated ("21 Rules for Life"
 			// must not win).
-			const fullQuery = stripExtension(candidate.title);
+			const fullQuery = catalogSeedQuery(candidate);
 			let hits = await searchBooks(fullQuery);
 			if (seq !== candidate.seq) return;
 			// Only auto-select a result that clearly IS the source: the
@@ -1373,7 +1380,7 @@
 			searchResults = [];
 			searchError = null;
 			const current = candidates.find((c) => c.bookId === id) ?? null;
-			searchQuery = current ? stripExtension(current.title) : '';
+			searchQuery = current ? catalogSeedQuery(current) : '';
 			searchFormQuery = searchQuery;
 		});
 	});
@@ -1825,6 +1832,14 @@
 	// searches the catalog for a truncated title.
 	function stripExtension(name: string): string {
 		return name.replace(AUDIO_FILE_EXTS, '');
+	}
+
+	/** The catalog-search string a candidate seeds its searches with: the
+	 *  server-composed embedded-title/author/narrator query when the source
+	 *  carries one, else the filename-derived title with its audio
+	 *  extension stripped. */
+	function catalogSeedQuery(candidate: MatchCandidate): string {
+		return candidate.catalogSearchQuery.trim() || stripExtension(candidate.title);
 	}
 
 	function pathLast(name: string): string {
