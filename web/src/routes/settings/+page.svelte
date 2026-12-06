@@ -507,14 +507,21 @@
 			// support). The draft settings stay; only the credential fields
 			// are updated, and a failed read leaves them cleared.
 			if (wroteKey && e instanceof ApiError && e.status === 400) {
+				// Best-effort read with a deadline: a stalled refresh must not
+				// keep "Saving…" up and both actions disabled after the write
+				// already failed. A timeout or failure leaves the verdict cleared.
+				const deadline = new AbortController();
+				const timer = setTimeout(() => deadline.abort(), 5000);
 				try {
-					const fresh = await get<Settings>('/settings', {});
+					const fresh = await get<Settings>('/settings', { signal: deadline.signal });
 					settings.audiobookdb_api_key_set = fresh.audiobookdb_api_key_set;
 					settings.audiobookdb_api_key_env_managed = fresh.audiobookdb_api_key_env_managed;
 					settings.audiobookdb_api_key_status = fresh.audiobookdb_api_key_status ?? null;
 					settings.audiobookdb_base_url = fresh.audiobookdb_base_url;
 				} catch {
-					// The read failed: the verdict stays cleared.
+					// The read failed or timed out: the verdict stays cleared.
+				} finally {
+					clearTimeout(timer);
 				}
 			}
 		} finally {
