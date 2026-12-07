@@ -424,9 +424,9 @@ func recoverUpgradeJobMedia(jobID string, args *jobArgs, ran bool) (string, erro
 		}
 	}
 	// A keep-both or retire-only job publishes at DestinationPath and has no
-	// exact prior file to restore. If the process stopped before the success
-	// transaction, the new output is still there, and no other recovery path
-	// names it. Report it so the orphan sweep leaves its location visible.
+	// exact prior file to restore. A running job may have left a file there,
+	// but the job does not record publication. Report the file without
+	// claiming this job produced it.
 	if ran && action.Replace == nil && action.DestinationPath != "" {
 		recoveryExists := false
 		if action.OutputRecoveryPath != "" {
@@ -436,7 +436,7 @@ func recoverUpgradeJobMedia(jobID string, args *jobArgs, ran bool) (string, erro
 		}
 		if !recoveryExists {
 			if info, err := os.Lstat(action.DestinationPath); err == nil && info.Mode().IsRegular() {
-				notes = append(notes, "produced output retained at "+action.DestinationPath)
+				notes = append(notes, "unverified file at "+action.DestinationPath+"; the job has no publishing record")
 			}
 		}
 	}

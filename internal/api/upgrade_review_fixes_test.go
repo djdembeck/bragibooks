@@ -96,8 +96,8 @@ func TestRecoverUpgradeJobMediaReportsKeptDestination(t *testing.T) {
 	if err != nil {
 		t.Fatalf("recoverUpgradeJobMedia: %v", err)
 	}
-	if note != "produced output retained at "+destination {
-		t.Fatalf("recovery note = %q; want the kept destination", note)
+	if note != "unverified file at "+destination+"; the job has no publishing record" {
+		t.Fatalf("recovery note = %q; want an unverified destination note", note)
 	}
 
 	note, err = recoverUpgradeJobMedia("job-queued", args, false)
