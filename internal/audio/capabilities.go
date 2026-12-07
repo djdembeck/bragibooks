@@ -26,6 +26,9 @@ type Capabilities struct {
 	CoverPolicies     PolicyVariantSet `json:"cover_policies"`
 	ChapterPolicies   PolicyVariantSet `json:"chapter_policies"`
 	ExtraAtomPolicies PolicyVariantSet `json:"extra_atom_policies"`
+	EngineStamp       bool             `json:"engine_stamp"`
+	CustomStamps      bool             `json:"custom_stamps"`
+	ProcessingStamps  []string         `json:"processing_stamps"`
 }
 
 // PathToken is one supported path placeholder with the text Bragi shows for

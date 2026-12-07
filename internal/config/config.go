@@ -69,6 +69,9 @@ type DirectoriesConfig struct {
 	// source evidence served by the Import page). Default off; the DB
 	// settings row is the runtime preference, env/YAML pin the deployment.
 	IndexingEnabled bool `mapstructure:"indexing_enabled" yaml:"indexing_enabled" json:"indexing_enabled"`
+	// OutputIndexingEnabled independently opts into indexing finished media
+	// for Queue's existing-output review. Default off.
+	OutputIndexingEnabled bool `mapstructure:"output_indexing_enabled" yaml:"output_indexing_enabled" json:"output_indexing_enabled"`
 }
 
 // ProcessingConfig holds audiobook processing configuration.
@@ -257,22 +260,22 @@ func loadWith(explicitPath string) (Config, string, error) {
 		}
 	}
 
-	// DIRECTORIES_INDEXING_ENABLED is on-only and exact: a non-exact
-	// value ("false", "TRUE", "1", "on", ...) must never override the
-	// YAML/default preference, and an unparseable value ("on", "yes")
-	// would also fail the whole decode. Unset it for Unmarshal so
-	// Viper's env layering cannot layer it over file/default; the exact
-	// "true" pin is re-asserted by applyEnvPriority after the load.
-	var indexingEnvRestore func()
-	if env := os.Getenv("DIRECTORIES_INDEXING_ENABLED"); env != "" && env != "true" {
-		_ = os.Unsetenv("DIRECTORIES_INDEXING_ENABLED")
-		indexingEnvRestore = func() { _ = os.Setenv("DIRECTORIES_INDEXING_ENABLED", env) }
+	// Both directory indexes are on-only and exact: a non-exact value
+	// must not override the YAML/default preference, and an unparseable
+	// value would fail the whole decode. Re-assert exact true after load.
+	var indexingEnvRestore []func()
+	for _, envKey := range []string{"DIRECTORIES_INDEXING_ENABLED", "DIRECTORIES_OUTPUT_INDEXING_ENABLED"} {
+		if env := os.Getenv(envKey); env != "" && env != "true" {
+			_ = os.Unsetenv(envKey)
+			key, value := envKey, env
+			indexingEnvRestore = append(indexingEnvRestore, func() { _ = os.Setenv(key, value) })
+		}
 	}
 
 	var cfg Config
 	unmarshalErr := v.Unmarshal(&cfg)
-	if indexingEnvRestore != nil {
-		indexingEnvRestore()
+	for _, restore := range indexingEnvRestore {
+		restore()
 	}
 	if unmarshalErr != nil {
 		setLoadError(fmt.Errorf("failed to unmarshal config: %w", unmarshalErr))
@@ -900,6 +903,9 @@ func applyEnvPriority(cfg *Config) {
 	if os.Getenv("DIRECTORIES_INDEXING_ENABLED") == "true" {
 		cfg.Directories.IndexingEnabled = true
 	}
+	if os.Getenv("DIRECTORIES_OUTPUT_INDEXING_ENABLED") == "true" {
+		cfg.Directories.OutputIndexingEnabled = true
+	}
 	if v := envVal("m4b_merge.binary"); v != "" {
 		cfg.M4bMerge.Binary = v
 	}
@@ -982,12 +988,13 @@ func isEmptyListValue(v any) bool {
 // config is never silently frozen by a settings save).
 func overrideKey(target, yamlOnly *Config, key string) {
 	if key == "directories.indexing_enabled" {
-		// On-only contract: the YAML value always stands — a non-exact
-		// env value must not pin the flag (loadWith reset the env layer
-		// over the default, so restoring the YAML preference here keeps
-		// it). The exact "true" pin is re-asserted by applyEnvPriority
-		// after this pass.
+		// On-only contract: the YAML value always stands; the exact "true"
+		// pin is re-asserted by applyEnvPriority after this pass.
 		target.Directories.IndexingEnabled = yamlOnly.Directories.IndexingEnabled
+		return
+	}
+	if key == "directories.output_indexing_enabled" {
+		target.Directories.OutputIndexingEnabled = yamlOnly.Directories.OutputIndexingEnabled
 		return
 	}
 	if hasEnv(key) {
@@ -1075,6 +1082,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("directories.output_dir", "")
 	v.SetDefault("directories.completed_dir", "")
 	v.SetDefault("directories.indexing_enabled", false)
+	v.SetDefault("directories.output_indexing_enabled", false)
 	v.SetDefault("processing.num_cpus", 1)
 	v.SetDefault("processing.path_format", "{author}/{title}")
 	v.SetDefault("processing.region", "us")
@@ -1105,6 +1113,7 @@ func setDefaultsOnConfig(cfg *Config) {
 	cfg.Directories.OutputDir = ""
 	cfg.Directories.CompletedDir = ""
 	cfg.Directories.IndexingEnabled = false
+	cfg.Directories.OutputIndexingEnabled = false
 	cfg.Processing.NumCPUs = 1
 	cfg.Processing.PathFormat = "{author}/{title}"
 	cfg.Processing.Region = "us"

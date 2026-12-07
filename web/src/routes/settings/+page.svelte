@@ -5,7 +5,7 @@
 	import { PageHeader, Button, Alert, ErrorDetail, Skeleton, Spinner, DirPicker, Modal, PathFormatBuilder } from '#lib/components/index.js';
 	import { parseParts, validateScheme, trimSegment } from '#lib/scheme.js';
 	import { getEngineCapabilities, refreshEngineCapabilities } from '#lib/engineCapabilities.svelte.js';
-	import type { AudiobookDBAPIKeyStatus, AudiobookDBQuotaResult, Settings, OutputProfile, IndexStatus, IndexState } from '#lib/types.js';
+	import type { AudiobookDBAPIKeyStatus, AudiobookDBQuotaResult, Settings, OutputProfile, IndexStatus, IndexState, OutputIndexStatus } from '#lib/types.js';
 	import { delayedLoad, type DelayedLoadState } from '#lib/delayedLoad.svelte.js';
 	import { toCleanedError, type CleanedAdbError } from '#lib/adbError.js';
 	import { Save, FolderOpen, Check, Copy, Plus } from '@lucide/svelte';
@@ -63,6 +63,10 @@
 	// Save lands, the server index is still off, so its live controls must
 	// not be presented as operational.
 	let indexingSaved = $state<boolean | null>(null);
+	let outputIndexStatus = $state<OutputIndexStatus | null>(null);
+	let outputIndexRefreshing = $state(false);
+	let outputIndexRefreshError = $state<string | null>(null);
+	let outputIndexSaved = $state<boolean | null>(null);
 
 	const pickerTitles: Record<PathField, string> = {
 		input_dir: 'Choose input directory',
@@ -172,6 +176,7 @@
 		await dl.run(async () => {
 			settings = await get<Settings>('/settings', {});
 			indexingSaved = settings.indexing_enabled === true;
+			outputIndexSaved = settings.output_indexing_enabled === true;
 			// Seed the swap-detection baseline from the server's confirmed
 			// value (see serverConfirmedBinary below).
 			serverConfirmedBinary = settings.m4b_merge_binary;
@@ -256,6 +261,51 @@
 		};
 	});
 
+	// Read output-index coverage only after the preference is saved. Queue
+	// needs a fresh scan state before it can trust a missing candidate.
+	$effect(() => {
+		if (!settings?.output_indexing_enabled || outputIndexSaved !== true) return;
+		let cancelled = false;
+		void get<OutputIndexStatus>('/output-index')
+			.then((status) => {
+				if (!cancelled && !outputIndexRefreshing) outputIndexStatus = status;
+			})
+			.catch(() => {});
+		return () => {
+			cancelled = true;
+		};
+	});
+
+	$effect(() => {
+		const status = outputIndexStatus;
+		if (!status || !['queued', 'running'].includes(status.status)) return;
+		let cancelled = false;
+		const generation = status.generation;
+		const tick = async () => {
+			while (!cancelled) {
+				await new Promise((resolve) => setTimeout(resolve, 1000));
+				if (cancelled) return;
+				try {
+					const current = await get<OutputIndexStatus>('/output-index');
+					if (cancelled) return;
+					if (current.generation >= generation) {
+						outputIndexStatus = current;
+						if (!['queued', 'running'].includes(current.status)) {
+							outputIndexRefreshing = false;
+							return;
+						}
+					}
+				} catch {
+					// Keep polling through a transient status-read failure.
+				}
+			}
+		};
+		void tick();
+		return () => {
+			cancelled = true;
+		};
+	});
+
 	async function refreshIndex() {
 		if (!settings || settings.indexing_enabled !== true) return;
 		indexRefreshError = null;
@@ -268,6 +318,61 @@
 		} catch (e) {
 			indexRefreshError = toCleanedError(e).message;
 		}
+	}
+
+	async function refreshOutputIndex() {
+		if (!settings?.output_indexing_enabled || outputIndexSaved !== true) return;
+		outputIndexRefreshError = null;
+		outputIndexRefreshing = true;
+		try {
+			const status = await post<OutputIndexStatus>('/output-index/refresh', {});
+			if (status) {
+				outputIndexStatus = status;
+				if (!['queued', 'running'].includes(status.status)) outputIndexRefreshing = false;
+			} else {
+				outputIndexRefreshing = false;
+			}
+		} catch (error) {
+			outputIndexRefreshError = toCleanedError(error).message;
+			outputIndexRefreshing = false;
+		}
+	}
+
+	function outputIndexStatusLabel(): string {
+		const status = outputIndexStatus;
+		if (!settings?.output_indexing_enabled) return '';
+		if (!status) return 'Status is not available. Use Refresh now to check.';
+		if (status.status === 'queued') return 'Index queued. Starting soon.';
+		if (status.status === 'running') return 'Scanning output folders.';
+		const detail =
+			status.detail ||
+			status.roots.find((root) => root.status === status.status && root.detail)?.detail ||
+			status.roots.find((root) => root.status !== 'complete' && root.detail)?.detail ||
+			'';
+		if (status.status === 'failed') {
+			return detail ? `Last scan failed. ${detail} Refresh to retry.` : 'Last scan failed. Refresh to retry.';
+		}
+		if (status.status === 'incomplete') {
+			return detail
+				? `Last scan is incomplete. ${detail} Refresh to try again.`
+				: 'Last scan is incomplete. Refresh to try again.';
+		}
+		if (status.status === 'stale') {
+			return detail
+				? `${detail} Refresh to update the index.`
+				: 'The last complete scan is more than 24 hours old. Refresh to update the index.';
+		}
+		if (status.status === 'disabled') return 'Output indexing is off.';
+		const entries = status.roots.reduce((total, root) => total + root.entries, 0);
+		const runTimes = status.roots
+			.map((root) => root.last_run_at ?? '')
+			.filter(Boolean)
+			.sort();
+		const latest = runTimes[runTimes.length - 1];
+		const ago = latest ? relativeAgo(latest) : '';
+		return ago
+			? `${entries.toLocaleString()} audio files indexed. Last checked ${ago}.`
+			: `${entries.toLocaleString()} audio files indexed.`;
 	}
 
 	function indexStatusLabel(): string {
@@ -528,6 +633,12 @@
 			}
 			// The server's response is the saved truth, not the draft.
 			indexingSaved = (updated ?? settings).indexing_enabled === true;
+			outputIndexSaved = (updated ?? settings).output_indexing_enabled === true;
+			if (outputIndexSaved) {
+				void get<OutputIndexStatus>('/output-index')
+					.then((status) => (outputIndexStatus = status))
+					.catch(() => {});
+			}
 			const binary = (updated ?? settings).m4b_merge_binary;
 			// A swap is detectable only against the last SERVER-CONFIRMED
 			// binary: the draft was already mutated by the input before
@@ -1124,6 +1235,50 @@
 							</div>
 							{#if indexRefreshError}
 								<p class="settings-field-error" role="alert">{indexRefreshError}</p>
+							{/if}
+						{/if}
+					{/if}
+				</div>
+			</div>
+		</section>
+
+		<!-- Output media index -->
+		<section class="settings-section" aria-labelledby="settings-output-index">
+			<h2 class="settings-section__title" id="settings-output-index">Output media index</h2>
+			<div class="settings-grid">
+				<div class="settings-field col-span-2">
+					<label class="settings-checkbox-row" for="output_indexing_enabled">
+						<input
+							id="output_indexing_enabled"
+							type="checkbox"
+							checked={settings.output_indexing_enabled === true}
+							aria-describedby="output_indexing_enabled_desc"
+							onchange={(event) => settings && (settings.output_indexing_enabled = event.currentTarget.checked)}
+						/>
+						<span>Index finished audio</span>
+					</label>
+					<p id="output_indexing_enabled_desc" class="settings-help">
+						Scans the output directory and saved profile folders so Queue can find possible existing
+						audiobooks before processing. It reads supported audio files only and never replaces or removes them.
+					</p>
+					{#if settings.output_indexing_enabled === true}
+						{#if outputIndexSaved === false}
+							<p class="settings-help">Enable takes effect after you save settings.</p>
+						{:else}
+							<div class="settings-index-status">
+								<span class="text-xs text-[var(--text-muted)]" role="status" aria-live="polite">{outputIndexStatusLabel()}</span>
+								<Button
+									variant="secondary"
+									class="shrink-0"
+									disabled={outputIndexRefreshing}
+									loading={outputIndexRefreshing}
+									onclick={refreshOutputIndex}
+								>
+									Refresh now
+								</Button>
+							</div>
+							{#if outputIndexRefreshError}
+								<p class="settings-field-error" role="alert">{outputIndexRefreshError}</p>
 							{/if}
 						{/if}
 					{/if}

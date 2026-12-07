@@ -55,6 +55,7 @@ func newSettingsTestDB(t *testing.T) *sql.DB {
 			api_key_digest TEXT NOT NULL DEFAULT '',
 			legacy_token_migrated BOOLEAN NOT NULL DEFAULT 0,
 			indexing_enabled BOOLEAN NOT NULL DEFAULT 0,
+			output_indexing_enabled BOOLEAN NOT NULL DEFAULT 0,
 			metadata_fields TEXT NOT NULL DEFAULT '',
 			metadata_chapters TEXT NOT NULL DEFAULT 'write',
 			metadata_upstream_only TEXT NOT NULL DEFAULT '',
@@ -1114,22 +1115,26 @@ func TestUpdateSettingsReplacePreservesIndexingEnabled(t *testing.T) {
 	h := newTestSettingsHandler(t)
 	// The live config reflects the stored row (boot loads it); set both so
 	// the save's in-memory snapshot carries the flag.
-	if _, err := h.svc.DB.Exec(`UPDATE settings SET indexing_enabled = 1 WHERE id = 1`); err != nil {
+	if _, err := h.svc.DB.Exec(`UPDATE settings SET indexing_enabled = 1, output_indexing_enabled = 1 WHERE id = 1`); err != nil {
 		t.Fatal(err)
 	}
 	cfg := h.svc.Config.Config()
 	cfg.Directories.IndexingEnabled = true
+	cfg.Directories.OutputIndexingEnabled = true
 	h.svc.Config.Store(cfg)
 	// A partial save that does not touch the flag.
 	if rec := doPutSettings(t, h, `{"input_dir":"/i"}`); rec.Code != http.StatusOK {
 		t.Fatalf("PUT: status = %d, want 200 (body %s)", rec.Code, rec.Body.String())
 	}
-	var got int
-	if err := h.svc.DB.QueryRow(`SELECT indexing_enabled FROM settings WHERE id = 1`).Scan(&got); err != nil {
+	var got, outputGot int
+	if err := h.svc.DB.QueryRow(`SELECT indexing_enabled, output_indexing_enabled FROM settings WHERE id = 1`).Scan(&got, &outputGot); err != nil {
 		t.Fatal(err)
 	}
 	if got != 1 {
 		t.Fatalf("indexing_enabled = %d after unrelated save, want 1 (reset to DEFAULT 0)", got)
+	}
+	if outputGot != 1 {
+		t.Fatalf("output_indexing_enabled = %d after unrelated save, want 1 (reset to DEFAULT 0)", outputGot)
 	}
 }
 
@@ -1211,6 +1216,11 @@ func TestUpdateSettingsIndexingEnabledTriggersScan(t *testing.T) {
 func TestSettingsBinarySwapRevalidatesSchemesAgainstCandidate(t *testing.T) {
 	db := newSettingsTestDB(t)
 	h := newSettingsTestService(t, db)
+	// The accepted swap publishes the candidate's token vocabulary to the
+	// process-global registry. Restore the boot vocabulary so later tests
+	// that validate schemes such as {subtitle} keep the engine's full set.
+	prevTokens := audio.CapturedPathFormatTokens()
+	t.Cleanup(func() { audio.SetPathFormatTokens(prevTokens) })
 	if _, err := db.Exec(`CREATE TABLE output_profiles (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		name TEXT NOT NULL COLLATE NOCASE UNIQUE,

@@ -733,6 +733,51 @@ func TestMigrationV23FileModeDefault(t *testing.T) {
 	}
 }
 
+// TestMigrationV24OutputIndexDefaults checks the independent opt-in flag and
+// the tables used to store compact metadata and per-root scan coverage.
+func TestMigrationV24OutputIndexDefaults(t *testing.T) {
+	old := migrations
+	migrations = migrations[:23]
+	defer func() { migrations = old }()
+
+	dbh := openTestDB(t)
+	if err := RunMigrations(dbh); err != nil {
+		t.Fatalf("RunMigrations to v23: %v", err)
+	}
+	if _, err := dbh.Exec(`INSERT INTO settings (id) VALUES (1)`); err != nil {
+		t.Fatalf("seed pre-v24 settings: %v", err)
+	}
+
+	migrations = old
+	if err := RunMigrations(dbh); err != nil {
+		t.Fatalf("RunMigrations v23->v24: %v", err)
+	}
+	if !hasColumn(t, dbh, "settings", "output_indexing_enabled") {
+		t.Fatal("settings missing output_indexing_enabled")
+	}
+	var enabled int
+	if err := dbh.QueryRow(`SELECT output_indexing_enabled FROM settings WHERE id = 1`).Scan(&enabled); err != nil {
+		t.Fatalf("read output_indexing_enabled: %v", err)
+	}
+	if enabled != 0 {
+		t.Fatalf("upgraded output_indexing_enabled = %d, want disabled default 0", enabled)
+	}
+	for _, table := range []string{"output_index", "output_index_state"} {
+		var count int
+		if err := dbh.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&count); err != nil {
+			t.Fatalf("check table %s: %v", table, err)
+		}
+		if count != 1 {
+			t.Errorf("table %s count = %d, want 1", table, count)
+		}
+	}
+	for _, col := range []string{"candidate_id", "root", "path", "size", "modtime", "file_identity", "payload"} {
+		if !hasColumn(t, dbh, "output_index", col) {
+			t.Errorf("output_index missing column %s", col)
+		}
+	}
+}
+
 // captureMigrations temporarily swaps the package's migration list so a
 // failing migration can be injected. Returns a restore function.
 func captureMigrations(t *testing.T) func() {

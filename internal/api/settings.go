@@ -76,6 +76,7 @@ func (h *Handler) GetSettings(w http.ResponseWriter, r *http.Request) {
 		"audiobookdb_api_key_id_changed": keyChanged,
 		"api_endpoint_enabled":           cfg.Server.APIEndpoint.Enabled,
 		"indexing_enabled":               cfg.Directories.IndexingEnabled,
+		"output_indexing_enabled":        cfg.Directories.OutputIndexingEnabled,
 		"api_endpoint_env_managed":       h.svc.Config.APIEndpointEnvManaged(),
 		"bragibooks_version":             version.Version,
 		"m4b_merge_version":              h.svc.Processor.ReadVersion(),
@@ -318,16 +319,17 @@ func (h *Handler) RegenerateAPIEndpoint(w http.ResponseWriter, r *http.Request) 
 
 // UpdateSettingsRequest is the JSON body accepted by PUT /api/settings.
 type UpdateSettingsRequest struct {
-	AudiobookdbAPIKey  *string `json:"audiobookdb_api_key"`
-	AudiobookdbBaseURL *string `json:"audiobookdb_base_url"`
-	M4bMergeBinary     *string `json:"m4b_merge_binary"`
-	InputDir           *string `json:"input_dir"`
-	OutputDir          *string `json:"output_dir"`
-	CompletedDir       *string `json:"completed_dir"`
-	NumCPUs            *int    `json:"num_cpus"`
-	OutputScheme       *string `json:"output_scheme"`
-	Region             *string `json:"region"`
-	IndexingEnabled    *bool   `json:"indexing_enabled"`
+	AudiobookdbAPIKey     *string `json:"audiobookdb_api_key"`
+	AudiobookdbBaseURL    *string `json:"audiobookdb_base_url"`
+	M4bMergeBinary        *string `json:"m4b_merge_binary"`
+	InputDir              *string `json:"input_dir"`
+	OutputDir             *string `json:"output_dir"`
+	CompletedDir          *string `json:"completed_dir"`
+	NumCPUs               *int    `json:"num_cpus"`
+	OutputScheme          *string `json:"output_scheme"`
+	Region                *string `json:"region"`
+	IndexingEnabled       *bool   `json:"indexing_enabled"`
+	OutputIndexingEnabled *bool   `json:"output_indexing_enabled"`
 	// MetadataFields is the per-field embedded-metadata write selection
 	// (#518): a present array (possibly empty = write nothing) is the
 	// explicit selection; an ABSENT field leaves the saved selection
@@ -699,6 +701,10 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		snap.Directories.IndexingEnabled = *req.IndexingEnabled
 		changed["directories"] = mergeChangedMap(changed, "directories", "indexing_enabled", *req.IndexingEnabled)
 	}
+	if req.OutputIndexingEnabled != nil {
+		snap.Directories.OutputIndexingEnabled = *req.OutputIndexingEnabled
+		changed["directories"] = mergeChangedMap(changed, "directories", "output_indexing_enabled", *req.OutputIndexingEnabled)
+	}
 	if req.MetadataFields != nil {
 		// Store the normalized (trimmed, de-duplicated) list; nil would
 		// mean "reset to default" but a present array always yields a
@@ -841,6 +847,15 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if h.svc.OutputIndexSvc != nil {
+		enabledOn := !prev.Directories.OutputIndexingEnabled && snap.Directories.OutputIndexingEnabled
+		rootMoved := snap.Directories.OutputIndexingEnabled &&
+			canonicalRoot(prev.Directories.OutputDir) != canonicalRoot(snap.Directories.OutputDir)
+		if enabledOn || rootMoved {
+			h.svc.OutputIndexSvc.RequestScan()
+		}
+	}
+
 	// Re-snapshot the m4b-merge version and pair its result with the live
 	// binary in the response: a second read here could observe the value
 	// stored by an overlapping update.
@@ -857,6 +872,7 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		// status row appears only once the preference is saved) reads the
 		// saved truth from this response, matching GET's shape.
 		"indexing_enabled":                live.Directories.IndexingEnabled,
+		"output_indexing_enabled":         live.Directories.OutputIndexingEnabled,
 		"input_dir":                       live.Directories.InputDir,
 		"output_dir":                      live.Directories.OutputDir,
 		"completed_dir":                   live.Directories.CompletedDir,
@@ -1269,17 +1285,12 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 	if cfg.Directories.IndexingEnabled {
 		indexingEnabled = 1
 	}
-	// The whole row is replaced, so every column NOT written by this
-	// config must be carried through: the legacy-token one-shot marker
-	// (schema v6) — dropping it to 0 would let the startup migration
-	// re-seed the digest after a user later disabled the API (finding:
-	// legacy token cutover) — and indexing_enabled, whose DEFAULT 0
-	// would silently disable the index on the next settings save
-	// (finding: settings writers reset indexing_enabled).
-	// The write selection (#518) round-trips as a JSON array; the EMPTY
-	// string means "not set" (default all-supported-available) — the same
-	// nil-vs-explicit distinction the Go config uses, so the column's
-	// NOT NULL DEFAULT '' matches the zero config value.
+	outputIndexingEnabled := 0
+	if cfg.Directories.OutputIndexingEnabled {
+		outputIndexingEnabled = 1
+	}
+	// settings update must preserve: the legacy-token one-shot marker, both
+	// independent index opt-ins, and metadata/write-policy selections.
 	metadataFieldsCol := ""
 	if cfg.Processing.MetadataFields != nil {
 		if b, err := json.Marshal(*cfg.Processing.MetadataFields); err == nil {
@@ -1331,8 +1342,8 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 		apiKey = storedAPIKey
 	}
 	_, err := h.svc.DB.Exec(`
-		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, metadata_fields, metadata_chapters, metadata_upstream_only, metadata_extra_atoms, file_mode, cover_resolution, updated_at)
-		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, output_indexing_enabled, metadata_fields, metadata_chapters, metadata_upstream_only, metadata_extra_atoms, file_mode, cover_resolution, updated_at)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
 	`,
 		apiKey,
 		cfg.APIKey.BaseURL,
@@ -1347,6 +1358,7 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 		cfg.Server.APIEndpoint.KeyDigest,
 		legacyMigrated,
 		indexingEnabled,
+		outputIndexingEnabled,
 		metadataFieldsCol,
 		metadataChaptersCol,
 		metadataUpstreamOnlyCol,

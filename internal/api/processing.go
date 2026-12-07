@@ -25,13 +25,14 @@ import (
 
 // ProcessingService manages background audiobook processing jobs.
 type ProcessingService struct {
-	db       *sql.DB
-	proc     *audio.Processor
-	workers  int
-	jobs     map[string]*jobState
-	mu       sync.RWMutex
-	workerCh chan *models.ProcessingJob
-	wg       sync.WaitGroup
+	db             *sql.DB
+	proc           *audio.Processor
+	outputIndexSvc *OutputIndexService
+	workers        int
+	jobs           map[string]*jobState
+	mu             sync.RWMutex
+	workerCh       chan *models.ProcessingJob
+	wg             sync.WaitGroup
 	// dispatching is the set of job IDs already handed to a worker (on
 	// workerCh or being processed), so the dispatcher never sends the same
 	// job twice. Guarded by mu.
@@ -162,6 +163,18 @@ func NewProcessingService(db *sql.DB, proc *audio.Processor, numWorkers int) *Pr
 	return s
 }
 
+func (s *ProcessingService) setOutputIndexService(index *OutputIndexService) {
+	s.mu.Lock()
+	s.outputIndexSvc = index
+	s.mu.Unlock()
+}
+
+func (s *ProcessingService) outputIndexService() *OutputIndexService {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.outputIndexSvc
+}
+
 // signalDispatcher wakes the dispatcher if one is running. The one-slot
 // buffer coalesces bursts: a pending signal already means the dispatcher
 // will rescan the DB queue, so additional enqueues need not each wake it.
@@ -181,7 +194,81 @@ func (s *ProcessingService) signalDispatcher() {
 // consistent answer across cancel and orphan-sweep). A book whose job
 // predates the book_pre_status column, or that was 'pending' when queued,
 // lands on 'pending' as before.
+func (s *ProcessingService) recoverPersistedUpgradeJobs() {
+	rows, err := s.db.Query(`
+		SELECT id, COALESCE(m4b_merge_args, ''), status, COALESCE(output, '')
+		FROM processing_jobs
+		WHERE status IN (?, ?, ?, ?, ?)
+		  AND (m4b_merge_args LIKE '%"recovery_path"%' OR m4b_merge_args LIKE '%"output_recovery_path"%')`,
+		jobStatusQueued, jobStatusRunning, jobStatusError, jobStatusCancelled, jobStatusDone,
+	)
+	if err != nil {
+		log.Printf("orphan media recovery: query jobs: %v", err)
+		return
+	}
+	type recoveryJob struct {
+		id, args, status, output string
+	}
+	var jobs []recoveryJob
+	for rows.Next() {
+		var job recoveryJob
+		if err := rows.Scan(&job.id, &job.args, &job.status, &job.output); err != nil {
+			log.Printf("orphan media recovery: read job: %v", err)
+			rows.Close()
+			return
+		}
+		jobs = append(jobs, job)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		log.Printf("orphan media recovery: iterate jobs: %v", err)
+		return
+	}
+	if err := rows.Close(); err != nil {
+		log.Printf("orphan media recovery: close jobs: %v", err)
+		return
+	}
+	for _, job := range jobs {
+		var args jobArgs
+		if err := json.Unmarshal([]byte(job.args), &args); err != nil {
+			log.Printf("orphan media recovery: decode job %s: %v", job.id, err)
+			continue
+		}
+		if args.Upgrade == nil {
+			continue
+		}
+		if job.status == jobStatusDone {
+			if err := retireUpgradeJobBackups(job.id, &args); err != nil {
+				log.Printf("orphan media recovery: retire completed job %s: %v", job.id, err)
+			}
+			continue
+		}
+		note, recoverErr := recoverUpgradeJobMedia(job.id, &args)
+		if job.status != jobStatusQueued && job.status != jobStatusRunning {
+			if recoverErr != nil {
+				log.Printf("orphan media recovery: retry job %s: %v", job.id, recoverErr)
+			}
+			continue
+		}
+		var details []string
+		if note != "" {
+			details = append(details, note)
+		}
+		if recoverErr != nil {
+			details = append(details, recoverErr.Error())
+		}
+		if len(details) == 0 {
+			continue
+		}
+		output := strings.TrimRight(job.output, "\n") + "\n\nMedia recovery: " + strings.Join(details, "; ")
+		if _, err := s.db.Exec("UPDATE processing_jobs SET output = ? WHERE id = ? AND status IN (?, ?)", output, job.id, jobStatusQueued, jobStatusRunning); err != nil {
+			log.Printf("orphan media recovery: record job %s: %v", job.id, err)
+		}
+	}
+}
+
 func (s *ProcessingService) sweepOrphans() {
+	s.recoverPersistedUpgradeJobs()
 	res, err := s.db.Exec(
 		"UPDATE processing_jobs SET status = ?, error = ?, completed_at = datetime('now') WHERE status IN (?, ?)",
 		jobStatusError, "orphaned: service restarted while job was active", jobStatusQueued, jobStatusRunning,
@@ -405,7 +492,11 @@ func (s *ProcessingService) markUndispatched(id string) {
 
 // errActiveJobForBook is returned when the book already has a queued or
 // running job, so the client gets a 409 instead of a duplicate process.
-var errActiveJobForBook = errors.New("book already has an active job")
+var (
+	errActiveJobForBook            = errors.New("book already has an active job")
+	errUpgradeReviewStale          = errors.New("upgrade review inputs changed; review the updated candidates")
+	errUpgradeDestinationCollision = errors.New("selected books resolve to the same output destination")
+)
 
 // queueDestination carries a request's resolved per-queue destination
 // overrides into QueueJob. Both fields are the EFFECTIVE value for this
@@ -476,7 +567,21 @@ type jobArgs struct {
 	// chapter/artwork references. Non-nil for jobs queued after the
 	// cutover; nil (snapshot_version 0) for legacy rows, which the worker
 	// refuses with an explicit re-preview/requeue path rather than guessing.
-	Snapshot *snapshotJSON `json:"snapshot,omitempty"`
+	Snapshot *snapshotJSON     `json:"snapshot,omitempty"`
+	Upgrade  *upgradeJobAction `json:"upgrade,omitempty"`
+}
+
+func (a *jobArgs) outputDestination() (dir, scheme string) {
+	dir, scheme = a.OutputDir, a.OutputScheme
+	if a.Upgrade != nil {
+		if a.Upgrade.OutputRootOverride != "" {
+			dir = a.Upgrade.OutputRootOverride
+		}
+		if a.Upgrade.PathFormatOverride != "" {
+			scheme = a.Upgrade.PathFormatOverride
+		}
+	}
+	return dir, scheme
 }
 
 // errNoSnapshotForBook is the pre-enqueue refusal for a book that has no
@@ -943,6 +1048,9 @@ type queueBatchItem struct {
 	// whose inputs the pre-pass resolved after the source path stopped
 	// holding audio (#593). Nil for an ordinary queue item.
 	ArchivedInputs *archivedInputs
+	Source         string
+	ExpectedArgs   *jobArgs
+	Upgrade        *upgradeJobAction
 }
 
 // QueueBatch enqueues every (bookID, srcPaths) pair as ONE request's batch:
@@ -966,6 +1074,13 @@ type queueBatchItem struct {
 // — that book's whole request is rejected, never half-queued.
 func (s *ProcessingService) QueueBatch(ctx context.Context, batchID string, opts queueDestination, queueQue audio.QueueSnapshot, items []queueBatchItem) ([]string, error) {
 	ids := make([]string, len(items))
+	// A batchless call (an empty batchID) queues one-off jobs without a
+	// request identity, matching the single-job QueueJob row shape. Reprocess
+	// uses it so a reviewed single job keeps its NULL batch_id.
+	var batchRef *string
+	if batchID != "" {
+		batchRef = &batchID
+	}
 
 	// Prepare every job BEFORE opening the transaction: the snapshot reads,
 	// the active-job fast path, and the destination freeze are the checks a
@@ -975,7 +1090,7 @@ func (s *ProcessingService) QueueBatch(ctx context.Context, batchID string, opts
 		id      string
 		args    string
 		bookID  int64
-		batchID string
+		batchID *string
 		pre     sql.NullString
 		ver     int
 	}
@@ -1021,6 +1136,24 @@ func (s *ProcessingService) QueueBatch(ctx context.Context, batchID string, opts
 		if err != nil {
 			return nil, err
 		}
+		if item.ExpectedArgs != nil {
+			expectedJSON, err := json.Marshal(item.ExpectedArgs)
+			if err != nil {
+				return nil, fmt.Errorf("serialize reviewed job args: %w", err)
+			}
+			currentJSON, err := json.Marshal(args)
+			if err != nil {
+				return nil, fmt.Errorf("serialize current job args: %w", err)
+			}
+			if string(expectedJSON) != string(currentJSON) {
+				return nil, errUpgradeReviewStale
+			}
+		}
+		id := uuid.New().String()
+		args.Upgrade = item.Upgrade
+		if args.Upgrade != nil {
+			assignUpgradeRecoveryPaths(id, args.Upgrade)
+		}
 		argsJSON, err := json.Marshal(args)
 		if err != nil {
 			return nil, fmt.Errorf("serialize job args: %w", err)
@@ -1030,10 +1163,10 @@ func (s *ProcessingService) QueueBatch(ctx context.Context, batchID string, opts
 			ver = snap.Version
 		}
 		preparedJobs = append(preparedJobs, prepared{
-			id:      uuid.New().String(),
+			id:      id,
 			args:    string(argsJSON),
 			bookID:  item.BookID,
-			batchID: batchID,
+			batchID: batchRef,
 			pre:     bookPreStatus,
 			ver:     ver,
 		})
@@ -1059,7 +1192,7 @@ func (s *ProcessingService) QueueBatch(ctx context.Context, batchID string, opts
 			Action:        "merge",
 			Status:        jobStatusQueued,
 			BookPreStatus: p.pre,
-			BatchID:       &p.batchID,
+			BatchID:       p.batchID,
 		}
 		jobCtx, jobCancel := context.WithCancel(context.Background())
 		states[p.id] = &jobState{
@@ -1120,7 +1253,7 @@ func (s *ProcessingService) QueueBatch(ctx context.Context, batchID string, opts
 			 WHERE ? = 0 OR NOT EXISTS (
 			     SELECT 1 FROM processing_jobs
 			     WHERE book_id = ? AND status IN (?, ?))`,
-			p.id, p.bookID, p.args, jobStatusQueued, "merge", p.pre, &p.batchID,
+			p.id, p.bookID, p.args, jobStatusQueued, "merge", p.pre, p.batchID,
 			p.ver, p.bookID, p.bookID, jobStatusQueued, jobStatusRunning,
 		)
 		if err != nil {
@@ -1137,13 +1270,16 @@ func (s *ProcessingService) QueueBatch(ctx context.Context, batchID string, opts
 	// The closure commits with the inserts: a mid-enqueue aggregate read
 	// (rows present but batch_closed = 0) reports the batch as in-flight
 	// until the transaction lands, so the completion banner never counts a
-	// partial batch as terminal.
-	if _, err := tx.Exec(
-		"UPDATE processing_jobs SET batch_closed = 1 WHERE batch_id = ?",
-		batchID,
-	); err != nil {
-		unregisterStates()
-		return nil, fmt.Errorf("close batch: %w", err)
+	// partial batch as terminal. A batchless call has no closure: its rows
+	// carry NULL, exactly like QueueJob rows.
+	if batchID != "" {
+		if _, err := tx.Exec(
+			"UPDATE processing_jobs SET batch_closed = 1 WHERE batch_id = ?",
+			batchID,
+		); err != nil {
+			unregisterStates()
+			return nil, fmt.Errorf("close batch: %w", err)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		// The rows were not committed (nothing is claimable): roll back the
@@ -1553,6 +1689,21 @@ func (s *ProcessingService) restoreBookOnCancel(bookID int64, preStatus string) 
 	}
 }
 
+func requestUpgradeScanAfterMediaAction(indexSvc *OutputIndexService, releaseMediaAction *func()) {
+	if releaseMediaAction != nil && *releaseMediaAction != nil {
+		if indexSvc != nil && indexSvc.Enabled() {
+			indexSvc.requestScanWhileMediaActionHeld()
+		}
+		release := *releaseMediaAction
+		*releaseMediaAction = nil
+		release()
+		return
+	}
+	if indexSvc != nil && indexSvc.Enabled() {
+		indexSvc.RequestScan()
+	}
+}
+
 func (s *ProcessingService) processJob(ctx context.Context, job *models.ProcessingJob) {
 	state := s.GetJob(job.ID)
 
@@ -1713,8 +1864,17 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		failBeforeEngine(fmt.Errorf("invalid stored output snapshot: %w", err))
 	}
 	effRoot := strings.TrimSpace(args.OutputDir)
-	if effRoot == "" {
-		failInvalidStored(errors.New("job carries no frozen output directory (row predates the frozen-destination schema); requeue the book"))
+	if args.Upgrade != nil && args.Upgrade.OutputRootOverride != "" {
+		effRoot = args.Upgrade.OutputRootOverride
+		resolved, rootErr := filepath.EvalSymlinks(effRoot)
+		info, statErr := os.Stat(effRoot)
+		if rootErr != nil || statErr != nil || !info.IsDir() || resolved != effRoot {
+			failInvalidStored(errors.New("the selected output folder changed after confirmation; re-preview and requeue the book"))
+			return
+		}
+	}
+	if effRoot == "" || !filepath.IsAbs(effRoot) {
+		failInvalidStored(errors.New("job carries no valid output directory"))
 		return
 	}
 	effFormat := strings.TrimSpace(args.OutputScheme)
@@ -1722,7 +1882,13 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		failInvalidStored(errors.New("job carries no frozen path format (row predates the frozen-destination schema); requeue the book"))
 		return
 	}
-	if err := audio.ValidateRelativePathFormat(effFormat); err != nil {
+	if args.Upgrade != nil && args.Upgrade.PathFormatOverride != "" {
+		effFormat = args.Upgrade.PathFormatOverride
+		err = audio.ValidateRelativeOutputOverride(effFormat)
+	} else {
+		err = audio.ValidateRelativePathFormat(effFormat)
+	}
+	if err != nil {
 		failInvalidStored(err)
 		return
 	}
@@ -1849,6 +2015,62 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		jf.CompletedDir = &completedDir
 	}
 
+	var exactBackup *mediaRecoveryBackup
+	indexSvc := s.outputIndexService()
+	var releaseMediaAction func()
+	requestUpgradeScan := func() {
+		requestUpgradeScanAfterMediaAction(indexSvc, &releaseMediaAction)
+	}
+	var mediaGateErr error
+	if args.Upgrade != nil && len(args.Upgrade.Retire) > 0 {
+		if indexSvc == nil || !indexSvc.Enabled() {
+			mediaGateErr = errors.New("cannot retire separate copies because output index is unavailable")
+		} else {
+			var status OutputIndexStatus
+			var complete bool
+			releaseMediaAction, status, complete = indexSvc.BeginCompleteMediaAction()
+			if !complete {
+				mediaGateErr = fmt.Errorf("cannot retire separate copies because output scan coverage is %s", status.Status)
+			}
+		}
+	} else if indexSvc != nil && indexSvc.Enabled() {
+		releaseMediaAction = indexSvc.BeginMediaAction()
+	}
+	if mediaGateErr != nil {
+		s.failWorkerJob(job, state, fmt.Errorf("confirmed existing-media action: %w", mediaGateErr), "")
+		requestUpgradeScan()
+		return
+	}
+	if args.Upgrade != nil {
+		exactBackup, err = prepareUpgradeLifecycle(runCtx, indexSvc, job.ID, args.Upgrade, args.SrcPaths)
+		if err != nil {
+			if state != nil && state.jobCtx != nil && state.jobCtx.Err() != nil {
+				requestUpgradeScan()
+				s.finalizeCancelled(job, "")
+				return
+			}
+			upgradeErr := fmt.Errorf("confirmed existing-media action: %w", err)
+			requestUpgradeScan()
+			if job.BookID.Valid {
+				s.db.Exec("UPDATE books SET status = 'error', status_message = ? WHERE id = ?", upgradeErr.Error(), job.BookID.Int64)
+			}
+			s.db.Exec("UPDATE processing_jobs SET status = ?, error = ?, completed_at = datetime('now') WHERE id = ?", jobStatusError, upgradeErr.Error(), job.ID)
+			if state != nil {
+				state.finalize(`{"status":"error","message":"`+escapeJSON(upgradeErr.Error())+`"}`, upgradeErr)
+			}
+			s.forgetJob(job.ID)
+			return
+		}
+	}
+	if state != nil && state.jobCtx != nil && state.jobCtx.Err() != nil {
+		if err := rollbackUpgradeLifecycle(exactBackup, nil, upgradeDestination(args.Upgrade)); err != nil {
+			log.Printf("restore confirmed media for cancelled job %s: %v", job.ID, err)
+		}
+		requestUpgradeScan()
+		s.finalizeCancelled(job, "")
+		return
+	}
+
 	runJob := s.proc.RunJob
 	if s.runJobHook != nil {
 		runJob = s.runJobHook
@@ -1872,9 +2094,17 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 			if result != nil {
 				stdout = result.Stderr
 			}
+			if rollbackErr := rollbackUpgradeLifecycle(exactBackup, nil, upgradeDestination(args.Upgrade)); rollbackErr != nil {
+				stdout = strings.TrimRight(stdout, "\n") + "\n\nMedia recovery: " + rollbackErr.Error()
+			}
+			requestUpgradeScan()
 			s.finalizeCancelled(job, stdout)
 			return
 		}
+		if rollbackErr := rollbackUpgradeLifecycle(exactBackup, nil, upgradeDestination(args.Upgrade)); rollbackErr != nil {
+			err = fmt.Errorf("%w; media recovery: %v", err, rollbackErr)
+		}
+		requestUpgradeScan()
 		if job.BookID.Valid {
 			s.db.Exec(
 				"UPDATE books SET status = 'error', status_message = ? WHERE id = ?",
@@ -1898,15 +2128,80 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		s.forgetJob(job.ID)
 		return
 	}
+	if state != nil && state.jobCtx != nil && state.jobCtx.Err() != nil && exactBackup != nil {
+		stdout := result.Stderr
+		if rollbackErr := rollbackUpgradeLifecycle(exactBackup, nil, upgradeDestination(args.Upgrade)); rollbackErr != nil {
+			stdout = strings.TrimRight(stdout, "\n") + "\n\nMedia recovery: " + rollbackErr.Error()
+		}
+		requestUpgradeScan()
+		s.finalizeCancelled(job, stdout)
+		return
+	}
 
 	// Success: the engine has published the validated artifacts under the
-	// output root. The audio artifact is the book's output file.
+	// output root. Confirmed upgrade actions are applied only after this point;
+	// their recovery copies remain available until the durable job result is
+	// written.
 	outputFile := result.PrimaryOutput
 	if result.MovedSourcePath != "" && result.MovedSourceRoot != "" && result.MovedSourceRelative != "" && result.MovedSourceIdentityOK {
 		args.MovedSourcePath = result.MovedSourcePath
 		args.MovedSource = &movedSourceProvenance{
 			Root: result.MovedSourceRoot, Relative: result.MovedSourceRelative, Identity: result.MovedSourceIdentity,
 		}
+	}
+	if args.Upgrade != nil && !sameUpgradePath(outputFile, args.Upgrade.DestinationPath) {
+		recovery, recoveryErr := preserveProducedOutput(outputFile, args.Upgrade.OutputRecoveryPath)
+		pathErr := fmt.Errorf("engine published %s instead of the confirmed destination %s", outputFile, args.Upgrade.DestinationPath)
+		if recoveryErr != nil {
+			pathErr = fmt.Errorf("%w; output recovery: %v", pathErr, recoveryErr)
+		} else if recovery != "" {
+			pathErr = fmt.Errorf("%w; unexpected output retained at %s", pathErr, recovery)
+		}
+		if rollbackErr := rollbackUpgradeLifecycle(exactBackup, nil, args.Upgrade.DestinationPath); rollbackErr != nil {
+			pathErr = fmt.Errorf("%w; media recovery: %v", pathErr, rollbackErr)
+		}
+		requestUpgradeScan()
+		output := result.Stderr
+		if result.MachineJSON != "" {
+			output = strings.TrimRight(output, "\n") + "\n\n" + result.MachineJSON
+		}
+		s.failWorkerJob(job, state, pathErr, output)
+		return
+	}
+
+	var retiredBackups []*mediaRecoveryBackup
+	if args.Upgrade != nil {
+		retiredBackups, err = retireUpgradeCopies(runCtx, indexSvc, args.Upgrade)
+		if err != nil {
+			rollbackErr := rollbackUpgradeLifecycle(exactBackup, retiredBackups, args.Upgrade.DestinationPath)
+			if rollbackErr != nil {
+				err = fmt.Errorf("%w; media recovery: %v", err, rollbackErr)
+			}
+			requestUpgradeScan()
+			if state != nil && state.jobCtx != nil && state.jobCtx.Err() != nil && (exactBackup != nil || len(retiredBackups) > 0) {
+				output := result.Stderr
+				if rollbackErr != nil {
+					output = strings.TrimRight(output, "\n") + "\n\nMedia recovery: " + rollbackErr.Error()
+				}
+				s.finalizeCancelled(job, output)
+				return
+			}
+			output := result.Stderr
+			if result.MachineJSON != "" {
+				output = strings.TrimRight(output, "\n") + "\n\n" + result.MachineJSON
+			}
+			s.failWorkerJob(job, state, fmt.Errorf("retire confirmed existing media: %w", err), output)
+			return
+		}
+	}
+	if state != nil && state.jobCtx != nil && state.jobCtx.Err() != nil && (exactBackup != nil || len(retiredBackups) > 0) {
+		stdout := result.Stderr
+		if rollbackErr := rollbackUpgradeLifecycle(exactBackup, retiredBackups, upgradeDestination(args.Upgrade)); rollbackErr != nil {
+			stdout = strings.TrimRight(stdout, "\n") + "\n\nMedia recovery: " + rollbackErr.Error()
+		}
+		requestUpgradeScan()
+		s.finalizeCancelled(job, stdout)
+		return
 	}
 	// The engine archives a successful input in the job's frozen completed
 	// directory, and no file mode rewrites the retained ReprocessInput. When
@@ -1965,8 +2260,8 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 	if result.MachineJSON != "" {
 		output = strings.TrimRight(output, "\n") + "\n\n" + result.MachineJSON
 	}
-	for _, w := range result.Warnings {
-		output = strings.TrimRight(output, "\n") + "\n\n⚠ " + w
+	for _, warning := range result.Warnings {
+		output = strings.TrimRight(output, "\n") + "\n\n⚠ " + warning
 	}
 	var tx *sql.Tx
 	if txErr == nil {
@@ -1996,6 +2291,10 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 			_ = tx.Rollback()
 		}
 		persistErr := fmt.Errorf("persist completed job: %v", txErr)
+		if rollbackErr := rollbackUpgradeLifecycle(exactBackup, retiredBackups, upgradeDestination(args.Upgrade)); rollbackErr != nil {
+			persistErr = fmt.Errorf("%w; media recovery: %v", persistErr, rollbackErr)
+		}
+		requestUpgradeScan()
 		recoveryPath := ""
 		if args.MovedSource != nil {
 			recoveryPath = filepath.Join(args.MovedSource.Root, args.MovedSource.Relative)
@@ -2019,8 +2318,30 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		s.forgetJob(job.ID)
 		return
 	}
+	for _, warning := range finishUpgradeLifecycle(exactBackup, retiredBackups) {
+		log.Printf("upgrade job %s: %s", job.ID, warning)
+	}
+	requestUpgradeScan()
 	if state != nil {
 		state.finalize(`{"status":"done","message":"processing complete"}`, nil)
+	}
+	s.forgetJob(job.ID)
+}
+
+func (s *ProcessingService) failWorkerJob(job *models.ProcessingJob, state *jobState, err error, output string) {
+	if job.BookID.Valid {
+		if _, dbErr := s.db.Exec("UPDATE books SET status = 'error', status_message = ? WHERE id = ?", err.Error(), job.BookID.Int64); dbErr != nil {
+			log.Printf("mark book %d failed after processing error: %v", job.BookID.Int64, dbErr)
+		}
+	}
+	if _, dbErr := s.db.Exec(
+		"UPDATE processing_jobs SET status = ?, error = ?, output = ?, completed_at = datetime('now') WHERE id = ?",
+		jobStatusError, err.Error(), output, job.ID,
+	); dbErr != nil {
+		log.Printf("mark job %s failed: %v", job.ID, dbErr)
+	}
+	if state != nil {
+		state.finalize(`{"status":"error","message":"`+escapeJSON(err.Error())+`"}`, err)
 	}
 	s.forgetJob(job.ID)
 }
@@ -2067,13 +2388,17 @@ type StartProcessingRequest struct {
 	// created by THIS request, resolved once at queue time into a snapshot
 	// stored in every job — it is never persisted on books and is not
 	// reused by later queues.
-	OutputProfileID *int64 `json:"output_profile_id"`
+	OutputProfileID    *int64            `json:"output_profile_id"`
+	UpgradeReviewToken string            `json:"upgrade_review_token,omitempty"`
+	UpgradeDecisions   []UpgradeDecision `json:"upgrade_decisions,omitempty"`
 }
 
 // ProcessingJobCreated is returned in the response of StartProcessing.
 type ProcessingJobCreated struct {
-	ID     string `json:"id"`
-	BookID int64  `json:"book_id"`
+	ID           string `json:"id"`
+	BookID       int64  `json:"book_id"`
+	OutputDir    string `json:"output_dir,omitempty"`
+	OutputScheme string `json:"output_scheme,omitempty"`
 }
 
 // StartProcessingResponse is the JSON shape returned by StartProcessing:
@@ -2085,10 +2410,11 @@ type ProcessingJobCreated struct {
 // fresh jobs with BatchID so the completion banner groups them as one
 // run from the first paint.
 type StartProcessingResponse struct {
-	Jobs         []ProcessingJobCreated `json:"jobs"`
-	BatchID      string                 `json:"batch_id"`
-	OutputDir    string                 `json:"output_dir,omitempty"`
-	OutputScheme string                 `json:"output_scheme,omitempty"`
+	Jobs          []ProcessingJobCreated `json:"jobs"`
+	BatchID       string                 `json:"batch_id,omitempty"`
+	OutputDir     string                 `json:"output_dir,omitempty"`
+	OutputScheme  string                 `json:"output_scheme,omitempty"`
+	UpgradeReview *UpgradeReview         `json:"upgrade_review,omitempty"`
 }
 
 // sourceAudioPaths lists the audio inputs a queue request's source path
@@ -2130,6 +2456,14 @@ func (h *Handler) StartProcessing(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.UpgradeReviewToken != "" {
+		h.confirmProcessing(w, r, req)
+		return
+	}
+	if len(req.UpgradeDecisions) != 0 {
+		writeError(w, http.StatusBadRequest, "upgrade_decisions require an upgrade_review_token")
+		return
+	}
 	if len(req.BookIDs) == 0 {
 		writeError(w, http.StatusBadRequest, "book_ids is required")
 		return
@@ -2241,7 +2575,38 @@ func (h *Handler) StartProcessing(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		items = append(items, queueBatchItem{BookID: bookID, SrcPaths: inputPaths, ArchivedInputs: archived})
+		items = append(items, queueBatchItem{
+			BookID:         bookID,
+			SrcPaths:       inputPaths,
+			Source:         srcDir,
+			ArchivedInputs: archived,
+		})
+	}
+
+	if h.svc.OutputIndexSvc != nil {
+		h.svc.ProcessingSvc.setOutputIndexService(h.svc.OutputIndexSvc)
+	}
+	if h.svc.OutputIndexSvc != nil && h.svc.OutputIndexSvc.Enabled() {
+		reviewState, review, err := h.prepareUpgradeReview(r.Context(), upgradeReviewScope{Binding: requestBinding(req)}, runOpts, queueQue, items, nil)
+		if errors.Is(err, errUpgradeDestinationCollision) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusBadGateway, "prepare existing-media review: "+err.Error())
+			return
+		}
+		if review != nil {
+			token := h.storeUpgradeReview(reviewState)
+			review.Token = token
+			writeJSON(w, http.StatusOK, StartProcessingResponse{
+				Jobs: []ProcessingJobCreated{}, UpgradeReview: review,
+			})
+			return
+		}
+		if reviewState != nil {
+			items = reviewState.Items
+		}
 	}
 
 	// The batch is ONE transaction: every insert and the batch closure
@@ -2737,11 +3102,12 @@ func (h *Handler) GetBookReprocess(w http.ResponseWriter, r *http.Request) {
 		missing = []string{}
 	}
 
+	outputDir, outputScheme := args.outputDestination()
 	resp["last_run"] = map[string]any{
 		"job_id":        job.ID,
 		"created_at":    job.CreatedAt,
-		"output_dir":    args.OutputDir,
-		"output_scheme": args.OutputScheme,
+		"output_dir":    outputDir,
+		"output_scheme": outputScheme,
 	}
 	resp["inputs"] = map[string]any{
 		"total":                 len(args.SrcPaths),
@@ -2769,6 +3135,11 @@ type StartReprocessRequest struct {
 	OutputProfileID *int64 `json:"output_profile_id"`
 	OutputDir       string `json:"output_dir"`
 	PathFormat      string `json:"path_format"`
+	// A reprocess that finds existing media returns an upgrade review. The
+	// confirmation repeats this request and adds the review token and one
+	// decision per reviewed book.
+	UpgradeReviewToken string            `json:"upgrade_review_token,omitempty"`
+	UpgradeDecisions   []UpgradeDecision `json:"upgrade_decisions,omitempty"`
 }
 
 // StartReprocess handles POST /api/process/reprocess — queues one reprocess
@@ -2781,6 +3152,14 @@ func (h *Handler) StartReprocess(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.BookID <= 0 {
 		writeError(w, http.StatusBadRequest, "book_id is required")
+		return
+	}
+	if req.UpgradeReviewToken != "" {
+		h.confirmReprocess(w, r, req)
+		return
+	}
+	if len(req.UpgradeDecisions) != 0 {
+		writeError(w, http.StatusBadRequest, "upgrade_decisions require an upgrade_review_token")
 		return
 	}
 
@@ -2876,14 +3255,71 @@ func (h *Handler) StartReprocess(w http.ResponseWriter, r *http.Request) {
 	// report it terminal and the process page's completion banner (and the
 	// failed-run action it carries) would never appear (finding: reprocess
 	// batch never closes).
-	jobID, err := h.svc.ProcessingSvc.QueueJob(r.Context(), req.BookID, resolved, runOpts, "")
-	switch {
-	case errors.Is(err, errActiveJobForBook):
-		writeError(w, http.StatusConflict, fmt.Sprintf("book %d already has an active processing job", req.BookID))
-		return
-	case err != nil:
-		writeError(w, http.StatusInternalServerError, fmt.Sprintf("queue job: %v", err))
-		return
+	if h.svc.OutputIndexSvc != nil {
+		h.svc.ProcessingSvc.setOutputIndexService(h.svc.OutputIndexSvc)
+	}
+	var jobID string
+	if h.svc.OutputIndexSvc != nil && h.svc.OutputIndexSvc.Enabled() {
+		items := []queueBatchItem{{
+			BookID:   req.BookID,
+			SrcPaths: resolved,
+			Source:   completedDir,
+		}}
+		queueQue := h.svc.ProcessingSvc.proc.QueueSnapshot()
+		scope := upgradeReviewScope{
+			Binding: reprocessBinding(req),
+			Reprocess: &upgradeReprocessState{
+				BookID:       req.BookID,
+				SrcPaths:     append([]string(nil), args.SrcPaths...),
+				CompletedDir: completedDir,
+			},
+		}
+		reviewState, review, err := h.prepareUpgradeReview(r.Context(), scope, runOpts, queueQue, items, nil)
+		if errors.Is(err, errUpgradeDestinationCollision) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusBadGateway, "prepare existing-media review: "+err.Error())
+			return
+		}
+		if review != nil {
+			token := h.storeUpgradeReview(reviewState)
+			review.Token = token
+			writeJSON(w, http.StatusOK, StartProcessingResponse{
+				Jobs:          []ProcessingJobCreated{},
+				UpgradeReview: review,
+				OutputDir:     runOpts.OutputDirOverride,
+				OutputScheme:  runOpts.PathFormatOverride,
+			})
+			return
+		}
+		if reviewState != nil {
+			items = reviewState.Items
+		}
+		ids, err := h.svc.ProcessingSvc.QueueBatch(r.Context(), "", runOpts, queueQue, items)
+		switch {
+		case errors.Is(err, errActiveJobForBook):
+			writeError(w, http.StatusConflict, fmt.Sprintf("book %d already has an active processing job", req.BookID))
+			return
+		case errors.Is(err, errUpgradeReviewStale):
+			writeError(w, http.StatusConflict, "review inputs changed; start processing again")
+			return
+		case err != nil:
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("queue job: %v", err))
+			return
+		}
+		jobID = ids[0]
+	} else {
+		jobID, err = h.svc.ProcessingSvc.QueueJob(r.Context(), req.BookID, resolved, runOpts, "")
+		switch {
+		case errors.Is(err, errActiveJobForBook):
+			writeError(w, http.StatusConflict, fmt.Sprintf("book %d already has an active processing job", req.BookID))
+			return
+		case err != nil:
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("queue job: %v", err))
+			return
+		}
 	}
 
 	// Keep the provenance of the run visible in the history row. The job is
@@ -2948,16 +3384,16 @@ func jobResp(job models.ProcessingJob) map[string]any {
 	if job.CompletedAt != nil {
 		resp["completed_at"] = *job.CompletedAt
 	}
-	// Queue-time destination snapshot (profiled batches only). Decoding is
-	// best-effort: audit rows and legacy rows without merge args stay bare.
+	// Decoding is best-effort: audit rows and legacy rows without merge args stay bare.
 	if job.M4bMergeArgs != "" {
 		var args jobArgs
 		if err := json.Unmarshal([]byte(job.M4bMergeArgs), &args); err == nil {
-			if args.OutputDir != "" {
-				resp["output_dir"] = args.OutputDir
+			outputDir, outputScheme := args.outputDestination()
+			if outputDir != "" {
+				resp["output_dir"] = outputDir
 			}
-			if args.OutputScheme != "" {
-				resp["output_scheme"] = args.OutputScheme
+			if outputScheme != "" {
+				resp["output_scheme"] = outputScheme
 			}
 		}
 	}

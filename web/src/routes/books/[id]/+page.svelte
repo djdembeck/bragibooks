@@ -1,4 +1,5 @@
 <script lang="ts">
+	import type { ComponentProps } from 'svelte';
 	import { goto, refreshAll } from '$app/navigation';
 	import { get, put, post } from '#lib/api.js';
 	import type { PageData } from './$types';
@@ -12,8 +13,6 @@
 		OutputProfilesResponse,
 		ReprocessPreview,
 		ReprocessRequest,
-		ReprocessResponse,
-		ProcessingResponse,
 		Settings,
 		BookMetadataResponse,
 		BookMetadataDraft,
@@ -48,6 +47,15 @@
 	import { ExternalLink, ArrowLeft, CheckCircle, ChevronDown, FolderOpen } from '@lucide/svelte';
 
 	import MetadataEditor from './MetadataEditor.svelte';
+	import UpgradeReviewModal from '../../process/UpgradeReviewModal.svelte';
+
+	type UpgradeReviewModel = NonNullable<ComponentProps<typeof UpgradeReviewModal>['review']>;
+	type UpgradeReviewDecision = NonNullable<ComponentProps<typeof UpgradeReviewModal>['decisions']>[number];
+	/** A queue or reprocess call that finds existing media returns a review instead of jobs. */
+	type QueueReviewResponse = {
+		jobs: Array<{ id: string; book_id: number }>;
+		upgrade_review?: UpgradeReviewModel;
+	};
 
 	let { data }: { data: PageData } = $props();
 
@@ -170,17 +178,20 @@
 	async function doReprocess() {
 		if (!book) return;
 		acting = 'reprocess';
+		actionError = null;
+		const payload = { book_ids: [book.id], src_dirs: [book.src_path] };
 		try {
-			const response = await post<ProcessingResponse>('/process', {
-				book_ids: [book.id],
-				src_dirs: [book.src_path]
-			});
-			// This tab session queued the run: the queue page's banner may
-			// announce its result.
-			recordQueuedJobs(response.jobs.map((job) => job.id));
-			confirming = null;
-			await refreshAll(); // refresh book status + job list for the new job
-			await goto('/process');
+			const response = await post<QueueReviewResponse>('/process', payload);
+			if (response.upgrade_review) {
+				confirming = null;
+				openUpgradeReview(response.upgrade_review, {
+					path: '/process',
+					payload,
+					returnToReprocessDialog: false
+				});
+				return;
+			}
+			await finishQueue(response);
 		} catch (e) {
 			actionError = toCleanedError(e);
 			confirming = null;
@@ -248,6 +259,23 @@
 	let overrideDir = $state('');
 	let overrideFormat = $state('');
 	let dirPickerOpen = $state(false);
+
+	// Existing-media review for a reprocess: the dialog confirms the same
+	// Replace / Keep both / Skip choice the queue page uses.
+	let upgradeReviewOpen = $state(false);
+	let upgradeReview = $state<UpgradeReviewModel | null>(null);
+	let upgradeReviewDecisions = $state<UpgradeReviewDecision[]>([]);
+	let upgradeReviewRequest = $state<{
+		path: '/process' | '/process/reprocess';
+		payload: Record<string, unknown>;
+		returnToReprocessDialog: boolean;
+	} | null>(null);
+	let upgradeReviewError = $state<string | null>(null);
+	const upgradeReviewUnreviewedCount = $derived.by(() => {
+		if (!upgradeReview) return 0;
+		const reviewed = new Set(upgradeReview.books.map((entry) => entry.book_id));
+		return upgradeReview.queueable_book_ids.filter((id) => !reviewed.has(id)).length;
+	});
 
 	// The page-level preview load (above) is the source of truth for
 	// "this book's merge recorded input files": a book that failed, was
@@ -415,10 +443,8 @@
 		)
 	);
 
-	async function doReprocessFromDialog() {
-		if (!book) return;
-		reprocessSubmitting = true;
-		reprocessError = null;
+	function reprocessPayload(): ReprocessRequest | null {
+		if (!book) return null;
 		const payload: ReprocessRequest = { book_id: book.id };
 		if (selectedProfileId !== null) {
 			// A profile and the manual fields are alternatives, never a pair:
@@ -428,16 +454,98 @@
 			if (overrideDir.trim()) payload.output_dir = overrideDir.trim();
 			if (overrideFormat.trim()) payload.path_format = overrideFormat.trim();
 		}
+		return payload;
+	}
+
+	function openUpgradeReview(
+		review: UpgradeReviewModel,
+		request: NonNullable<typeof upgradeReviewRequest>,
+		error: string | null = null
+	) {
+		upgradeReview = review;
+		upgradeReviewRequest = request;
+		upgradeReviewDecisions = review.books.map((entry) => ({
+			book_id: entry.book_id,
+			queue: !entry.candidates.some((candidate) => candidate.exact_destination),
+			retire_candidate_ids: []
+		}));
+		upgradeReviewError = error;
+		upgradeReviewOpen = true;
+	}
+
+	function clearUpgradeReview() {
+		upgradeReviewOpen = false;
+		upgradeReview = null;
+		upgradeReviewRequest = null;
+		upgradeReviewDecisions = [];
+		upgradeReviewError = null;
+	}
+
+	function cancelUpgradeReview() {
+		const returnToDialog = upgradeReviewRequest?.returnToReprocessDialog === true;
+		clearUpgradeReview();
+		// Back to the reprocess dialog with its output choices intact.
+		if (returnToDialog) reprocessOpen = true;
+	}
+
+	async function finishQueue(response: QueueReviewResponse) {
+		// This tab session queued the run: the queue page's banner may
+		// announce its result.
+		recordQueuedJobs(response.jobs.map((job) => job.id));
+		clearUpgradeReview();
+		confirming = null;
+		reprocessOpen = false;
+		await refreshAll();
+		await goto('/process');
+	}
+
+	async function doReprocessFromDialog() {
+		const payload = reprocessPayload();
+		if (!payload) return;
+		reprocessSubmitting = true;
+		reprocessError = null;
 		try {
-			const response = await post<ReprocessResponse>('/process/reprocess', payload);
-			// This tab session queued the run: the queue page's banner may
-			// announce its result.
-			recordQueuedJobs(response.jobs.map((job) => job.id));
-			reprocessOpen = false;
-			await refreshAll();
-			await goto('/process');
+			const response = await post<QueueReviewResponse>('/process/reprocess', payload);
+			if (response.upgrade_review) {
+				reprocessOpen = false;
+				openUpgradeReview(response.upgrade_review, {
+					path: '/process/reprocess',
+					payload: { ...payload },
+					returnToReprocessDialog: true
+				});
+				return;
+			}
+			await finishQueue(response);
 		} catch (e) {
 			reprocessError = toCleanedError(e);
+		} finally {
+			reprocessSubmitting = false;
+		}
+	}
+
+	async function confirmUpgradeReview(decisions: UpgradeReviewDecision[]) {
+		const request = upgradeReviewRequest;
+		const review = upgradeReview;
+		if (!request || !review || reprocessSubmitting || acting === 'reprocess') return;
+		reprocessSubmitting = true;
+		upgradeReviewError = null;
+		try {
+			const response = await post<QueueReviewResponse>(request.path, {
+				...request.payload,
+				upgrade_review_token: review.token,
+				upgrade_decisions: decisions
+			});
+			if (response.upgrade_review) {
+				openUpgradeReview(
+					response.upgrade_review,
+					request,
+					'Existing media changed during review. Check the updated details before continuing.'
+				);
+				return;
+			}
+			await finishQueue(response);
+		} catch (e) {
+			upgradeReviewError = toCleanedError(e).message;
 		} finally {
 			reprocessSubmitting = false;
 		}
@@ -1034,6 +1142,17 @@
 			</div>
 		{/snippet}
 	</Modal>
+
+	<UpgradeReviewModal
+		bind:open={upgradeReviewOpen}
+		review={upgradeReview}
+		bind:decisions={upgradeReviewDecisions}
+		busy={reprocessSubmitting || acting === 'reprocess'}
+		error={upgradeReviewError}
+		unreviewedCount={upgradeReviewUnreviewedCount}
+		onConfirm={confirmUpgradeReview}
+		onCancel={cancelUpgradeReview}
+	/>
 
 	<DirPicker
 		bind:open={dirPickerOpen}

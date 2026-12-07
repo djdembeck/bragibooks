@@ -526,6 +526,39 @@ CREATE INDEX IF NOT EXISTS idx_books_status_src_path ON books(status, src_path);
 CREATE INDEX IF NOT EXISTS idx_books_status_src_path ON books(status, src_path);
 `,
 	},
+	{
+		// v30: independent opt-in output-media index. Paths and metadata
+		// remain read-only review evidence; per-root state records whether
+		// a scan can support a meaningful absence result. Lands after
+		// develop's v29 so the two histories do not collide.
+		version: 30,
+		sql: `
+ALTER TABLE settings ADD COLUMN output_indexing_enabled BOOLEAN NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS output_index (
+    candidate_id TEXT NOT NULL UNIQUE,
+    root TEXT NOT NULL,
+    path TEXT NOT NULL,
+    size INTEGER NOT NULL DEFAULT 0,
+    modtime TEXT NOT NULL DEFAULT '',
+    file_identity TEXT NOT NULL DEFAULT '',
+    payload TEXT NOT NULL DEFAULT '{}',
+    indexed_at TEXT NOT NULL DEFAULT (datetime('now')),
+    seen_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (root, path)
+);
+CREATE INDEX IF NOT EXISTS idx_output_index_root_path ON output_index(root, path);
+
+CREATE TABLE IF NOT EXISTS output_index_state (
+    root TEXT PRIMARY KEY,
+    entries INTEGER NOT NULL DEFAULT 0,
+    last_run_at TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'never',
+    detail TEXT NOT NULL DEFAULT '',
+    generation INTEGER NOT NULL DEFAULT 0
+);
+`,
+	},
 }
 
 // RunMigrations applies all pending schema migrations in order.

@@ -180,12 +180,15 @@ func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts J
 	// mutation, not only after the engine has already published: the
 	// post-result identity check below stays as the defense against the
 	// engine lying in its result document.
-	if caps, err := p.ProbeCapabilitiesFor(ctx, binary); err != nil {
+	launchCaps, err := p.ProbeCapabilitiesFor(ctx, binary)
+	if err != nil {
 		return nil, fmt.Errorf("pre-launch engine gate: probe capabilities: %w", err)
-	} else if caps.SchemaVersion != opts.Identity.SchemaVersion || caps.ResolverVersion != opts.Identity.ResolverVersion {
+	}
+	if launchCaps.SchemaVersion != opts.Identity.SchemaVersion || launchCaps.ResolverVersion != opts.Identity.ResolverVersion {
 		return nil, fmt.Errorf("pre-launch engine gate: engine reports schema %d / resolver %s, job was captured under schema %d / resolver %s; re-preview and requeue the book under the current engine",
-			caps.SchemaVersion, caps.ResolverVersion, opts.Identity.SchemaVersion, opts.Identity.ResolverVersion)
-	} else if _, err := p.validateCapabilities(caps); err != nil {
+			launchCaps.SchemaVersion, launchCaps.ResolverVersion, opts.Identity.SchemaVersion, opts.Identity.ResolverVersion)
+	}
+	if _, err := p.validateCapabilities(launchCaps); err != nil {
 		// The identity check above is only the schema/resolver pair; the
 		// FULL capability contract (every path token, scalar field, and
 		// cover/chapter policy variant Bragi emits) is re-asserted against
@@ -224,6 +227,12 @@ func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts J
 		return nil, errors.New("output root changed while opening")
 	}
 
+	// Add provenance only to this execution's local copy. In native-copy
+	// move/hardlink/symlink modes applyFileMode replaces the engine output
+	// with the original source bytes, so no engine-written stamp could survive.
+	// Non-native requests (and failed file-mode operations) retain the engine
+	// output and therefore can retain the requested stamps.
+	jf = withProcessingStamps(jf, launchCaps, fileMode)
 	data, err := JobFileJSON(jf)
 	if err != nil {
 		return nil, fmt.Errorf("serialize job: %w", err)
@@ -867,6 +876,35 @@ func rootPathMatchesHandle(path string, root *os.Root) bool {
 	}
 	got, err := os.Stat(path)
 	return err == nil && os.SameFile(want, got)
+}
+
+func withProcessingStamps(jf JobFile, caps *Capabilities, fileMode string) JobFile {
+	jf.EngineStamp = false
+	jf.CustomStamps = nil
+	jf.ProcessingStamp = ""
+	if caps == nil || (fileMode != "" && fileMode != "copy" && NativeCopySingleInput(jf.Inputs)) {
+		return jf
+	}
+	jf.EngineStamp = caps.EngineStamp
+	if caps.CustomStamps {
+		jf.CustomStamps = []CustomStamp{{
+			Namespace: "com.bragibooks",
+			Name:      "BRAGIBOOKS_CALLER",
+			Value:     "BragiBooks",
+		}}
+	} else if containsString(caps.ProcessingStamps, "bragibooks_v1") {
+		jf.ProcessingStamp = "bragibooks_v1"
+	}
+	return jf
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
 }
 
 // NativeCopySingleInput reports whether the engine handles these inputs as a

@@ -738,30 +738,30 @@ func migrateSettings(legacyDB *sql.DB, newDB sqlExecer, liveBaseURL string) erro
 	// state.
 	existingAPIKey, existingBaseURL, existingBinary := "", "", ""
 	existingAPIEnabled, existingAPIKeyDigest := 0, ""
-	existingLegacyMigrated, existingIndexingEnabled := 0, 0
+	existingLegacyMigrated, existingIndexingEnabled, existingOutputIndexingEnabled := 0, 0, 0
 	existingMetadataFields, existingMetadataChapters := "", "write"
 	existingUpstreamOnly, existingExtraAtoms := "", "preserve"
 	existingFileMode := "copy"
 	existingCoverResolution := "original"
 	if err := newDB.QueryRow(
-		"SELECT audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, api_enabled, api_key_digest, COALESCE(legacy_token_migrated, 0), COALESCE(indexing_enabled, 0), COALESCE(metadata_fields, ''), COALESCE(metadata_chapters, 'write'), COALESCE(metadata_upstream_only, ''), COALESCE(metadata_extra_atoms, 'preserve'), COALESCE(file_mode, 'copy'), COALESCE(cover_resolution, 'original') FROM settings WHERE id = 1",
-	).Scan(&existingAPIKey, &existingBaseURL, &existingBinary, &existingAPIEnabled, &existingAPIKeyDigest, &existingLegacyMigrated, &existingIndexingEnabled, &existingMetadataFields, &existingMetadataChapters, &existingUpstreamOnly, &existingExtraAtoms, &existingFileMode, &existingCoverResolution); err != nil && err != sql.ErrNoRows {
+		"SELECT audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, api_enabled, api_key_digest, COALESCE(legacy_token_migrated, 0), COALESCE(indexing_enabled, 0), COALESCE(output_indexing_enabled, 0), COALESCE(metadata_fields, ''), COALESCE(metadata_chapters, 'write'), COALESCE(metadata_upstream_only, ''), COALESCE(metadata_extra_atoms, 'preserve'), COALESCE(file_mode, 'copy'), COALESCE(cover_resolution, 'original') FROM settings WHERE id = 1",
+	).Scan(&existingAPIKey, &existingBaseURL, &existingBinary, &existingAPIEnabled, &existingAPIKeyDigest, &existingLegacyMigrated, &existingIndexingEnabled, &existingOutputIndexingEnabled, &existingMetadataFields, &existingMetadataChapters, &existingUpstreamOnly, &existingExtraAtoms, &existingFileMode, &existingCoverResolution); err != nil && err != sql.ErrNoRows {
 		return fmt.Errorf("read existing settings for merge: %w", err)
 	}
 
 	// The legacy directory values are the point of the migration, but the
-	// live credential values (and the legacy-token one-shot marker, the
-	// indexing opt-in flag — whose DEFAULT 0 would silently disable the
-	// index — the per-field write selection, and the upstream-metadata
+	// live credential values (and the legacy-token one-shot marker, both
+	// indexing opt-in flags — whose DEFAULT 0 would silently disable the
+	// indexes — the per-field write selection, and the upstream-metadata
 	// settings) survive the INSERT OR REPLACE.
 	_, err = newDB.Exec(`
-		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, metadata_fields, metadata_chapters, metadata_upstream_only, metadata_extra_atoms, file_mode, cover_resolution, updated_at)
-		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, 'us', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, output_indexing_enabled, metadata_fields, metadata_chapters, metadata_upstream_only, metadata_extra_atoms, file_mode, cover_resolution, updated_at)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, 'us', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
 	`, existingAPIKey,
 		nonEmptyOr(existingBaseURL, nonEmptyOr(liveBaseURL, "https://audiobookdb.org")),
 		nonEmptyOr(existingBinary, "m4b-merge"),
 		inputDir, outputDir, completedDir, numCPUs, outputScheme,
-		existingAPIEnabled, existingAPIKeyDigest, existingLegacyMigrated, existingIndexingEnabled,
+		existingAPIEnabled, existingAPIKeyDigest, existingLegacyMigrated, existingIndexingEnabled, existingOutputIndexingEnabled,
 		existingMetadataFields, existingMetadataChapters, existingUpstreamOnly, existingExtraAtoms, existingFileMode, existingCoverResolution)
 	return err
 }

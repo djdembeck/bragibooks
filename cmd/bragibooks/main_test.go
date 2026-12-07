@@ -567,6 +567,36 @@ func TestLoadSettingsFromDBIndexingEnabledGate(t *testing.T) {
 	}
 }
 
+// TestLoadSettingsFromDBOutputIndexingEnabledGate keeps the output index
+// preference independent from the input index and verifies its exact on-only
+// deployment pin.
+func TestLoadSettingsFromDBOutputIndexingEnabledGate(t *testing.T) {
+	tests := []struct {
+		name  string
+		env   string
+		saved int
+		want  bool
+	}{
+		{"stored-enabled", "", 1, true},
+		{"env-false-keeps-stored", "false", 1, true},
+		{"env-true-enables", "true", 0, true},
+		{"uppercase-is-not-pin", "TRUE", 0, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("DIRECTORIES_OUTPUT_INDEXING_ENABLED", tc.env)
+			dbh, cm := newStartupTestEnv(t)
+			if _, err := dbh.Exec("UPDATE settings SET output_indexing_enabled = ? WHERE id = 1", tc.saved); err != nil {
+				t.Fatal(err)
+			}
+			loadSettingsFromDB(dbh, cm)
+			if got := cm.Config().Directories.OutputIndexingEnabled; got != tc.want {
+				t.Fatalf("OutputIndexingEnabled = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestLoadSettingsFromDBMetadataFieldsNullKeepsDefault guards the corrupt-
 // row rule in loadSettingsFromDB: a stored `null` unmarshals to a nil
 // slice WITHOUT a JSON error, and taking its address would make it a
@@ -671,7 +701,7 @@ func TestStartupSettingsRowRewritesPreserveIndexingEnabled(t *testing.T) {
 	seed := func(t *testing.T, enabled int, digest string, marker int) *sql.DB {
 		t.Helper()
 		dbh, _ := newStartupTestEnv(t)
-		if _, err := dbh.Exec("UPDATE settings SET indexing_enabled = ? WHERE id = 1", 1); err != nil {
+		if _, err := dbh.Exec("UPDATE settings SET indexing_enabled = 1, output_indexing_enabled = 1 WHERE id = 1"); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := dbh.Exec("UPDATE settings SET api_enabled = ?, api_key_digest = ?, legacy_token_migrated = ? WHERE id = 1",
@@ -683,12 +713,15 @@ func TestStartupSettingsRowRewritesPreserveIndexingEnabled(t *testing.T) {
 
 	assertEnabled := func(t *testing.T, dbh *sql.DB) {
 		t.Helper()
-		var enabled int
-		if err := dbh.QueryRow("SELECT indexing_enabled FROM settings WHERE id = 1").Scan(&enabled); err != nil {
+		var enabled, outputEnabled int
+		if err := dbh.QueryRow("SELECT indexing_enabled, output_indexing_enabled FROM settings WHERE id = 1").Scan(&enabled, &outputEnabled); err != nil {
 			t.Fatal(err)
 		}
 		if enabled != 1 {
 			t.Fatalf("indexing_enabled = %d after startup rewrite, want 1 (whole-row rewrite reset the opt-in)", enabled)
+		}
+		if outputEnabled != 1 {
+			t.Fatalf("output_indexing_enabled = %d after startup rewrite, want 1 (whole-row rewrite reset the opt-in)", outputEnabled)
 		}
 	}
 

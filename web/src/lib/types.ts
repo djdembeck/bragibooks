@@ -264,6 +264,8 @@ export interface Settings {
 	api_endpoint_env_managed?: boolean;
 	/** Opt-in input-directory index (pre-extracted ASIN/title evidence). */
 	indexing_enabled?: boolean;
+	/** Independent opt-in index of finished audio for Queue's existing-media review. */
+	output_indexing_enabled?: boolean;
 	/** Per-field embedded-metadata write selection (#518); absent = all supported. */
 	metadata_fields?: string[];
 	/** Chapter write policy for the engine's chapter path (#518): write | preserve. */
@@ -347,6 +349,33 @@ export interface IndexState {
 export interface IndexStatus {
 	enabled: boolean;
 	state: IndexState;
+}
+
+export type OutputIndexCoverageState =
+	| 'disabled'
+	| 'queued'
+	| 'running'
+	| 'complete'
+	| 'incomplete'
+	| 'stale'
+	| 'failed';
+
+export interface OutputIndexRootStatus {
+	root: string;
+	status: OutputIndexCoverageState;
+	entries: number;
+	last_run_at?: string;
+	detail?: string;
+	generation: number;
+}
+
+/** GET /api/output-index response and candidate-query coverage. */
+export interface OutputIndexStatus {
+	enabled: boolean;
+	status: OutputIndexCoverageState;
+	generation: number;
+	detail?: string;
+	roots: OutputIndexRootStatus[];
 }
 
 /** Indexed variant of the directory listing (GET /api/directories?index=1). */
@@ -473,7 +502,7 @@ export interface ProcessingRequest {
 }
 
 export interface ProcessingResponse {
-	jobs: Array<{ id: string; book_id: number }>;
+	jobs: Array<{ id: string; book_id: number; output_dir?: string; output_scheme?: string }>;
 	/** Identity of the queue request, shared by every job it created; the completion banner groups runs by it. */
 	batch_id: string;
 	/** Queue-time destination snapshot of the started batch (profile-backed batches only); absent for global-settings batches. */

@@ -26,12 +26,18 @@
 	let entries = $state<DirectoryEntry[]>([]);
 	const dl: DelayedLoadState = delayedLoad({ delay: 200 });
 
+	function pathRoot(path: string): string {
+		return path.match(/^(?:[a-z]:\\|\\\\[^\\]+\\[^\\]+(?:\\|$))/i)?.[0] ?? '/';
+	}
+
 	function normalizePath(p: string): string {
-		let t = (p ?? '').trim();
-		if (!t) return '/';
-		if (!t.startsWith('/')) t = '/' + t;
-		t = t.replace(/\/+$/, '');
-		return t === '' ? '/' : t;
+		let path = p.trim();
+		if (/^(?:[a-z]:[\\/]|\\\\)/i.test(path)) {
+			path = path.replaceAll('/', '\\');
+			return path.replace(/\\+$/, '') + (path === pathRoot(path) && path.endsWith('\\') ? '\\' : '');
+		}
+		if (!path.startsWith('/')) path = '/' + path;
+		return path.replace(/\/+$/, '') || '/';
 	}
 
 	function formatSize(bytes: number): string {
@@ -74,24 +80,21 @@
 	const dirs = $derived(entries.filter((e) => e.type === 'dir'));
 	const files = $derived(entries.filter((e) => e.type !== 'dir'));
 
-	// Breadcrumb segments, each with the absolute path it points at.
+	const root = $derived(pathRoot(currentPath));
 	const segments = $derived.by(() => {
-		const parts = currentPath.split('/').filter(Boolean);
+		const separator = root === '/' ? '/' : '\\';
+		const parts = currentPath.slice(root.length).split(separator).filter(Boolean);
 		const out: { name: string; path: string }[] = [];
-		let acc = '';
+		let prefix = root;
 		for (const part of parts) {
-			acc += '/' + part;
-			out.push({ name: part, path: acc });
+			prefix += part;
+			out.push({ name: part, path: prefix });
+			prefix += separator;
 		}
 		return out;
 	});
 
-	const parentPath = $derived.by(() => {
-		if (currentPath === '/') return null;
-		const parts = currentPath.split('/').filter(Boolean);
-		parts.pop();
-		return parts.length ? '/' + parts.join('/') : '/';
-	});
+	const parentPath = $derived(segments.length ? (segments.at(-2)?.path ?? root) : null);
 
 	function choose(path: string) {
 		onselect?.(path);
@@ -110,9 +113,10 @@
 			type="button"
 			class="crumb__seg"
 			class:crumb__seg--root={segments.length === 0}
-			onclick={() => load('/')}
+			title="Browse from the root folder"
+			onclick={() => load(root)}
 		>
-			/
+			{root}
 		</button>
 		{#each segments as seg (seg.path)}
 			<span class="crumb__sep" aria-hidden="true">/</span>
@@ -132,6 +136,7 @@
 		<Button
 			variant="secondary"
 			disabled={parentPath === null || dl.showSkeleton}
+			title="Browse the parent folder"
 			onclick={() => parentPath && load(parentPath)}
 		>
 			<FolderUp class="h-4 w-4" aria-hidden="true" />
@@ -169,7 +174,7 @@
 			<ul class="rows">
 				{#each dirs as entry (entry.path)}
 					<li>
-						<button type="button" class="row row--dir" onclick={() => load(entry.path)}>
+						<button type="button" class="row row--dir" title="Open this folder" onclick={() => load(entry.path)}>
 							<Folder class="row__icon" aria-hidden="true" />
 							<span class="row__name">{entry.name}</span>
 							<span class="row__meta">folder</span>
@@ -196,10 +201,11 @@
 				Selecting a folder applies it to the field. Files cannot be selected.
 			</p>
 			<div class="picker-footer__actions">
-				<Button variant="ghost" onclick={() => (open = false)}>Cancel</Button>
+				<Button variant="ghost" title="Return without changing the folder" onclick={() => (open = false)}>Cancel</Button>
 				<Button
 					variant="primary"
 					disabled={!!dl.error || dl.showSkeleton}
+					title="Use the folder shown above"
 					onclick={() => choose(currentPath)}
 				>
 					<Check class="h-4 w-4" aria-hidden="true" />

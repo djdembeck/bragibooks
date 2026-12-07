@@ -236,6 +236,9 @@ func (h *Handler) CreateOutputProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	refreshInvalidProfiles(h.svc.DB)
+	if h.svc.OutputIndexSvc != nil && h.svc.OutputIndexSvc.Enabled() {
+		h.svc.OutputIndexSvc.RequestScan()
+	}
 	writeJSON(w, http.StatusCreated, profile)
 }
 
@@ -303,6 +306,9 @@ func (h *Handler) UpdateOutputProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	refreshInvalidProfiles(h.svc.DB)
+	if h.svc.OutputIndexSvc != nil && h.svc.OutputIndexSvc.Enabled() {
+		h.svc.OutputIndexSvc.RequestScan()
+	}
 	writeJSON(w, http.StatusOK, profile)
 }
 
@@ -325,6 +331,9 @@ func (h *Handler) DeleteOutputProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	refreshInvalidProfiles(h.svc.DB)
+	if h.svc.OutputIndexSvc != nil && h.svc.OutputIndexSvc.Enabled() {
+		h.svc.OutputIndexSvc.RequestScan()
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
