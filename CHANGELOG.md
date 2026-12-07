@@ -6,6 +6,24 @@ All notable changes to this project will be documented in this file. See [standa
 
 ### Added
 
+- Queue row actions: each "Ready to process" book on the Queue page now
+  carries an **Unqueue** action and a **Remove…** action. Unqueue sends
+  the book back to the previous stage (it needs a metadata match again)
+  using the same status update the record page's Re-match action uses.
+  Remove… opens a confirmation dialog scoped to that one book;
+  confirming deletes the book record, and the files on disk are never
+  touched — the book must be re-imported and matched again to return. A
+  failed delete keeps the dialog open with the survivors listed, shows
+  the failure inside the dialog, and the page alert's Retry re-runs the
+  real operation against them. A bulk bar appears whenever at least one
+  book is checked, offering **Unqueue selected**, **Remove selected…**,
+  and **Clear** over the whole selection; the row checkboxes still mean
+  only "include in this batch". The confirmation dialog is now a shared
+  `RemoveBooksDialog` component used by both the Books catalog and the
+  Queue page (built on the shared `Modal` and `Button`), and the row
+  actions use the shared `Button`, so the removal contract is solved
+  once. Both paths reuse the existing `PUT /api/books/{id}` and
+  `DELETE /api/books/{id}` endpoints; no new API surface is added.
 - Queue completion banner: when the most recent merge batch finishes, the
   queue page now states the result up front ("Batch complete — 3 of 3
   processed", "Batch ended with 1 failure", "Batch failed",

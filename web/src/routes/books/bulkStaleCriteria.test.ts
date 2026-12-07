@@ -4,6 +4,7 @@ import type { BooksListResponse, BookWithPeople } from '#lib/types.js';
 // vi.mock hoists above these, so the factories can name the stubs directly.
 import ButtonStub from './ButtonStub.svelte';
 import ModalStub from './ModalStub.svelte';
+import RemoveBooksDialogStub from './RemoveBooksDialogStub.svelte';
 
 // T18: a filter/search change mid-batch is a stale-criteria signal for
 // every bulk operation. The done and remove loops must break on the first
@@ -55,7 +56,8 @@ vi.mock('#lib/components/index.js', () => ({
 	CoverArt: () => null,
 	OutputProfileSelector: () => null,
 	Button: ButtonStub,
-	Modal: ModalStub
+	Modal: ModalStub,
+	RemoveBooksDialog: RemoveBooksDialogStub
 }));
 
 import BooksPage from './+page.svelte';

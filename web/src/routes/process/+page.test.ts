@@ -9,9 +9,11 @@ import { recordQueuedJobs } from '#lib/queueSession.js';
 // contracts under test live in the script (restoreJobs hydration,
 // hydrateRenderedHistory, loadBatchRows, renderedHistory/
 // hiddenHistoryCount), so the presentational components stub out.
-const { getMock, postMock, streamEventsMock, sseHandlers } = vi.hoisted(() => ({
+const { getMock, postMock, putMock, delMock, streamEventsMock, sseHandlers } = vi.hoisted(() => ({
 	getMock: vi.fn(),
 	postMock: vi.fn(),
+	putMock: vi.fn(),
+	delMock: vi.fn(),
 	// connectSSE stores the returned stop in cleanupMap (the unmount
 	// teardown calls every entry) and drives the terminal transition via
 	// the onMessage callback (a running job's pollJob returns early
@@ -29,8 +31,8 @@ const { getMock, postMock, streamEventsMock, sseHandlers } = vi.hoisted(() => ({
 vi.mock('#lib/api.js', () => ({
 	get: getMock,
 	post: postMock,
-	put: vi.fn(),
-	del: vi.fn(),
+	put: putMock,
+	del: delMock,
 	streamEvents: streamEventsMock,
 	ApiError: class ApiError extends Error {}
 }));
@@ -41,12 +43,17 @@ vi.mock('#lib/components/index.js', async () => {
 	// a not-yet-initialized binding.
 	const { default: Button } = await import('./ButtonStub.svelte');
 	const { default: Alert } = await import('./AlertStub.svelte');
+	const { default: Modal } = await import('./ModalStub.svelte');
+	const { default: RemoveBooksDialog } = await import('./RemoveBooksDialogStub.svelte');
 	const Null = () => null;
-	// Button and Alert are real stub components (the page's controls and
-	// banner actions are asserted in tests); every other stub is inert.
+	// Button, Alert, Modal, and RemoveBooksDialog are real stub components
+	// (the page's controls, banner actions, and removal dialog are asserted
+	// in tests); every other stub is inert.
 	return {
 		Button,
 		Alert,
+		Modal,
+		RemoveBooksDialog,
 		ErrorDetail: Null,
 		Skeleton: Null,
 		EmptyState: Null,
@@ -208,6 +215,8 @@ describe('queue page history hydration and render bound', () => {
 	beforeEach(() => {
 		getMock.mockReset();
 		postMock.mockReset();
+		putMock.mockReset();
+		delMock.mockReset();
 		streamEventsMock.mockClear();
 		sseHandlers.clear();
 		// The banner's visibility markers: the session's queued jobs and the
@@ -1210,5 +1219,345 @@ describe('queue page history hydration and render bound', () => {
 			{ timeout: 4000 }
 		);
 		expect(getMock.mock.calls.filter((call) => String(call[0]).includes('offset=16'))).toHaveLength(1);
+	});
+});
+
+describe('queue page ready-row actions', () => {
+	let target: HTMLElement;
+	let component: Record<string, any>;
+
+	beforeEach(() => {
+		getMock.mockReset();
+		postMock.mockReset();
+		putMock.mockReset();
+		delMock.mockReset();
+		streamEventsMock.mockClear();
+		sseHandlers.clear();
+		sessionStorage.clear();
+		localStorage.clear();
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		unmount(component);
+		target.remove();
+	});
+
+	// Mount the page with one matched (ready) book and no jobs, so the
+	// ready list renders its row actions.
+	function mountReady() {
+		const readyBooks = [{ ...bookFixture(1), status: 'matched' }];
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				if (path.includes('status=matched')) return { books: readyBooks, total: 1, page: 0, limit: 100 };
+				return { books: [], total: 0, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/output-profiles')) return { profiles: [] };
+			if (path.startsWith('/jobs')) return { jobs: [], batch: null };
+			if (path.startsWith('/books/')) return bookFixture(Number(path.split('/').pop()));
+			return {};
+		});
+		component = mount(ProcessPage, { target });
+		flushSync();
+	}
+
+	// Mount the page with TWO matched (ready) books and no jobs, so a
+	// per-row action can be checked against the whole ready list.
+	function mountTwoReadyForScope() {
+		const readyBooks = [
+			{ ...bookFixture(1), status: 'matched' },
+			{ ...bookFixture(2), status: 'matched' }
+		];
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				if (path.includes('status=matched')) return { books: readyBooks, total: 2, page: 0, limit: 100 };
+				return { books: [], total: 0, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/output-profiles')) return { profiles: [] };
+			if (path.startsWith('/jobs')) return { jobs: [], batch: null };
+			if (path.startsWith('/books/')) return bookFixture(Number(path.split('/').pop()));
+			return {};
+		});
+		component = mount(ProcessPage, { target });
+		flushSync();
+	}
+
+	function findButton(text: string): HTMLButtonElement {
+		const button = Array.from(target.querySelectorAll('button')).find((b) =>
+			String(b.textContent).includes(text)
+		);
+		expect(button).not.toBeUndefined();
+		return button as HTMLButtonElement;
+	}
+
+	it('unqueues a ready book back to pending and refreshes the list', async () => {
+		mountReady();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		const unqueue = findButton('Unqueue');
+		unqueue.click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(putMock).toHaveBeenCalledWith('/books/1', { status: 'pending' });
+			},
+			{ timeout: 4000 }
+		);
+		// The book list reloads after the PUT.
+		await vi.waitFor(
+			() => {
+				expect(getMock.mock.calls.filter((call) => String(call[0]).includes('status=matched')).length).toBeGreaterThan(1);
+			},
+			{ timeout: 4000 }
+		);
+	});
+
+	it('opens the removal dialog listing the ready books', async () => {
+		mountReady();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		findButton('Remove…').click();
+		flushSync();
+		const dialog = target.querySelector('.modal-stub');
+		expect(dialog).not.toBeNull();
+		// The dialog lists the ready book by title.
+		expect(dialog!.textContent).toContain('Book 1');
+		// Nothing is deleted before the operator confirms.
+		expect(delMock).not.toHaveBeenCalled();
+	});
+
+	it('scopes a per-row Remove to that row, not the whole ready list', async () => {
+		// Regression for the P0: a row's Remove… must delete only that
+		// row's book, never every ready book.
+		mountTwoReadyForScope();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelectorAll('.queue-row').length).toBe(2);
+			},
+			{ timeout: 4000 }
+		);
+
+		// Click the SECOND row's Remove… (Book 2), leaving Book 1 alone.
+		const removeButtons = Array.from(target.querySelectorAll('button')).filter((b) =>
+			String(b.textContent).includes('Remove…')
+		);
+		expect(removeButtons.length).toBe(2);
+		(removeButtons[1] as HTMLButtonElement).click();
+		flushSync();
+		const dialog = target.querySelector('.modal-stub');
+		expect(dialog).not.toBeNull();
+		// The dialog lists only Book 2 — not Book 1.
+		expect(dialog!.textContent).toContain('Book 2');
+		expect(dialog!.textContent).not.toContain('Book 1');
+		// The counted action names one book.
+		expect(findButton('Remove 1 book')).not.toBeUndefined();
+
+		findButton('Remove 1 book').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(delMock).toHaveBeenCalledWith('/books/2');
+			},
+			{ timeout: 4000 }
+		);
+		// Only the one book is deleted.
+		expect(delMock.mock.calls.map((c) => c[0])).toEqual(['/books/2']);
+	});
+
+	it('removes a book after confirming the dialog', async () => {
+		mountReady();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		findButton('Remove…').click();
+		flushSync();
+		const confirm = findButton('Remove 1 book');
+		confirm.click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(delMock).toHaveBeenCalledWith('/books/1');
+			},
+			{ timeout: 4000 }
+		);
+	});
+
+	it('keeps the dialog open and the book selected when a delete fails', async () => {
+		mountReady();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		delMock.mockRejectedValueOnce(new Error('server refused'));
+		findButton('Remove…').click();
+		flushSync();
+		findButton('Remove 1 book').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.modal-stub')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+		// The failed delete surfaces the error and the dialog stays open
+		// with the survivor still listed for a Retry.
+		expect(target.querySelector('.modal-stub')!.textContent).toContain('Book 1');
+		expect(delMock).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe('queue page bulk bar', () => {
+	let target: HTMLElement;
+	let component: Record<string, any>;
+
+	beforeEach(() => {
+		getMock.mockReset();
+		postMock.mockReset();
+		putMock.mockReset();
+		delMock.mockReset();
+		streamEventsMock.mockClear();
+		sseHandlers.clear();
+		sessionStorage.clear();
+		localStorage.clear();
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		unmount(component);
+		target.remove();
+	});
+
+	// Mount the page with two matched (ready) books and no jobs.
+	function mountTwoReady() {
+		const readyBooks = [
+			{ ...bookFixture(1), status: 'matched' },
+			{ ...bookFixture(2), status: 'matched' }
+		];
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				if (path.includes('status=matched')) return { books: readyBooks, total: 2, page: 0, limit: 100 };
+				return { books: [], total: 0, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/output-profiles')) return { profiles: [] };
+			if (path.startsWith('/jobs')) return { jobs: [], batch: null };
+			if (path.startsWith('/books/')) return bookFixture(Number(path.split('/').pop()));
+			return {};
+		});
+		component = mount(ProcessPage, { target });
+		flushSync();
+	}
+
+	function findButton(text: string): HTMLButtonElement {
+		const button = Array.from(target.querySelectorAll('button')).find((b) =>
+			String(b.textContent).includes(text)
+		);
+		expect(button).not.toBeUndefined();
+		return button as HTMLButtonElement;
+	}
+
+	// The row checkboxes follow the select-all control in DOM order.
+	function selectAll() {
+		const boxes = target.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+		(boxes[0] as HTMLInputElement).click();
+		flushSync();
+	}
+
+	it('shows the bulk bar only when books are selected', async () => {
+		mountTwoReady();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+		expect(target.querySelector('.bulk-bar')).toBeNull();
+
+		selectAll();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.bulk-bar')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+		// The selection count lives in the bar's accessible label (the
+		// toolbar already shows the visible "N selected of M"), not a
+		// duplicated on-screen count.
+		expect(target.querySelector('.bulk-bar')!.getAttribute('aria-label')).toContain('2 selected');
+	});
+
+	it('unqueues every selected book from the bulk bar', async () => {
+		mountTwoReady();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+		selectAll();
+		findButton('Unqueue selected').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(putMock).toHaveBeenCalledWith('/books/1', { status: 'pending' });
+				expect(putMock).toHaveBeenCalledWith('/books/2', { status: 'pending' });
+			},
+			{ timeout: 4000 }
+		);
+	});
+
+	it('opens the removal dialog for the selected books', async () => {
+		mountTwoReady();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+		selectAll();
+		findButton('Remove selected…').click();
+		flushSync();
+		const dialog = target.querySelector('.modal-stub');
+		expect(dialog).not.toBeNull();
+		expect(dialog!.textContent).toContain('Book 1');
+		expect(dialog!.textContent).toContain('Book 2');
+		expect(delMock).not.toHaveBeenCalled();
+	});
+
+	it('clears the selection from the bulk bar', async () => {
+		mountTwoReady();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+		selectAll();
+		findButton('Clear').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.bulk-bar')).toBeNull();
+			},
+			{ timeout: 4000 }
+		);
 	});
 });

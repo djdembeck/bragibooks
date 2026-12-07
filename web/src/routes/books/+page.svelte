@@ -3,7 +3,7 @@
 	import { goto } from '$app/navigation';
 	import { page as pageStore } from '$app/state';
 	import type { BooksListResponse, BookWithPeople, JobsListResponse, OutputProfile, OutputProfilesResponse, ProcessingResponse } from '#lib/types.js';
-	import { PageHeader, StatusBadge, Skeleton, EmptyState, Alert, ErrorDetail, Button, CoverArt, OutputProfileSelector, Modal } from '#lib/components/index.js';
+	import { PageHeader, StatusBadge, Skeleton, EmptyState, Alert, ErrorDetail, Button, CoverArt, OutputProfileSelector, RemoveBooksDialog } from '#lib/components/index.js';
 	import { formatRuntime } from '#lib/types.js';
 	import { delayedLoad, type DelayedLoadState } from '#lib/delayedLoad.svelte.js';
 	import { toCleanedError, type CleanedAdbError } from '#lib/adbError.js';
@@ -750,46 +750,14 @@
 </div>
 
 <!-- ── Removal confirmation ──────────────────────────────────── -->
-<Modal
+<RemoveBooksDialog
 	bind:open={confirmRemoveOpen}
-	title="Remove books"
-	closeDisabled={bulkActing === 'remove'}
-	beforeClose={() => bulkActing !== 'remove'}
->
-	<p class="text-sm text-[var(--text-secondary)]">
-		{removeList.length} book{removeList.length === 1 ? '' : 's'} will be removed from the library.
-		Files on disk are not touched.
-	</p>
-	{#if removeSkipped.length > 0}
-		<p class="mt-2 text-sm text-[var(--text-muted)]">
-			{removeSkipped.length} selected book{removeSkipped.length === 1 ? ' is' : 's are'} skipped — a queued or running
-			processing job owns {removeSkipped.length === 1 ? 'it' : 'them'}. Cancel the job first to remove the book.
-		</p>
-	{/if}
-	{#if removeListLoading}
-		<p class="mt-3 text-sm text-[var(--text-muted)]">Loading the list…</p>
-	{:else if removeList.length > 0}
-		<ul class="mt-3 max-h-72 overflow-y-auto rounded-sm border border-[var(--border-subtle)]" aria-label="Books to remove">
-			{#each removeList as book (book.id)}
-				<li class="border-b border-[var(--border-subtle)] px-3 py-2 last:border-b-0">
-					<p class="truncate text-sm" title={book.title}>{book.title}</p>
-					<p class="truncate text-xs text-[var(--text-muted)]">
-						{book.authors.map((a) => a.name).join(', ') || 'Unknown author'}
-						{#if book.series} · {book.series}{/if}
-					</p>
-				</li>
-			{/each}
-		</ul>
-	{/if}
-	{#snippet footer()}
-		<div class="flex items-center gap-2">
-			<Button variant="ghost" disabled={bulkActing === 'remove'} onclick={() => (confirmRemoveOpen = false)}>Cancel</Button>
-			<Button variant="danger" loading={bulkActing === 'remove'} disabled={removeListLoading || removeList.length === 0} onclick={bulkRemove}>
-				Remove {removeList.length || selectedCount} {removeList.length === 1 ? 'book' : 'books'}
-			</Button>
-		</div>
-	{/snippet}
-</Modal>
+	books={removeList}
+	skipped={removeSkipped}
+	loading={removeListLoading}
+	busy={bulkActing === 'remove'}
+	onconfirm={bulkRemove}
+/>
 
 <!-- ── Catalog list ──────────────────────────────────────────── -->
 {#if response && !dl.showSkeleton}
