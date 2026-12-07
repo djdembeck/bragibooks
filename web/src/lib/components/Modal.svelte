@@ -30,8 +30,14 @@
 	const titleId = $props.id();
 
 	let dialog: HTMLDialogElement | undefined = $state();
+	let content: HTMLDivElement | undefined = $state();
 	let pressTarget: EventTarget | null = null;
 	let releaseTarget: EventTarget | null = null;
+	let pressX = 0;
+	let pressY = 0;
+	let releaseX = 0;
+	let releaseY = 0;
+	let hasRelease = false;
 
 	$effect(() => {
 		if (!dialog) return;
@@ -51,11 +57,21 @@
 
 	function onPointerDown(e: PointerEvent) {
 		pressTarget = e.target;
-		releaseTarget = null;
+		pressX = e.clientX;
+		pressY = e.clientY;
+		hasRelease = false;
 	}
 
 	function onPointerUp(e: PointerEvent) {
+		// Classify the release by its COORDINATES, not its (possibly
+		// retargeted) event target: a touch press implicitly captures the
+		// pointer to the dialog, so a release over the content can still
+		// dispatch pointerup/click on the dialog element. The release
+		// target is recorded too, for the non-captured (mouse) drag case.
 		releaseTarget = e.target;
+		releaseX = e.clientX;
+		releaseY = e.clientY;
+		hasRelease = true;
 	}
 
 	function onBackdropClick(e: MouseEvent) {
@@ -63,11 +79,29 @@
 		// other clicks the <dialog> element (the Pointer Events common-
 		// ancestor rule): press content + release backdrop, or press
 		// backdrop + release content, both produce click.target === dialog.
-		// Only close when press, release, and click ALL landed on the
-		// dialog element itself (a true backdrop press-and-release).
+		// A touch press implicitly captures the pointer to the dialog, so a
+		// release over the content can ALSO retarget pointerup/click to the
+		// dialog — the retargeted target is then useless. Classify the
+		// release by its COORDINATES against the content box instead: only
+		// close when the press AND the click landed on the dialog element
+		// itself AND the release point stayed outside the content (a true
+		// backdrop release). A release over the content keeps it open.
 		if (e.target !== dialog) return;
 		if (e.target !== pressTarget) return;
+		if (!hasRelease) return;
 		if (e.target !== releaseTarget) return;
+		const rect = content?.getBoundingClientRect();
+		// No measurable content box (e.g. a non-laid-out test environment):
+		// the target checks above already decided this press.
+		if (rect && rect.width > 0 && rect.height > 0) {
+			if (
+				releaseX >= rect.left &&
+				releaseX <= rect.right &&
+				releaseY >= rect.top &&
+				releaseY <= rect.bottom
+			)
+				return;
+		}
 		requestClose();
 	}
 
@@ -104,7 +138,7 @@
 	onpointerup={onPointerUp}
 	onclick={onBackdropClick}
 >
-	<div class="flex flex-col max-h-[80vh]">
+	<div bind:this={content} class="flex flex-col max-h-[80vh]">
 		{#if title}
 			<div class="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-3">
 				<h2 id={titleId} class="text-base font-bold text-[var(--enamel)]">{title}</h2>

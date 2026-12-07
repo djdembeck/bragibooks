@@ -107,6 +107,44 @@ describe('Modal native close lifecycle', () => {
 		}
 	});
 
+	it('keeps the dialog open when touch capture retargets a content release to the dialog', () => {
+		const probe = mountProbe();
+		try {
+			// Implicit pointer capture on touch: the press AND the release
+			// both retarget to the <dialog>, but the release coordinates
+			// land over the content — the coordinate check must keep it open.
+			const contentEl = probe.dialog.firstElementChild as Element;
+			contentEl.getBoundingClientRect = () => new DOMRect(0, 0, 100, 100) as DOMRect;
+			probe.dialog.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: 0, clientY: 0 }));
+			probe.dialog.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: 50, clientY: 50 }));
+			probe.dialog.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 50, clientY: 50 }));
+			flushSync();
+			expect(probe.dialog.open).toBe(true);
+			expect(probe.boundText()).toBe('open');
+		} finally {
+			probe.teardown();
+		}
+	});
+
+	it('closes on a backdrop click whose release stays outside the content', () => {
+		const probe = mountProbe();
+		try {
+			// A measurable content box: a release outside it closes, proving
+			// the coordinate guard does not swallow a genuine backdrop
+			// dismissal.
+			const contentEl = probe.dialog.firstElementChild as Element;
+			contentEl.getBoundingClientRect = () => new DOMRect(0, 0, 100, 100) as DOMRect;
+			probe.dialog.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: 150, clientY: 150 }));
+			probe.dialog.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: 150, clientY: 150 }));
+			probe.dialog.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 150, clientY: 150 }));
+			flushSync();
+			expect(probe.dialog.open).toBe(false);
+			expect(probe.boundText()).toBe('closed');
+		} finally {
+			probe.teardown();
+		}
+	});
+
 	it('keeps the dialog open on a refused backdrop click', () => {
 		const target = document.createElement('div');
 		document.body.appendChild(target);

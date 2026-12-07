@@ -707,12 +707,6 @@
 			}
 			confirmRematchOpen = false;
 			rematchList = failed ? survivors : [];
-			// Count the saved skips still selected BEFORE any bookkeeping:
-			// a book the user unchecked before the retry is no longer
-			// selected, so it must not suppress the navigation or appear in
-			// the skip message.
-			const selectedIds = new Set(effectiveSelectedIds());
-			const dialogSkipped = rematchSkipped.filter((b) => selectedIds.has(b.id)).length;
 			// A hard failure merges this run's in-loop skips into the saved
 			// set: the survivors start at the failed book, so Retry never
 			// re-runs the earlier-skipped books, and dropping them would lose
@@ -721,8 +715,6 @@
 			if (failed) {
 				const savedIds = new Set(rematchSkipped.map((b) => b.id));
 				rematchSkipped = [...rematchSkipped, ...skippedBooks.filter((b) => !savedIds.has(b.id))];
-			} else {
-				rematchSkipped = [];
 			}
 			// A hard failure keeps the confirmed ids for the Alert Retry (the
 			// retry re-runs confirmed∩selected); a successful run's
@@ -737,6 +729,14 @@
 					stale = true;
 					return;
 				}
+				// Count the skips AFTER the refresh: a saved skip the user
+				// unchecked and re-checked while the refresh was pending must
+				// still suppress the navigation. Only a success clears the
+				// saved set, so the saved ids are still the books to intersect
+				// with the live selection here.
+				const selectedIds = new Set(effectiveSelectedIds());
+				const dialogSkipped = rematchSkipped.filter((b) => selectedIds.has(b.id)).length;
+				if (!failed) rematchSkipped = [];
 				if (failed) {
 					bulkError = failed;
 					bulkErrorAction = 'rematch';
