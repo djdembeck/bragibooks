@@ -471,6 +471,21 @@ UPDATE book_snapshots SET publisher = COALESCE((SELECT publisher FROM books WHER
 ALTER TABLE books ADD COLUMN upstream_override INTEGER;
 `,
 	},
+	{
+		// v27: the import-page completion lookup scans
+		// WHERE status = 'done' AND src_path IN (...). idx_books_status
+		// alone leaves every status='done' row to probe against the IN
+		// list; the composite (status, src_path) index serves that exact
+		// predicate in one seek per listed path. Single-column
+		// src_path would be wider without narrowing the status
+		// predicate, so the composite is the small, exact fit. Lands
+		// after develop's v26 (upstream override) so the two branches'
+		// migrations no longer collide.
+		version: 27,
+		sql: `
+CREATE INDEX IF NOT EXISTS idx_books_status_src_path ON books(status, src_path);
+`,
+	},
 }
 
 // RunMigrations applies all pending schema migrations in order.

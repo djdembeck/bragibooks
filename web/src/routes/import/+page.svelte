@@ -8,6 +8,7 @@
 		IndexedDirectoryEntry, IndexedDirectoriesResponse, IndexEvidence,
 		IndexState
 	} from '#lib/types.js';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { PageHeader, Alert, ErrorDetail, Button, Skeleton, EmptyState } from '#lib/components/index.js';
 	import { delayedLoad, type DelayedLoadState } from '#lib/delayedLoad.svelte.js';
 	import { toCleanedError, type CleanedAdbError } from '#lib/adbError.js';
@@ -42,6 +43,15 @@
 	const dl: DelayedLoadState = delayedLoad({ delay: 200 });
 	let creating = $state(false);
 	let search = $state('');
+	let showCompleted = $state(false);
+	// Paths observed completed across listings, retained across directory
+	// navigation so a selection made in one directory stays excluded from
+	// the import payload after the user browses elsewhere. SvelteSet (not
+	// $state around a native Set, whose .add/.delete/.has are NOT
+	// reactive) so a re-list's .add/.delete (a selected source marked
+	// completed, or a stale completed cleared) re-runs the derived
+	// selection count and the dispatch button state.
+	let completedPaths = new SvelteSet<string>();
 	// Filter to entries the index proved an ASIN for: present (one valid
 	// ASIN) or ambiguous (multiple detected). missing/unknown/absent are
 	// "without an ASIN detected" and drop out when this is on.
@@ -140,6 +150,7 @@
 			if (response.index !== undefined) indexState = response.index ?? null;
 			if (seq !== listingSeq || (background && (bg !== bgListingSeq || reListPath !== currentPath))) return;
 			entries = validEntries(response.entries || []);
+			syncCompletedPaths(entries);
 			currentPath = response.path || path;
 			return;
 		}
@@ -149,6 +160,7 @@
 		indexState = null;
 		if (seq !== listingSeq || (background && (bg !== bgListingSeq || reListPath !== currentPath))) return;
 		entries = validEntries(response.entries || []);
+		syncCompletedPaths(entries);
 		currentPath = response.path || path;
 	}
 
@@ -253,6 +265,18 @@
 
 	function validEntries(list: IndexedDirectoryEntry[]): IndexedDirectoryEntry[] {
 		return list.filter((e) => e.name && e.path && e.name !== '.' && e.name !== '..');
+	}
+
+	// Replace the completion status ONLY for the paths this response
+	// covers (add if completed, remove if not) — a newer listing that
+	// reports completed:false must clear a stale cached status — while
+	// retaining the status of paths in OTHER directories (the
+	// cross-navigation retention above).
+	function syncCompletedPaths(list: IndexedDirectoryEntry[]) {
+		for (const e of list) {
+			if (e.completed === true) completedPaths.add(e.path);
+			else completedPaths.delete(e.path);
+		}
 	}
 
 	async function loadDirectory(path: string) {
@@ -372,8 +396,13 @@
 			result = entries.filter((e) => e.name.toLowerCase().includes(q));
 		}
 
+		// The ASIN filter and the name search combine: both must match.
 		if (applyAsinOnly && q) {
 			result = result.filter((e) => e.name.toLowerCase().includes(q));
+		}
+
+		if (!showCompleted) {
+			result = result.filter((e) => e.completed !== true);
 		}
 
 		result = [...result].sort((a, b) => {
@@ -434,7 +463,9 @@
 	}
 
 	function selectedSourcePaths(): string[] {
-		const paths = Array.from(selectedPaths).sort((a, b) => a.length - b.length || a.localeCompare(b));
+		const paths = Array.from(selectedPaths)
+			.filter((p) => showCompleted || !completedPaths.has(p))
+			.sort((a, b) => a.length - b.length || a.localeCompare(b));
 		const kept: string[] = [];
 		for (const path of paths) {
 			const covered = kept.some((parent) => path === parent || path.startsWith(`${parent.replace(/\/$/, '')}/`));
@@ -619,6 +650,10 @@
 						{asinOnly ? 'Show all' : 'ASIN only'}
 					</label>
 				{/if}
+				<label class="inline-flex min-h-[44px] cursor-pointer select-none items-center gap-2 text-sm text-[var(--text-secondary)]">
+					<input type="checkbox" class="h-4 w-4" bind:checked={showCompleted} aria-label="Show completed" />
+					Show completed
+				</label>
 				<input
 					bind:value={search}
 					type="search"
@@ -762,24 +797,50 @@
 					</div>
 				{/if}
 			{:else}
-				<!-- No entries match filter -->
-				<div class="px-4 py-6 text-center text-sm text-[var(--text-muted)]">
-					{#if asinOnly && canFilterByAsin && fullyProbed()}
-						No entries with an ASIN{search.trim() ? ' match your filter' : ' in this directory'}.
-					{:else}
-						No entries match your filter.
-					{/if}
-					<button
-						type="button"
-						class="ml-1 text-[var(--text-secondary)] hover:text-[var(--text)] hover:underline"
-						onclick={() => {
-							search = '';
-							asinOnly = false;
-						}}
-					>
-						Clear filter
-					</button>
-				</div>
+				{@const anyFilterActive = search.trim() !== '' || asinOnly}
+				{#if anyFilterActive}
+					<!-- No entries match filter -->
+					<div class="px-4 py-6 text-center text-sm text-[var(--text-muted)]">
+						{#if asinOnly && canFilterByAsin && fullyProbed()}
+							No entries with an ASIN{search.trim() ? ' match your filter' : ' in this directory'}.
+						{:else}
+							No entries match your filter.
+						{/if}
+						<button
+							type="button"
+							class="ml-1 text-[var(--text-secondary)] hover:text-[var(--text)] hover:underline"
+							onclick={() => {
+								search = '';
+								asinOnly = false;
+							}}
+						>
+							Clear filter
+						</button>
+						{#if !showCompleted && entries.some((e) => e.completed === true)}
+							<button
+								type="button"
+								class="ml-1 text-[var(--text-secondary)] hover:text-[var(--text)] hover:underline"
+								onclick={() => (showCompleted = true)}
+							>
+								Show completed
+							</button>
+						{/if}
+					</div>
+				{:else if !showCompleted && entries.some((e) => e.completed === true)}
+					<!-- All entries hidden by the completed filter -->
+					<div class="px-4 py-6 text-center text-sm text-[var(--text-muted)]">
+						All entries here are completed.
+						<button
+							type="button"
+							class="ml-1 text-[var(--text-secondary)] hover:text-[var(--text)] hover:underline"
+							onclick={() => (showCompleted = true)}
+						>
+							Show completed
+						</button>
+					</div>
+				{:else}
+					<div class="px-4 py-6 text-center text-sm text-[var(--text-muted)]">No entries.</div>
+				{/if}
 			{/each}
 		</div>
 	{/if}
