@@ -330,11 +330,12 @@ describe('import ASIN-detected filter', () => {
 	}
 
 	function asinCheckbox(): HTMLInputElement {
-		// The accessible name flips with state ("Filter to entries with a
-		// detected ASIN" unchecked, "Show all entries" checked), so match
-		// either and assert the label content separately where it matters.
+		// The accessible name flips with state ("ASIN only: filter to
+		// entries with a detected ASIN" unchecked, "Show all entries"
+		// checked), so match either and assert the label content separately
+		// where it matters.
 		const checkbox = target.querySelector(
-			'input[type="checkbox"][aria-label="Filter to entries with a detected ASIN"], input[type="checkbox"][aria-label="Show all entries"]'
+			'input[type="checkbox"][aria-label="ASIN only: filter to entries with a detected ASIN"], input[type="checkbox"][aria-label="Show all entries"]'
 		) as HTMLInputElement | null;
 		if (!checkbox) throw new Error('ASIN checkbox not rendered');
 		return checkbox;
@@ -438,8 +439,168 @@ describe('import ASIN-detected filter', () => {
 		await mountPage();
 		expect(
 			target.querySelector(
-				'input[type="checkbox"][aria-label="Filter to entries with a detected ASIN"], input[type="checkbox"][aria-label="Show all entries"]'
+				'input[type="checkbox"][aria-label="ASIN only: filter to entries with a detected ASIN"], input[type="checkbox"][aria-label="Show all entries"]'
 			)
 		).toBeNull();
+	});
+
+	it('hides the ASIN filter for a filesystem-fallback listing even with indexing on', async () => {
+		// Indexing is on, but the listing is a filesystem fallback (plain
+		// rows, no evidence projection): the filter must not be offered,
+		// or checking it would drop every row.
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), indexing_enabled: true };
+			if (path.startsWith('/directories')) {
+				return {
+					path: '/in',
+					entries: [
+						{ name: 'book-a', type: 'dir', path: '/in/book-a', size: 0, mod_time: '2026-01-02T03:04:05Z' }
+					]
+				};
+			}
+			return {};
+		});
+		await mountPage();
+		expect(
+			target.querySelector(
+				'input[type="checkbox"][aria-label="ASIN only: filter to entries with a detected ASIN"], input[type="checkbox"][aria-label="Show all entries"]'
+			)
+		).toBeNull();
+	});
+
+	it('resets a carried ASIN filter when settings are accepted with indexing off', async () => {
+		// Mount with indexing on and evidence rows, check the ASIN filter,
+		// then flip the setting to off and drive a re-init: the stale
+		// asinOnly must reset so the plain listing is not filtered away
+		// once the checkbox is hidden.
+		let indexingEnabled = true;
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') {
+				return indexingEnabled
+					? { ...settingsFixture(), indexing_enabled: true }
+					: settingsFixture();
+			}
+			if (path.startsWith('/directories')) {
+				return {
+					path: '/in',
+					entries: [
+						{
+							name: 'book-a',
+							type: 'dir',
+							path: '/in/book-a',
+							size: 0,
+							mod_time: '2026-01-02T03:04:05Z',
+							evidence: { asin: { status: 'present', value: 'B0AAAA0001' }, title: 'Book A' }
+						},
+						{
+							name: 'book-b',
+							type: 'dir',
+							path: '/in/book-b',
+							size: 0,
+							mod_time: '2026-01-02T03:04:05Z',
+							evidence: { title: 'Book B' }
+						}
+					],
+					index: {
+						root: '/in',
+						entries: 2,
+						last_run_at: '2026-11-10T12:00:00Z',
+						status: 'done',
+						detail: '',
+						generation: 7
+					}
+				};
+			}
+			return {};
+		});
+		await mountPage();
+		const box = asinCheckbox();
+		box.checked = true;
+		box.dispatchEvent(new Event('change', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(rowNames()).toEqual(['book-a']);
+
+		// Flip the setting to off, then force the directory listing to fail
+		// once so the dl.error alert renders. Its Retry calls initPath,
+		// which re-fetches settings (now indexing off), resets asinOnly,
+		// and re-lists successfully.
+		indexingEnabled = false;
+		const prevImpl = getMock.getMockImplementation()!;
+		let failDirs = true;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/directories') && failDirs) {
+				failDirs = false;
+				throw new Error('directory listing failed');
+			}
+			return prevImpl(path);
+		});
+		// currentPath is '/in' (not '/'), so the Parent button is rendered;
+		// clicking it re-lists through loadDirectory, which fails.
+		const parentBtn = [...target.querySelectorAll('button')].find(
+			(b) => b.textContent?.trim() === 'Parent'
+		);
+		expect(parentBtn).toBeTruthy();
+		parentBtn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		// The directory listing failed, so the dl.error alert renders with
+		// a Retry button. Click it to re-init with indexing off.
+		const dlRetry = [...target.querySelectorAll('button')].find(
+			(b) => b.textContent?.trim() === 'Retry'
+		);
+		expect(dlRetry).toBeTruthy();
+		dlRetry!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(rowNames().sort()).toEqual(['book-a', 'book-b']);
+	});
+
+	it('does not claim a definitive absence when rows are unprobed', async () => {
+		// An exhausted extraction budget publishes rows with an
+		// 'unknown' ASIN inside a valid evidence projection. The ASIN
+		// filter still runs (the listing carries a projection), but the
+		// empty state must not claim every row was checked.
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), indexing_enabled: true };
+			if (path.startsWith('/directories')) {
+				return {
+					path: '/in',
+					entries: [
+						{
+							name: 'book-a',
+							type: 'dir',
+							path: '/in/book-a',
+							size: 0,
+							mod_time: '2026-01-02T03:04:05Z',
+							evidence: { asin: { status: 'unknown' }, title: 'Book A' }
+						},
+						{
+							name: 'book-b',
+							type: 'dir',
+							path: '/in/book-b',
+							size: 0,
+							mod_time: '2026-01-02T03:04:05Z',
+							evidence: { title: 'Book B' }
+						}
+					],
+					index: {
+						root: '/in',
+						entries: 2,
+						last_run_at: '2026-11-10T12:00:00Z',
+						status: 'done',
+						detail: '',
+						generation: 7
+					}
+				};
+			}
+			return {};
+		});
+		await mountPage();
+		const box = asinCheckbox();
+		box.checked = true;
+		box.dispatchEvent(new Event('change', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(rowNames()).toEqual([]);
+		expect(target.textContent).toContain('No entries match your filter.');
+		expect(target.textContent).not.toContain('No entries with an ASIN');
 	});
 });
