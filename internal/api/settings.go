@@ -53,11 +53,12 @@ func (h *Handler) GetSettings(w http.ResponseWriter, r *http.Request) {
 		// UI: an absent/nil value renders the checkbox CHECKED (the
 		// setting defaults on), so GET reports an EFFECTIVE boolean, not
 		// the raw column.
-		"metadata_upstream_only": effectiveUpstreamOnly(cfg.Processing.MetadataUpstreamOnly),
-		"metadata_extra_atoms":   cfg.Processing.MetadataExtraAtoms,
-		"file_mode":              normalizedFileMode(cfg.Processing.FileMode),
-		"cover_resolution":       normalizedCoverResolution(cfg.Processing.CoverResolution),
-		"file_mode_pinned":       h.svc.Config.FileModeEnvManaged(),
+		"metadata_upstream_only":  effectiveUpstreamOnly(cfg.Processing.MetadataUpstreamOnly),
+		"metadata_extra_atoms":    cfg.Processing.MetadataExtraAtoms,
+		"file_mode":               normalizedFileMode(cfg.Processing.FileMode),
+		"cover_resolution":        normalizedCoverResolution(cfg.Processing.CoverResolution),
+		"file_mode_pinned":        h.svc.Config.FileModeEnvManaged(),
+		"cover_resolution_pinned": h.svc.Config.CoverResolutionEnvManaged(),
 		"metadata_fields_pinned": func() bool {
 			f, _, _, _ := h.svc.Config.MetadataEnvManaged()
 			return f
@@ -162,6 +163,10 @@ func (h *Handler) persistAPIEndpointState(w http.ResponseWriter, enabled bool, k
 		return false
 	}
 	if ferr := h.freezePinnedFileMode(&snap); ferr != nil {
+		writeError(w, http.StatusInternalServerError, ferr.Error())
+		return false
+	}
+	if ferr := h.freezePinnedCoverResolution(&snap); ferr != nil {
 		writeError(w, http.StatusInternalServerError, ferr.Error())
 		return false
 	}
@@ -385,6 +390,9 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if fileModePinned {
 		req.FileMode = nil
 	}
+	if h.svc.Config.CoverResolutionEnvManaged() {
+		req.CoverResolution = nil
+	}
 	fieldsPinned, chaptersPinned, upstreamPinned, extraPinned := h.svc.Config.MetadataEnvManaged()
 	if fieldsPinned {
 		req.MetadataFields = nil
@@ -491,6 +499,10 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ferr := h.freezePinnedFileMode(&snap); ferr != nil {
+		writeError(w, http.StatusInternalServerError, ferr.Error())
+		return
+	}
+	if ferr := h.freezePinnedCoverResolution(&snap); ferr != nil {
 		writeError(w, http.StatusInternalServerError, ferr.Error())
 		return
 	}
@@ -681,9 +693,11 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 			// re-asserted pin.
 			rbSnap := *prev
 			if ferr := h.freezePinnedMetadata(&rbSnap); ferr != nil {
-				log.Printf("Warning: settings file save failed and DB rollback also failed (pin freeze: %v)", ferr)
+				log.Printf("Warning: settings file save failed and DB rollback also failed (metadata pin freeze: %v)", ferr)
 			} else if ferr := h.freezePinnedFileMode(&rbSnap); ferr != nil {
 				log.Printf("Warning: settings file save failed and DB rollback also failed (file-mode pin freeze: %v)", ferr)
+			} else if ferr := h.freezePinnedCoverResolution(&rbSnap); ferr != nil {
+				log.Printf("Warning: settings file save failed and DB rollback also failed (cover-resolution pin freeze: %v)", ferr)
 			} else if rbErr := h.saveSettingsToDB(&rbSnap); rbErr != nil {
 				log.Printf("Warning: settings file save failed and DB rollback also failed: %v", rbErr)
 			}
@@ -717,6 +731,7 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	// saved value, not the deployment pin).
 	config.ReassertMetadataPins(&live)
 	config.ReassertFileModePin(&live)
+	config.ReassertCoverResolutionPin(&live)
 	h.svc.Config.Store(&live)
 	for _, k := range changedDottedKeys(changed) {
 		h.svc.Config.AddYAMLKeys(k)
@@ -876,6 +891,28 @@ func normalizedFileMode(mode string) string {
 		return "copy"
 	}
 	return mode
+}
+
+// freezePinnedCoverResolution restores the saved cover resolution when
+// PROCESSING_COVER_RESOLUTION pins it, mirroring freezePinnedFileMode: a
+// full-row write must not let a re-asserted env pin ride into the durable
+// row, so the stored preference is restored before the write.
+func (h *Handler) freezePinnedCoverResolution(snap *config.Config) error {
+	if !h.svc.Config.CoverResolutionEnvManaged() {
+		return nil
+	}
+	var stored string
+	err := h.svc.DB.QueryRow(
+		`SELECT COALESCE(cover_resolution, 'original') FROM settings WHERE id = 1`,
+	).Scan(&stored)
+	if err != nil && err != sql.ErrNoRows {
+		return fmt.Errorf("cannot save while PROCESSING_COVER_RESOLUTION is set: the saved cover resolution is unreadable: %w", err)
+	}
+	if err == sql.ErrNoRows {
+		stored = audio.CoverResolutionOriginal
+	}
+	snap.Processing.CoverResolution = normalizedCoverResolution(stored)
+	return nil
 }
 
 // normalizedCoverResolution renders the EFFECTIVE cover resolution: the empty

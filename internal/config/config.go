@@ -419,6 +419,20 @@ func ReassertFileModePin(cfg *Config) {
 	}
 }
 
+// CoverResolutionEnvManaged reports whether PROCESSING_COVER_RESOLUTION sets
+// the live cover resolution.
+func (cm *ConfigManager) CoverResolutionEnvManaged() bool {
+	return os.Getenv("PROCESSING_COVER_RESOLUTION") != ""
+}
+
+// ReassertCoverResolutionPin keeps PROCESSING_COVER_RESOLUTION active after a
+// settings save, mirroring ReassertFileModePin.
+func ReassertCoverResolutionPin(cfg *Config) {
+	if v := os.Getenv("PROCESSING_COVER_RESOLUTION"); v != "" {
+		cfg.Processing.CoverResolution = strings.TrimSpace(v)
+	}
+}
+
 // ReassertMetadataPins re-applies the PROCESSING_METADATA_* pins to a live
 // config. The full env priority runs at load time (applyEnvPriority), but
 // the settings save path stores a freshly merged config that would silently

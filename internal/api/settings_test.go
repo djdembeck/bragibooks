@@ -827,6 +827,41 @@ func TestUpdateSettingsDoesNotPersistFileModeEnvironmentOverride(t *testing.T) {
 	}
 }
 
+func TestUpdateSettingsDoesNotPersistCoverResolutionEnvironmentOverride(t *testing.T) {
+	t.Setenv("PROCESSING_COVER_RESOLUTION", "detail")
+	h := newTestSettingsHandler(t)
+	if _, err := h.svc.DB.Exec("INSERT INTO settings (id, cover_resolution) VALUES (1, 'original')"); err != nil {
+		t.Fatalf("seed settings row: %v", err)
+	}
+	cfg := *h.svc.Config.Config()
+	cfg.Processing.CoverResolution = "detail"
+	h.svc.Config.Store(&cfg)
+
+	status, settings := settingsRoundTrip(t, h, http.MethodGet, "/api/settings")
+	if status != http.StatusOK || settings["cover_resolution"] != "detail" || settings["cover_resolution_pinned"] != true {
+		t.Fatalf("GET cover pin = %v, status %d; want detail pinned", settings, status)
+	}
+	rec := doPutSettings(t, h, `{"region":"ca","cover_resolution":"detail"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT unrelated setting: status = %d, want 200 (body %s)", rec.Code, rec.Body.String())
+	}
+	var stored string
+	if err := h.svc.DB.QueryRow("SELECT cover_resolution FROM settings WHERE id = 1").Scan(&stored); err != nil {
+		t.Fatalf("read settings cover_resolution: %v", err)
+	}
+	if stored != "original" {
+		t.Errorf("stored cover_resolution = %q, want the saved original preference", stored)
+	}
+	if got := h.svc.Config.Config().Processing.CoverResolution; got != "detail" {
+		t.Errorf("live cover_resolution = %q, want the environment override", got)
+	}
+	if data, err := os.ReadFile(h.svc.Config.ConfigPath()); err != nil {
+		t.Fatalf("read saved config: %v", err)
+	} else if strings.Contains(string(data), "cover_resolution") {
+		t.Errorf("saved YAML contains an environment-managed cover_resolution: %s", data)
+	}
+}
+
 func TestUpdateSettingsOutputSchemeValidation(t *testing.T) {
 	cases := []struct {
 		name     string

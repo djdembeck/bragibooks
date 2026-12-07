@@ -275,6 +275,7 @@
 	const fileModePinned = $derived(!!settings?.file_mode_pinned);
 	const chapterPolicy = $derived(settings?.metadata_chapters || 'write');
 	const coverResolution = $derived(settings?.cover_resolution || 'original');
+	const coverResolutionPinned = $derived(!!settings?.cover_resolution_pinned);
 	function fieldChecked(field: string): boolean {
 		return selectionDefault || selectedFields.includes(field);
 	}
@@ -1238,6 +1239,12 @@
 						</fieldset>
 						<fieldset class="metadata-chapter-policy">
 							<legend class="settings-label">Cover art</legend>
+							{#if coverResolutionPinned}
+								<p class="settings-help">
+									This setting is set by the deployment
+									(PROCESSING_COVER_RESOLUTION) and cannot be changed here.
+								</p>
+							{/if}
 							<label class="settings-checkbox-row" for="cover_resolution_original">
 								<input
 									id="cover_resolution_original"
@@ -1245,6 +1252,7 @@
 									name="cover_resolution"
 									checked={coverResolution === 'original'}
 									value="original"
+									disabled={coverResolutionPinned}
 									onchange={() => settings && (settings.cover_resolution = 'original')}
 								/>
 								<span>Original (full resolution)</span>
@@ -1256,6 +1264,7 @@
 									name="cover_resolution"
 									checked={coverResolution === 'detail'}
 									value="detail"
+									disabled={coverResolutionPinned}
 									onchange={() => settings && (settings.cover_resolution = 'detail')}
 								/>
 								<span>Detail — 1200px</span>
@@ -1267,6 +1276,7 @@
 									name="cover_resolution"
 									checked={coverResolution === 'large'}
 									value="large"
+									disabled={coverResolutionPinned}
 									onchange={() => settings && (settings.cover_resolution = 'large')}
 								/>
 								<span>Large — 768px</span>
@@ -1278,6 +1288,7 @@
 									name="cover_resolution"
 									checked={coverResolution === 'medium'}
 									value="medium"
+									disabled={coverResolutionPinned}
 									onchange={() => settings && (settings.cover_resolution = 'medium')}
 								/>
 								<span>Medium — 384px</span>
@@ -1289,6 +1300,7 @@
 									name="cover_resolution"
 									checked={coverResolution === 'small'}
 									value="small"
+									disabled={coverResolutionPinned}
 									onchange={() => settings && (settings.cover_resolution = 'small')}
 								/>
 								<span>Small — 192px</span>
