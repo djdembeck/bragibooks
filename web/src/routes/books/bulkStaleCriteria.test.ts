@@ -409,6 +409,56 @@ describe('books bulk operations under a mid-batch criteria change', () => {
 		expect(listGetCount()).toBe(2);
 	});
 
+	it('remove: a criteria change while the failed-delete dialog is open closes it and discards the stale survivor list', async () => {
+		// Regression for the stale-confirmation hazard: a partial failure
+		// keeps the dialog open with the survivors while loadBooks() is
+		// pending. A criteria change during that window must close the
+		// dialog and discard the stale survivor list — a later confirm must
+		// NOT delete the old survivors against the NEW criteria generation.
+		await mountPage();
+		await selectAllRows();
+		// Park the first delete on a gate so the criteria change can land
+		// while the delete is in flight, then make it FAIL after the change.
+		const gate = Promise.withResolvers<void>();
+		const fail = new Error('server refused');
+		delMock.mockImplementation((path: string) =>
+			path === '/books/1' ? gate.promise : Promise.resolve()
+		);
+
+		bulkButton('Remove').click();
+		await vi.waitFor(
+			() => {
+				expect(bulkButton('Remove 3 books')).toBeDefined();
+			},
+			{ timeout: 4000 }
+		);
+		bulkButton('Remove 3 books').click();
+		await vi.waitFor(
+			() => {
+				expect(delMock.mock.calls.map((c) => c[0])).toEqual(['/books/1']);
+			},
+			{ timeout: 4000 }
+		); // loop parked on book 1
+
+		// The criteria change lands while the failed delete is in flight.
+		await changeFilter();
+		gate.reject(fail);
+		await vi.waitFor(
+			() => {
+				expect(delMock).toHaveBeenCalledTimes(1);
+			},
+			{ timeout: 4000 }
+		);
+		await Promise.resolve();
+		await Promise.resolve();
+
+		// The stale-criteria path: the dialog is closed (no confirmable old
+		// list) and the survivor list is discarded. Only the parked delete
+		// fired; books 2 and 3 were never deleted.
+		expect(target.querySelector('[role="dialog"]')).toBeNull();
+		expect(delMock.mock.calls.map((c) => c[0])).toEqual(['/books/1']);
+	});
+
 	it('requeue: a criteria change during the per-book fetch discards the dispatch', async () => {
 		await mountPage();
 		await selectAllRows();

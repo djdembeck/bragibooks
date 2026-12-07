@@ -1318,6 +1318,104 @@ describe('queue page ready-row actions', () => {
 		);
 	});
 
+	it('skips the unqueue PUT for a book a queued job owns', async () => {
+		// Regression for the client-side Unqueue guard: a book whose id is
+		// in the active set (a queued/running job owns it) must NOT receive
+		// a PUT /books/{id} when Unqueue is triggered for it — the server's
+		// active-job guard refuses it (409), so it would surface as a
+		// spurious error. The guard lives in the shared runUnqueue path, so
+		// the per-row, bulk, and error-Retry entry points all honor it.
+		//
+		// The reachable race: the book's unqueue fails while it is Ready (the
+		// error alert's Retry is armed with it as the target), and a job for
+		// it becomes active before the Retry lands. The armed Retry must skip
+		// the PUT instead of racing the server's 409.
+		const readyBooks = [{ ...bookFixture(1), status: 'matched' }];
+		// The job's canonical status, read by the single-job poll. The test
+		// flips it through the job's live stream to drive the race.
+		let jobStatus: string = 'queued';
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				if (path.includes('status=matched')) return { books: readyBooks, total: 1, page: 0, limit: 100 };
+				return { books: [], total: 0, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/output-profiles')) return { profiles: [] };
+			// Single-job poll: the canonical state the page reads for the job.
+			if (path.startsWith('/jobs/')) {
+				return { ...jobFixture('job-active', 1, 1), status: jobStatus };
+			}
+			if (path.startsWith('/jobs')) {
+				return { jobs: [{ ...jobFixture('job-active', 1, 1), status: jobStatus }], batch: null };
+			}
+			if (path.startsWith('/books/')) return bookFixture(Number(path.split('/').pop()));
+			return {};
+		});
+		component = mount(ProcessPage, { target });
+		flushSync();
+		// The delayed load (200ms) gates the page body: wait for the
+		// initial jobs response AND the settled body (the queued job's
+		// active card renders) before driving the race.
+		await vi.waitFor(
+			() => {
+				expect(getMock.mock.calls.some((call) => String(call[0]) === '/jobs?limit=100')).toBe(true);
+				expect(target.querySelector('.queue-columns')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+		flushSync();
+
+		// The job is queued (active): the book's Ready row is excluded.
+		expect(target.querySelector('.queue-row')).toBeNull();
+
+		// Flip the job terminal through its live stream: the book re-enters
+		// the Ready list and its row renders.
+		jobStatus = 'done';
+		sseHandlers.get('/api/jobs/job-active/stream')?.('{"status":"done"}');
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		// Fail the unqueue for the book: the error alert's Retry is armed
+		// with the book as its target.
+		putMock.mockRejectedValueOnce(new Error('server refused'));
+		findButton('Unqueue').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.alert-retry')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		// Flip the job back to queued (active) through the stream: the book
+		// leaves the Ready list again, but the armed Retry still targets it.
+		jobStatus = 'queued';
+		sseHandlers.get('/api/jobs/job-active/stream')?.('{"status":"queued"}');
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		// The Retry must skip the PUT for the now-active book (the guard):
+		// no PUT /books/{id} is dispatched for the active-book's book.
+		putMock.mockClear();
+		(target.querySelector('.alert-retry') as HTMLButtonElement).click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(putMock).not.toHaveBeenCalledWith('/books/1', { status: 'pending' });
+			},
+			{ timeout: 2000 }
+		);
+	});
+
 	it('keeps the local view truthful when the post-unqueue refresh GET fails', async () => {
 		// runUnqueue applies the PUT's change to the local books array
 		// BEFORE calling loadBooks(); loadBooks swallows its errors and
@@ -1411,6 +1509,160 @@ describe('queue page ready-row actions', () => {
 		expect(
 			getMock.mock.calls.filter((call) => String(call[0]).startsWith('/books?')).length
 		).toBeGreaterThan(0);
+	});
+
+	it('discards a stale book-list response that a local mutation outlived', async () => {
+		// Regression for the stale-snapshot hazard: a refresh whose GET was
+		// dispatched BEFORE a local delete/unqueue mutation can settle AFTER
+		// that mutation's local update, overwriting `books` with its
+		// pre-mutation snapshot and putting the removed/unqueued book back.
+		// loadBooks() must discard a response whose generation is older than
+		// the latest local mutation.
+		//
+		// The mutation's OWN refresh is never the race: it runs after the
+		// generation bump, so its response captures the NEW generation and is
+		// applied. The race is a refresh dispatched BEFORE the mutation whose
+		// response lands AFTER it — e.g. a refresh in flight while a queued
+		// job's row goes terminal, outliving a removal started at the same
+		// instant.
+		//
+		// Drive the race through the job-terminal path: the book is matched
+		// while its job runs, so its Ready row is held out of the list by the
+		// active-job guard. Flipping the job terminal dispatches
+		// loadBooks() — the PRE-mutation refresh — held on a gate and
+		// resolving to the PRE-delete snapshot (the server still serves the
+		// book as matched). Once the book re-enters the Ready list, the
+		// removal runs: the local list drops the book and bumps the
+		// generation while the stale refresh is still held. Releasing the
+		// gate makes the stale (older-generation) response land; the
+		// generation guard must discard it — the removed book must NOT
+		// reappear.
+		const readyBooks = [{ ...bookFixture(1), status: 'matched' }];
+		// The running job's book: while it runs, the book's Ready row is
+		// held out of the list (the active set owns it).
+		const jobRunning = { ...jobFixture('job-running', 1, 1), status: 'running' };
+		// The job's canonical status, read by the single-job poll. The test
+		// flips it to terminal through the job's live stream.
+		let jobStatus: string = 'running';
+		// The server's book state: it still serves the book as matched until
+		// the DELETE lands.
+		let serverHasBook = true;
+		const gate = Promise.withResolvers<void>();
+		let gateArmed = false;
+		// The PRE-mutation refresh's settle: the page's loadBooks() awaits
+		// its GET, so capturing the armed matched GET's response promise is
+		// the deterministic signal that the (stale) refresh landed — no
+		// real-time guess.
+		let staleRefresh: Promise<unknown> | null = null;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				if (path.includes('status=matched')) {
+					// The armed matched GET is the PRE-mutation refresh: the
+					// page's own loadBooks(), dispatched by the job-terminal
+					// path. It resolves to its PRE-delete snapshot (the
+					// server still serves the book as matched when it was
+					// dispatched — the delete has not propagated yet).
+					if (gateArmed) {
+						gateArmed = false;
+						const response = (async () => {
+							await gate.promise;
+							return { books: readyBooks, total: 1, page: 0, limit: 100 };
+						})();
+						staleRefresh = response;
+						return response;
+					}
+					return {
+						books: serverHasBook ? readyBooks : [],
+						total: serverHasBook ? 1 : 0,
+						page: 0,
+						limit: 100
+					};
+				}
+				return { books: [], total: 0, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/output-profiles')) return { profiles: [] };
+			if (path.startsWith('/jobs/')) return { ...jobRunning, status: jobStatus };
+			if (path.startsWith('/jobs')) return { jobs: [jobRunning], batch: null };
+			if (path.startsWith('/books/')) return bookFixture(Number(path.split('/').pop()));
+			return {};
+		});
+		// The DELETE propagates: after it lands the server no longer serves
+		// the book, so a post-delete refresh serves the empty list.
+		delMock.mockImplementation(async () => {
+			serverHasBook = false;
+		});
+
+		component = mount(ProcessPage, { target });
+		flushSync();
+		// Wait for the initial load to settle: the body renders (the active
+		// job card and its live stream) and the book's Ready row is held out
+		// by the active-job guard while the job runs.
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.active-jobs')).not.toBeNull();
+				expect(sseHandlers.size).toBeGreaterThan(0);
+				expect(target.querySelector('.queue-row')).toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		// Arm the gate and flip the job terminal through its live stream: the
+		// page marks the row terminal, polls the canonical row, and once that
+		// lands refreshAfterTerminal dispatches loadBooks() — the
+		// PRE-mutation refresh, held on the gate (the armed matched GET).
+		gateArmed = true;
+		jobStatus = 'done';
+		sseHandlers.get('/api/jobs/job-running/stream')?.('{"status":"done"}');
+		flushSync();
+		// The armed refresh is in flight (dispatched, held on the gate). The
+		// job is now terminal, so the book re-enters the Ready list and its
+		// row renders (the held refresh has not overwritten the list).
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		// The pre-mutation refresh is held on the gate. Now run the removal:
+		// the local list drops the book and bumps the generation BEFORE the
+		// stale response lands.
+		findButton('Remove…').click();
+		flushSync();
+		findButton('Remove 1 book').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(delMock).toHaveBeenCalledWith('/books/1');
+			},
+			{ timeout: 4000 }
+		);
+		// The removal landed its local update: the book is gone from the
+		// list even though the stale refresh has not settled yet.
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		// Release the held PRE-mutation refresh: its response is the
+		// PRE-delete snapshot (the book still matched), dispatched BEFORE
+		// the mutation's generation bump. The generation guard must discard
+		// it — the removed book must NOT reappear.
+		gate.resolve();
+		// Await the stale refresh's own settle: the page's loadBooks()
+		// awaited this GET, so once it resolves the stale response has
+		// landed. Drain the microtask queue so the page's continuation
+		// (the guard's discard, or the apply) runs and flushSync sees the
+		// settled list — deterministic, no real-time guess.
+		await staleRefresh!;
+		await Promise.resolve();
+		await Promise.resolve();
+		await Promise.resolve();
+		flushSync();
+		// The book did NOT reappear: no ready row for it.
+		expect(target.querySelector('.queue-row')).toBeNull();
 	});
 
 	it('opens the removal dialog listing the ready books', async () => {

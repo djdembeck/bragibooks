@@ -219,6 +219,15 @@
 		selection.clear();
 		bulkError = null;
 		selectedProfileId = null; // The batch it applied to no longer exists.
+		// The criteria changed: close any removal confirmation and discard
+		// its list, even one that is still resolving (removeListLoading) or
+		// one that survived a partial failure while loadBooks() was pending.
+		// A list whose criteria no longer holds must never be confirmable.
+		if (confirmRemoveOpen || removeListLoading) {
+			confirmRemoveOpen = false;
+			removeList = [];
+			removeSkipped = [];
+		}
 	}
 
 	// Count of selected books across the WHOLE matching set (not just the
@@ -403,6 +412,12 @@
 	async function openRemoveConfirm() {
 		const ids = effectiveSelectedIds();
 		if (ids.length === 0) return;
+		// The criteria generation the confirmation list is captured under:
+		// a criteria change mid-fetch bumps criteriaGen and clears the
+		// selection, so the resolved list belongs to the old criteria and
+		// must be discarded instead of being confirmable against the NEW
+		// generation.
+		const requestedGen = criteriaGen;
 		confirmRemoveOpen = true;
 		removeListLoading = true;
 		removeList = [];
@@ -431,6 +446,17 @@
 			// Full batch rows are fetched on demand, not here.
 			const activeJobs = await get<JobsListResponse>('/jobs?limit=1');
 			const { resolved, skipped } = partitionForRemoval(ids.map((id) => known.get(id)!), activeJobs.jobs);
+			// A criteria change landed while the list was resolving (the
+			// fetches above awaited): the list belongs to the old criteria,
+			// so discard it — clearSelection() already closed the dialog and
+			// dropped the selection. Never confirm a list whose criteria no
+			// longer holds.
+			if (criteriaGen !== requestedGen) {
+				confirmRemoveOpen = false;
+				removeList = [];
+				removeSkipped = [];
+				return;
+			}
 			removeSkipped = skipped;
 			removeList = resolved;
 			if (removeList.length === 0 && skipped.length > 0) {

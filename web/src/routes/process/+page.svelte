@@ -74,6 +74,14 @@
 	// cannot refuse either action; a refusal would surface as the error
 	// alert below.
 	let unqueueingId = $state<number | null>(null);
+	// Monotonic generation over the book list: every local `books` mutation
+	// (delete/unqueue) and every loadBooks() call bumps it. A loadBooks()
+	// response carries the generation it was dispatched with and is applied
+	// only if it is still the latest — a background refresh whose GET was
+	// captured BEFORE a local delete/unqueue mutation must not overwrite the
+	// list with its pre-delete snapshot (the removed/unqueued book would
+	// reappear).
+	let booksGen = 0;
 	let rowActionError = $state<CleanedAdbError | null>(null);
 	// Which operation produced rowActionError, so the alert's Retry re-runs
 	// the real handler instead of merely dismissing (as Books does).
@@ -205,11 +213,16 @@
 	}
 
 	async function loadBooks() {
+		// The generation this response was dispatched with: a local
+		// mutation (delete/unqueue) or a newer refresh has since bumped it,
+		// so this (older) snapshot must not overwrite the current list.
+		const gen = ++booksGen;
 		try {
 			const [matched, pending] = await Promise.all([
 				get<BooksListResponse>('/books?status=matched&limit=100'),
 				get<BooksListResponse>('/books?status=pending&limit=100'),
 			]);
+			if (gen !== booksGen) return;
 			books = [...(matched.books || []), ...(pending.books || [])];
 		} catch {
 			// Keep the current job view when the book-list refresh is unavailable.
@@ -688,8 +701,10 @@
 			for (const id of deletedIds) selectedIds.delete(id);
 			// Apply each successful delete to the local list before the
 			// refresh: a failed loadBooks() must not leave a deleted book
-			// showing as Ready. A successful GET still reconciles.
+			// showing as Ready. A successful GET still reconciles. The
+			// generation bump invalidates any in-flight loadBooks() snapshot.
 			books = books.filter((b) => !deletedIds.has(b.id));
+			booksGen++;
 			// A partial failure keeps the survivors (the failed book and
 			// everything after it) selected and listed for a Retry; a full
 			// success closes the dialog.
@@ -757,31 +772,43 @@
 	}
 
 	/** Send the given books back a stage, one PUT at a time. Shared by the
-	 *  per-row and bulk Unqueue actions and the error Retry. */
+	 *  per-row and bulk Unqueue actions and the error Retry. A book a
+	 *  queued/running job owns (activeBookIds) is skipped without a PUT —
+	 *  the server's active-job guard refuses it (409), so it would surface
+	 *  as a spurious error. */
 	async function runUnqueue(targets: BookWithPeople[], bulk: boolean) {
+		const pendingTargets = targets.filter((book) => !activeBookIds.has(book.id));
+		if (pendingTargets.length === 0) return;
 		if (bulk) {
 			if (bulkUnqueueing) return;
 			bulkUnqueueing = true;
 			bulkProgress = 0;
-			bulkTotal = targets.length;
+			bulkTotal = pendingTargets.length;
 		} else {
 			if (unqueueingId !== null) return;
-			unqueueingId = targets[0].id;
+			unqueueingId = pendingTargets[0].id;
 		}
 		rowActionError = null;
 		try {
-			for (const book of targets) {
+			for (const book of pendingTargets) {
 				try {
 					await put(`/books/${book.id}`, { status: 'pending' });
 					selectedIds.delete(book.id);
 					// Apply the change to the local list before the refresh
 					// (a failed loadBooks() must not leave the book showing
-					// as Ready); a successful GET still reconciles.
+					// as Ready); a successful GET still reconciles. The
+					// generation bump invalidates any in-flight loadBooks()
+					// snapshot (a background refresh that captured the list
+					// before this mutation must not overwrite it).
 					books = books.map((b) => (b.id === book.id ? { ...b, status: 'pending' } : b));
+					booksGen++;
 				} catch (e) {
 					rowActionError = toCleanedError(e);
 					rowErrorAction = bulk ? 'bulk-unqueue' : 'unqueue';
-					rowErrorTargets = targets.slice(targets.indexOf(book));
+					// The retry targets the books that still need the mutation
+					// (the skipped active-job books are not retried).
+					const remaining = pendingTargets.slice(pendingTargets.indexOf(book));
+					rowErrorTargets = remaining;
 					break;
 				}
 				if (bulk) bulkProgress++;
