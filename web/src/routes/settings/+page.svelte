@@ -274,7 +274,6 @@
 	const extraPinned = $derived(!!settings?.metadata_extra_atoms_pinned);
 	const fileModePinned = $derived(!!settings?.file_mode_pinned);
 	const chapterPolicy = $derived(settings?.metadata_chapters || 'write');
-	const coverResolution = $derived(settings?.cover_resolution || 'original');
 	const coverResolutionPinned = $derived(!!settings?.cover_resolution_pinned);
 	function fieldChecked(field: string): boolean {
 		return selectionDefault || selectedFields.includes(field);
@@ -1237,74 +1236,15 @@
 								supported — the engine reports an explicit error.
 							</p>
 						</fieldset>
-						<fieldset class="metadata-chapter-policy">
-							<legend class="settings-label">Cover art</legend>
-							{#if coverResolutionPinned}
-								<p class="settings-help">
-									This setting is set by the deployment
-									(PROCESSING_COVER_RESOLUTION) and cannot be changed here.
-								</p>
-							{/if}
-							<label class="settings-checkbox-row" for="cover_resolution_original">
-								<input
-									id="cover_resolution_original"
-									type="radio"
-									name="cover_resolution"
-									checked={coverResolution === 'original'}
-									value="original"
-									disabled={coverResolutionPinned}
-									onchange={() => settings && (settings.cover_resolution = 'original')}
-								/>
-								<span>Original (full resolution)</span>
-							</label>
-							<label class="settings-checkbox-row" for="cover_resolution_detail">
-								<input
-									id="cover_resolution_detail"
-									type="radio"
-									name="cover_resolution"
-									checked={coverResolution === 'detail'}
-									value="detail"
-									disabled={coverResolutionPinned}
-									onchange={() => settings && (settings.cover_resolution = 'detail')}
-								/>
-								<span>Detail — 1200px</span>
-							</label>
-							<label class="settings-checkbox-row" for="cover_resolution_large">
-								<input
-									id="cover_resolution_large"
-									type="radio"
-									name="cover_resolution"
-									checked={coverResolution === 'large'}
-									value="large"
-									disabled={coverResolutionPinned}
-									onchange={() => settings && (settings.cover_resolution = 'large')}
-								/>
-								<span>Large — 768px</span>
-							</label>
-							<label class="settings-checkbox-row" for="cover_resolution_medium">
-								<input
-									id="cover_resolution_medium"
-									type="radio"
-									name="cover_resolution"
-									checked={coverResolution === 'medium'}
-									value="medium"
-									disabled={coverResolutionPinned}
-									onchange={() => settings && (settings.cover_resolution = 'medium')}
-								/>
-								<span>Medium — 384px</span>
-							</label>
-							<label class="settings-checkbox-row" for="cover_resolution_small">
-								<input
-									id="cover_resolution_small"
-									type="radio"
-									name="cover_resolution"
-									checked={coverResolution === 'small'}
-									value="small"
-									disabled={coverResolutionPinned}
-									onchange={() => settings && (settings.cover_resolution = 'small')}
-								/>
-								<span>Small — 192px</span>
-							</label>
+						<div class="settings-field col-span-full">
+							<label for="cover_resolution" class="settings-label">Cover art</label>
+							<select id="cover_resolution" bind:value={settings.cover_resolution} disabled={coverResolutionPinned}>
+								<option value="original">Original — full resolution (default)</option>
+								<option value="detail">Detail — 1200px</option>
+								<option value="large">Large — 768px</option>
+								<option value="medium">Medium — 384px</option>
+								<option value="small">Small — 192px</option>
+							</select>
 							<p class="settings-help">
 								The resolution of the cover embedded into the finished file,
 								fetched from AudiobookDB when the book is matched. Original
@@ -1313,7 +1253,13 @@
 								is matched or its metadata is saved — already-queued jobs keep
 								the cover they were captured with.
 							</p>
-						</fieldset>
+							{#if coverResolutionPinned}
+								<p class="settings-help">
+									This setting is set by the deployment
+									(PROCESSING_COVER_RESOLUTION) and cannot be changed here.
+								</p>
+							{/if}
+						</div>
 						{#if !selectionDefault && selectedFields.length === 0}
 							<p class="settings-help">
 								Nothing is selected: processing will not touch embedded tags,
