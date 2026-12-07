@@ -71,6 +71,16 @@ export interface SourceASINEvidence {
 	count_truncated?: boolean;
 }
 
+/** Read-only edition evidence from the source, not from the selected catalog record. */
+export interface SourceReleaseHints {
+	narrators?: string[];
+	runtime_ms?: number;
+	date?: string;
+	publisher?: string;
+	language?: string;
+	volume?: number;
+}
+
 export interface BookWithPeople {
 	/** Optional Match presentation report. The pending list carries the
 	 *  source read state only; GET /api/books/:id/match-evidence fills the
@@ -82,6 +92,7 @@ export interface BookWithPeople {
 	 *  own author credits, split into distinct names. Nil/absent = no
 	 *  complete author evidence. Never the matched catalog authors. */
 	source_authors?: string[];
+	source_release_hints?: SourceReleaseHints;
 	/** Populated only by the pending-books list response: one composed
 	 *  catalog-search string built from the source's embedded title,
 	 *  author, and narrator (title first). Empty only when the book has
@@ -288,6 +299,12 @@ export interface DirectoryEntry {
 	path: string;
 	size: number;
 	mod_time: string;
+	/** The server's classification of THIS source: a done book alone is
+	 *  not enough — the server returns false for a newer source at the
+	 *  same path (the stale book no longer covers it). Optional, so
+	 *  older responses without the flag parse as undefined; the Import
+	 *  page hides completed entries by default. */
+	completed?: boolean;
 }
 
 export interface DirectoriesResponse {
