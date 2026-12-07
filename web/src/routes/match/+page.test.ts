@@ -4421,6 +4421,15 @@ describe('match catalog search', () => {
 		expect(second.selectedBookId).toBe('b1');
 		expect(second.selectedReleaseId).toBeNull();
 		await enterFocused();
+		// Switch the inspector to source B (the SECOND candidate): the leak
+		// must surface against the row that NEVER selected r2. Source A
+		// selected r2, so its own hit would legitimately carry the edition —
+		// the cross-source check is only meaningful on the other row.
+		const srcButtons = mountTarget!.querySelectorAll<HTMLButtonElement>('button.match__src');
+		expect(srcButtons.length).toBe(2);
+		srcButtons[1]!.click();
+		flushSync();
+		expect(component.getCandidates()[1].selectedReleaseId).toBeNull();
 		const input = openSearchPanel();
 		input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
 		input.closest('details')!.dispatchEvent(new Event('toggle'));
@@ -4483,6 +4492,98 @@ describe('match catalog search', () => {
 		hungerHit()!.click();
 		await vi.waitFor(() => expect(component.getCandidates()[0].selectedReleaseId).toBe('maslany'));
 		expect(getMock.mock.calls.filter(([path]) => (path as string).startsWith('/search/books/hunger-games'))).toHaveLength(detailCallsBefore);
+	});
+
+	it('reconfirms the operator’s chosen edition on an unscored hit instead of opening the edition list', async () => {
+		// The reconfirm regression: the scorer-only suggestion (F1) leaves
+		// `meta.releaseId` null for an UNSCORED multi-release book, so the
+		// hit's default would ALWAYS open the edition list — even for a row
+		// the operator already resolved. When the row holds a chosen edition,
+		// the hit must reconfirm it (Select, the row's own edition) instead.
+		// The book is reached through the TITLE search: the scorer cannot
+		// rank the editions (the source carries no hints), so the auto-match
+		// selects the book with NO edition.
+		const releases = [
+			{ id: 'mccormick', title: 'The Hunger Games' },
+			{ id: 'cast', title: 'The Hunger Games: Dramatized Adaptation' },
+			{ id: 'maslany', title: 'The Hunger Games' }
+		];
+		const book = { ...hungerGames, releases };
+		wireApi(book, {}, {
+			title: book.title,
+			src_path: '/in/The Hunger Games.m4b',
+			source_authors: ['Suzanne Collins']
+		});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') {
+				return { output_scheme: '{title}', output_dir: '/out' };
+			}
+			if (path.startsWith('/books?')) {
+				return {
+					books: [{
+						id: 9,
+						title: 'The Hunger Games',
+						asin: '',
+						audiobookdb_book_id: '',
+						audiobookdb_release_id: '',
+						description: '',
+						release_date: '',
+						series: '',
+						publisher: '',
+						language: '',
+						runtime_length_minutes: 60,
+						format_type: '',
+						src_path: '/in/The Hunger Games.m4b',
+						dest_path: '',
+						status: 'pending',
+						status_message: '',
+						cover_image_url: '',
+						created_at: '',
+						updated_at: '',
+						// No source_asin and no source_release_hints: the
+						// row goes through the title search, and the scorer
+						// has nothing to rank the releases with.
+					}],
+					total: 1,
+					page: 0,
+					limit: 100
+				};
+			}
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: book }] };
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		const candidate = component.getCandidates()[0];
+		expect(candidate.selectedBookId).toBe('hunger-games');
+		expect(candidate.selectedReleaseId).toBeNull();
+		// The operator resolves the edition themselves: the row now holds a
+		// chosen edition the scorer never suggested.
+		const proxy = component as unknown as {
+			getCandidates: () => Array<Record<string, any>>;
+			selectResult: (c: unknown, bookId: string, manual: boolean, include: boolean, releaseId: string | null) => Promise<void>;
+		};
+		await proxy.selectResult(candidate, 'hunger-games', true, true, 'maslany');
+		expect(candidate.selectedReleaseId).toBe('maslany');
+		await enterFocused();
+		const input = openSearchPanel();
+		input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+		input.closest('details')!.dispatchEvent(new Event('toggle'));
+		flushSync();
+		// A book-level pick on an unscored multi-release hit RECONFIRMS the
+		// operator's edition instead of opening the edition list: the hit
+		// shows "Select" (not "Choose edition"), and the click leaves the
+		// chosen edition in place.
+		await vi.waitFor(() => {
+			const hit = hungerHit();
+			expect(hit).toBeTruthy();
+			expect(hit!.textContent).toContain('Select');
+			expect(hit!.textContent).not.toContain('Choose edition');
+		});
+		hungerHit()!.click();
+		await vi.waitFor(() => expect(candidate.selectedReleaseId).toBe('maslany'));
 	});
 
 	it('keeps the chosen edition when a loaded book with an edition is re-picked', async () => {

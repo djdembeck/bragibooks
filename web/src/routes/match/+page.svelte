@@ -4425,7 +4425,7 @@
 									{#each searchResults as result (result.id)}
 										{@const meta = optionMeta(c, result)}
 										{@const hasSiblings = meta.editionCount > 1}
-										{@const chooseEdition = hasSiblings && !meta.releaseId}
+										{@const chooseEdition = hasSiblings && !meta.releaseId && !(meta.selected && c.selectedReleaseId)}
 										{@const expanded = expandedSearchBookId === result.id}
 										{@const rCover = pickCover(result.images) || hitCoverUrl(result.image, 'small')}
 										{@const rYear = hasSiblings ? '' : yearOf(result.originallyPublishedAt)}
