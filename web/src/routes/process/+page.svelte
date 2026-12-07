@@ -645,6 +645,7 @@
 	 *  action uses; the book leaves the ready list and lands in "Needs a
 	 *  metadata match". */
 	function unqueueBook(book: BookWithPeople) {
+		if (queueBusy) return;
 		void runUnqueue([book], false);
 	}
 
@@ -652,6 +653,7 @@
 	 *  just that book; nothing is deleted until the operator confirms. The
 	 *  selected-set path lives in openBulkRemoveDialog(). */
 	function openRemoveDialog(book: BookWithPeople) {
+		if (queueBusy) return;
 		removeList = [book];
 		removeDialogOpen = true;
 		rowActionError = null;
@@ -661,7 +663,7 @@
 	 *  book and every book after it in the list, so Retry re-runs exactly
 	 *  the survivors. Files on disk are never touched. */
 	async function confirmRemove() {
-		if (removing || removeList.length === 0) return;
+		if (removing || removeList.length === 0 || queueBusy) return;
 		removing = true;
 		rowActionError = null;
 		let failed: CleanedAdbError | null = null;
@@ -675,6 +677,10 @@
 					deletedIds.add(book.id);
 				} catch (e) {
 					failed = toCleanedError(e);
+					// Surface the failure on the active surface: the dialog's
+					// inline error and the page alert's Retry both read
+					// rowActionError, so assign it here, not just locally.
+					rowActionError = failed;
 					rowErrorAction = 'remove';
 					break;
 				}
@@ -703,13 +709,13 @@
 	 *  error; the books already sent stay sent. */
 	function bulkUnqueue() {
 		const targets = selectedReadyBooks;
-		if (targets.length === 0) return;
+		if (targets.length === 0 || queueBusy) return;
 		void runUnqueue(targets, true);
 	}
 
 	/** Open the removal confirmation for the selected ready books. */
 	function openBulkRemoveDialog() {
-		if (selectedReadyBooks.length === 0) return;
+		if (selectedReadyBooks.length === 0 || queueBusy) return;
 		removeList = [...selectedReadyBooks];
 		removeDialogOpen = true;
 		rowActionError = null;
@@ -1321,19 +1327,19 @@
 									<Button
 										variant="secondary"
 										loading={bulkUnqueueing}
-										disabled={bulkUnqueueing || removing}
+										disabled={queueBusy}
 										onclick={bulkUnqueue}
 									>
 										{bulkUnqueueing ? `Unqueuing ${bulkProgress} of ${bulkTotal}…` : 'Unqueue selected'}
 									</Button>
 									<Button
 										variant="danger"
-										disabled={removing || bulkUnqueueing}
+										disabled={queueBusy}
 										onclick={openBulkRemoveDialog}
 									>
 										Remove selected…
 									</Button>
-									<Button variant="ghost" disabled={bulkUnqueueing || removing} onclick={clearSelection}>Clear</Button>
+									<Button variant="ghost" disabled={queueBusy} onclick={clearSelection}>Clear</Button>
 								</div>
 							</div>
 						{/if}
@@ -1348,7 +1354,7 @@
 											variant="ghost"
 											class="row-action"
 											loading={unqueueingId === book.id}
-											disabled={unqueueingId !== null}
+											disabled={queueBusy}
 											aria-label={unqueueingId === book.id ? `Unqueuing ${book.title}` : `Unqueue ${book.title} — send it back for a metadata match`}
 											onclick={() => unqueueBook(book)}
 										>
@@ -1360,7 +1366,7 @@
 										<Button
 											variant="ghost"
 											class="row-action row-action--danger"
-											disabled={removing || unqueueingId !== null}
+											disabled={queueBusy}
 											aria-label={`Remove ${book.title} from the library`}
 											onclick={() => openRemoveDialog(book)}
 										>

@@ -10,12 +10,14 @@
 		open = $bindable(false),
 		books,
 		busy = false,
+		error,
 		onconfirm,
 		oncancel
 	}: {
 		open?: boolean;
 		books: BookWithPeople[];
 		busy?: boolean;
+		error?: string | null;
 		onconfirm: () => void;
 		oncancel?: () => void;
 	} = $props();
@@ -34,6 +36,9 @@
 				<li>{book.title}</li>
 			{/each}
 		</ul>
+		{#if error}
+			<p role="alert">{error}</p>
+		{/if}
 		<ButtonStub disabled={busy} onclick={cancel}>Cancel</ButtonStub>
 		<ButtonStub loading={busy} disabled={books.length === 0} onclick={onconfirm}>
 			Remove {books.length} {books.length === 1 ? 'book' : 'books'}

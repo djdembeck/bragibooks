@@ -1411,16 +1411,69 @@ describe('queue page ready-row actions', () => {
 		flushSync();
 		findButton('Remove 1 book').click();
 		flushSync();
+		// The delete is asynchronous: the dialog opens synchronously, but the
+		// failure only surfaces (and the alert renders) once the rejected
+		// delete settles. Wait for that state, not merely the open dialog.
 		await vi.waitFor(
 			() => {
-				expect(target.querySelector('.modal-stub')).not.toBeNull();
+				expect(delMock).toHaveBeenCalledTimes(1);
+				expect(target.querySelector('.modal-stub')!.querySelector('[role="alert"]')!.textContent).toContain(
+					'server refused'
+				);
 			},
 			{ timeout: 4000 }
 		);
 		// The failed delete surfaces the error and the dialog stays open
 		// with the survivor still listed for a Retry.
 		expect(target.querySelector('.modal-stub')!.textContent).toContain('Book 1');
-		expect(delMock).toHaveBeenCalledTimes(1);
+	});
+
+	it('re-runs the real removal on the alert Retry, not merely dismisses it', async () => {
+		mountReady();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		// The first delete fails; the survivor stays listed.
+		delMock.mockRejectedValueOnce(new Error('server refused'));
+		findButton('Remove…').click();
+		flushSync();
+		findButton('Remove 1 book').click();
+		flushSync();
+		// The delete is asynchronous: wait for the rejected delete to settle
+		// and the page alert (with its Retry) to render before acting on it.
+		await vi.waitFor(
+			() => {
+				expect(delMock).toHaveBeenCalledTimes(1);
+				expect(target.querySelector('.alert-retry')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		// The page alert's Retry re-opens the dialog for the survivors so
+		// the operator confirms the retry; confirming then re-runs the real
+		// delete against them.
+		const retry = target.querySelector('.alert-retry') as HTMLButtonElement;
+		retry.click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.modal-stub')!.textContent).toContain('Book 1');
+			},
+			{ timeout: 4000 }
+		);
+		findButton('Remove 1 book').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(delMock).toHaveBeenCalledTimes(2);
+			},
+			{ timeout: 4000 }
+		);
+		expect(delMock.mock.calls.map((c) => c[0])).toEqual(['/books/1', '/books/1']);
 	});
 });
 
