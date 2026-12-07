@@ -42,6 +42,10 @@
 	const dl: DelayedLoadState = delayedLoad({ delay: 200 });
 	let creating = $state(false);
 	let search = $state('');
+	// Filter to entries the index proved an ASIN for: present (one valid
+	// ASIN) or ambiguous (multiple detected). missing/unknown/absent are
+	// "without an ASIN detected" and drop out when this is on.
+	let asinOnly = $state(false);
 	let sortBy = $state<'name' | 'date' | 'size'>('name');
 	let sortDir = $state<'asc' | 'desc'>('asc');
 	onDestroy(() => {
@@ -311,14 +315,29 @@
 		return evidence?.title || '—';
 	}
 
+	// An entry counts as "ASIN detected" when the index evidence holds
+	// either an ASIN or multiple ASINs; missing/unknown/absent evidence
+	// does not.
+	function hasAsin(evidence: IndexEvidence | undefined): boolean {
+		const a = evidence?.asin;
+		if (!a) return false;
+		return a.status === 'present' || a.status === 'ambiguous';
+	}
+
 	function filterAndSort() {
 		const q = search.trim().toLowerCase();
 		let result: DirectoryEntry[];
 
-		if (!q) {
+		if (asinOnly) {
+			result = entries.filter((e) => hasAsin(e.evidence));
+		} else if (!q) {
 			result = entries;
 		} else {
 			result = entries.filter((e) => e.name.toLowerCase().includes(q));
+		}
+
+		if (asinOnly && q) {
+			result = result.filter((e) => e.name.toLowerCase().includes(q));
 		}
 
 		result = [...result].sort((a, b) => {
@@ -541,13 +560,24 @@
 					</button>
 				{/each}
 			</div>
-			<input
-				bind:value={search}
-				type="search"
-				placeholder="Filter entries…"
-				class="w-full sm:w-52 min-h-[44px]"
-				aria-label="Filter entries"
-			/>
+			<div class="flex w-full flex-col gap-2 md:flex-row md:items-center md:w-auto">
+				<label class="inline-flex min-h-[44px] cursor-pointer items-center gap-2 whitespace-nowrap text-sm text-[var(--text)]">
+					<input
+						type="checkbox"
+						class="h-4 w-4 flex-shrink-0"
+						bind:checked={asinOnly}
+						aria-label={asinOnly ? 'Show all entries' : 'Filter to entries with a detected ASIN'}
+					/>
+					{asinOnly ? 'Show all' : 'ASIN only'}
+				</label>
+				<input
+					bind:value={search}
+					type="search"
+					placeholder="Filter entries…"
+					class="w-full min-h-[44px]"
+					aria-label="Filter entries"
+				/>
+			</div>
 		</div>
 	</div>
 
@@ -685,11 +715,18 @@
 			{:else}
 				<!-- No entries match filter -->
 				<div class="px-4 py-6 text-center text-sm text-[var(--text-muted)]">
-					No entries match your filter.
+					{#if asinOnly}
+						No entries with an ASIN{search.trim() ? ' match your filter' : ' in this directory'}.
+					{:else}
+						No entries match your filter.
+					{/if}
 					<button
 						type="button"
 						class="ml-1 text-[var(--text-secondary)] hover:text-[var(--text)] hover:underline"
-						onclick={() => (search = '')}
+						onclick={() => {
+							search = '';
+							asinOnly = false;
+						}}
 					>
 						Clear filter
 					</button>

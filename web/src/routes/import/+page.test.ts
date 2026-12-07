@@ -240,3 +240,183 @@ describe('import enabled-index listing', () => {
 		expect(target.textContent).not.toContain('Not indexed yet');
 	});
 });
+
+describe('import ASIN-detected filter', () => {
+	let target: HTMLElement;
+	let component: Record<string, any>;
+
+	beforeEach(() => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date('2026-11-10T12:00:10Z'));
+		getMock.mockReset();
+		putMock.mockReset();
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), indexing_enabled: true };
+			if (path.startsWith('/directories')) {
+				return {
+					path: '/in',
+					entries: [
+						{
+							name: 'book-a',
+							type: 'dir',
+							path: '/in/book-a',
+							size: 0,
+							mod_time: '2026-01-02T03:04:05Z',
+							evidence: { asin: { status: 'present', value: 'B0AAAA0001' }, title: 'Book A' }
+						},
+						{
+							name: 'book-b',
+							type: 'dir',
+							path: '/in/book-b',
+							size: 0,
+							mod_time: '2026-01-02T03:04:05Z',
+							evidence: { asin: { status: 'ambiguous', count: 3 }, title: 'Book B' }
+						},
+						{
+							name: 'book-c',
+							type: 'dir',
+							path: '/in/book-c',
+							size: 0,
+							mod_time: '2026-01-02T03:04:05Z',
+							evidence: { asin: { status: 'missing' } }
+						},
+						{
+							name: 'book-d',
+							type: 'dir',
+							path: '/in/book-d',
+							size: 0,
+							mod_time: '2026-01-02T03:04:05Z',
+							evidence: { title: 'Book D' }
+						},
+						{
+							name: 'loose.m4b',
+							type: 'file',
+							path: '/in/loose.m4b',
+							size: 123,
+							mod_time: '2026-01-03T03:04:05Z',
+							evidence: { title: 'Loose' }
+						}
+					],
+					index: {
+						root: '/in',
+						entries: 5,
+						last_run_at: '2026-11-10T12:00:00Z',
+						status: 'done',
+						detail: '',
+						generation: 7
+					}
+				};
+			}
+			return {};
+		});
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		try {
+			unmount(component);
+		} catch {
+			// not mounted (an earlier step failed)
+		}
+		target.remove();
+		vi.useRealTimers();
+	});
+
+	async function mountPage() {
+		component = mount(ImportPage, { target });
+		flushSync();
+		await vi.advanceTimersByTimeAsync(0);
+	}
+
+	function asinCheckbox(): HTMLInputElement {
+		// The accessible name flips with state ("Filter to entries with a
+		// detected ASIN" unchecked, "Show all entries" checked), so match
+		// either and assert the label content separately where it matters.
+		const checkbox = target.querySelector(
+			'input[type="checkbox"][aria-label="Filter to entries with a detected ASIN"], input[type="checkbox"][aria-label="Show all entries"]'
+		) as HTMLInputElement | null;
+		if (!checkbox) throw new Error('ASIN checkbox not rendered');
+		return checkbox;
+	}
+
+	function rowNames(): string[] {
+		return [...target.querySelectorAll('.import-entry__name')].map((el) =>
+			el.textContent?.trim() ?? ''
+		);
+	}
+
+	it('shows only entries with a detected ASIN (present or ambiguous) when checked', async () => {
+		await mountPage();
+		// Baseline: every directory and file is visible, and the control
+		// offers the filter action while unchecked.
+		expect(rowNames().sort()).toEqual(['book-a', 'book-b', 'book-c', 'book-d', 'loose.m4b']);
+		expect(asinCheckbox().closest('label')?.textContent?.trim()).toBe('ASIN only');
+
+		const box = asinCheckbox();
+		box.checked = true;
+		box.dispatchEvent(new Event('change', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+
+		// present and ambiguous survive; missing, evidence-less, and
+		// the file without evidence drop out.
+		expect(rowNames().sort()).toEqual(['book-a', 'book-b']);
+		expect(asinCheckbox().checked).toBe(true);
+		// Checked, the control offers the way back to the full listing.
+		expect(asinCheckbox().closest('label')?.textContent?.trim()).toBe('Show all');
+	});
+
+	it('unchecking restores the full listing', async () => {
+		await mountPage();
+		const box = asinCheckbox();
+		box.checked = true;
+		box.dispatchEvent(new Event('change', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(rowNames()).toEqual(['book-a', 'book-b']);
+
+		box.checked = false;
+		box.dispatchEvent(new Event('change', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(rowNames().sort()).toEqual(['book-a', 'book-b', 'book-c', 'book-d', 'loose.m4b']);
+		expect(asinCheckbox().checked).toBe(false);
+	});
+
+	it('combines with the search filter', async () => {
+		await mountPage();
+		const searchInput = target.querySelector('input[type="search"]') as HTMLInputElement;
+		const box = asinCheckbox();
+		box.checked = true;
+		box.dispatchEvent(new Event('change', { bubbles: true }));
+		searchInput.value = 'book-a';
+		searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(rowNames()).toEqual(['book-a']);
+
+		// The name search alone still matches everything containing it,
+		// even without an ASIN: uncheck the ASIN filter.
+		box.checked = false;
+		box.dispatchEvent(new Event('change', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(rowNames()).toEqual(['book-a']);
+
+		// Now search for a no-ASIN name: the ASIN filter drops it, the
+		// empty state names the ASIN filter, and Clear resets both.
+		box.checked = true;
+		box.dispatchEvent(new Event('change', { bubbles: true }));
+		searchInput.value = 'book-c';
+		searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(rowNames()).toEqual([]);
+		expect(target.textContent).toContain('No entries with an ASIN match your filter');
+
+		const clear = [...target.querySelectorAll('button')].find(
+			(b) => b.textContent?.trim() === 'Clear filter'
+		);
+		expect(clear).toBeTruthy();
+		clear!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(rowNames().sort()).toEqual(['book-a', 'book-b', 'book-c', 'book-d', 'loose.m4b']);
+		expect(asinCheckbox().checked).toBe(false);
+		expect(searchInput.value).toBe('');
+	});
+});
