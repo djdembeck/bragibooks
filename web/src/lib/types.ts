@@ -71,6 +71,16 @@ export interface SourceASINEvidence {
 	count_truncated?: boolean;
 }
 
+/** Read-only edition evidence from the source, not from the selected catalog record. */
+export interface SourceReleaseHints {
+	narrators?: string[];
+	runtime_ms?: number;
+	date?: string;
+	publisher?: string;
+	language?: string;
+	volume?: number;
+}
+
 export interface BookWithPeople {
 	/** Optional Match presentation report. The pending list carries the
 	 *  source read state only; GET /api/books/:id/match-evidence fills the
@@ -82,6 +92,7 @@ export interface BookWithPeople {
 	 *  own author credits, split into distinct names. Nil/absent = no
 	 *  complete author evidence. Never the matched catalog authors. */
 	source_authors?: string[];
+	source_release_hints?: SourceReleaseHints;
 	/** Populated only by the pending-books list response: one composed
 	 *  catalog-search string built from the source's embedded title,
 	 *  author, and narrator (title first). Empty only when the book has
