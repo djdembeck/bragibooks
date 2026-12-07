@@ -39,7 +39,6 @@ export interface ReleaseScoreInput {
 		runtimeLengthSec: number;
 		releaseDate: string | null;
 		people?: { role: { name: string }; person: { name: string } }[];
-		series?: unknown[];
 		/** Release publisher credits (present on catalog detail payloads);
 		 *  optional so callers that do not hydrate them still score. */
 		publishers?: { id?: string; name: string }[];
@@ -104,22 +103,43 @@ function positionFromText(text: string | null | undefined): number | null {
 	// credit leaves " : Starship …", whose leading separator would poison the
 	// read; trim it first.
 	const segment = (text.replace(/^\s*[-–—:]+/, '').split(/:\s/)[0] ?? text).trim();
+	// A range ("Books 1-3", "1-3") asserts two positions, so it reads no
+	// single position: the documented rule the Go port enforces with
+	// inlineRangePattern. Checked before tokenizing so a box set/omnibus is
+	// not treated as asserting its range endpoint.
+	const lowerSegment = segment.toLowerCase();
+	if (/\b\d{1,3}\s*-\s*\d{1,3}\b/.test(lowerSegment)) return null;
 	// "#3" tokenizes as one token so the ordinal form is read as a unit;
 	// every other word/number token is alphanumeric.
-	const tokens = segment.toLowerCase().match(/#[0-9]{1,3}|[a-z0-9]+/g);
+	const tokens = lowerSegment.match(/#[0-9]{1,3}|[a-z0-9]+/g);
 	if (!tokens) return null;
 	// Right to left: the last assertion a record makes wins. A 4-digit number
 	// is a year (title content), not a position: the scan keeps looking past it.
+	// A zero-valued read is never an asserted position (matching the Go port's
+	// val >= 1 guard): "000", "#0", and "Book 0" keep scanning instead of
+	// asserting 0, which the volume guard would otherwise treat as a real
+	// conflicting position.
 	for (let i = tokens.length - 1; i >= 0; i--) {
 		const token = tokens[i];
-		if (token.startsWith('#')) return parseInt(token.slice(1), 10);
+		if (token.startsWith('#')) {
+			const value = parseInt(token.slice(1), 10);
+			if (value > 0) return value;
+			continue;
+		}
 		if (token === 'book' || token === 'volume' || token === 'number') {
 			const value = tokens[i + 1];
 			if (!value) return null;
-			if (/^\d{1,3}$/.test(value)) return parseInt(value, 10);
+			if (/^\d{1,3}$/.test(value)) {
+				const position = parseInt(value, 10);
+				if (position > 0) return position;
+				return null;
+			}
 			return POSITION_WORDS[value] ?? null;
 		}
-		if (/^\d{1,3}$/.test(token)) return parseInt(token, 10);
+		if (/^\d{1,3}$/.test(token)) {
+			const position = parseInt(token, 10);
+			if (position > 0) return position;
+		}
 	}
 	return null;
 }
@@ -135,11 +155,19 @@ function explicitPositionFromText(text: string | null | undefined): number | nul
 	if (!tokens) return null;
 	for (let i = tokens.length - 1; i >= 0; i--) {
 		const token = tokens[i];
-		if (token.startsWith('#')) return parseInt(token.slice(1), 10);
+		if (token.startsWith('#')) {
+			const value = parseInt(token.slice(1), 10);
+			if (value > 0) return value;
+			continue;
+		}
 		if (token === 'book' || token === 'volume' || token === 'number') {
 			const value = tokens[i + 1];
 			if (!value) return null;
-			if (/^\d{1,3}$/.test(value)) return parseInt(value, 10);
+			if (/^\d{1,3}$/.test(value)) {
+				const position = parseInt(value, 10);
+				if (position > 0) return position;
+				return null;
+			}
 			return POSITION_WORDS[value] ?? null;
 		}
 		// A bare number is subtitle content, not a position: keep scanning.
@@ -162,62 +190,17 @@ function titlePosition(title: string | null | undefined): number | null {
 	return null;
 }
 
-/** Normalizes one raw series position value (number, numeric string, or
- *  {value,label} object) to a positive 1-3-digit integer, or null when it is
- *  not one (a range like "1-4", a 4-digit year, a blank, or an unexpected
- *  shape). Ported from the match page. */
-function normalizeSeriesPosition(value: unknown): number | null {
-	let text: string;
-	if (typeof value === 'number') {
-		text = String(value);
-	} else if (typeof value === 'string') {
-		text = value.trim();
-	} else if (value !== null && typeof value === 'object') {
-		// value wins over label; an unusable value falls through to the label
-		// ({"value": 1.0, "label": "1"}). Mirror the Go flexText decoder: only
-		// a string or number is a usable candidate, so an object-shaped value
-		// (or a bool/array) is skipped and the label is tried instead.
-		const candidates: unknown[] = [];
-		if ('value' in value) candidates.push(value.value);
-		if ('label' in value) candidates.push(value.label);
-		text = '';
-		for (const cand of candidates) {
-			if (typeof cand === 'number' || typeof cand === 'string') {
-				text = String(cand).trim();
-				if (text !== '') break;
-			}
-		}
-	} else {
-		return null;
-	}
-	if (!/^\d{1,3}$/.test(text)) return null;
-	const n = parseInt(text, 10);
-	return n > 0 ? n : null;
-}
-
-/** The catalog's series position for a record when its relation carries one;
- *  null when it has no series relation or no usable position. Bare-name
- *  strings carry no position and are skipped. */
-function seriesPosition(series: unknown[] | null | undefined): number | null {
-	for (const entry of series ?? []) {
-		if (typeof entry !== 'object' || entry === null) continue;
-		if (!('position' in entry)) continue;
-		const position = normalizeSeriesPosition(entry.position);
-		if (position !== null) return position;
-	}
-	return null;
-}
-
 /** The position a candidate release asserts for itself: its title first
- *  (segment-aware), then its subtitle, then the catalog's own series
- *  position. Null when the release asserts no single position — which is not
- *  a rejection: the volume guard only compares two asserted positions. */
+ *  (segment-aware), then its subtitle. Null when the release asserts no
+ *  single position — which is not a rejection: the volume guard only compares
+ *  two asserted positions. The catalog's series position is NOT read here:
+ *  the release detail payload carries no series relation (the upstream
+ *  /releases/{id} response has no series field and the Go decoder drops it),
+ *  so a series-position arm could never fire for real payloads. */
 function releasePosition(release: ReleaseScoreInput['release']): number | null {
 	const fromTitle = titlePosition(release.title);
 	if (fromTitle !== null) return fromTitle;
-	const fromSubtitle = positionFromText(release.subtitle ?? null);
-	if (fromSubtitle !== null) return fromSubtitle;
-	return seriesPosition(release.series);
+	return positionFromText(release.subtitle ?? null);
 }
 
 /** Splits one credit tag into normalized names: `,`/`;`/`&`/`and`

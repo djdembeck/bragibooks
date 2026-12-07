@@ -2978,7 +2978,12 @@
 					? 'error'
 					: 'ready'
 			: 'loading';
-		const selected = candidate.selectedBookId === hit.id && (!release || candidate.selectedReleaseId === release.id);
+		// The book-level "selected" flag reflects the active selection, not the
+		// scorer's closest edition: a multi-release book selected with an edition
+		// the scorer does not rank first (including an ASIN-resolved edition) is
+		// still the active, savable selection. The edition comparison belongs to
+		// the edition drill-down list, which marks the exact chosen release.
+		const selected = candidate.selectedBookId === hit.id;
 		return { book, releaseId: release?.id ?? null, editionCount, selected, authors, narrators, runtime, edition, state };
 	}
 

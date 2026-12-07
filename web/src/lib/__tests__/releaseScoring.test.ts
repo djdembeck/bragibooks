@@ -116,24 +116,6 @@ describe('scoreRelease', () => {
 		expect(conflict.volumeConflict).toBe(true);
 	});
 
-	it('reads the catalog series position when title and subtitle assert none', () => {
-		const series = scoreRelease(
-			input({ volume: 3, release: { id: 'r', title: 'Unabridged', series: [{ position: '3' }] } })
-		);
-		expect(series.volumeConflict).toBe(false);
-		const conflict = scoreRelease(
-			input({ volume: 2, release: { id: 'r', title: 'Unabridged', series: [{ position: 3 }] } })
-		);
-		expect(conflict.volumeConflict).toBe(true);
-	});
-
-	it('a series range asserts no single position', () => {
-		const range = scoreRelease(
-			input({ volume: 2, release: { id: 'r', title: 'Unabridged', series: [{ position: '1-4' }] } })
-		);
-		expect(range.volumeConflict).toBe(false);
-	});
-
 	it('uniquelySupported stays false until pickClosestRelease judges the set', () => {
 		const score = scoreRelease(
 			input({ narrators: ['Sue McCormick'], release: { id: 'r', people: [narrator('Sue McCormick')] } })
@@ -262,6 +244,30 @@ describe('pickClosestRelease', () => {
 	it('still reads a first-segment bare number as a position', () => {
 		const first = scoreRelease(input({ volume: 3, release: { id: 'r', title: 'Warlock 2' } }));
 		expect(first.volumeConflict).toBe(true);
+	});
+
+	it('never reads a zero-valued token as an asserted position', () => {
+		// A title whose only numeric token is zero reads no position, so it
+		// must not conflict with a source volume claim (the Go port guards
+		// val >= 1). "#0" and "Book 0" are zero reads too.
+		const zero = scoreRelease(input({ volume: 3, release: { id: 'r', title: 'Series 000' } }));
+		expect(zero.volumeConflict).toBe(false);
+		const hashZero = scoreRelease(input({ volume: 3, release: { id: 'r', title: 'Series #0' } }));
+		expect(hashZero.volumeConflict).toBe(false);
+		const bookZero = scoreRelease(input({ volume: 3, release: { id: 'r', title: 'Warlock Book 0' } }));
+		expect(bookZero.volumeConflict).toBe(false);
+		// A real position still reads and still conflicts: "Warlock 40" is 40.
+		const real = scoreRelease(input({ volume: 3, release: { id: 'r', title: 'Warlock 40' } }));
+		expect(real.volumeConflict).toBe(true);
+	});
+
+	it('reads no position from a range title', () => {
+		// "Books 1-3" asserts two positions, so it reads no single position and
+		// never conflicts with a source volume claim (box set / omnibus).
+		const range = scoreRelease(input({ volume: 2, release: { id: 'r', title: 'Warlock Books 1-3' } }));
+		expect(range.volumeConflict).toBe(false);
+		const bareRange = scoreRelease(input({ volume: 2, release: { id: 'r', title: 'Collection 1-3' } }));
+		expect(bareRange.volumeConflict).toBe(false);
 	});
 
 	it('leaves the pick open when narrator tags are missing and siblings tie', () => {
