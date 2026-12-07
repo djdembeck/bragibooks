@@ -686,6 +686,10 @@
 				}
 			}
 			for (const id of deletedIds) selectedIds.delete(id);
+			// Apply each successful delete to the local list before the
+			// refresh: a failed loadBooks() must not leave a deleted book
+			// showing as Ready. A successful GET still reconciles.
+			books = books.filter((b) => !deletedIds.has(b.id));
 			// A partial failure keeps the survivors (the failed book and
 			// everything after it) selected and listed for a Retry; a full
 			// success closes the dialog.
@@ -770,6 +774,10 @@
 				try {
 					await put(`/books/${book.id}`, { status: 'pending' });
 					selectedIds.delete(book.id);
+					// Apply the change to the local list before the refresh
+					// (a failed loadBooks() must not leave the book showing
+					// as Ready); a successful GET still reconciles.
+					books = books.map((b) => (b.id === book.id ? { ...b, status: 'pending' } : b));
 				} catch (e) {
 					rowActionError = toCleanedError(e);
 					rowErrorAction = bulk ? 'bulk-unqueue' : 'unqueue';
@@ -846,6 +854,13 @@
 			// owns the banner, and its own terminal rows will re-fetch
 			// the aggregate via refreshAfterTerminal.
 			batchAggregate = null;
+			// A queued batch supersedes a failed row action: its targets may
+			// be inside the batch (queued jobs reject a re-PUT), so a stale
+			// error must not linger with its Retry pointing at them. Clear
+			// the row-action state with the selection.
+			rowActionError = null;
+			rowErrorTargets = [];
+			rowErrorAction = 'unqueue';
 			selectedIds = new Set();
 			selectedProfileId = null; // Batch queued with this choice; back to Global settings.
 			await loadBooks();

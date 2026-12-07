@@ -11,6 +11,7 @@
 		books,
 		busy = false,
 		loading = false,
+		error,
 		onconfirm,
 		oncancel
 	}: {
@@ -18,6 +19,7 @@
 		books: BookWithPeople[];
 		busy?: boolean;
 		loading?: boolean;
+		error?: string | null;
 		onconfirm: () => void;
 		oncancel?: () => void;
 	} = $props();
@@ -39,6 +41,9 @@
 					<li>{book.title}</li>
 				{/each}
 			</ul>
+		{/if}
+		{#if error}
+			<p role="alert">{error}</p>
 		{/if}
 		<ButtonStub disabled={busy} onclick={cancel}>Cancel</ButtonStub>
 		<ButtonStub loading={busy} disabled={loading || books.length === 0} onclick={onconfirm}>

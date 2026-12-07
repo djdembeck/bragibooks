@@ -1318,6 +1318,101 @@ describe('queue page ready-row actions', () => {
 		);
 	});
 
+	it('keeps the local view truthful when the post-unqueue refresh GET fails', async () => {
+		// runUnqueue applies the PUT's change to the local books array
+		// BEFORE calling loadBooks(); loadBooks swallows its errors and
+		// keeps the old list. If the refresh GET fails after the unqueue
+		// succeeded, the local view must still reflect the successful
+		// mutation: Book 1 leaves the ready list and shows as pending.
+		mountReady();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		// The PUT succeeds; the matched/pending list refresh is unavailable.
+		putMock.mockResolvedValue(undefined);
+		const original = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) throw new Error('book list unavailable');
+			return original(path);
+		});
+
+		findButton('Unqueue').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(putMock).toHaveBeenCalledWith('/books/1', { status: 'pending' });
+			},
+			{ timeout: 4000 }
+		);
+		await vi.waitFor(
+			() => {
+				// The local view reflects the successful unqueue even though
+				// the refresh GET failed: no ready row, and the book shows as
+				// pending in "Needs a metadata match".
+				expect(target.querySelector('.queue-row')).toBeNull();
+				expect(target.querySelector('.pending-row')!.textContent).toContain('Book 1');
+				expect(target.querySelector('.pending-row')!.textContent).toContain('Needs match');
+			},
+			{ timeout: 4000 }
+		);
+		// The refresh GET really did fail: the list calls went out, the
+		// mock threw, and the page kept its local list (no reconciliation).
+		expect(
+			getMock.mock.calls.filter((call) => String(call[0]).startsWith('/books?')).length
+		).toBeGreaterThan(0);
+	});
+
+	it('keeps the local view truthful when the post-removal refresh GET fails', async () => {
+		// confirmRemove removes each successfully deleted book from the
+		// local books array BEFORE calling loadBooks(), and loadBooks
+		// swallows its errors. When the refresh GET fails after the delete
+		// succeeded, the local view must still reflect the successful
+		// removal: the deleted book no longer shows as Ready.
+		mountReady();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		// The DELETE succeeds; the matched/pending list refresh is unavailable.
+		delMock.mockResolvedValue(undefined);
+		const original = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) throw new Error('book list unavailable');
+			return original(path);
+		});
+
+		findButton('Remove…').click();
+		flushSync();
+		findButton('Remove 1 book').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(delMock).toHaveBeenCalledWith('/books/1');
+			},
+			{ timeout: 4000 }
+		);
+		await vi.waitFor(
+			() => {
+				// The local view reflects the successful removal even though
+				// the refresh GET failed: the book is gone from the ready
+				// list (the empty state renders instead of a Ready row).
+				expect(target.querySelector('.queue-row')).toBeNull();
+				expect(target.querySelector('.queue-empty')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+		expect(
+			getMock.mock.calls.filter((call) => String(call[0]).startsWith('/books?')).length
+		).toBeGreaterThan(0);
+	});
+
 	it('opens the removal dialog listing the ready books', async () => {
 		mountReady();
 		await vi.waitFor(
@@ -1426,6 +1521,88 @@ describe('queue page ready-row actions', () => {
 		// The failed delete surfaces the error and the dialog stays open
 		// with the survivor still listed for a Retry.
 		expect(target.querySelector('.modal-stub')!.textContent).toContain('Book 1');
+	});
+
+	it('keeps only the survivors in the dialog and re-deletes exactly the survivor on Retry', async () => {
+		// The findIndex+slice survivor branch is an identity for a one-book
+		// list: the first (and only) delete fails, so the "survivors" are
+		// the whole list. This drives a two-book list where the FIRST
+		// delete succeeds and the LATER one fails, so the dialog must list
+		// only the failed book (the survivor) and the Retry must re-delete
+		// exactly it — never the book that was already deleted.
+		const readyBooks = [
+			{ ...bookFixture(1), status: 'matched' },
+			{ ...bookFixture(2), status: 'matched' }
+		];
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				if (path.includes('status=matched'))
+					return { books: readyBooks, total: 2, page: 0, limit: 100 };
+				return { books: [], total: 0, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/output-profiles')) return { profiles: [] };
+			if (path.startsWith('/jobs')) return { jobs: [], batch: null };
+			if (path.startsWith('/books/')) return bookFixture(Number(path.split('/').pop()));
+			return {};
+		});
+		// Book 1 deletes fine; book 2 is refused (the loop breaks there).
+		delMock.mockResolvedValueOnce(undefined);
+		delMock.mockRejectedValueOnce(new Error('server refused'));
+		component = mount(ProcessPage, { target });
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelectorAll('.queue-row').length).toBe(2);
+			},
+			{ timeout: 4000 }
+		);
+
+		// Select both ready books and open the bulk removal dialog.
+		const boxes = target.querySelectorAll<HTMLInputElement>('.queue-check input');
+		for (const box of Array.from(boxes)) {
+			box.click();
+		}
+		flushSync();
+		findButton('Remove selected…').click();
+		flushSync();
+		expect(findButton('Remove 2 books')).not.toBeUndefined();
+
+		findButton('Remove 2 books').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(delMock).toHaveBeenCalledTimes(2);
+				expect(target.querySelector('.modal-stub')!.querySelector('[role="alert"]')!.textContent).toContain(
+					'server refused'
+				);
+			},
+			{ timeout: 4000 }
+		);
+
+		// The dialog stays open listing ONLY the survivor (Book 2, the
+		// failed book): Book 1 was deleted and must not be re-offered.
+		const dialog = target.querySelector('.modal-stub')!;
+		const listed = Array.from(dialog.querySelectorAll('li')).map((li) => li.textContent);
+		expect(listed).toEqual(['Book 2']);
+		expect(dialog.textContent).not.toContain('Book 1');
+
+		// The page alert's Retry re-opens the dialog for the survivors;
+		// confirming re-runs the real delete against exactly the survivor.
+		const retry = target.querySelector('.alert-retry') as HTMLButtonElement;
+		retry.click();
+		flushSync();
+		expect(findButton('Remove 1 book')).not.toBeUndefined();
+		findButton('Remove 1 book').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(delMock).toHaveBeenCalledTimes(3);
+			},
+			{ timeout: 4000 }
+		);
+		// Exactly one more DELETE, for the survivor: no re-delete of Book 1
+		// (already deleted).
+		expect(delMock.mock.calls.map((c) => c[0])).toEqual(['/books/1', '/books/2', '/books/2']);
 	});
 
 	it('re-runs the real removal on the alert Retry, not merely dismisses it', async () => {
@@ -1541,6 +1718,77 @@ describe('queue page ready-row actions', () => {
 		// Let the POST settle so the test tears down cleanly.
 		resolvePost({ jobs: [], batch_id: 'req-guard' });
 		await postGate;
+	});
+
+	it('clears the row-action error when a batch starts, so its Retry never replays stale targets', async () => {
+		// Regression for the stale-PUT hazard: a failed Unqueue leaves the
+		// book selected and the alert's Retry armed. Starting a batch that
+		// includes the book queues it, and a surviving stale error would
+		// re-arm a PUT /books/{id} against a book with a queued job. The
+		// successful start clears the row-action error state, so no Retry
+		// exists after the batch is queued.
+		const readyBooks = [{ ...bookFixture(1), status: 'matched' }];
+		const { promise: postGate, resolve: resolvePost } = Promise.withResolvers<{
+			jobs: ProcessingJob[];
+			batch_id: string;
+		}>();
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				if (path.includes('status=matched')) return { books: readyBooks, total: 1, page: 0, limit: 100 };
+				return { books: [], total: 0, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/output-profiles')) return { profiles: [] };
+			if (path.startsWith('/jobs')) return { jobs: [], batch: null };
+			if (path.startsWith('/books/')) return bookFixture(Number(path.split('/').pop()));
+			return {};
+		});
+		postMock.mockImplementation((_path: string, _body: unknown) => postGate);
+		component = mount(ProcessPage, { target });
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		// Fail the row Unqueue so the error alert (with its Retry) appears.
+		putMock.mockRejectedValueOnce(new Error('server refused'));
+		findButton('Unqueue').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.alert-retry')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		// Select the book and start a batch that includes it.
+		const checkbox = target.querySelector('.queue-check input') as HTMLInputElement;
+		checkbox.click();
+		flushSync();
+		findButton('Start processing').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(postMock).toHaveBeenCalled();
+			},
+			{ timeout: 4000 }
+		);
+
+		// The batch is queued: the stale row-action error is cleared, so the
+		// alert is gone and no Retry can re-arm a PUT against the queued book.
+		resolvePost({ jobs: [], batch_id: 'req-stale-clear' });
+		await postGate;
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.alert-retry')).toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+		// No stale PUT was dispatched after the batch: the only PUT in this
+		// test is the failed Unqueue itself.
+		expect(putMock.mock.calls.map((c) => c[0])).toEqual(['/books/1']);
 	});
 });
 

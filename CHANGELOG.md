@@ -14,8 +14,9 @@ All notable changes to this project will be documented in this file. See [standa
   confirming deletes the book record, and the files on disk are never
   touched — the book must be re-imported and matched again to return. A
   failed delete keeps the dialog open with the survivors listed, shows
-  the failure inside the dialog, and the page alert's Retry re-runs the
-  real operation against them. A bulk bar appears whenever at least one
+  the failure inside the dialog, and the page alert's Retry reopens the
+  dialog with the survivors. The delete runs only after the operator
+  confirms again. A bulk bar appears whenever at least one
   book is checked, offering **Unqueue selected**, **Remove selected…**,
   and **Clear** over the whole selection; the row checkboxes still mean
   only "include in this batch". The confirmation dialog is now a shared

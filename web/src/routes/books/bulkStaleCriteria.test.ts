@@ -2,6 +2,7 @@ import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BooksListResponse, BookWithPeople } from '#lib/types.js';
 // vi.mock hoists above these, so the factories can name the stubs directly.
+import AlertStub from './AlertStub.svelte';
 import ButtonStub from './ButtonStub.svelte';
 import ModalStub from './ModalStub.svelte';
 import RemoveBooksDialogStub from './RemoveBooksDialogStub.svelte';
@@ -51,7 +52,9 @@ vi.mock('#lib/components/index.js', () => ({
 	StatusBadge: () => null,
 	Skeleton: () => null,
 	EmptyState: () => null,
-	Alert: () => null,
+	// The alert's Retry control is the surface under test for the bulk
+	// reconfirm contract, so it renders a real button instead of nothing.
+	Alert: AlertStub,
 	ErrorDetail: () => null,
 	CoverArt: () => null,
 	OutputProfileSelector: () => null,
@@ -199,6 +202,95 @@ describe('books bulk operations under a mid-batch criteria change', () => {
 		expect(target.textContent).not.toContain('marked as done');
 	});
 
+	it('remove: a partial failure keeps the dialog open with only the survivors and shows the failure inline', async () => {
+		await mountPage();
+		await selectAllRows();
+		// The first delete succeeds; the second one is refused. The
+		// survivors (Book 2 and everything after it) stay listed in the
+		// dialog, which must stay open with the failure shown inside it.
+		delMock.mockResolvedValueOnce(undefined);
+		delMock.mockRejectedValueOnce(new Error('server refused'));
+
+		bulkButton('Remove').click();
+		await vi.waitFor(
+			() => {
+				expect(bulkButton('Remove 3 books')).toBeDefined();
+			},
+			{ timeout: 4000 }
+		);
+		bulkButton('Remove 3 books').click();
+		await vi.waitFor(
+			() => {
+				expect(delMock).toHaveBeenCalledTimes(2);
+			},
+			{ timeout: 4000 }
+		);
+
+		// The dialog stayed open on the partial failure (a full success
+		// would close it) and lists the survivors — the failed book and
+		// everything after it — never the deleted Book 1.
+		const dialog = target.querySelector('[role="dialog"]');
+		expect(dialog).not.toBeNull();
+		const listed = Array.from(dialog!.querySelectorAll('li')).map((li) => li.textContent);
+		expect(listed).toEqual(['Book 2', 'Book 3']);
+		expect(dialog!.textContent).not.toContain('Book 1');
+		// The failure is shown inside the dialog, on the active surface.
+		const inlineError = dialog!.querySelector('[role="alert"]');
+		expect(inlineError).not.toBeNull();
+		expect(inlineError!.textContent).toContain('server refused');
+		// Book 3 was never deleted: the loop broke at the failed book.
+		expect(delMock.mock.calls.map((c) => c[0])).toEqual(['/books/1', '/books/2']);
+	});
+
+	it('remove: the page alert Retry reconfirms the survivors before any delete', async () => {
+		await mountPage();
+		await selectAllRows();
+		// The first delete succeeds; the second is refused. Book 2 and
+		// everything after it survive.
+		delMock.mockResolvedValueOnce(undefined);
+		delMock.mockRejectedValueOnce(new Error('server refused'));
+
+		bulkButton('Remove').click();
+		await vi.waitFor(() => expect(bulkButton('Remove 3 books')).toBeDefined(), { timeout: 4000 });
+		bulkButton('Remove 3 books').click();
+		await vi.waitFor(() => expect(delMock).toHaveBeenCalledTimes(2), { timeout: 4000 });
+
+		// The dialog is open on the survivors with the failure inline.
+		const dialog = target.querySelector('[role="dialog"]');
+		expect(dialog).not.toBeNull();
+
+		// The alert Retry re-runs the removal. It must reopen the
+		// confirmation with the survivors, not delete them.
+		const retry = [...target.querySelectorAll('button')].find((b) => b.getAttribute('aria-label') === 'Retry');
+		expect(retry).not.toBeUndefined();
+		retry!.click();
+
+		// No extra delete fired: the survivors are NOT deleted on Retry.
+		expect(delMock.mock.calls.map((c) => c[0])).toEqual(['/books/1', '/books/2']);
+
+		// The dialog reopened for the survivors (Book 2 and Book 3).
+		const reopened = target.querySelector('[role="dialog"]');
+		expect(reopened).not.toBeNull();
+		expect(Array.from(reopened!.querySelectorAll('li')).map((li) => li.textContent)).toEqual([
+			'Book 2',
+			'Book 3'
+		]);
+
+		// Confirming the reopened dialog deletes exactly the survivors.
+		const confirmBtn = [...reopened!.querySelectorAll('button')].find(
+			(b) => b.textContent?.trim().startsWith('Remove') && !b.textContent?.trim().includes('books to')
+		);
+		expect(confirmBtn).not.toBeNull();
+		confirmBtn!.click();
+		await vi.waitFor(() => expect(delMock).toHaveBeenCalledTimes(4), { timeout: 4000 });
+		expect(delMock.mock.calls.map((c) => c[0])).toEqual([
+			'/books/1',
+			'/books/2',
+			'/books/2',
+			'/books/3'
+		]);
+	});
+
 	it('remove: a mid-batch criteria change stops the delete loop and skips the re-fetch', async () => {
 		await mountPage();
 		await selectAllRows();
@@ -232,6 +324,89 @@ describe('books bulk operations under a mid-batch criteria change', () => {
 		expect(delMock.mock.calls.map((c) => c[0])).toEqual(['/books/1']);
 		expect(listGetCount()).toBe(2);
 		expect(target.textContent).not.toContain('removed');
+	});
+
+	it('remove: a fully successful removal closes the dialog and clears the list', async () => {
+		await mountPage();
+		await selectAllRows();
+		// Every delete succeeds: the confirmation dialog must close, its
+		// list must be cleared (no stale survivors left confirmable), and
+		// the success path runs.
+		delMock.mockResolvedValue(undefined);
+
+		bulkButton('Remove').click();
+		await vi.waitFor(
+			() => {
+				expect(bulkButton('Remove 3 books')).toBeDefined();
+			},
+			{ timeout: 4000 }
+		);
+		bulkButton('Remove 3 books').click();
+		await vi.waitFor(
+			() => {
+				expect(delMock).toHaveBeenCalledTimes(3);
+			},
+			{ timeout: 4000 }
+		);
+
+		// The dialog closed after the full success.
+		expect(target.querySelector('[role="dialog"]')).toBeNull();
+		// The success path ran: the bulk success message renders and the
+		// selection is cleared (the bulk bar is gone).
+		const success = target.querySelector('[role="status"]');
+		expect(success).not.toBeNull();
+		expect(success!.textContent).toContain('3 books removed');
+		expect(target.querySelector('[aria-label="Bulk actions"]')).toBeNull();
+		// Every book was deleted, exactly once.
+		expect(delMock.mock.calls.map((c) => c[0])).toEqual(['/books/1', '/books/2', '/books/3']);
+	});
+
+	it('remove: a stale criteria change with a failed delete closes the dialog and discards the survivor list', async () => {
+		await mountPage();
+		await selectAllRows();
+		// Park the first delete on a gate so the criteria change can land
+		// while it is in flight, then make it FAIL after the change. The
+		// survivor list (the failed book and everything after it) must NOT
+		// stay confirmable: the criteria change already reloaded the
+		// catalog, so the dialog closes and the list is discarded.
+		const gate = Promise.withResolvers<void>();
+		const fail = new Error('server refused');
+		delMock.mockImplementation((path: string) =>
+			path === '/books/1' ? gate.promise : Promise.resolve()
+		);
+
+		bulkButton('Remove').click();
+		await vi.waitFor(
+			() => {
+				expect(bulkButton('Remove 3 books')).toBeDefined();
+			},
+			{ timeout: 4000 }
+		);
+		bulkButton('Remove 3 books').click();
+		await vi.waitFor(
+			() => {
+				expect(delMock.mock.calls.map((c) => c[0])).toEqual(['/books/1']);
+			},
+			{ timeout: 4000 }
+		); // loop parked on book 1
+
+		await changeFilter();
+		gate.reject(fail);
+		await vi.waitFor(
+			() => {
+				expect(delMock.mock.calls.length).toBe(1);
+			},
+			{ timeout: 4000 }
+		);
+		await Promise.resolve();
+		await Promise.resolve();
+
+		// The stale-criteria path: the dialog is closed (no confirmable old
+		// list) and the survivor list is discarded. Only the parked delete
+		// fired; books 2 and 3 were never deleted.
+		expect(target.querySelector('[role="dialog"]')).toBeNull();
+		expect(delMock.mock.calls.map((c) => c[0])).toEqual(['/books/1']);
+		expect(listGetCount()).toBe(2);
 	});
 
 	it('requeue: a criteria change during the per-book fetch discards the dispatch', async () => {

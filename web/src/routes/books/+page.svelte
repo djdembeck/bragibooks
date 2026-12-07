@@ -493,8 +493,19 @@
 				bulkProgress = done;
 				selection.pruneSelectionId(book.id);
 			}
-			confirmRemoveOpen = false;
-			removeList = failed ? survivors : [];
+			// A partial failure keeps the dialog open with the survivors
+			// listed and the failure shown inside it (the shared-dialog
+			// contract both callers use); a full success closes it. A stale
+			// criteria generation closes it and discards the stale survivor
+			// list — the criteria change already reloaded the catalog, so the
+			// dialog must not offer the previous list for confirmation.
+			if (stale || criteriaGen !== requestedGen) {
+				confirmRemoveOpen = false;
+				removeList = [];
+			} else {
+				confirmRemoveOpen = failed !== null;
+				removeList = failed ? survivors : [];
+			}
 			removeSkipped = [];
 			if (!stale && criteriaGen === requestedGen) {
 				// The list response still shows the deleted rows: pull the
@@ -519,11 +530,22 @@
 	// Alert Retry dispatch: re-run the operation that produced the error. The
 	// routing decision (clear vs. which handler) is pure — see
 	// bulkErrorRetryDispatch — so the regression (a failed select-all must take
-	// over a prior requeue's error) is testable without the page.
+	// over a prior requeue's error) is testable without the page. Removal is
+	// confirm-gated: a failed remove leaves the survivors listed for a Retry,
+	// so its Retry reopens the confirmation dialog instead of deleting
+	// without confirming again.
 	function onBulkErrorRetry() {
 		const dispatch = bulkErrorRetryDispatch(bulkErrorAction, effectiveSelectedIds().length);
 		if (dispatch === 'clear') {
 			bulkError = null;
+			return;
+		}
+		if (dispatch === 'remove') {
+			if (removeList.length === 0) {
+				bulkError = null;
+				return;
+			}
+			confirmRemoveOpen = true;
 			return;
 		}
 		const handlers: Record<BulkErrorAction, () => void> = {
@@ -756,6 +778,7 @@
 	skipped={removeSkipped}
 	loading={removeListLoading}
 	busy={bulkActing === 'remove'}
+	error={confirmRemoveOpen && bulkErrorAction === 'remove' ? bulkError?.message : null}
 	onconfirm={bulkRemove}
 />
 
