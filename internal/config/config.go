@@ -93,6 +93,18 @@ type ProcessingConfig struct {
 	// "preserve" (no chapter mutation; the engine enforces the single
 	// natively-copyable input requirement with a diagnosed error).
 	MetadataChapters string `mapstructure:"metadata_chapters" yaml:"metadata_chapters" json:"metadata_chapters"`
+	// MetadataUpstreamOnly makes the matched AudiobookDB metadata
+	// authoritative: the finished file carries the upstream metadata and
+	// any embedded tag the upstream record does not carry is removed.
+	// Nil is the documented default (ON); a present false is OFF; a
+	// present true is ON. When ON, the per-field selection (MetadataFields)
+	// is inactive.
+	MetadataUpstreamOnly *bool `mapstructure:"metadata_upstream_only" yaml:"metadata_upstream_only" json:"metadata_upstream_only"`
+	// MetadataExtraAtoms is the engine's non-core atom policy: "" or
+	// "preserve" (the default; every mp4ameta-named atom the engine does
+	// not own is untouched) or "clear" (remove them all, keeping the
+	// freeform processing stamps).
+	MetadataExtraAtoms string `mapstructure:"metadata_extra_atoms" yaml:"metadata_extra_atoms" json:"metadata_extra_atoms"`
 	// FileMode is the output file mode (#523): how the finished .m4b
 	// relates to the source file. "copy" (default) — fresh file, source
 	// kept; "move" — source consumed, no duplicate data; "hardlink" —
@@ -366,6 +378,28 @@ func (cm *ConfigManager) Store(cfg *Config) {
 	cm.cfg.Store(cfg)
 }
 
+// audiobookdbKeyEnv returns the effective deployment pin for the AudiobookDB
+// API key: AUDIOBOOKDB_API_KEY (preferred) wins when set to a non-empty
+// value, and the legacy API_KEY_API_KEY is the fallback. An empty string
+// means no pin. This is the single source for the pin's presence and
+// value: the load overlays (hasEnv, applyEnvPriority), APIKeyEnvManaged,
+// and the DB hydration gate in cmd/bragibooks/main.go all derive from it.
+func audiobookdbKeyEnv() string {
+	if v := os.Getenv("AUDIOBOOKDB_API_KEY"); v != "" {
+		return v
+	}
+	return os.Getenv("API_KEY_API_KEY")
+}
+
+// APIKeyEnvManaged reports whether the AudiobookDB API key is
+// deployment-managed by environment: AUDIOBOOKDB_API_KEY (preferred) or,
+// when it is empty, the legacy API_KEY_API_KEY — a non-empty value,
+// literal whitespace included, counts as a pin. When true, the key is
+// deployment-managed and settings saves cannot replace it.
+func (cm *ConfigManager) APIKeyEnvManaged() bool {
+	return audiobookdbKeyEnv() != ""
+}
+
 // APIEndpointEnvManaged reports whether the SERVER_API_ENDPOINT_ENABLED
 // env var is set (to any non-empty value). When true the enabled flag is
 // deployment-managed: the UI enable/disable endpoints must refuse and the
@@ -381,9 +415,11 @@ func (cm *ConfigManager) APIEndpointEnvManaged() bool {
 // save ignores the pinned keys, and ReassertMetadataPins keeps the pinned
 // values authoritative in the live config until the operator removes the
 // pin. Mirrors APIEndpointEnvManaged.
-func (cm *ConfigManager) MetadataEnvManaged() (fields, chapters bool) {
+func (cm *ConfigManager) MetadataEnvManaged() (fields, chapters, upstreamOnly, extraAtoms bool) {
 	fields = os.Getenv("PROCESSING_METADATA_FIELDS") != ""
 	chapters = os.Getenv("PROCESSING_METADATA_CHAPTERS") != ""
+	upstreamOnly = os.Getenv("PROCESSING_METADATA_UPSTREAM_ONLY") != ""
+	extraAtoms = os.Getenv("PROCESSING_METADATA_EXTRA_ATOMS") != ""
 	return
 }
 
@@ -413,6 +449,13 @@ func ReassertMetadataPins(cfg *Config) {
 	}
 	if v := os.Getenv("PROCESSING_METADATA_CHAPTERS"); v != "" {
 		cfg.Processing.MetadataChapters = strings.TrimSpace(v)
+	}
+	if v := os.Getenv("PROCESSING_METADATA_UPSTREAM_ONLY"); v != "" {
+		b := strings.TrimSpace(v) == "true"
+		cfg.Processing.MetadataUpstreamOnly = &b
+	}
+	if v := os.Getenv("PROCESSING_METADATA_EXTRA_ATOMS"); v != "" {
+		cfg.Processing.MetadataExtraAtoms = strings.TrimSpace(v)
 	}
 }
 
@@ -460,6 +503,73 @@ func (cm *ConfigManager) StoredMetadataSelection() (fields *[]string, chapters s
 	return
 }
 
+// StoredMetadataUpstreamExtra reads the durable config file's
+// metadata_upstream_only and metadata_extra_atoms values (the same store
+// the Settings save persists through). A nil pointer / empty string means
+// "the file says nothing about the key" (the settings row is the durable
+// value); a present value is authoritative over a stale row. upstreamOK /
+// extraOK report that the file's value is valid (ABSENT counts as OK: an
+// absent key is the documented default, not an unreadable value); a
+// present malformed value leaves the value at its default AND its OK flag
+// false, so a caller that freezes a pinned key can preserve the durable
+// row's current value instead of writing a silently converted one.
+func (cm *ConfigManager) StoredMetadataUpstreamExtra() (upstream *bool, extra string, extraPresent bool, upstreamOK, extraOK bool) {
+	upstream = nil
+	extra = ""
+	extraPresent = false
+	upstreamOK = true
+	extraOK = true
+	path := cm.configPath
+	if path == "" {
+		return
+	}
+	m := parseYAMLMap(mustReadFile(path))
+	if m == nil {
+		return
+	}
+	if proc, ok := m["processing"].(map[string]any); ok {
+		if v, present := proc["metadata_upstream_only"]; present {
+			switch b := v.(type) {
+			case bool:
+				upstream = &b
+			case string:
+				switch strings.TrimSpace(b) {
+				case "true":
+					t := true
+					upstream = &t
+				case "false":
+					f := false
+					upstream = &f
+				default:
+					upstreamOK = false
+				}
+			default:
+				upstreamOK = false
+			}
+		}
+		if v, present := proc["metadata_extra_atoms"]; present {
+			extraPresent = true
+			if s, ok := v.(string); ok {
+				// Recognize only the supported policies: an explicit ""
+				// is the documented preserve default, and a typo must not
+				// overwrite a valid row (it leaves extraOK false so the
+				// caller freezes the durable value instead).
+				switch strings.TrimSpace(s) {
+				case "", "preserve":
+					extra = strings.TrimSpace(s)
+				case "clear":
+					extra = "clear"
+				default:
+					extraOK = false
+				}
+			} else {
+				extraOK = false
+			}
+		}
+	}
+	return
+}
+
 // StoredMetadataKeyPresent reports whether the durable config file
 // carries a value for each metadata key at all (a present MALFORMED
 // value is "present": the typed loader discarded it, so the file has
@@ -468,19 +578,21 @@ func (cm *ConfigManager) StoredMetadataSelection() (fields *[]string, chapters s
 // (no fields key: the settings row is the durable selection) from "the
 // file actively manages the selection" (fields key present: its value,
 // default included, is authoritative over a stale row).
-func (cm *ConfigManager) StoredMetadataKeyPresent() (fields, chapters bool) {
+func (cm *ConfigManager) StoredMetadataKeyPresent() (fields, chapters, upstreamOnly, extraAtoms bool) {
 	path := cm.configPath
 	if path == "" {
-		return false, false
+		return false, false, false, false
 	}
 	m := parseYAMLMap(mustReadFile(path))
 	if m == nil {
-		return false, false
+		return false, false, false, false
 	}
 	proc, _ := m["processing"].(map[string]any)
 	_, f := proc["metadata_fields"]
 	_, c := proc["metadata_chapters"]
-	return f, c
+	_, u := proc["metadata_upstream_only"]
+	_, e := proc["metadata_extra_atoms"]
+	return f, c, u, e
 }
 
 // mustReadFile reads a file's raw bytes; missing files return nil. It is
@@ -695,6 +807,9 @@ func hasEnv(key string) bool {
 	if key == "processing.region" {
 		return os.Getenv("REGION") != "" || os.Getenv("PROCESSING_REGION") != ""
 	}
+	if key == "api_key.api_key" {
+		return audiobookdbKeyEnv() != ""
+	}
 	return os.Getenv(strings.ReplaceAll(strings.ToUpper(key), ".", "_")) != ""
 }
 
@@ -768,7 +883,10 @@ func applyEnvPriority(cfg *Config) {
 	if v := envVal("m4b_merge.binary"); v != "" {
 		cfg.M4bMerge.Binary = v
 	}
-	if v := envVal("api_key.api_key"); v != "" {
+	// The AudiobookDB key pin resolves through audiobookdbKeyEnv (preferred
+	// var first, legacy fallback) so this overlay and the YAML override
+	// guard above it apply the same effective value.
+	if v := audiobookdbKeyEnv(); v != "" {
 		cfg.APIKey.APIKey = v
 	}
 	if v := envVal("api_key.base_url"); v != "" {
@@ -785,6 +903,13 @@ func applyEnvPriority(cfg *Config) {
 	}
 	if v := envVal("processing.metadata_chapters"); v != "" {
 		cfg.Processing.MetadataChapters = strings.TrimSpace(v)
+	}
+	if v := envVal("processing.metadata_upstream_only"); v != "" {
+		b := strings.TrimSpace(v) == "true"
+		cfg.Processing.MetadataUpstreamOnly = &b
+	}
+	if v := envVal("processing.metadata_extra_atoms"); v != "" {
+		cfg.Processing.MetadataExtraAtoms = strings.TrimSpace(v)
 	}
 	if v := envVal("processing.file_mode"); v != "" {
 		cfg.Processing.FileMode = strings.TrimSpace(v)
@@ -862,7 +987,8 @@ func overrideKey(target, yamlOnly *Config, key string) {
 	case "m4b_merge.binary":
 		target.M4bMerge.Binary = yamlOnly.M4bMerge.Binary
 	// APIKey — the API key persists to the YAML file via settings saves,
-	// so it is honored here (env BRAGI_API_KEY_API_KEY keeps priority).
+	// so it is honored here (the deployment pin, resolved by
+	// audiobookdbKeyEnv, keeps priority via hasEnv).
 	case "api_key.api_key":
 		target.APIKey.APIKey = yamlOnly.APIKey.APIKey
 	case "api_key.base_url":
@@ -889,6 +1015,10 @@ func overrideKey(target, yamlOnly *Config, key string) {
 		target.Processing.MetadataFields = yamlOnly.Processing.MetadataFields
 	case "processing.metadata_chapters":
 		target.Processing.MetadataChapters = yamlOnly.Processing.MetadataChapters
+	case "processing.metadata_upstream_only":
+		target.Processing.MetadataUpstreamOnly = yamlOnly.Processing.MetadataUpstreamOnly
+	case "processing.metadata_extra_atoms":
+		target.Processing.MetadataExtraAtoms = yamlOnly.Processing.MetadataExtraAtoms
 	case "processing.file_mode":
 		target.Processing.FileMode = yamlOnly.Processing.FileMode
 	}

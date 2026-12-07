@@ -42,6 +42,7 @@ export interface Book {
 	src_path: string;
 	dest_path: string;
 	status: 'pending' | 'matched' | 'processing' | 'done' | 'error';
+	upstream_override?: boolean | null;
 	status_message: string;
 	cover_image_url: string;
 	created_at: string;
@@ -77,6 +78,17 @@ export interface BookWithPeople {
 	match_evidence?: MatchEvidenceReport;
 	/** Populated only by the pending-books list response. */
 	source_asin?: SourceASINEvidence | null;
+	/** Populated only by the pending-books list response: the source's
+	 *  own author credits, split into distinct names. Nil/absent = no
+	 *  complete author evidence. Never the matched catalog authors. */
+	source_authors?: string[];
+	/** Populated only by the pending-books list response: one composed
+	 *  catalog-search string built from the source's embedded title,
+	 *  author, and narrator (title first). Empty only when the book has
+	 *  no stored metadata row (the server then falls back to the book's
+	 *  own title, so a metadata row with no source title still carries
+	 *  that title). Never the matched catalog title. */
+	catalog_search_query?: string;
 	id: number;
 	title: string;
 	asin: NullString;
@@ -92,6 +104,7 @@ export interface BookWithPeople {
 	src_path: string;
 	dest_path: string;
 	status: 'pending' | 'matched' | 'processing' | 'done' | 'error';
+	upstream_override?: boolean | null;
 	status_message: string;
 	cover_image_url: string;
 	created_at: string;
@@ -130,6 +143,7 @@ export interface UpdateBookRequest {
 	src_path?: string;
 	dest_path?: string;
 	status?: 'pending' | 'matched' | 'processing' | 'done' | 'error';
+	upstream_override?: boolean | null;
 	status_message?: string;
 	cover_image_url?: string;
 	authors?: { name: string; audiobookdb_person_id?: string | null }[];
@@ -196,8 +210,37 @@ export interface StatusCounts {
 	};
 }
 
+export interface AudiobookDBAPIKeyStatus {
+	outcome:
+		| 'accepted'
+		| 'rejected'
+		| 'rate_limited'
+		| 'connection_error'
+		| 'service_error'
+		| 'unexpected_response'
+		| 'request_rejected'
+		| 'missing_scope';
+	timestamp: string;
+	daily_units_remaining?: number;
+}
+
+export type AudiobookDBQuotaResult =
+	| { state: 'available'; remaining: number; limit: number; reset_at: string; granted_scopes?: string[] }
+	| { state: 'unsupported' | 'rejected' | 'rate_limited' | 'unavailable' | 'no_key' };
+
 export interface Settings {
 	audiobookdb_api_key?: string;
+	audiobookdb_api_key_set?: boolean;
+	audiobookdb_api_key_env_managed?: boolean;
+	audiobookdb_api_key_status?: AudiobookDBAPIKeyStatus | null;
+	/** Non-secret key-identity signal (an opaque per-client token, never
+	 *  derived from the key). Distinct whenever a save built a new client
+	 *  with a different key or target; paired with _changed so a stale tab
+	 *  can clear its verdict. */
+	audiobookdb_api_key_id?: string;
+	/** True when this response first reports the live client's identity:
+	 *  the credential changed since the last read. */
+	audiobookdb_api_key_id_changed?: boolean;
 	audiobookdb_base_url?: string;
 	m4b_merge_binary: string;
 	input_dir: string;
@@ -218,6 +261,10 @@ export interface Settings {
 	metadata_fields_pinned?: boolean;
 	/** True while PROCESSING_METADATA_CHAPTERS pins the policy deployment-side. */
 	metadata_chapters_pinned?: boolean;
+	metadata_upstream_only?: boolean;
+	metadata_extra_atoms?: string;
+	metadata_upstream_only_pinned?: boolean;
+	metadata_extra_atoms_pinned?: boolean;
 	/** Output file mode (#523): copy | move | hardlink | symlink. */
 	file_mode?: string;
 	/** True while PROCESSING_FILE_MODE sets the deployment mode. */
@@ -311,9 +358,14 @@ export interface AudiobookDBPersonRole {
 }
 
 export interface AudiobookDBExternal {
-	type: string;
-	id: string;
-	url: string;
+	type?: string;
+	id?: string;
+	url?: string;
+	/** The identifier the external category stores (Audible's ASIN).
+	 *  Upstream sends the category label and the identifier here instead
+	 *  of a flat `type`/`id` pair; `extractAsin` reads both shapes. */
+	itemId?: string;
+	category?: { title?: string; url?: string } | null;
 }
 
 export interface AudiobookDBBook {
@@ -332,10 +384,39 @@ export interface AudiobookDBBook {
 	disambiguation: string | null;
 	type?: string;
 	originallyPublishedAt?: string;
+	/** The release the catalog resolved from the requested ASIN (the
+	 *  by-ASIN endpoint's answer to "which edition is this file"). The
+	 *  Match page selects it instead of the book's first release. */
+	matchedReleaseId?: string | null;
 	images: AudiobookDBImage[];
 	people: AudiobookDBPersonRole[];
 	releases: { id: string; title: string }[];
-	series: { seriesId: string; position: number }[];
+	/** Upstream sends two shapes. Detail payloads carry `series` as objects
+	 *  ({seriesId, position}). Search hits re-marshal raw: `series` is the
+	 *  bare NAMES and `seriesWithId` carries the objects. A position is a
+	 *  number, a numeric string, or a {value,label} object (the same shapes
+	 *  the Go detail decoder's flexInt accepts). */
+	series: (
+		| string
+		| {
+				seriesId?: string;
+				id?: string;
+				ordinal?: string;
+				title?: string;
+				position?: number | string | { value?: unknown; label?: unknown; sortKey?: unknown };
+		  }
+	)[];
+	/** Search-hit-only sibling of `series`: the same records with their IDs. */
+	seriesWithId?: (
+		| {
+				id?: string;
+				seriesId?: string;
+				ordinal?: string;
+				title?: string;
+				position?: number | string | { value?: unknown; label?: unknown; sortKey?: unknown };
+		  }
+		| string
+	)[];
 	external: AudiobookDBExternal[];
 	genres: { id: string; title: string }[];
 	tags: { id: string; title: string }[];
@@ -358,6 +439,9 @@ export interface AudiobookDBRelease {
 	people: AudiobookDBPersonRole[];
 	publishers: { id: string; name: string }[];
 	language: { name: string };
+	/** The release's own external relations. Every production AudiobookDB
+	 *  Audible link is release-scoped, so this is where the ASIN lives. */
+	external?: AudiobookDBExternal[];
 	images: AudiobookDBImage[];
 }
 
@@ -585,10 +669,20 @@ export function pickCover(images: AudiobookDBImage[] | undefined): string {
 
 export function extractAsin(external: AudiobookDBExternal[] | undefined): string | null {
 	if (!external) return null;
-	const amazon = external.find((e) => e.type === 'amazon' || e.type === 'asin');
-	if (amazon?.id) return amazon.id;
+	const amazon = external.find(
+		(e) => e.type === 'amazon' || e.type === 'asin' || e.category?.title === 'Audible'
+	);
+	if (!amazon) return null;
+	// The identifier is the value, in whichever shape upstream sent it: a
+	// flat `id`, or an Audible relation whose `id` is the relation's own
+	// storage key and whose `itemId` carries the ASIN.
+	if (amazon.type === 'amazon' || amazon.type === 'asin') {
+		if (amazon.id) return amazon.id;
+	} else if (amazon.itemId) {
+		return amazon.itemId;
+	}
 	// Fallback: extract an ASIN-looking string from the URL path.
-	if (amazon?.url) {
+	if (amazon.url) {
 		const m = amazon.url.match(/(?:dp|gp\/product)\/([A-Z0-9]{10})/);
 		if (m) return m[1];
 	}

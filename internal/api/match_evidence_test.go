@@ -345,6 +345,24 @@ func TestBuildMatchEvidenceComparisons(t *testing.T) {
 	}
 }
 
+// TestBuildMatchEvidenceCreditsSplit pins the credit-set comparison: a
+// source tag carrying several credits ("A, B") is split on the credit
+// separators before the set comparison, so the same complete credit set
+// written as separate catalog people is a match, not a difference.
+func TestBuildMatchEvidenceCreditsSplit(t *testing.T) {
+	snap := completeSourceSnap(map[string]audio.SourceField{
+		audio.FieldAuthor: {Values: []string{"Ada Author, Second Author"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
+	})
+	catalog := evidenceTestCatalog()
+	catalog.Book.People = append(catalog.Book.People,
+		audiobookdb.PersonRoleRelation{Role: audiobookdb.RoleRef{Name: "Author"}, Person: audiobookdb.PersonRef{ID: "p3", Name: "Second Author"}},
+	)
+	report := buildMatchEvidence(snap, catalog, false, evidenceSelection("book-a", ""))
+	if got := report.Comparisons["author"].State; got != models.ComparisonMatch {
+		t.Errorf("author = %q (%s); want match", got, report.Comparisons["author"].Reason)
+	}
+}
+
 func TestBuildMatchEvidenceRuntimeDifferent(t *testing.T) {
 	snap := completeSourceSnap(nil)
 	snap.DurationSeconds = 2 * 60 * 60
@@ -407,6 +425,79 @@ func TestBuildMatchEvidenceLanguageEquivalence(t *testing.T) {
 	}
 }
 
+// TestBuildMatchEvidenceLanguageDisplayLabels is the repro+regression for
+// issue #602: the comparison echoed the raw ISO 639 tag, so the Match
+// tooltip and Source details showed "und" instead of a human-readable
+// label. The comparison state still comes from the raw values.
+func TestBuildMatchEvidenceLanguageDisplayLabels(t *testing.T) {
+	tests := []struct {
+		name         string
+		source       string
+		catalog      string
+		wantSource   string
+		wantSelected string
+		wantState    string
+	}{
+		{
+			name: "undetermined code", source: "und", catalog: "English",
+			wantSource: "Undetermined", wantSelected: "English", wantState: models.ComparisonDifferent,
+		},
+		{
+			name: "undetermined code without catalog language", source: "und", catalog: "",
+			wantSource: "Undetermined", wantState: models.ComparisonUnavailable,
+		},
+		{
+			name: "ISO 639-2 code", source: "eng", catalog: "English",
+			wantSource: "English", wantSelected: "English", wantState: models.ComparisonMatch,
+		},
+		{
+			name: "expanded name", source: "English", catalog: "English",
+			wantSource: "English", wantSelected: "English", wantState: models.ComparisonMatch,
+		},
+		{
+			// The catalog name "Ga" must not be re-read as the Irish tag.
+			name: "catalog name that looks like a code", source: "eng", catalog: "Ga",
+			wantSource: "English", wantSelected: "Ga", wantState: models.ComparisonDifferent,
+		},
+		{
+			// Labels collide, but the state says the values differ: keep
+			// the raw tag visible.
+			name: "colliding labels", source: "und", catalog: "Undetermined",
+			wantSource: "Undetermined (und)", wantSelected: "Undetermined", wantState: models.ComparisonDifferent,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			snap := completeSourceSnap(map[string]audio.SourceField{
+				audio.FieldLanguage: {
+					Values: []string{tt.source}, Source: audio.SourceEmbedded, Status: audio.StatusPresent,
+				},
+			})
+			catalog := evidenceTestCatalog()
+			catalog.Release.Language = audiobookdb.NameRef{Name: tt.catalog}
+			report := buildMatchEvidence(snap, catalog, false, evidenceSelection("book-a", "release-a"))
+			comparison := report.Comparisons["language"]
+			if comparison.State != tt.wantState {
+				t.Fatalf("state = %q; want %q", comparison.State, tt.wantState)
+			}
+			gotSource := ""
+			if comparison.Source != nil {
+				gotSource = *comparison.Source
+			}
+			if gotSource != tt.wantSource {
+				t.Errorf("Source = %q; want %q", gotSource, tt.wantSource)
+			}
+			gotSelected := ""
+			if comparison.Selected != nil {
+				gotSelected = *comparison.Selected
+			}
+			if gotSelected != tt.wantSelected {
+				t.Errorf("Selected = %q; want %q", gotSelected, tt.wantSelected)
+			}
+		})
+	}
+}
+
 func TestBuildMatchEvidenceDatePrecisionMismatch(t *testing.T) {
 	snap := completeSourceSnap(map[string]audio.SourceField{
 		audio.FieldDate: {Values: []string{"2020"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
@@ -418,6 +509,69 @@ func TestBuildMatchEvidenceDatePrecisionMismatch(t *testing.T) {
 	}
 	if comparison.Reason != "Source and catalog dates have different precision." {
 		t.Errorf("date reason = %q", comparison.Reason)
+	}
+}
+
+// TestBuildMatchEvidenceDateDisplayIsDateOnly is the repro+regression for
+// issue #604: AudiobookDB sends date-only fields as midnight UTC instants
+// ("2025-09-29T00:00:00Z"), and the Match page's "Release date differs"
+// tooltip renders the comparison's Selected value verbatim. The zero time
+// component is noise, so the comparison must carry the calendar date only.
+func TestBuildMatchEvidenceDateDisplayIsDateOnly(t *testing.T) {
+	tests := []struct {
+		name     string
+		source   string
+		catalog  string
+		state    string
+		sourceOf string
+		selected string
+	}{
+		{
+			name: "year differs", source: "2022", catalog: "2025-09-29T00:00:00Z",
+			state: models.ComparisonDifferent, sourceOf: "2022", selected: "2025-09-29",
+		},
+		{
+			name: "same day", source: "2025-09-29", catalog: "2025-09-29T00:00:00Z",
+			state: models.ComparisonMatch, sourceOf: "2025-09-29", selected: "2025-09-29",
+		},
+		{
+			name: "year-only catalog", source: "2025", catalog: "2025",
+			state: models.ComparisonMatch, sourceOf: "2025", selected: "2025",
+		},
+		{
+			// A permissive prefix match must not truncate a date format
+			// that carries no time component: the month and day stay.
+			name: "slash-separated source keeps month and day", source: "2025/09/30", catalog: "2025-09-29T00:00:00Z",
+			state: models.ComparisonNotComparable, sourceOf: "2025/09/30", selected: "2025-09-29",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			snap := completeSourceSnap(map[string]audio.SourceField{
+				audio.FieldDate: {Values: []string{tt.source}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
+			})
+			catalog := evidenceTestCatalog()
+			catalog.Release.ReleaseDate = new(tt.catalog)
+			report := buildMatchEvidence(snap, catalog, false, evidenceSelection("book-a", "release-a"))
+			comparison := report.Comparisons["date"]
+			if comparison.State != tt.state {
+				t.Fatalf("date = %q; want %q (reason: %s)", comparison.State, tt.state, comparison.Reason)
+			}
+			gotSource := ""
+			if comparison.Source != nil {
+				gotSource = *comparison.Source
+			}
+			if gotSource != tt.sourceOf {
+				t.Errorf("date source = %q; want %q", gotSource, tt.sourceOf)
+			}
+			gotSelected := ""
+			if comparison.Selected != nil {
+				gotSelected = *comparison.Selected
+			}
+			if gotSelected != tt.selected {
+				t.Errorf("date selected = %q; want %q", gotSelected, tt.selected)
+			}
+		})
 	}
 }
 

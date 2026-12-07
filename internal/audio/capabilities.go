@@ -25,6 +25,7 @@ type Capabilities struct {
 	FieldPolicies     FieldPolicies    `json:"field_policies"`
 	CoverPolicies     PolicyVariantSet `json:"cover_policies"`
 	ChapterPolicies   PolicyVariantSet `json:"chapter_policies"`
+	ExtraAtomPolicies PolicyVariantSet `json:"extra_atom_policies"`
 }
 
 // PathToken is one supported path placeholder with the text Bragi shows for
@@ -255,6 +256,11 @@ func (p *Processor) validateCapabilities(caps *Capabilities) (*Capabilities, err
 	for _, v := range []string{WritePolicyValueWrite, WritePolicyValuePreserve} {
 		if !policyVariant(caps.ChapterPolicies.Variants, v) {
 			return nil, fmt.Errorf("engine chapter_policies do not advertise %q; a job with that chapter policy cannot be honored (chapter variants: %s)", v, strings.Join(caps.ChapterPolicies.Variants, ", "))
+		}
+	}
+	for _, v := range []string{WritePolicyValuePreserve, WritePolicyValueClear} {
+		if !policyVariant(caps.ExtraAtomPolicies.Variants, v) {
+			return nil, fmt.Errorf("engine extra_atom_policies do not advertise %q; a job with that extra-atom policy cannot be honored (extra-atom variants: %s)", v, strings.Join(caps.ExtraAtomPolicies.Variants, ", "))
 		}
 	}
 	// A missing probe must never be silently swallowed into a start: log so

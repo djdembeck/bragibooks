@@ -44,7 +44,7 @@ export function currentEvidence(
 	report: MatchEvidenceReport | undefined,
 	selection: EvidenceSelection
 ): MatchEvidenceReport | undefined {
-	if (!report || !selection.ready || !selection.bookId) return undefined;
+	if (!report || !selection.ready || !selection.bookId || !report.selection) return undefined;
 	return report.selection.bookId === selection.bookId &&
 		report.selection.releaseId === selection.releaseId &&
 		selection.loadedBookId === selection.bookId &&

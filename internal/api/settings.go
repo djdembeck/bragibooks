@@ -24,40 +24,89 @@ import (
 // test can fault it for the generateAPIKey error path.
 var cryptoRand = rand.Reader
 
+func audiobookdbKeySnapshot(client *audiobookdb.Client) (bool, *audiobookdb.APIKeyStatus) {
+	if client == nil {
+		return false, nil
+	}
+	return client.APIKeySet(), client.APIKeyStatus()
+}
+
+// audiobookdbKeyIdentityChanged reports the non-secret key-identity signal
+// for the live client (an opaque per-client token — distinct whenever a
+// save built a new client with a different key or target, identical only
+// when a save reused the previous client's observation) and whether the
+// identity changed since the last read. The token is never derived from
+// the key, so the key itself is never exposed through it.
+func (h *Handler) audiobookdbKeyIdentityChanged(client *audiobookdb.Client) (string, bool) {
+	id := client.KeyIdentity()
+	h.keyIdentityMu.Lock()
+	defer h.keyIdentityMu.Unlock()
+	changed := h.keyIdentitySeen != id
+	h.keyIdentitySeen = id
+	return id, changed
+}
+
 // GetSettings handles GET /api/settings.
 // Returns the current settings without the API key.
 func (h *Handler) GetSettings(w http.ResponseWriter, r *http.Request) {
 	cfg := h.svc.Config.Config()
+	client, _ := h.svc.AudiobookDB.Load().(*audiobookdb.Client)
+	apiKeySet, apiKeyStatus := audiobookdbKeySnapshot(client)
+	keyID, keyChanged := h.audiobookdbKeyIdentityChanged(client)
 
-	// The API key digest is never exposed by any read path.
+	// The API key itself is never exposed by any read path: the identity
+	// signal is an opaque token, not a digest of the key.
 	settings := map[string]any{
-		"m4b_merge_binary":         cfg.M4bMerge.Binary,
-		"input_dir":                cfg.Directories.InputDir,
-		"output_dir":               cfg.Directories.OutputDir,
-		"completed_dir":            cfg.Directories.CompletedDir,
-		"num_cpus":                 cfg.Processing.NumCPUs,
-		"output_scheme":            cfg.Processing.PathFormat,
-		"region":                   cfg.Processing.Region,
-		"audiobookdb_base_url":     cfg.APIKey.BaseURL,
-		"api_endpoint_enabled":     cfg.Server.APIEndpoint.Enabled,
-		"indexing_enabled":         cfg.Directories.IndexingEnabled,
-		"api_endpoint_env_managed": h.svc.Config.APIEndpointEnvManaged(),
-		"bragibooks_version":       version.Version,
-		"m4b_merge_version":        h.svc.Processor.ReadVersion(),
+		"m4b_merge_binary":                cfg.M4bMerge.Binary,
+		"input_dir":                       cfg.Directories.InputDir,
+		"output_dir":                      cfg.Directories.OutputDir,
+		"completed_dir":                   cfg.Directories.CompletedDir,
+		"num_cpus":                        cfg.Processing.NumCPUs,
+		"output_scheme":                   cfg.Processing.PathFormat,
+		"region":                          cfg.Processing.Region,
+		"audiobookdb_base_url":            cfg.APIKey.BaseURL,
+		"audiobookdb_api_key_set":         apiKeySet,
+		"audiobookdb_api_key_env_managed": h.svc.Config.APIKeyEnvManaged(),
+		"audiobookdb_api_key_status":      apiKeyStatus,
+		// The cross-tab credential-identity signal: true only when this
+		// read first reports the live client's identity (a save replaced
+		// the key or endpoint since the last read). The Settings page
+		// clears a stale quota verdict on a true signal it has not seen.
+		"audiobookdb_api_key_id":         keyID,
+		"audiobookdb_api_key_id_changed": keyChanged,
+		"api_endpoint_enabled":           cfg.Server.APIEndpoint.Enabled,
+		"indexing_enabled":               cfg.Directories.IndexingEnabled,
+		"api_endpoint_env_managed":       h.svc.Config.APIEndpointEnvManaged(),
+		"bragibooks_version":             version.Version,
+		"m4b_merge_version":              h.svc.Processor.ReadVersion(),
 		// The nil (default all) vs explicit-list distinction must reach the
 		// UI: null renders every checkbox checked (the default), [] renders
 		// none checked (write nothing).
 		"metadata_fields":   cfg.Processing.MetadataFields,
 		"metadata_chapters": cfg.Processing.MetadataChapters,
-		"file_mode":         normalizedFileMode(cfg.Processing.FileMode),
-		"file_mode_pinned":  h.svc.Config.FileModeEnvManaged(),
+		// The nil (default on) vs explicit-bool distinction must reach the
+		// UI: an absent/nil value renders the checkbox CHECKED (the
+		// setting defaults on), so GET reports an EFFECTIVE boolean, not
+		// the raw column.
+		"metadata_upstream_only": effectiveUpstreamOnly(cfg.Processing.MetadataUpstreamOnly),
+		"metadata_extra_atoms":   cfg.Processing.MetadataExtraAtoms,
+		"file_mode":              normalizedFileMode(cfg.Processing.FileMode),
+		"file_mode_pinned":       h.svc.Config.FileModeEnvManaged(),
 		"metadata_fields_pinned": func() bool {
-			f, _ := h.svc.Config.MetadataEnvManaged()
+			f, _, _, _ := h.svc.Config.MetadataEnvManaged()
 			return f
 		}(),
 		"metadata_chapters_pinned": func() bool {
-			_, c := h.svc.Config.MetadataEnvManaged()
+			_, c, _, _ := h.svc.Config.MetadataEnvManaged()
 			return c
+		}(),
+		"metadata_upstream_only_pinned": func() bool {
+			_, _, u, _ := h.svc.Config.MetadataEnvManaged()
+			return u
+		}(),
+		"metadata_extra_atoms_pinned": func() bool {
+			_, _, _, e := h.svc.Config.MetadataEnvManaged()
+			return e
 		}(),
 		// Stored profiles the boot validation rejected (the server started
 		// anyway so the Settings UI could repair them): the UI renders
@@ -280,6 +329,15 @@ type UpdateSettingsRequest struct {
 	// embed the release's chapters + sidecar) or "preserve" (no chapter
 	// mutation; single natively-copyable input only).
 	MetadataChapters *string `json:"metadata_chapters"`
+	// MetadataUpstreamOnly makes the matched AudiobookDB metadata
+	// authoritative: a present true is ON, a present false is OFF, an
+	// absent field leaves the saved value untouched (partial-update
+	// semantics). When ON, the per-field selection is inactive.
+	MetadataUpstreamOnly *bool `json:"metadata_upstream_only"`
+	// MetadataExtraAtoms is the engine's non-core atom policy: "" or
+	// "preserve" (default) or "clear". An absent field leaves the saved
+	// value untouched.
+	MetadataExtraAtoms *string `json:"metadata_extra_atoms"`
 	// FileMode is the output file mode (#523): "copy" (default), "move",
 	// "hardlink", or "symlink".
 	FileMode *string `json:"file_mode"`
@@ -341,6 +399,24 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// A stale client cannot re-key a deployment-pinned key: the submitted
+	// key is dropped from this save BEFORE validation (a malformed key
+	// cannot 400 unrelated settings in the same PUT), and the saved
+	// DB/YAML keys are preserved on the full-row write. GET reports the
+	// pin so the UI renders the field read-only. The pin itself
+	// (AUDIOBOOKDB_API_KEY, with the legacy API_KEY_API_KEY fallback) is
+	// re-asserted by applyEnvPriority — the same env-managed contract as
+	// the API endpoint.
+	if h.svc.Config.APIKeyEnvManaged() {
+		req.AudiobookdbAPIKey = nil
+	}
+	// A deployment pin outranks the Settings form. Ignore a stale full-form
+	// value before validation, then preserve the saved DB preference on every
+	// full-row write. SaveKeys leaves an existing YAML preference untouched.
+	fileModePinned := h.svc.Config.FileModeEnvManaged()
+	if fileModePinned {
+		req.FileMode = nil
+	}
 	// A deployment pin (PROCESSING_METADATA_FIELDS /
 	// PROCESSING_METADATA_CHAPTERS) outranks the settings stores: it stays
 	// authoritative for jobs while present (applyEnvPriority re-asserts it),
@@ -350,19 +426,18 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	// pinned key cannot 400 unrelated settings in the same PUT; GET
 	// reports the pin so the UI renders those controls read-only. Same
 	// env-managed contract as the API endpoint.
-	// A deployment pin outranks the Settings form. Ignore a stale full-form
-	// value before validation, then preserve the saved DB preference on every
-	// full-row write. SaveKeys leaves an existing YAML preference untouched.
-	fileModePinned := h.svc.Config.FileModeEnvManaged()
-	if fileModePinned {
-		req.FileMode = nil
-	}
-	fieldsPinned, chaptersPinned := h.svc.Config.MetadataEnvManaged()
+	fieldsPinned, chaptersPinned, upstreamPinned, extraPinned := h.svc.Config.MetadataEnvManaged()
 	if fieldsPinned {
 		req.MetadataFields = nil
 	}
 	if chaptersPinned {
 		req.MetadataChapters = nil
+	}
+	if upstreamPinned {
+		req.MetadataUpstreamOnly = nil
+	}
+	if extraPinned {
+		req.MetadataExtraAtoms = nil
 	}
 	// Per-field write selection (#518): a PRESENT (unpinned) value is
 	// validated — an unknown field name is a 400 naming it, since the UI
@@ -381,6 +456,13 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		c := strings.TrimSpace(*req.MetadataChapters)
 		if c != audio.ChaptersPolicyValueWrite && c != audio.ChaptersPolicyValuePreserve {
 			writeError(w, http.StatusBadRequest, "chapter write policy must be \"write\" or \"preserve\"")
+			return
+		}
+	}
+	if req.MetadataExtraAtoms != nil {
+		e := strings.TrimSpace(*req.MetadataExtraAtoms)
+		if e != "" && e != "preserve" && e != "clear" {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("extra atoms policy must be \"preserve\" or \"clear\", got %q", e))
 			return
 		}
 	}
@@ -601,6 +683,14 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		snap.Processing.MetadataChapters = strings.TrimSpace(*req.MetadataChapters)
 		changed["processing"] = mergeChangedMap(changed, "processing", "metadata_chapters", snap.Processing.MetadataChapters)
 	}
+	if req.MetadataUpstreamOnly != nil {
+		snap.Processing.MetadataUpstreamOnly = req.MetadataUpstreamOnly
+		changed["processing"] = mergeChangedMap(changed, "processing", "metadata_upstream_only", *req.MetadataUpstreamOnly)
+	}
+	if req.MetadataExtraAtoms != nil {
+		snap.Processing.MetadataExtraAtoms = strings.TrimSpace(*req.MetadataExtraAtoms)
+		changed["processing"] = mergeChangedMap(changed, "processing", "metadata_extra_atoms", snap.Processing.MetadataExtraAtoms)
+	}
 	if req.FileMode != nil {
 		snap.Processing.FileMode = strings.TrimSpace(*req.FileMode)
 		changed["processing"] = mergeChangedMap(changed, "processing", "file_mode", snap.Processing.FileMode)
@@ -695,7 +785,10 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		// frozen policy; new jobs pick up the complete saved state.
 		h.svc.Processor.ApplyConfigAndSelection(h.svc.Config.Config())
 	}
-	h.svc.AudiobookDB.Store(audiobookdb.NewClient(live.APIKey.APIKey, live.APIKey.BaseURL))
+	newAdbClient := audiobookdb.NewClient(live.APIKey.APIKey, live.APIKey.BaseURL)
+	previousAdbClient, _ := h.svc.AudiobookDB.Load().(*audiobookdb.Client)
+	newAdbClient.ShareStatusFrom(previousAdbClient)
+	h.svc.AudiobookDB.Store(newAdbClient)
 
 	// Scan trigger: turning the index on, or re-pointing the input root
 	// while it is on, schedules a (re)scan so the index tracks the new
@@ -717,27 +810,41 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	// stored by an overlapping update.
 	m4bMergeVersion := h.svc.Processor.UpdateVersion()
 
+	apiKeySet, apiKeyStatus := audiobookdbKeySnapshot(newAdbClient)
+	// A save always builds a new client, so this read reports whether the
+	// credential identity changed (a key or endpoint change) against the
+	// last GET: the Settings page clears a stale verdict on the signal.
+	keyID, keyChanged := h.audiobookdbKeyIdentityChanged(newAdbClient)
 	settings := map[string]any{
 		"m4b_merge_binary": live.M4bMerge.Binary,
 		// Included so the client's draft-vs-saved tracking (the index
 		// status row appears only once the preference is saved) reads the
 		// saved truth from this response, matching GET's shape.
-		"indexing_enabled":         live.Directories.IndexingEnabled,
-		"input_dir":                live.Directories.InputDir,
-		"output_dir":               live.Directories.OutputDir,
-		"completed_dir":            live.Directories.CompletedDir,
-		"num_cpus":                 live.Processing.NumCPUs,
-		"output_scheme":            live.Processing.PathFormat,
-		"region":                   live.Processing.Region,
-		"audiobookdb_base_url":     live.APIKey.BaseURL,
-		"bragibooks_version":       version.Version,
-		"m4b_merge_version":        m4bMergeVersion,
-		"metadata_fields":          live.Processing.MetadataFields,
-		"metadata_chapters":        live.Processing.MetadataChapters,
-		"file_mode":                normalizedFileMode(live.Processing.FileMode),
-		"file_mode_pinned":         fileModePinned,
-		"metadata_fields_pinned":   fieldsPinned,
-		"metadata_chapters_pinned": chaptersPinned,
+		"indexing_enabled":                live.Directories.IndexingEnabled,
+		"input_dir":                       live.Directories.InputDir,
+		"output_dir":                      live.Directories.OutputDir,
+		"completed_dir":                   live.Directories.CompletedDir,
+		"num_cpus":                        live.Processing.NumCPUs,
+		"output_scheme":                   live.Processing.PathFormat,
+		"region":                          live.Processing.Region,
+		"audiobookdb_base_url":            live.APIKey.BaseURL,
+		"audiobookdb_api_key_set":         apiKeySet,
+		"audiobookdb_api_key_env_managed": h.svc.Config.APIKeyEnvManaged(),
+		"audiobookdb_api_key_status":      apiKeyStatus,
+		"audiobookdb_api_key_id":          keyID,
+		"audiobookdb_api_key_id_changed":  keyChanged,
+		"bragibooks_version":              version.Version,
+		"m4b_merge_version":               m4bMergeVersion,
+		"metadata_fields":                 live.Processing.MetadataFields,
+		"metadata_chapters":               live.Processing.MetadataChapters,
+		"metadata_upstream_only":          effectiveUpstreamOnly(live.Processing.MetadataUpstreamOnly),
+		"metadata_extra_atoms":            live.Processing.MetadataExtraAtoms,
+		"file_mode":                       normalizedFileMode(live.Processing.FileMode),
+		"file_mode_pinned":                fileModePinned,
+		"metadata_fields_pinned":          fieldsPinned,
+		"metadata_chapters_pinned":        chaptersPinned,
+		"metadata_upstream_only_pinned":   upstreamPinned,
+		"metadata_extra_atoms_pinned":     extraPinned,
 		// The invalid-profile list must reach the client from the PUT too:
 		// an engine-binary swap in this very save re-derives the list
 		// (refreshInvalidProfiles above), and the page copies it from the
@@ -813,6 +920,16 @@ func normalizedFileMode(mode string) string {
 	return mode
 }
 
+// effectiveUpstreamOnly renders the setting's EFFECTIVE boolean: nil (the
+// stored default) is ON, so GET reports true for an absent stored value and
+// the UI binds a checked box. A present false is OFF.
+func effectiveUpstreamOnly(v *bool) bool {
+	if v == nil {
+		return true
+	}
+	return *v
+}
+
 // freezePinnedMetadata applies the durable-value freeze to a settings copy
 // before it is written to ANY full-row store (the form save, the
 // external-API state flow, and every DB rollback): after an earlier save,
@@ -860,19 +977,36 @@ func normalizedFileMode(mode string) string {
 // existing row is not an abort either: the full-row save writes the live
 // (default) value for that column, which REPAIRS the row to the documented
 // default, while the sibling's valid stored value is preserved.
+//
+// The upstream-only and extra-atoms pins (u/e) read the row only when the
+// row EXISTS (the same per-key presence discipline): a missing row keeps
+// the env value, because with nothing stored the ordinary first save
+// persists the pin (the documented behavior), and an unreadable u/e column
+// of an existing row is the documented default — the row read returns the
+// default, never a guess.
 func (h *Handler) freezePinnedMetadata(snap *config.Config) error {
-	f, c := h.svc.Config.MetadataEnvManaged()
-	if !f && !c {
+	f, c, u, e := h.svc.Config.MetadataEnvManaged()
+	if !f && !c && !u && !e {
 		return nil
 	}
 	storedFields, storedChapters, fieldsOK, chaptersOK := h.svc.Config.StoredMetadataSelection()
-	fileFieldsPresent, fileChaptersPresent := h.svc.Config.StoredMetadataKeyPresent()
+	storedUpstream, storedExtra, storedExtraPresent, upstreamOK, extraOK := h.svc.Config.StoredMetadataUpstreamExtra()
+	fileFieldsPresent, fileChaptersPresent, fileUpstreamPresent, fileExtraPresent := h.svc.Config.StoredMetadataKeyPresent()
 	fieldsCorrupt := f && !fieldsOK && fileFieldsPresent
 	chaptersCorrupt := c && !chaptersOK && fileChaptersPresent
-	needRow := fieldsCorrupt || chaptersCorrupt ||
-		(f && !fileFieldsPresent) || (c && !fileChaptersPresent)
+	upstreamCorrupt := u && !upstreamOK && fileUpstreamPresent
+	extraCorrupt := e && !extraOK && fileExtraPresent
+	needRow := fieldsCorrupt || chaptersCorrupt || upstreamCorrupt || extraCorrupt ||
+		(f && !fileFieldsPresent) || (c && !fileChaptersPresent) ||
+		(u && !fileUpstreamPresent) || (e && !fileExtraPresent)
 	var rowFields *[]string
 	rowChapters := "" // '' = the documented default (write)
+	// rowExists tracks whether the settings row exists; false when the
+	// row is missing (or was never read because needRow is false). The
+	// u/e pin freeze below reads the row only when it exists, so a missing
+	// row keeps the env value (the documented first-save behavior: with
+	// nothing stored, the ordinary first save persists the pin).
+	rowExists := false
 	if needRow {
 		// The reader returns the VALID sibling column and drops only the
 		// corrupt one (a corrupt column falls back to the documented
@@ -882,7 +1016,7 @@ func (h *Handler) freezePinnedMetadata(snap *config.Config) error {
 		// readable states (rowExists is false only when there is no row).
 		var fieldsValid, chaptersValid, queryOK bool
 		rowFields, rowChapters, fieldsValid, chaptersValid, queryOK = h.storedMetadataRow()
-		rowExists := queryOK && (fieldsValid || chaptersValid)
+		rowExists = queryOK && (fieldsValid || chaptersValid)
 		if !queryOK {
 			// The row is the fallback for a pinned key and it cannot be
 			// read: writing would replace the durable selection with the
@@ -914,7 +1048,86 @@ func (h *Handler) freezePinnedMetadata(snap *config.Config) error {
 			snap.Processing.MetadataChapters = storedChapters
 		}
 	}
+	if u {
+		// Env-pinned key. Precedence mirrors the boot load: a VALID YAML
+		// value is authoritative (the file actively manages the key), then
+		// the durable row when it exists, then the env value only for a
+		// missing row (the documented first-save behavior: with nothing
+		// stored and the file silent, the ordinary first save persists the
+		// pin).
+		switch {
+		case storedUpstream != nil && upstreamOK && fileUpstreamPresent:
+			snap.Processing.MetadataUpstreamOnly = storedUpstream
+		case rowExists:
+			snap.Processing.MetadataUpstreamOnly = h.rowUpstreamOnly()
+		default:
+			if v, present := os.LookupEnv("PROCESSING_METADATA_UPSTREAM_ONLY"); present && v != "" {
+				b := strings.TrimSpace(v) == "true"
+				snap.Processing.MetadataUpstreamOnly = &b
+			}
+		}
+	}
+	if e {
+		// Same precedence as the upstream-only key: a valid YAML value
+		// first, then the durable row when it exists, the env value only
+		// for a missing row. An explicit empty YAML value is the
+		// documented preserve default (the PUT accepts and persists it),
+		// so it freezes as "" — not as "missing" — and must not fall
+		// through to the env pin.
+		switch {
+		case storedExtraPresent && extraOK:
+			snap.Processing.MetadataExtraAtoms = storedExtra
+		case rowExists:
+			snap.Processing.MetadataExtraAtoms = h.rowExtraAtoms()
+		default:
+			if v, present := os.LookupEnv("PROCESSING_METADATA_EXTRA_ATOMS"); present && v != "" {
+				snap.Processing.MetadataExtraAtoms = strings.TrimSpace(v)
+			}
+		}
+	}
 	return nil
+}
+
+// rowUpstreamOnly reads the settings row's metadata_upstream_only column
+// for the pin freeze: ” (unset) is the documented default (on), "true"/
+// "false" are the stored spellings, and a corrupt value keeps the default.
+func (h *Handler) rowUpstreamOnly() *bool {
+	var col string
+	err := h.svc.DB.QueryRow(
+		`SELECT COALESCE(metadata_upstream_only, '') FROM settings WHERE id = 1`,
+	).Scan(&col)
+	if err != nil {
+		b := true
+		return &b
+	}
+	switch col {
+	case "true":
+		b := true
+		return &b
+	case "false":
+		b := false
+		return &b
+	default:
+		b := true
+		return &b
+	}
+}
+
+// rowExtraAtoms reads the settings row's metadata_extra_atoms column for
+// the pin freeze: ” (unset) is the documented default (preserve), and a
+// corrupt value keeps the default.
+func (h *Handler) rowExtraAtoms() string {
+	var col string
+	err := h.svc.DB.QueryRow(
+		`SELECT COALESCE(metadata_extra_atoms, '') FROM settings WHERE id = 1`,
+	).Scan(&col)
+	if err != nil {
+		return ""
+	}
+	if col == "preserve" || col == "clear" {
+		return col
+	}
+	return ""
 }
 
 // storedMetadataRow reads the settings row's metadata selection columns
@@ -1002,6 +1215,21 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 	if metadataChaptersCol == "" {
 		metadataChaptersCol = "write"
 	}
+	// Upstream-only: '' is the documented default (on — an absent stored
+	// value reads as true at every consumer). "true"/"false" are the only
+	// stored spellings; a nil config value stores ''.
+	metadataUpstreamOnlyCol := ""
+	if cfg.Processing.MetadataUpstreamOnly != nil {
+		if *cfg.Processing.MetadataUpstreamOnly {
+			metadataUpstreamOnlyCol = "true"
+		} else {
+			metadataUpstreamOnlyCol = "false"
+		}
+	}
+	metadataExtraAtomsCol := cfg.Processing.MetadataExtraAtoms
+	if metadataExtraAtomsCol == "" {
+		metadataExtraAtomsCol = "preserve"
+	}
 	fileModeCol := cfg.Processing.FileMode
 	if fileModeCol == "" {
 		fileModeCol = "copy"
@@ -1012,11 +1240,22 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 	).Scan(&legacyMigrated); err != nil && err != sql.ErrNoRows {
 		return err
 	}
+	var storedAPIKey string
+	if h.svc.Config.APIKeyEnvManaged() {
+		err := h.svc.DB.QueryRow(`SELECT COALESCE(audiobookdb_api_key, '') FROM settings WHERE id = 1`).Scan(&storedAPIKey)
+		if err != nil && err != sql.ErrNoRows {
+			return fmt.Errorf("read saved AudiobookDB API key: %w", err)
+		}
+	}
+	apiKey := cfg.APIKey.APIKey
+	if h.svc.Config.APIKeyEnvManaged() {
+		apiKey = storedAPIKey
+	}
 	_, err := h.svc.DB.Exec(`
-		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, metadata_fields, metadata_chapters, file_mode, updated_at)
-		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, metadata_fields, metadata_chapters, metadata_upstream_only, metadata_extra_atoms, file_mode, updated_at)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
 	`,
-		cfg.APIKey.APIKey,
+		apiKey,
 		cfg.APIKey.BaseURL,
 		cfg.M4bMerge.Binary,
 		expandTilde(cfg.Directories.InputDir),
@@ -1031,6 +1270,8 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 		indexingEnabled,
 		metadataFieldsCol,
 		metadataChaptersCol,
+		metadataUpstreamOnlyCol,
+		metadataExtraAtomsCol,
 		fileModeCol,
 	)
 	return err

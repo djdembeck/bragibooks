@@ -90,6 +90,7 @@ func setupNewSchema(db *sql.DB) error {
 			status TEXT DEFAULT 'pending',
 			status_message TEXT DEFAULT '',
 			cover_image_url TEXT DEFAULT '',
+			upstream_override INTEGER,
 			created_at TEXT DEFAULT (datetime('now')),
 			updated_at TEXT DEFAULT (datetime('now')),
 			converted BOOLEAN DEFAULT 0
@@ -120,6 +121,8 @@ func setupNewSchema(db *sql.DB) error {
 			indexing_enabled BOOLEAN NOT NULL DEFAULT 0,
 			metadata_fields TEXT NOT NULL DEFAULT '',
 			metadata_chapters TEXT NOT NULL DEFAULT 'write',
+			metadata_upstream_only TEXT NOT NULL DEFAULT '',
+			metadata_extra_atoms TEXT NOT NULL DEFAULT '',
 			file_mode TEXT NOT NULL DEFAULT 'copy',
 			created_at TEXT DEFAULT (datetime('now')),
 			updated_at TEXT DEFAULT (datetime('now'))

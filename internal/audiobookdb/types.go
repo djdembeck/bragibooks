@@ -14,17 +14,22 @@ type Book struct {
 	// Subtitle and Disambiguation feed the snapshot's subtitle capture with
 	// the engine's own book-fallback, disambiguation-last precedence (the
 	// selected release's own subtitle wins; see captureSnapshot).
-	Subtitle              *string              `json:"subtitle"`
-	Disambiguation        *string              `json:"disambiguation"`
-	Type                  *string              `json:"type"`
-	OriginallyPublishedAt *string              `json:"originallyPublishedAt"`
-	Images                []Image              `json:"images"`
-	People                []PersonRoleRelation `json:"people"`
-	Releases              []IdTitle            `json:"releases"`
-	Series                []BookInSeries       `json:"series"`
-	External              []ExternalRelation   `json:"external"`
-	Genres                []IdTitle            `json:"genres"`
-	Tags                  []IdTitle            `json:"tags"`
+	Subtitle              *string `json:"subtitle"`
+	Disambiguation        *string `json:"disambiguation"`
+	Type                  *string `json:"type"`
+	OriginallyPublishedAt *string `json:"originallyPublishedAt"`
+	// MatchedReleaseId names the release the catalog resolved from the
+	// requested ASIN (the by-ASIN endpoint's answer to "which edition is
+	// this file"). The Match page selects it instead of the book's first
+	// release. Empty when the record carries no single release.
+	MatchedReleaseID string               `json:"matchedReleaseId"`
+	Images           []Image              `json:"images"`
+	People           []PersonRoleRelation `json:"people"`
+	Releases         []IdTitle            `json:"releases"`
+	Series           []BookInSeries       `json:"series"`
+	External         []ExternalRelation   `json:"external"`
+	Genres           []IdTitle            `json:"genres"`
+	Tags             []IdTitle            `json:"tags"`
 }
 
 // Release represents an audiobookdb release entity.
@@ -49,7 +54,12 @@ type Release struct {
 	// ({"name":"English"}), not the {id,title} shape used by genres,
 	// tags, and series.
 	Language NameRef `json:"language"`
-	Images   []Image `json:"images"`
+	// External carries the release's own external relations (Audible,
+	// Goodreads, ...). Every production AudiobookDB Audible link is
+	// release-scoped: the book's `external` array is empty for them, so
+	// the release is where the ASIN lives.
+	External []ExternalRelation `json:"external"`
+	Images   []Image            `json:"images"`
 }
 
 // PublisherName renders the release's publisher credits as the single
@@ -204,11 +214,19 @@ func flexIntOf(t flexText) (flexInt, bool) {
 	return flexInt(n), true
 }
 
-// ExternalRelation links to an external resource (Goodreads, etc.).
+// ExternalRelation links to an external resource (Goodreads, Audible, ...).
+// The identifier rides in two shapes: a flat `id` (with `type` naming the
+// resource) for the classic links, or an `itemId` under a `category` for the
+// release-scoped Audible links the catalog sends today.
 type ExternalRelation struct {
-	Type string `json:"type"`
-	ID   string `json:"id"`
-	URL  string `json:"url"`
+	Type     string `json:"type"`
+	ID       string `json:"id"`
+	URL      string `json:"url"`
+	ItemID   string `json:"itemId"`
+	Category struct {
+		Title string `json:"title"`
+		URL   string `json:"url"`
+	} `json:"category"`
 }
 
 // SearchResponse wraps the paginated search results.

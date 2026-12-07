@@ -393,7 +393,7 @@ func TestMetadataOverrideEditedChaptersHonorPreserve(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The saved per-field selection says PRESERVE chapters.
-	svc.proc.ApplyWriteSelection(nil, audio.ChaptersPolicyValuePreserve)
+	svc.proc.ApplyWriteSelection(nil, audio.ChaptersPolicyValuePreserve, nil, "")
 	if code := putOverride(t, h, 1, `{"chapters":[{"title":"My Chapter","start_millis":0,"duration_millis":3000}]}`); code != http.StatusOK {
 		t.Fatalf("PUT = %d", code)
 	}
@@ -422,13 +422,16 @@ func TestMetadataOverrideEditedChaptersHonorPreserve(t *testing.T) {
 	if sel == nil || sel.Chapters != audio.ChaptersPolicyValuePreserve {
 		t.Fatalf("chapter policy = %+v, want preserve (saved selection, not a forced pin)", sel)
 	}
-	// The engine job honors preserve: no chapter embed, no sidecar.
+	// The engine job: the frozen selection's policy is preserve, but
+	// upstream-only (the documented default ON) makes the snapshot's
+	// chapter list authoritative — the edited list IS the snapshot's
+	// chapters, so the job embeds it (write), not the bare preserve.
 	jf, _, err := buildEngineJob(context.Background(), args, id, args.Snapshot.Snapshot, t.TempDir(), args.OutputScheme)
 	if err != nil {
 		t.Fatalf("buildEngineJob: %v", err)
 	}
-	if string(jf.Chapters) != `"preserve"` {
-		t.Fatalf("engine job chapters = %s, want the bare preserve policy (no embed/sidecar)", jf.Chapters)
+	if string(jf.Chapters) != `{"write":{"chapters":[{"title":"My Chapter","start_millis":0,"duration_millis":3000}]}}` {
+		t.Fatalf("engine job chapters = %s, want the snapshot's chapter list embedded (upstream-only makes the captured chapters authoritative)", jf.Chapters)
 	}
 }
 
@@ -599,7 +602,7 @@ func TestMetadataOverrideValidationRejects(t *testing.T) {
 		name string
 		body string
 	}{
-		{"unknown cleared field", `{"cleared":["publisher"]}`},
+		{"unknown cleared field", `{"cleared":["not-a-field"]}`},
 		{"year too low", `{"year":999}`},
 		{"year too high", `{"year":10000}`},
 		{"empty chapter title", `{"chapters":[{"title":"","start_millis":1,"duration_millis":1}]}`},
@@ -1162,5 +1165,39 @@ func TestCoverUploadRejectsDecodedPixelAxisLimit(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestMetadataOverridePublisherClearFreezesPin: a cleared:["publisher"]
+// override forces the publisher clear pin through the queue freeze and
+// the engine job, the same path the other scalar clears take.
+func TestMetadataOverridePublisherClearFreezesPin(t *testing.T) {
+	h := newOverrideTestHandler(t)
+	if code := putOverride(t, h, 1, `{"cleared":["publisher"]}`); code != http.StatusOK {
+		t.Fatalf("PUT = %d", code)
+	}
+	state := getOverrideState(t, h, 1)
+	_, pins := applyMetadataOverride(state.Snapshot, state.Overrides)
+	if pins == nil || pins.Scalars == nil {
+		t.Fatal("pins = nil; the publisher clear must force scalar pins")
+	}
+	if pins.Scalars.Publisher != "clear" {
+		t.Fatalf("pins publisher = %q, want clear", pins.Scalars.Publisher)
+	}
+	// The frozen selection serializes the publisher pin, and buildEngineJob
+	// consumes it into the engine's publisher policy.
+	sel := &WriteSelection{
+		Fields:     nil,
+		Cover:      audio.WritePolicyValueWrite,
+		Chapters:   audio.ChaptersPolicyValueWrite,
+		ScalarPins: map[string]string{},
+	}
+	sel.ScalarPins["publisher"] = pins.Scalars.Publisher
+	jf, _, err := buildEngineJob(context.Background(), jobArgs{SrcPaths: []string{"/tmp/in.m4a"}, Snapshot: &snapshotJSON{Snapshot: *state.Snapshot, Selection: sel}}, "job-1", *state.Snapshot, t.TempDir(), "{title}")
+	if err != nil {
+		t.Fatalf("buildEngineJob: %v", err)
+	}
+	if jf.Policies.Publisher != "clear" {
+		t.Fatalf("engine publisher policy = %q, want clear", jf.Policies.Publisher)
 	}
 }

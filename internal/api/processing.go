@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
@@ -416,6 +417,22 @@ type queueDestination struct {
 	PathFormatOverride string
 	InputRootOverride  string
 	ReprocessInput     *movedSourceProvenance
+	// ArchivedInputs carries the verified completed-directory inputs for a
+	// queue request whose source path no longer held audio (#593). It is
+	// per-book provenance, not a destination: QueueBatch sets it from the
+	// request's own pre-pass.
+	ArchivedInputs *archivedInputs
+}
+
+// archivedInputs is a queue fallback's frozen record: the request's source
+// path and the rooted, identity-verified completed-directory location of
+// every input it resolved. SourcePath binds the record to that source so a
+// later queue attempt for the same source can reuse it instead of trusting a
+// fresh basename match; the worker re-verifies every identity before the
+// engine runs.
+type archivedInputs struct {
+	SourcePath string                  `json:"source_path"`
+	Inputs     []movedSourceProvenance `json:"inputs"`
 }
 
 // jobArgs is the typed payload stored in a job's m4b_merge_args. The
@@ -430,6 +447,12 @@ type jobArgs struct {
 	ReprocessInput *movedSourceProvenance `json:"reprocess_input,omitempty"`
 	// MovedSource records this job's moved output for the next reprocess.
 	MovedSource *movedSourceProvenance `json:"moved_source,omitempty"`
+	// ArchivedInputs records that this job's inputs were resolved from a
+	// completed directory rather than the request's source path (queue
+	// fallback, #593): the source they were resolved for and each verified
+	// input location. The worker re-verifies every input identity, and a
+	// later queue attempt for the same source reuses the record.
+	ArchivedInputs *archivedInputs `json:"archived_inputs,omitempty"`
 	// InputRoot freezes the configured source tree that authorizes non-copy
 	// finalization for this job.
 	InputRoot string `json:"input_root,omitempty"`
@@ -504,6 +527,23 @@ func (s *ProcessingService) loadSnapshotForQueue(bookID int64, que audio.QueueSn
 	}
 	eff, pins := applyMetadataOverride(snap, ov)
 	snap = &eff
+	// The book's per-book upstream override (2e) freezes onto the job's
+	// write selection BEFORE the settings-derived selection is built: a
+	// non-NULL override wins over the global setting; NULL falls back to
+	// it. The override column is read once here so the freeze and the
+	// settings freeze below share one value.
+	var bookUpstream *bool
+	var up sql.NullInt64
+	if err := s.db.QueryRow("SELECT upstream_override FROM books WHERE id = ?", bookID).Scan(&up); err != nil {
+		// A query/scan failure is NOT the same as SQL NULL: a book that
+		// explicitly opted out must not silently queue under the global
+		// default-on policy. Stop the enqueue and report the read failure.
+		return nil, fmt.Errorf("read upstream override for book %d: %w", bookID, err)
+	}
+	if up.Valid {
+		b := up.Int64 != 0
+		bookUpstream = &b
+	}
 	// The per-field write selection is FROZEN AT QUEUE TIME (#518): the
 	// saved operator preference at this instant becomes part of the job's
 	// immutable snapshot, exactly like the output destination. A settings
@@ -581,6 +621,49 @@ func (s *ProcessingService) loadSnapshotForQueue(bookID int64, que audio.QueueSn
 			Chapters: chapters,
 		}
 	}
+	// Upstream-only and extra atoms are global settings that must freeze
+	// into the job even when the scalar fields use the default (nil)
+	// selection: with upstream-only defaulting ON, an omitted Selection
+	// would leave buildEngineJob unable to see the frozen policy, and an
+	// unavailable subtitle would stay preserve instead of being cleared.
+	// A non-nil UpstreamOnly (even an explicit false) or a non-default
+	// ExtraAtoms materializes a Selection, keeping Fields nil so the
+	// all-supported-available scalar baseline still applies. Already-
+	// queued jobs carry no upstream_only key, so they keep deriving their
+	// policy the old way — a deployment does not change a queued job's
+	// behavior.
+	// The per-book override wins; otherwise the frozen setting from the
+	// ONE atomic read (que). A settings save that lands between the
+	// snapshot capture and this freeze must not alter the job: the nil
+	// resolution reads ONLY que, never the live processor — reading the
+	// live value here would let a save landing in that window freeze a
+	// newer setting than the captured snapshot generation.
+	upstream := bookUpstream
+	if upstream == nil {
+		upstream = que.UpstreamOnly
+	}
+	// The documented default is ON: a nil setting (no per-book override
+	// and no frozen value) means the effective default, which is true.
+	// Freeze it explicitly so buildEngineJob sees the frozen policy and
+	// an unavailable subtitle is cleared, not preserved.
+	if upstream == nil {
+		t := true
+		upstream = &t
+	}
+	extraClear := que.ExtraAtoms == "clear"
+	if upstream != nil || extraClear {
+		if out.Selection == nil {
+			out.Selection = &WriteSelection{
+				Fields:   nil,
+				Cover:    audio.WritePolicyValueWrite,
+				Chapters: audio.ChaptersPolicyValueWrite,
+			}
+		}
+		out.Selection.UpstreamOnly = upstream
+		if que.ExtraAtoms == "clear" {
+			out.Selection.ExtraAtoms = "clear"
+		}
+	}
 	// The editor's per-book pins (B3) override the settings-derived
 	// selection on the frozen job: a cleared scalar runs under "clear"
 	// regardless of the selection, a custom cover/chapter list forces its
@@ -636,6 +719,9 @@ func (s *ProcessingService) loadSnapshotForQueue(bookID int64, que audio.QueueSn
 			}
 			if s.Year != "" {
 				put("year", s.Year)
+			}
+			if s.Publisher != "" {
+				put("publisher", s.Publisher)
 			}
 		}
 	}
@@ -709,7 +795,7 @@ func (s *ProcessingService) buildQueueArgs(bookID int64, srcPaths []string, opts
 	// that is already in the queue. An empty effective destination is a
 	// misconfiguration the operator must fix, so it is refused here with a
 	// clear message instead of surfacing deep in a worker.
-	args := &jobArgs{SrcPaths: srcPaths, Snapshot: snap, InputRoot: strings.TrimSpace(bookQue.InputRoot), ReprocessInput: opts.ReprocessInput}
+	args := &jobArgs{SrcPaths: srcPaths, Snapshot: snap, InputRoot: strings.TrimSpace(bookQue.InputRoot), ReprocessInput: opts.ReprocessInput, ArchivedInputs: opts.ArchivedInputs}
 	if override := strings.TrimSpace(opts.InputRootOverride); override != "" {
 		args.InputRoot = override
 	}
@@ -853,6 +939,10 @@ func (s *ProcessingService) QueueJob(ctx context.Context, bookID int64, srcPaths
 type queueBatchItem struct {
 	BookID   int64
 	SrcPaths []string
+	// ArchivedInputs is the verified completed-directory record for an item
+	// whose inputs the pre-pass resolved after the source path stopped
+	// holding audio (#593). Nil for an ordinary queue item.
+	ArchivedInputs *archivedInputs
 }
 
 // QueueBatch enqueues every (bookID, srcPaths) pair as ONE request's batch:
@@ -923,7 +1013,11 @@ func (s *ProcessingService) QueueBatch(ctx context.Context, batchID string, opts
 
 	for i := range items {
 		item := &items[i]
-		snap, args, bookPreStatus, err := s.buildQueueArgs(item.BookID, item.SrcPaths, opts, queueQue)
+		itemOpts := opts
+		if item.ArchivedInputs != nil {
+			itemOpts.ArchivedInputs = item.ArchivedInputs
+		}
+		snap, args, bookPreStatus, err := s.buildQueueArgs(item.BookID, item.SrcPaths, itemOpts, queueQue)
 		if err != nil {
 			return nil, err
 		}
@@ -1674,6 +1768,49 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		reprocessEvidence = evidence
 	}
 
+	// A queue fallback resolved this job's inputs from a completed directory
+	// the job no longer names as its destination. Re-verify every recorded
+	// identity before the engine consumes the files (a changed or substituted
+	// archive entry fails closed), and authorize their roots for file-mode
+	// finalization — the same rooted guarantees as reprocess provenance. The
+	// digest and destination probe are captured from the SAME verified
+	// handle, so a successful relocation can be reconciled afterwards.
+	type archivedRunInput struct {
+		in       movedSourceProvenance
+		evidence reprocessContentEvidence
+		before   completedEntryProbe
+	}
+	archiveRoots := make([]string, 0, 1)
+	var archivedRun []archivedRunInput
+	if args.ArchivedInputs != nil {
+		if len(args.ArchivedInputs.Inputs) != len(args.SrcPaths) {
+			failInvalidStored(errors.New("archived inputs do not match the queued inputs"))
+			return
+		}
+		archivedRun = make([]archivedRunInput, 0, len(args.ArchivedInputs.Inputs))
+		for i, in := range args.ArchivedInputs.Inputs {
+			if in.Identity == (audio.FileIdentity{}) {
+				failInvalidStored(errors.New("archived input has no verified file identity"))
+				return
+			}
+			path, _, evidence, err := verifyMovedSourceContent(runCtx, in, completedDir != "")
+			if err != nil {
+				failInvalidStored(fmt.Errorf("archived input is no longer valid: %w", err))
+				return
+			}
+			if filepath.Clean(path) != filepath.Clean(args.SrcPaths[i]) {
+				failInvalidStored(errors.New("archived input path does not match the queued input"))
+				return
+			}
+			archivedRun = append(archivedRun, archivedRunInput{
+				in:       in,
+				evidence: evidence,
+				before:   probeCompletedEntry(completedDir, filepath.Base(args.SrcPaths[i])),
+			})
+			archiveRoots = append(archiveRoots, in.Root)
+		}
+	}
+
 	// runCtx (the per-job cancellation context, not the worker's): the
 	// write_url cover fetch is the only network step in the build, and a
 	// cancel must stop it — the worker context outlives every job.
@@ -1717,6 +1854,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		runJob = s.runJobHook
 	}
 	sourceRoots := []string{args.InputRoot, completedDir}
+	sourceRoots = append(sourceRoots, archiveRoots...)
 	if args.ReprocessInput != nil {
 		sourceRoots = append(sourceRoots, args.ReprocessInput.Root)
 	}
@@ -1783,6 +1921,42 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		if reconciled, paths, ok := reconcileReprocessInputAfterRun(*args.ReprocessInput, args.SrcPaths, completedDir, reprocessEvidence, completedBefore); ok {
 			args.ReprocessInput = &reconciled
 			args.SrcPaths = paths
+		}
+	}
+	// A successful run may have moved an archived input into THIS job's
+	// completed directory. Re-point the archive record at the verified new
+	// location (an identity-matched rename, or a copy whose digest matches the
+	// bytes captured from the verified handle) so the next queue or reprocess
+	// attempt re-verifies the same file instead of failing closed. A changed,
+	// unreadable, or ambiguous entry leaves the record untouched.
+	if args.ArchivedInputs != nil && completedDir != "" && len(archivedRun) == len(args.SrcPaths) {
+		inputs := append([]movedSourceProvenance(nil), args.ArchivedInputs.Inputs...)
+		paths := append([]string(nil), args.SrcPaths...)
+		for i, run := range archivedRun {
+			reconciled, moved, ok := reconcileReprocessInputAfterRun(run.in, []string{paths[i]}, completedDir, run.evidence, run.before)
+			if !ok || len(moved) != 1 {
+				continue
+			}
+			inputs[i] = reconciled
+			paths[i] = moved[0]
+		}
+		args.ArchivedInputs = &archivedInputs{SourcePath: args.ArchivedInputs.SourcePath, Inputs: inputs}
+		args.SrcPaths = paths
+	}
+	// A file-mode move consumes the single archived input and publishes those
+	// bytes at the output path, even with completion disabled. The verified
+	// move result is then the only authoritative location: re-point the
+	// archive record at it (keeping the source binding) so a queue retry or an
+	// explicit reprocess re-verifies the moved file instead of failing closed
+	// on the consumed path.
+	if args.ArchivedInputs != nil && args.MovedSource != nil &&
+		len(args.ArchivedInputs.Inputs) == 1 && len(args.SrcPaths) == 1 {
+		if movedPath, _, err := verifyMovedSource(*args.MovedSource); err == nil {
+			args.ArchivedInputs = &archivedInputs{
+				SourcePath: args.ArchivedInputs.SourcePath,
+				Inputs:     []movedSourceProvenance{*args.MovedSource},
+			}
+			args.SrcPaths = []string{movedPath}
 		}
 	}
 	argsJSON, argsJSONErr := json.Marshal(args)
@@ -1917,6 +2091,35 @@ type StartProcessingResponse struct {
 	OutputScheme string                 `json:"output_scheme,omitempty"`
 }
 
+// sourceAudioPaths lists the audio inputs a queue request's source path
+// names: a directory's audio entries, or the file itself. An absent path or
+// a directory holding no audio yields no paths with a nil error; an
+// unreadable location (permission, I/O) or a non-audio file returns an
+// error, which the caller reports instead of redirecting the lookup.
+func sourceAudioPaths(srcDir string) ([]string, error) {
+	info, err := os.Stat(srcDir)
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		entries, err := readDirectory(srcDir)
+		if err != nil {
+			return nil, err
+		}
+		paths := make([]string, 0, len(entries))
+		for _, e := range entries {
+			if e.Type == "file" && audio.IsAudioFile(e.Name) {
+				paths = append(paths, e.Path)
+			}
+		}
+		return paths, nil
+	}
+	if audio.IsAudioFile(srcDir) {
+		return []string{srcDir}, nil
+	}
+	return nil, errors.New("not an audio file or directory")
+}
+
 // StartProcessing handles POST /api/process.
 // Accepts {"book_ids": [1,2], "src_dirs": ["/input/dir1", "/input/dir2"]}.
 // Each pair creates a ProcessingJob. Returns {"jobs": [{"id": "uuid", "book_id": 1}, ...]}.
@@ -1982,28 +2185,36 @@ func (h *Handler) StartProcessing(w http.ResponseWriter, r *http.Request) {
 
 		// Collect input file paths: a source is either a directory of
 		// audio files (the folder route) or a bare audio file itself.
-		var inputPaths []string
-		if info, err := os.Stat(srcDir); err == nil && info.IsDir() {
-			entries, err := readDirectory(srcDir)
-			if err != nil {
-				writeError(w, http.StatusBadRequest, fmt.Sprintf("cannot read src_dir %s: %v", srcDir, err))
-				return
+		inputPaths, readErr := sourceAudioPaths(srcDir)
+
+		// A processed book's recorded src_path stops holding audio once its
+		// run moved the files into the frozen completed directory (#593).
+		// Resolve them there, exactly as the reprocess path does, before
+		// treating the empty source as a missing-input failure. Only a
+		// path that is absent or holds no audio qualifies: a read failure
+		// keeps its cannot-read error, never a silent redirect.
+		var archived *archivedInputs
+		if len(inputPaths) == 0 && bookID > 0 && (readErr == nil || errors.Is(readErr, fs.ErrNotExist)) {
+			if resolved, record, ok := h.queuedFallbackInputs(r.Context(), bookID, srcDir, queueQue.CompletedDir); ok {
+				inputPaths = resolved
+				archived = record
 			}
-			for _, e := range entries {
-				if e.Type == "file" && audio.IsAudioFile(e.Name) {
-					inputPaths = append(inputPaths, e.Path)
-				}
-			}
-		} else if _, err := os.Stat(srcDir); err == nil && audio.IsAudioFile(srcDir) {
-			inputPaths = append(inputPaths, srcDir)
-		} else {
-			writeError(w, http.StatusBadRequest, fmt.Sprintf("cannot read src_dir %s: %v", srcDir, err))
-			return
 		}
 
 		if len(inputPaths) == 0 {
-			log.Printf("no audio files found in %s for book %d", srcDir, bookID)
-			continue
+			if readErr != nil {
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("cannot read src_dir %s: %v", srcDir, readErr))
+				return
+			}
+			// A directory that exists but holds no audio, and whose book has
+			// no inputs in the completed directory either, must reject the
+			// whole request. Skipping it returned 200 with zero jobs for
+			// that book, so the queue page cleared the selection as if the
+			// batch had been accepted. Keep the book-scoped log line: the
+			// 400 reaches the caller, not the server log.
+			log.Printf("no audio files found in %q for book %d", srcDir, bookID)
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("no audio files found in %s: the directory contains no .mp3, .m4a, or .m4b files", srcDir))
+			return
 		}
 
 		// Same checks QueueJob runs, before any insert: an unsupported
@@ -2030,7 +2241,7 @@ func (h *Handler) StartProcessing(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		items = append(items, queueBatchItem{BookID: bookID, SrcPaths: inputPaths})
+		items = append(items, queueBatchItem{BookID: bookID, SrcPaths: inputPaths, ArchivedInputs: archived})
 	}
 
 	// The batch is ONE transaction: every insert and the batch closure
@@ -2284,6 +2495,150 @@ func locateJobInputs(args jobArgs, completedDir string) (resolved []string, foun
 	return resolved, 0, foundCompleted, foundOriginal, missing, nil, nil
 }
 
+// sourceInputsBelongTo reports whether every recorded input was consumed
+// from srcDir: the file itself (single-file import) or a direct child of the
+// imported directory (readDirectory is top-level only). It binds a run's
+// history to the source the request names, so a run from a different source
+// cannot supply audio after books.src_path was edited or the caller passed
+// another directory.
+func sourceInputsBelongTo(srcPaths []string, srcDir string) bool {
+	if len(srcPaths) == 0 {
+		return false
+	}
+	src := filepath.Clean(srcDir)
+	for _, p := range srcPaths {
+		clean := filepath.Clean(p)
+		if clean != src && filepath.Clean(filepath.Dir(clean)) != src {
+			return false
+		}
+	}
+	return true
+}
+
+// verifyArchivedInputs re-verifies a frozen archive record: every recorded
+// input must resolve under its recorded root (no-follow) with its recorded
+// identity, at exactly the queued source path.
+func verifyArchivedInputs(ctx context.Context, record *archivedInputs, srcPaths []string) bool {
+	if record == nil || len(record.Inputs) == 0 || len(record.Inputs) != len(srcPaths) {
+		return false
+	}
+	for i := range record.Inputs {
+		in := record.Inputs[i]
+		if in.Identity == (audio.FileIdentity{}) {
+			return false
+		}
+		path, _, _, err := verifyMovedSourceContent(ctx, in, false)
+		if err != nil || filepath.Clean(path) != filepath.Clean(srcPaths[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// archivedJobInputs resolves a recorded run's frozen archive association.
+// present reports that the row was queued by the queue fallback; verified
+// reports that every recorded input still matches its root and identity. A
+// present-but-unverified record must be refused by the caller: falling back
+// to a basename match could accept a substituted file.
+func archivedJobInputs(ctx context.Context, args jobArgs) (paths []string, record *archivedInputs, present, verified bool) {
+	record = args.ArchivedInputs
+	if record == nil {
+		return nil, nil, false, false
+	}
+	if len(record.Inputs) != len(args.SrcPaths) || !verifyArchivedInputs(ctx, record, args.SrcPaths) {
+		return nil, record, true, false
+	}
+	return args.SrcPaths, record, true, true
+}
+
+// verifiedCompletedInput records a completed-directory entry as an archived
+// input: it resolves the entry under a rooted, no-follow handle, refuses a
+// symlink or non-regular file, and binds the CURRENT identity so the worker
+// re-checks the same file before the engine runs.
+func verifiedCompletedInput(ctx context.Context, root, base string) (movedSourceProvenance, string, bool) {
+	p := movedSourceProvenance{Root: root, Relative: base}
+	path, identity, _, err := verifyMovedSourceContent(ctx, p, false)
+	if err != nil {
+		return movedSourceProvenance{}, "", false
+	}
+	p.Identity = identity
+	return p, path, true
+}
+
+// queuedFallbackInputs resolves a queue request's inputs from the completed
+// directory recorded on the book's latest run, for a request whose source
+// path no longer holds audio because that run moved the files (#593).
+//
+// It answers only when the request names the book's OWN recorded source path
+// AND the history is bound to that source: an ordinary run must have consumed
+// its inputs from srcDir, and a run this fallback already queued must carry
+// the same source path. The returned record holds a rooted, identity-verified
+// location per input, so the worker re-checks the same files and a later
+// queue attempt for the same source reuses them instead of trusting a fresh
+// basename match. ok is false whenever any input cannot be verified at a
+// completed location, so the caller's missing-input path decides.
+func (h *Handler) queuedFallbackInputs(ctx context.Context, bookID int64, srcDir, liveCompletedDir string) (paths []string, record *archivedInputs, ok bool) {
+	var recorded string
+	if err := h.svc.DB.QueryRow("SELECT COALESCE(src_path, '') FROM books WHERE id = ?", bookID).Scan(&recorded); err != nil {
+		return nil, nil, false
+	}
+	if recorded == "" || filepath.Clean(recorded) != filepath.Clean(srcDir) {
+		return nil, nil, false
+	}
+	args, _, err := h.latestMergeJob(bookID)
+	if err != nil {
+		return nil, nil, false
+	}
+	// The same frozen-completed-directory rule as reprocess: the run's own
+	// value, with the live global only for a legacy row that predates the
+	// freeze (a post-cutover row with completion deliberately disabled keeps
+	// its frozen empty value).
+	completedDir := args.CompletedDir
+	if args.Snapshot == nil && completedDir == "" {
+		completedDir = strings.TrimSpace(liveCompletedDir)
+	}
+
+	if prior := args.ArchivedInputs; prior != nil {
+		// A run this fallback queued already carries its verified archive
+		// association. Reuse it only for the same source and while every
+		// recorded identity still matches. A failed check fails CLOSED: the
+		// worker persists a verified relocation after a successful run, and a
+		// fresh basename match here could re-pin a substituted file.
+		if filepath.Clean(prior.SourcePath) != filepath.Clean(srcDir) {
+			return nil, nil, false
+		}
+		if verifyArchivedInputs(ctx, prior, args.SrcPaths) {
+			return args.SrcPaths, prior, true
+		}
+		return nil, nil, false
+	}
+	if !sourceInputsBelongTo(args.SrcPaths, srcDir) {
+		return nil, nil, false
+	}
+
+	resolved, _, _, foundOriginal, missing, prov, provErr := locateJobInputs(args, completedDir)
+	if provErr != nil || len(missing) > 0 || len(resolved) == 0 || foundOriginal > 0 {
+		return nil, nil, false
+	}
+	if prov != nil {
+		return resolved, &archivedInputs{SourcePath: filepath.Clean(srcDir), Inputs: []movedSourceProvenance{*prov}}, true
+	}
+	if completedDir == "" {
+		return nil, nil, false
+	}
+	inputs := make([]movedSourceProvenance, 0, len(resolved))
+	verified := make([]string, 0, len(resolved))
+	for _, p := range resolved {
+		in, path, ok := verifiedCompletedInput(ctx, completedDir, filepath.Base(p))
+		if !ok {
+			return nil, nil, false
+		}
+		inputs = append(inputs, in)
+		verified = append(verified, path)
+	}
+	return verified, &archivedInputs{SourcePath: filepath.Clean(srcDir), Inputs: inputs}, true
+}
+
 // isLocatedInput reports whether path exists as a REGULAR FILE: a directory
 // in the completed dir named like a recorded input must not shadow the
 // original file (m4b-merge reads inputs as files), and a recorded path that
@@ -2356,7 +2711,25 @@ func (h *Handler) GetBookReprocess(w http.ResponseWriter, r *http.Request) {
 	// operator to restore it in the live directory would not satisfy a
 	// lookup that keeps searching the frozen one.
 	resp["completed_dir"] = completedDir
-	resolved, foundMoved, foundCompleted, foundOriginal, missing, _, _ := locateJobInputs(args, completedDir)
+	var resolved []string
+	var foundMoved, foundCompleted, foundOriginal int
+	var missing []string
+	if archivedPaths, _, present, verified := archivedJobInputs(r.Context(), args); present {
+		// A queue-fallback run's archived record is the authoritative
+		// association. A failed verification reports every recorded input
+		// missing; re-resolving the same names could accept a substituted
+		// file.
+		if verified {
+			resolved = archivedPaths
+			foundCompleted = len(archivedPaths)
+		} else {
+			for _, p := range args.SrcPaths {
+				missing = append(missing, filepath.Base(p))
+			}
+		}
+	} else {
+		resolved, foundMoved, foundCompleted, foundOriginal, missing, _, _ = locateJobInputs(args, completedDir)
+	}
 	found := len(resolved)
 	// The wire contract is an array (possibly empty), never null: the dialog
 	// reads missing.length directly.
@@ -2452,19 +2825,37 @@ func (h *Handler) StartReprocess(w http.ResponseWriter, r *http.Request) {
 	if args.Snapshot == nil && completedDir == "" && h.svc.Config != nil {
 		completedDir = strings.TrimSpace(h.svc.Config.Config().Directories.CompletedDir)
 	}
-	resolved, foundMoved, foundCompleted, _, missing, movedProvenance, provenanceErr := locateJobInputs(args, completedDir)
-	if provenanceErr != nil {
-		writeError(w, http.StatusBadRequest, "Moved source could not be verified: "+provenanceErr.Error())
-		return
-	}
-	if len(missing) > 0 {
-		locations := "in the recorded source paths"
-		if completedDir != "" {
-			locations = fmt.Sprintf("looked in %s and the recorded source paths", completedDir)
+	var resolved []string
+	var foundMoved, foundCompleted int
+	var missing []string
+	var movedProvenance *movedSourceProvenance
+	var archivedRecord *archivedInputs
+	if archivedPaths, record, present, verified := archivedJobInputs(r.Context(), args); present {
+		// A queue-fallback run's archived record is the authoritative
+		// association; carry it so the worker re-verifies the same files
+		// instead of consuming a basename match.
+		if !verified {
+			writeError(w, http.StatusBadRequest, "Archived input files could not be verified: the recorded files changed or are missing.")
+			return
 		}
-		writeError(w, http.StatusBadRequest, "Original input files not found: "+strings.Join(missing, ", ")+
-			" ("+locations+")")
-		return
+		resolved, archivedRecord = archivedPaths, record
+		foundCompleted = len(resolved)
+	} else {
+		var provenanceErr error
+		resolved, foundMoved, foundCompleted, _, missing, movedProvenance, provenanceErr = locateJobInputs(args, completedDir)
+		if provenanceErr != nil {
+			writeError(w, http.StatusBadRequest, "Moved source could not be verified: "+provenanceErr.Error())
+			return
+		}
+		if len(missing) > 0 {
+			locations := "in the recorded source paths"
+			if completedDir != "" {
+				locations = fmt.Sprintf("looked in %s and the recorded source paths", completedDir)
+			}
+			writeError(w, http.StatusBadRequest, "Original input files not found: "+strings.Join(missing, ", ")+
+				" ("+locations+")")
+			return
+		}
 	}
 
 	runOpts, ok := h.resolveDestination(w, req.OutputProfileID, req.OutputDir, req.PathFormat)
@@ -2474,6 +2865,7 @@ func (h *Handler) StartReprocess(w http.ResponseWriter, r *http.Request) {
 	if movedProvenance != nil {
 		runOpts.ReprocessInput = movedProvenance
 	}
+	runOpts.ArchivedInputs = archivedRecord
 	if !h.probeDestinations(w, runOpts) {
 		return
 	}
