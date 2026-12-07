@@ -561,15 +561,17 @@
 				{/each}
 			</div>
 			<div class="flex w-full flex-col gap-2 md:flex-row md:items-center md:w-auto">
-				<label class="inline-flex min-h-[44px] cursor-pointer items-center gap-2 whitespace-nowrap text-sm text-[var(--text)]">
-					<input
-						type="checkbox"
-						class="h-4 w-4 flex-shrink-0"
-						bind:checked={asinOnly}
-						aria-label={asinOnly ? 'Show all entries' : 'Filter to entries with a detected ASIN'}
-					/>
-					{asinOnly ? 'Show all' : 'ASIN only'}
-				</label>
+				{#if settings?.indexing_enabled === true}
+					<label class="inline-flex min-h-[44px] cursor-pointer items-center gap-2 whitespace-nowrap text-sm text-[var(--text)]">
+						<input
+							type="checkbox"
+							class="h-4 w-4 flex-shrink-0"
+							bind:checked={asinOnly}
+							aria-label={asinOnly ? 'Show all entries' : 'Filter to entries with a detected ASIN'}
+						/>
+						{asinOnly ? 'Show all' : 'ASIN only'}
+					</label>
+				{/if}
 				<input
 					bind:value={search}
 					type="search"

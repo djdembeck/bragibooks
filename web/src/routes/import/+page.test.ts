@@ -419,4 +419,27 @@ describe('import ASIN-detected filter', () => {
 		expect(asinCheckbox().checked).toBe(false);
 		expect(searchInput.value).toBe('');
 	});
+
+	it('hides the ASIN filter when indexing is off, so it cannot filter on absent evidence', async () => {
+		// The default settingsFixture has indexing_enabled: false, so the
+		// listing carries no ASIN evidence and the filter must not appear.
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return settingsFixture();
+			if (path.startsWith('/directories')) {
+				return {
+					path: '/in',
+					entries: [
+						{ name: 'book-a', type: 'dir', path: '/in/book-a', size: 0, mod_time: '2026-01-02T03:04:05Z' }
+					]
+				};
+			}
+			return {};
+		});
+		await mountPage();
+		expect(
+			target.querySelector(
+				'input[type="checkbox"][aria-label="Filter to entries with a detected ASIN"], input[type="checkbox"][aria-label="Show all entries"]'
+			)
+		).toBeNull();
+	});
 });
