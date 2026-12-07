@@ -11,6 +11,7 @@
 		AudiobookDBRelease,
 		Settings,
 		SourceASINEvidence,
+		SourceReleaseHints,
 		UpdateBookRequest,
 		BookMetadataOverrides,
 		BookMetadataResponse
@@ -31,6 +32,14 @@
 	import MissingReleaseNudge from './MissingReleaseNudge.svelte';
 	import { compareRuntimeDurations } from '#lib/runtimeComparison.js';
 	import { publisherName } from '#lib/publisher.js';
+	import {
+		pickClosestRelease,
+		positionFromText,
+		splitCreditNames,
+		releaseRuntimeMs as releaseRuntimeMsOf,
+		yearOf,
+		type ReleaseScoreInput
+	} from '#lib/releaseScoring.js';
 	import {
 		currentEvidence, evidenceBadge, evidenceComparison, comparisonMark, conflictingEvidenceFields, comparisonLabels, evidenceFieldLabels,
 		type EvidenceField, type MatchEvidenceReport
@@ -75,6 +84,7 @@
 		 *  title-selection prefer a record whose authors the source agrees
 		 *  with and keep author names out of the containment score. */
 		sourceAuthors: string[];
+		sourceReleaseHints?: SourceReleaseHints;
 		/** The composed catalog-search string from the source's embedded
 		 *  title, author, and narrator (title first). Empty when the source
 		 *  carries no title, so callers fall back to the filename-derived
@@ -123,9 +133,7 @@
 		detailLoaded: boolean;
 	}
 
-	/** Real metadata for the releases listed in the edition picker. Only the
-	 *  active focused book is populated; every request reuses the shared
-	 *  release cache. */
+	/** Release metadata shared by automatic matching and the focused pickers. */
 	interface EditionEntry {
 		release: AudiobookDBRelease | null;
 		loading: boolean;
@@ -155,14 +163,18 @@
 	// row after the delay. The queue resets on reload; a server-side
 	// queue is out of scope for this change.
 	const LOOKUP_CONCURRENCY = 3;
-	let lookupQueue: LookupQueue = createLookupQueue(LOOKUP_CONCURRENCY, {
+	const RELEASE_REQUEST_CONCURRENCY = 3;
+	const AUTO_RELEASE_REQUEST_BUDGET = 4;
+	const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+	const lookupQueue: LookupQueue = createLookupQueue(LOOKUP_CONCURRENCY, {
 		backoffMs: defaultBackoffMs,
-		sleep: (ms) => {
-			const { promise, resolve } = Promise.withResolvers<void>();
-			setTimeout(resolve, ms);
-			return promise;
-		}
+		sleep
 	});
+	let catalogCooldownUntil = 0;
+	let catalogCooldown: Promise<void> | undefined;
+	const catalogController = new AbortController();
+	const releaseWaiters: (() => void)[] = [];
+	let activeReleaseRequests = 0;
 	// Rows the operator has reviewed or acted on (a manual pick, an
 	// inclusion edit, or a removal). A reviewed row keeps its original
 	// place in the render order; the other rows reorder around it so
@@ -256,14 +268,14 @@
 		// Queued (the cap is full) or already counted: the queue runs the
 		// lookup when a slot frees (onAdmit) or the row is already
 		// running, so no second fetch starts. The callback is bound to
-		// the row's CURRENT object: an operator pick or a removal
-		// replaces the candidate, and a stale callback must not start an
-		// automatic lookup for a selection it no longer owns. A removed
+		// this row and selection generation: a pick supersedes it and a
+		// removal or reload can replace the row. A removed
 		// row's callback releases the admitted slot before returning
 		// (settle is a no-op for an already-forgotten id), so a removal
 		// during the 429 cooldown cannot strand the slot.
+		const seq = candidate.seq;
 		lookupQueue.onAdmit(id, () => {
-			if (candidates.find((c) => c.bookId === id) !== candidate) {
+			if (candidate.seq !== seq || candidates.find((c) => c.bookId === id) !== candidate) {
 				lookupQueue.settle(id);
 				return;
 			}
@@ -273,9 +285,16 @@
 
 	/** Starts one admitted lookup: fetch, then the 429 retry path. */
 	async function startLookup(candidate: MatchCandidate) {
-		const outcome = await autoMatch(candidate);
+		const run = autoMatch(candidate);
+		const seq = candidate.seq;
+		const outcome = await run;
 		if (!outcome.rateLimited) return;
+		if (candidate.seq !== seq) {
+			lookupQueue.settle(candidate.bookId);
+			return;
+		}
 		const paused = lookupQueue.pauseFor(candidate.bookId, outcome.retryAfterMs);
+		extendCatalogCooldown(lookupQueue.lastDelayMs() ?? 0);
 		if (!paused) {
 			// The attempt limit is reached: the row stays failed with the
 			// rate-limit message and remains retryable by hand.
@@ -291,7 +310,7 @@
 			// slot and run nothing instead of stranding it. settle is a
 			// no-op for an already-forgotten id, so a removal that already
 			// called forget leaves the queue clean.
-			if (candidates.find((c) => c.bookId === candidate.bookId) !== candidate) {
+			if (candidate.seq !== seq || candidates.find((c) => c.bookId === candidate.bookId) !== candidate) {
 				lookupQueue.settle(candidate.bookId);
 				return;
 			}
@@ -364,6 +383,8 @@
 	let searchResults = $state<AudiobookDBBook[]>([]);
 	let searchError = $state<CleanedAdbError | null>(null);
 	let searched = $state(false);
+	let changePanelBookId = $state<number | null>(null);
+	let expandedSearchBookId = $state<string | null>(null);
 	// Bumped whenever the search context resets (source switch) and for every
 	// new search: a request may only publish its outcome while still current.
 	let searchGeneration = 0;
@@ -644,6 +665,7 @@
 					evidence: book.match_evidence,
 					sourceAsin: book.source_asin ?? null,
 					sourceAuthors: book.source_authors ?? [],
+					sourceReleaseHints: book.source_release_hints,
 					catalogSearchQuery: book.catalog_search_query ?? '',
 					searchResults: [],
 					selectedBookId: null,
@@ -819,8 +841,7 @@
 				candidate.details = { book: null, release: null, detailLoaded: false };
 				const book = await getBookDetail(best.id);
 				if (supersededRun(candidate, seq)) return { rateLimited: false };
-				const releaseId = book.releases?.[0]?.id;
-				const release = releaseId ? await getReleaseDetail(releaseId) : null;
+				const release = await autoMatchRelease(candidate, book, seq);
 				if (supersededRun(candidate, seq)) return { rateLimited: false };
 				// The title path's book is ALWAYS the canonical detail (a
 				// fetch failure throws out of autoMatch, so it is not
@@ -851,6 +872,78 @@
 		} finally {
 			if (seq === candidate.seq) candidate.loading = false;
 		}
+	}
+
+	function releaseScoreSource(
+		candidate: MatchCandidate,
+		book: AudiobookDBBook
+	): Omit<ReleaseScoreInput, 'release'> | null {
+		const hints = candidate.sourceReleaseHints;
+		if (
+			!hints ||
+			!(hints.narrators?.length || hints.runtime_ms || hints.date || hints.publisher || hints.language || hints.volume)
+		) return null;
+		if (
+			candidate.sourceAuthors.length > 0 &&
+			hitHasKnownAuthors(book) &&
+			authorOverlap(candidate.sourceAuthors, book) === 0
+		) return null;
+		return {
+			sourceNarrators: hints.narrators ?? [],
+			sourceRuntimeMs: hints.runtime_ms ?? 0,
+			sourceDate: hints.date ?? '',
+			sourcePublisher: hints.publisher ?? '',
+			sourceLanguage: hints.language,
+			sourceVolume: hints.volume ?? 0
+		};
+	}
+
+	/** The scorer's answer for a multi-release book: the uniquely supported
+	 *  release (`best`, the automatic selection) and every release ranked
+	 *  closest-first (`rankedIds`, input order on ties) — the ranking drives
+	 *  the VISIBLE edition choices; the automatic selection stays on `best`.
+	 *  Null when a partial list cannot establish the ranking. */
+	function closestRelease(book: AudiobookDBBook, source: Omit<ReleaseScoreInput, 'release'>) {
+		const inputs: ReleaseScoreInput[] = [];
+		for (const option of book.releases) {
+			const release = editionDetails[option.id]?.release;
+			// A partial list cannot establish that a release is unique.
+			if (release?.id !== option.id) return null;
+			inputs.push({ ...source, release });
+		}
+		const { best, ranked } = pickClosestRelease(inputs);
+		return {
+			best: best ? editionDetails[best.id].release : null,
+			rankedIds: ranked.map((score) => score.id)
+		};
+	}
+
+	async function autoMatchRelease(candidate: MatchCandidate, book: AudiobookDBBook, seq: number) {
+		const single = selectReleaseId(book, null);
+		if (single) return getReleaseDetail(single);
+		if ((book.releases?.length ?? 0) < 2) return null;
+		const source = releaseScoreSource(candidate, book);
+		if (!source) return null;
+		let remaining = AUTO_RELEASE_REQUEST_BUDGET;
+		for (const option of book.releases) {
+			if (!releaseRequests.has(option.id) && --remaining < 0) return null;
+		}
+		// Only the title-gated book gets this budget. Stop on the first missing
+		// detail rather than guessing from the siblings that did load.
+		for (const option of book.releases) {
+			if (seq !== candidate.seq) return null;
+			try {
+				await getReleaseDetail(option.id);
+			} catch (e) {
+				// A 429 is not an optional-detail failure: rethrow it so the
+				// queue's bounded retry path (startLookup → pauseFor) owns the
+				// row instead of the row settling as a book-only match. Every
+				// other failure keeps the "Choose edition" fallback.
+				if (e instanceof ApiError && e.status === 429) throw e;
+				return null;
+			}
+		}
+		return closestRelease(book, source)?.best ?? null;
 	}
 
 	// Returns the best hit whose title is near-fully token-contained by (or
@@ -968,62 +1061,6 @@
 		for (const segment of trimmed.split(/:\s/)) {
 			const position = positionFromText(segment);
 			if (position !== null) return position;
-		}
-		return null;
-	}
-
-	/** Single position words a title or subtitle may spell out. */
-	const POSITION_WORDS: Record<string, number> = {
-		one: 1,
-		two: 2,
-		three: 3,
-		four: 4,
-		five: 5,
-		six: 6,
-		seven: 7,
-		eight: 8,
-		nine: 9,
-		ten: 10
-	};
-
-	/** Reads ONE position from a title or subtitle, in the forms real records
-	 *  use: `3`, `#3`, `Warlock 3`, `Book 3`, `Book Three`, `Volume 3`,
-	 *  `Volume Three`. A bare number is a position on its own; a WORD form
-	 *  (`one`…`ten`) needs its `book`/`volume`/`number` marker, so a word
-	 *  inside a title ("The Three-Body Problem") is not mistaken for a
-	 *  position. Scanning runs right to left, so the LAST assertion wins
-	 *  ("Warlock, Book 3" reads 3, "Book 3, Unabridged" reads nothing). A
-	 *  colon segment ("… Tigress 3: 24 Hours to Escape") is not scanned: its
-	 *  trailing number is subtitle content, not the position. The numeral
-	 *  keeps the 1-3-digit width coreSearchQuery uses: a 4-digit number is a
-	 *  year, not a position, so "Dune 2021" reads as no position. A range
-	 *  ("Books 1-3") asserts two positions, so it reads null and the gate
-	 *  never applies a single-number test to it. */
-	function positionFromText(text: string | null | undefined): number | null {
-		if (!text) return null;
-		// The subtitle boundary is ": " (a colon WITH a following space), so
-		// the colon inside "Carre: Starship" is part of the title. A
-		// stripped author credit leaves " : Starship …", whose leading
-		// separator would poison the read; trim it first.
-		const segment = (text.replace(/^\s*[-–—:]+/, '').split(/:\s/)[0] ?? text).trim();
-		// "#3" tokenizes as one token so the ordinal form is read as a unit;
-		// every other word/number token is alphanumeric.
-		const tokens = segment.toLowerCase().match(/#[0-9]{1,3}|[a-z0-9]+/g);
-		if (!tokens) return null;
-		// Right to left: the last assertion a record makes wins, so
-		// "Warlock, Book 3" reads 3 and "Book 3, Unabridged" reads none. A
-		// 4-digit number is a year (title content), not a position: the scan
-		// keeps looking past it.
-		for (let i = tokens.length - 1; i >= 0; i--) {
-			const token = tokens[i];
-			if (token.startsWith('#')) return parseInt(token.slice(1), 10);
-			if (token === 'book' || token === 'volume' || token === 'number') {
-				const value = tokens[i + 1];
-				if (!value) return null;
-				if (/^\d{1,3}$/.test(value)) return parseInt(value, 10);
-				return POSITION_WORDS[value] ?? null;
-			}
-			if (/^\d{1,3}$/.test(token)) return parseInt(token, 10);
 		}
 		return null;
 	}
@@ -1152,20 +1189,6 @@
 		return n;
 	}
 
-	/** Splits one author-credit tag into normalized names: `,`/`;`/`&`/
-	 *  `and` separators (the Go creditSeparator), whitespace-trimmed and
-	 *  lowercased. Mirrors the Go splitCreditNames so the TS overlap
-	 *  check and the Go projection agree on what a credit name is. */
-	function splitCreditNames(value: string): string[] {
-		const parts = value.split(/\s*(?:,|;|&|\band\b)\s*/i);
-		const out: string[] = [];
-		for (const part of parts) {
-			const name = part.trim().toLowerCase();
-			if (name && !out.includes(name)) out.push(name);
-		}
-		return out;
-	}
-
 	/** True when the hit carries at least one author credit: the hit HAS
 	 *  author data that can disagree with the source's, as opposed to no
 	 *  author data at all (which neither agrees nor conflicts). */
@@ -1215,6 +1238,35 @@
 		return releases.length === 1 ? releases[0].id : null;
 	}
 
+	function extendCatalogCooldown(ms: number) {
+		catalogCooldownUntil = Math.max(catalogCooldownUntil, performance.now() + ms);
+	}
+
+	async function waitForCatalogCooldown() {
+		while (catalogCooldownUntil > performance.now()) {
+			await sleep(Math.ceil(catalogCooldownUntil - performance.now()));
+		}
+	}
+
+	async function getCatalog<T>(path: string): Promise<T> {
+		const { signal } = catalogController;
+		while (!signal.aborted && catalogCooldownUntil > performance.now()) {
+			catalogCooldown ??= waitForCatalogCooldown().finally(() => { catalogCooldown = undefined; });
+			await catalogCooldown;
+		}
+		signal.throwIfAborted();
+		try {
+			return await get<T>(path, { signal });
+		} catch (e) {
+			if (e instanceof ApiError && e.status === 429) {
+				// Pause immediately, before a freed request slot can start more
+				// work. The row retry queue can extend this for later attempts.
+				extendCatalogCooldown(e.retryAfterMs ? Math.min(e.retryAfterMs, 60_000) : defaultBackoffMs(0));
+			}
+			throw e;
+		}
+	}
+
 	/** Resolves an ASIN to its catalog book. Returns null ONLY for a 404
 	 *  (the ASIN is not in the catalog, so the title search is the next
 	 *  honest attempt); every other failure is re-thrown, because a 429,
@@ -1222,7 +1274,7 @@
 	 *  into a title guess. */
 	async function searchByASIN(asin: string): Promise<AudiobookDBBook | null> {
 		try {
-			return await get<AudiobookDBBook>(`/search/by-asin/${encodeURIComponent(asin)}`);
+			return await getCatalog<AudiobookDBBook>(`/search/by-asin/${encodeURIComponent(asin)}`);
 		} catch (e) {
 			// The status decides the fallback: 404 means "not in the
 			// catalog", so the title search is the next honest attempt.
@@ -1235,7 +1287,7 @@
 
 	async function searchBooks(query: string): Promise<AudiobookDBBook[]> {
 		if (!query.trim()) return [];
-		const response = await get<SearchResponse>(
+		const response = await getCatalog<SearchResponse>(
 			`/search?query=${encodeURIComponent(query.trim())}&types=books&take=10`
 		);
 		return (response.results || [])
@@ -1248,7 +1300,7 @@
 	function getBookDetail(bookId: string): Promise<AudiobookDBBook> {
 		const cached = bookRequests.get(bookId);
 		if (cached) return cached;
-		const request = get<AudiobookDBBook>(
+		const request = getCatalog<AudiobookDBBook>(
 			`/search/books/${bookId}?include=releases,people,series,images,external,genres`
 		);
 		bookRequests.set(bookId, request);
@@ -1258,21 +1310,46 @@
 		return request;
 	}
 
+	async function fetchRelease(releaseId: string): Promise<AudiobookDBRelease> {
+		if (activeReleaseRequests < RELEASE_REQUEST_CONCURRENCY) {
+			activeReleaseRequests++;
+		} else {
+			await new Promise<void>((resume) => releaseWaiters.push(resume));
+		}
+		try {
+			return await getCatalog<AudiobookDBRelease>(
+				`/search/releases/${releaseId}?include=book,chapterDetail,external,images,language,people,publishers`
+			);
+		} finally {
+			// Hand the slot directly to the next request so it stays reserved
+			// while that request rechecks the shared cooldown.
+			const next = releaseWaiters.shift();
+			if (next) next();
+			else activeReleaseRequests--;
+		}
+	}
+
 	function getReleaseDetail(releaseId: string): Promise<AudiobookDBRelease> {
 		const cached = releaseRequests.get(releaseId);
 		if (cached) return cached;
-		const request = get<AudiobookDBRelease>(
-			`/search/releases/${releaseId}?include=book,chapterDetail,external,images,language,people,publishers`
+		editionDetails[releaseId] = { release: null, loading: true, error: null };
+		const request = fetchRelease(releaseId).then(
+			(release) => {
+				editionDetails[releaseId] = { release, loading: false, error: null };
+				return release;
+			},
+			(e) => {
+				releaseRequests.delete(releaseId);
+				editionDetails[releaseId] = { release: null, loading: false, error: toCleanedError(e) };
+				throw e;
+			}
 		);
 		releaseRequests.set(releaseId, request);
-		void request.catch(() => {
-			if (releaseRequests.get(releaseId) === request) releaseRequests.delete(releaseId);
-		});
 		return request;
 	}
 
-	/** Load an option's real metadata once per page. Only first-release
-	 *  details are fetched here; other editions wait for focused review.
+	/** Load an option's canonical book and its sole release, if any.
+	 *  Multi-release options use the shared details only when available.
 	 *  A failed entry stays cached until the option is explicitly retried
 	 *  (reopening the picker or its retry control). */
 	function hydrateBook(bookId: string, allowRetry = false) {
@@ -1285,7 +1362,7 @@
 				// The book comes from getBookDetail (the `external` include),
 				// so a successful hydration is canonical: detailLoaded true.
 				const book = await getBookDetail(bookId);
-				const releaseId = book.releases?.[0]?.id;
+				const releaseId = selectReleaseId(book, null);
 				const release = releaseId ? await getReleaseDetail(releaseId) : null;
 				// A selection or edition change may have published newer,
 				// authoritative metadata while this request was in flight.
@@ -1312,40 +1389,27 @@
 		hydrateBook(bookId, true);
 	}
 
-	/** Edition-picker metadata is scoped to the active book and fetched only
-	 *  when that book actually has multiple releases. All successful requests
-	 *  reuse the shared release promise cache. */
 	function hydrateEditions(releases: { id: string }[]) {
 		for (const option of releases) {
-			const existing = editionDetails[option.id];
-			if (existing?.loading || (existing && !existing.error)) continue;
-			editionDetails[option.id] = { release: null, loading: true, error: null };
-			void (async () => {
-				try {
-					const release = await getReleaseDetail(option.id);
-					editionDetails[option.id] = { release, loading: false, error: null };
-				} catch (e) {
-					editionDetails[option.id] = {
-						release: null,
-						loading: false,
-						error: toCleanedError(e)
-					};
-				}
-			})();
+			if (releaseRequests.has(option.id)) continue;
+			// The shared detail entry exposes failures and allows the picker
+			// to retry on reopen or on an explicit edition selection.
+			void getReleaseDetail(option.id).catch(() => {});
 		}
 	}
 
-	// Load edition labels for the focused book only — never for every source
-	// in the batch. Reads no edition state reactively, so updates cannot
-	// retrigger this effect.
 	$effect(() => {
-		if (mode !== 'focused') return;
-		const book = active?.details.book;
-		if (!book || (book.releases?.length ?? 0) < 2) {
-			return;
-		}
-		const releases = book.releases.map((option) => ({ id: option.id }));
-		untrack(() => hydrateEditions(releases));
+		if (mode !== 'focused' || active?.bookId !== changePanelBookId) return;
+		const releases = active?.details.book?.releases;
+		if (releases && releases.length > 1) untrack(() => hydrateEditions(releases));
+	});
+
+	$effect(() => {
+		if (mode !== 'focused' || !active || !expandedSearchBookId) return;
+		const hit = searchResults.find((result) => result.id === expandedSearchBookId);
+		if (!hit) return;
+		const releases = optionBook(active, hit).releases;
+		if (releases && releases.length > 1) untrack(() => hydrateEditions(releases));
 	});
 
 	// ── Selection + edition changes (race-guarded) ─────────────
@@ -1361,7 +1425,8 @@
 		candidate: MatchCandidate,
 		bookId: string,
 		manual: boolean,
-		include = manual
+		include = manual,
+		releaseId?: string | null
 	) {
 		// A save in flight preflights and builds payloads from the current
 		// selection; swapping the selection mid-save would let the preflight
@@ -1382,7 +1447,9 @@
 			candidate.selectedBookId === bookId &&
 			candidate.details.detailLoaded &&
 			!candidate.error &&
-			!candidate.releaseError;
+			!candidate.releaseError &&
+			!candidate.releaseLoading &&
+			(releaseId == null || releaseId === candidate.selectedReleaseId);
 		if (sameLoaded) {
 			const book = candidate.details.book;
 			if (book) {
@@ -1478,15 +1545,10 @@
 				detailLoaded = true;
 			}
 			if (seq !== candidate.seq) return;
-			let releaseId = book.releases?.[0]?.id ?? null;
-			if (keepReleaseId && book.releases?.some((option) => option.id === keepReleaseId)) {
-				releaseId = keepReleaseId;
-			}
-			const release = releaseId
-				? hydrated?.release?.id === releaseId
-					? hydrated.release
-					: await getReleaseDetail(releaseId)
-				: null;
+			const nextReleaseId = releaseId && book.releases?.some((option) => option.id === releaseId)
+				? releaseId
+				: selectReleaseId(book, keepReleaseId);
+			const release = nextReleaseId ? await getReleaseDetail(nextReleaseId) : null;
 			if (seq !== candidate.seq) return;
 			candidate.details = { book, release, detailLoaded };
 			candidate.selectedReleaseId = release?.id ?? null;
@@ -1524,7 +1586,10 @@
 					// previous selection) restores the prior selection: show
 					// a row message so the rollback is not silent. A Verify
 					// of the SAME book re-fetches and quietly restores.
-					if (bookId !== priorSelection.selectedBookId) {
+					if (
+						bookId !== priorSelection.selectedBookId ||
+						(releaseId != null && releaseId !== priorSelection.selectedReleaseId)
+					) {
 						candidate.pickNotice =
 							'Could not load the selected edition; the previous selection was kept.';
 					}
@@ -1567,7 +1632,6 @@
 			const book = candidate.details.book;
 			const detailLoaded = candidate.details.detailLoaded;
 			candidate.details = { book, release, detailLoaded };
-			editionDetails[releaseId] = { release, loading: false, error: null };
 			// The selected book's option metadata follows the chosen edition.
 			// Carry the book's OWN detailLoaded: the book may be the by-ASIN
 			// fallback hit (unverified), which this write would otherwise
@@ -1660,6 +1724,8 @@
 		const id = activeId;
 		untrack(() => {
 			searchGeneration += 1;
+			changePanelBookId = null;
+			expandedSearchBookId = null;
 			searching = false;
 			searched = false;
 			searchedQuery = '';
@@ -1675,6 +1741,7 @@
 		const query = searchFormQuery.trim();
 		if (!active || !query || searching) return;
 		const generation = ++searchGeneration;
+		expandedSearchBookId = null;
 		searchedQuery = query;
 		searching = true;
 		searchError = null;
@@ -1695,12 +1762,17 @@
 		}
 	}
 
-	function pickSearchResult(book: AudiobookDBBook) {
-		if (!active) return;
-		// A save in flight preflights from the current selection; a pick
-		// mid-save would desync the book/release the batch writes.
-		if (saving || removingMany) return;
-		void selectResult(active, book.id, true);
+	function toggleSearchEditions(bookId: string) {
+		expandedSearchBookId = expandedSearchBookId === bookId ? null : bookId;
+	}
+
+	function pickSearchResult(book: AudiobookDBBook, releaseId: string | null) {
+		const candidate = active;
+		if (!candidate || saving || removingMany) return;
+		void selectResult(candidate, book.id, true, true, releaseId).then(async () => {
+			await tick();
+			focusEditionPicker(candidate, book.id);
+		});
 	}
 
 	// ── Remove flow (two-step confirm/cancel) ──────────────────
@@ -1980,11 +2052,11 @@
 			.join(', ');
 	}
 
+	// The shared scorer's runtime read, wrapped for the page's nullable
+	// release values (the rule lives in releaseScoring.ts).
 	function releaseRuntimeMs(release: AudiobookDBRelease | null): number {
 		if (!release) return 0;
-		if (release.runtimeLengthMs) return release.runtimeLengthMs;
-		if (release.runtimeLengthSec) return release.runtimeLengthSec * 1000;
-		return 0;
+		return releaseRuntimeMsOf(release);
 	}
 
 	function runtimeLabel(ms: number): string {
@@ -1994,12 +2066,6 @@
 		const m = minutes % 60;
 		if (h <= 0) return `${m}m`;
 		return m ? `${h}h ${m}m` : `${h}h`;
-	}
-
-	function yearOf(value: string | null | undefined): string {
-		if (!value) return '';
-		const date = new Date(value);
-		return Number.isNaN(date.getTime()) ? '' : String(date.getUTCFullYear());
 	}
 
 	function dateLabel(value: string | null | undefined): string {
@@ -2233,6 +2299,8 @@
 	// leaving them to consume the server's shared preview slots.
 	const activePreviewControllers = new Set<AbortController>();
 	onDestroy(() => {
+		lookupQueue.reset();
+		catalogController.abort();
 		for (const entry of previewTimers.values()) clearTimeout(entry.timer);
 		previewTimers.clear();
 		for (const controller of activePreviewControllers) controller.abort();
@@ -2826,16 +2894,30 @@
 
 	// ── Rich option metadata (hydrated, cached) ────────────────
 
-	function optionMeta(bookId: string, hit: AudiobookDBBook) {
-		const entry = hydration[bookId];
-		const book = entry?.book ?? hit;
-		const release = entry?.release ?? null;
+	function optionBook(candidate: MatchCandidate, hit: AudiobookDBBook): AudiobookDBBook {
+		const selected = candidate.details.book;
+		return hydration[hit.id]?.book ?? (selected?.id === hit.id ? selected : hit);
+	}
+
+	function optionMeta(candidate: MatchCandidate, hit: AudiobookDBBook) {
+		const entry = hydration[hit.id];
+		const book = optionBook(candidate, hit);
+		const editionCount = book.releases?.length ?? 0;
+		const source = editionCount > 1 ? releaseScoreSource(candidate, book) : null;
+		const scored = editionCount > 1 ? (source ? closestRelease(book, source) : null) : null;
+		// The scorer's `best` is the only edition suggestion a multi-release
+		// book may carry: the hydration cache is shared across sources, so an
+		// unscored multi-release book must not suggest a release another
+		// source selected (it would ride along on a book-level pick without
+		// edition evidence). A single-release book keeps the entry's release.
+		const release = scored ? scored.best : editionCount > 1 ? null : entry?.release ?? null;
 		const authors = roleNames(book, release, 'author');
-		const narrators = roleNames(book, release, 'narrator');
-		const runtime = runtimeLabel(releaseRuntimeMs(release));
+		const narrators = editionCount > 1 ? '' : roleNames(book, release, 'narrator');
+		const runtime = editionCount > 1 ? '' : runtimeLabel(releaseRuntimeMs(release));
 		const disambiguation = book.disambiguation || hit.disambiguation || '';
-		const editionTitle =
-			release?.title && book.title && release.title !== book.title ? release.title : '';
+		const editionTitle = release && editionCount > 1
+			? `Closest edition: ${editionOptionLabel(release, book.title)}`
+			: release?.title && release.title !== book.title ? release.title : '';
 		const edition = [editionTitle, disambiguation].filter(Boolean).join(' · ');
 		const state: 'loading' | 'error' | 'ready' = entry
 			? entry.loading
@@ -2844,7 +2926,34 @@
 					? 'error'
 					: 'ready'
 			: 'loading';
-		return { authors, narrators, runtime, edition, state };
+		// The book-level "selected" flag reflects the active selection, not the
+		// scorer's closest edition: a multi-release book selected with an edition
+		// the scorer does not rank first (including an ASIN-resolved edition) is
+		// still the active, savable selection. The edition comparison belongs to
+		// the edition drill-down list, which marks the exact chosen release.
+		const selected = candidate.selectedBookId === hit.id;
+		// The VISIBLE edition choices order closest-first: the ranking from the
+		// scorer when it could run, the book's own order when it could not
+		// (no source hints, a partial detail list). The ranking is read from
+		// the scorer's ranked ids — every input release was scored, so the
+		// ranked set IS the release set — not from the hydrated book object,
+		// which may hold a stale release order. Automatic selection stays on
+		// `best` (releaseId), which the ranking never rewrites.
+		const rankedIds = scored?.rankedIds;
+		const editions = rankedIds
+			? rankedIds
+					.map((id) => book.releases.find((option) => option.id === id))
+					.filter((option): option is AudiobookDBBook['releases'][number] => option != null)
+			: book.releases;
+		return { book, releaseId: release?.id ?? null, editionCount, selected, authors, narrators, runtime, edition, state, editions };
+	}
+
+	/** The VISIBLE edition choices of a book: the scorer's ranking
+	 *  (closest-first, via optionMeta's `editions`) when it ran, otherwise the
+	 *  book's own release order. The automatic selection stays on the scorer's
+	 *  `best`; this order only changes what the operator SEES first. */
+	function rankedEditions(candidate: MatchCandidate, book: AudiobookDBBook): AudiobookDBBook['releases'] {
+		return optionMeta(candidate, book).editions;
 	}
 
 	/** Edition labels lead with what actually distinguishes releases: narrator,
@@ -2857,17 +2966,15 @@
 		const parts: string[] = [];
 		if (title && title !== bookTitle) parts.push(title);
 		if (release) {
+			if (release.subtitle && release.subtitle !== title) parts.push(release.subtitle);
 			const narrators = roleNames(null, release, 'narrator');
 			const runtime = runtimeLabel(releaseRuntimeMs(release));
 			const released = dateLabel(release.releaseDate);
 			if (narrators) parts.push(narrators);
 			if (runtime) parts.push(runtime);
 			if (released) parts.push(released);
-			// Publisher only helps when no stronger differentiator exists.
 			const publisher = publisherName(release);
-			if (!narrators && !runtime && !released && publisher) {
-				parts.push(publisher);
-			}
+			if (publisher) parts.push(publisher);
 		}
 		const state: 'loading' | 'error' | 'ready' = !entry
 			? 'loading'
@@ -2917,9 +3024,41 @@
 		pickerIndex = -1;
 	}
 
-	function pickResult(candidate: MatchCandidate, book: AudiobookDBBook) {
+	function focusEditionPicker(candidate: MatchCandidate, bookId: string): boolean {
+		if (mode !== 'focused' || active !== candidate || candidate.selectedBookId !== bookId || candidate.selectedReleaseId) return false;
+		const picker = document.getElementById(`match-edition-${candidate.bookId}`);
+		if (!picker) return false;
+		const panel = picker.closest('details');
+		if (panel) panel.open = true;
+		picker.focus();
+		return true;
+	}
+
+	/** The edition a BOOK-level pick passes: the operator's current edition
+	 *  when this book is already selected AND holds one (a re-pick of the
+	 *  loaded record keeps their chosen edition — the scorer's closest
+	 *  suggestion is not an edition choice the operator made, and passing it
+	 *  would silently reset their selection). A selected book with NO edition
+	 *  applies the suggestion instead: keeping none (passing null) would take
+	 *  the sameLoaded fast path and leave Save blocked on a book the operator
+	 *  picked without an edition. Otherwise the scorer's closest edition.
+	 *  Explicit edition actions pass their own release and never go through
+	 *  this. */
+	function bookPickReleaseId(candidate: MatchCandidate, bookId: string, suggestedReleaseId: string | null): string | null {
+		// A book is "already selected" when it holds the row's selection. The
+		// details.book check is NOT part of it: a by-ASIN pick caches the hit
+		// with details.book null, and the row still holds its edition.
+		if (candidate.selectedBookId === bookId && candidate.selectedReleaseId) {
+			return candidate.selectedReleaseId;
+		}
+		return suggestedReleaseId;
+	}
+
+	function pickResult(candidate: MatchCandidate, book: AudiobookDBBook, releaseId: string | null) {
 		const triggerId = `match-picker-trigger-${candidate.bookId}`;
-		void selectResult(candidate, book.id, true).finally(() => {
+		void selectResult(candidate, book.id, true, true, releaseId).then(async () => {
+			await tick();
+			if (focusEditionPicker(candidate, book.id)) return;
 			const trigger = document.getElementById(triggerId);
 			if (trigger instanceof HTMLButtonElement) trigger.focus();
 		});
@@ -2959,7 +3098,8 @@
 				event.preventDefault();
 				if (pickerCandidateId === candidate.bookId) {
 					if (pickerIndex >= 0 && pickerIndex < candidate.searchResults.length) {
-						pickResult(candidate, candidate.searchResults[pickerIndex]);
+						const book = candidate.searchResults[pickerIndex];
+						pickResult(candidate, book, bookPickReleaseId(candidate, book.id, optionMeta(candidate, book).releaseId));
 					}
 				} else {
 					openPicker(candidate);
@@ -4073,7 +4213,15 @@
 						</div>
 					{/if}
 						{#key c.bookId}
-						<details class="match__change" open={!c.details.book || !!c.error || !!c.releaseError} ontoggle={(e) => { if (!e.currentTarget.open) closePicker(); }}>
+						<details
+							class="match__change"
+							open={!c.details.book || !!c.error || !!c.releaseError || changePanelBookId === c.bookId}
+							ontoggle={(e) => {
+								if (active?.bookId !== c.bookId) return;
+								changePanelBookId = e.currentTarget.open ? c.bookId : null;
+								if (!e.currentTarget.open) closePicker();
+							}}
+						>
 							<summary>Change catalog match or edition</summary>
 							{#if c.releaseError}
 								<div class="match__edition-error" role="alert">
@@ -4096,7 +4244,7 @@
 										{#if !c.selectedReleaseId}
 											<option value="">Choose an edition</option>
 										{/if}
-										{#each book.releases as option (option.id)}
+										{#each rankedEditions(c, book) as option (option.id)}
 											<option value={option.id}>{editionOptionLabel(option, book.title)}</option>
 										{/each}
 									</select>
@@ -4152,7 +4300,7 @@
 											aria-label="Catalog records for {stripExtension(c.title)}"
 										>
 											{#each c.searchResults as result, i (result.id)}
-												{@const meta = optionMeta(result.id, result)}
+												{@const meta = optionMeta(c, result)}
 												{@const rCover = pickCover(result.images) || hitCoverUrl(result.image, 'small')}
 												{@const rYear = yearOf(result.originallyPublishedAt)}
 												<li role="presentation">
@@ -4160,12 +4308,12 @@
 														type="button"
 														role="option"
 														tabindex="-1"
-														aria-selected={result.id === c.selectedBookId}
+														aria-selected={meta.selected}
 														id="match-opt-{c.bookId}-{i}"
 														class="match-picker__row"
 														class:match-picker__row--active={i === pickerIndex}
-														class:match-picker__row--selected={result.id === c.selectedBookId}
-														onclick={() => pickResult(c, result)}
+														class:match-picker__row--selected={meta.selected}
+														onclick={() => pickResult(c, result, bookPickReleaseId(c, result.id, meta.releaseId))}
 														onmousemove={() => movePickerIndex(i)}
 													>
 														{#if rCover}
@@ -4186,13 +4334,15 @@
 														<span class="match-picker__body">
 															<span class="match-picker__row-title">
 																{result.title}
-																{#if result.id === c.selectedBookId}
+																{#if meta.selected}
 																	<span class="match-picker__mark">selected</span>
 																{/if}
 															</span>
-															<span class="match-picker__row-sub">
+															<span class="match-picker__row-sub" class:match-picker__row-edition--wrap={meta.editionCount > 1}>
 																{meta.authors || 'Unknown author'}
-																{#if meta.state === 'loading'}
+																{#if meta.editionCount > 1}
+																	· {meta.editionCount} editions{#if !meta.releaseId} · Choose edition{/if}
+																{:else if meta.state === 'loading'}
 																	· loading details…
 																{:else if meta.state === 'error'}
 																	· details unavailable
@@ -4201,7 +4351,7 @@
 																{:else}
 																	· no narrator listed
 																{/if}
-																{#if meta.state === 'ready'}
+																{#if meta.editionCount < 2 && meta.state === 'ready'}
 																	{#if meta.runtime}
 																		· {meta.runtime}
 																	{:else}
@@ -4210,7 +4360,7 @@
 																{/if}
 															</span>
 															{#if meta.edition}
-																<span class="match-picker__row-edition">
+																<span class="match-picker__row-edition" class:match-picker__row-edition--wrap={meta.editionCount > 1}>
 																	{meta.edition}
 																</span>
 															{/if}
@@ -4273,18 +4423,21 @@
 								</p>
 								<ul class="match__hits">
 									{#each searchResults as result (result.id)}
-										{@const meta = optionMeta(result.id, result)}
+										{@const meta = optionMeta(c, result)}
+										{@const hasSiblings = meta.editionCount > 1}
+										{@const chooseEdition = hasSiblings && !meta.releaseId && !(meta.selected && c.selectedReleaseId)}
+										{@const expanded = expandedSearchBookId === result.id}
 										{@const rCover = pickCover(result.images) || hitCoverUrl(result.image, 'small')}
-										{@const rYear = yearOf(result.originallyPublishedAt)}
+										{@const rYear = hasSiblings ? '' : yearOf(result.originallyPublishedAt)}
 										<li>
 											<button
 												type="button"
 												class="match__hit"
-												class:match__hit--selected={
-													c.details.book?.id === result.id || c.selectedBookId === result.id
-												}
+												class:match__hit--selected={meta.selected && !chooseEdition}
+												aria-expanded={chooseEdition ? expanded : undefined}
+												aria-controls={chooseEdition && expanded ? `search-editions-${result.id}` : undefined}
 												disabled={saving || removingMany}
-												onclick={() => pickSearchResult(result)}
+												onclick={() => chooseEdition ? toggleSearchEditions(result.id) : pickSearchResult(result, bookPickReleaseId(c, result.id, meta.releaseId))}
 											>
 												{#if rCover}
 													<img
@@ -4304,7 +4457,7 @@
 												<span class="match-picker__body">
 													<span class="match-picker__row-title">
 														{result.title}
-														{#if c.details.book?.id === result.id || c.selectedBookId === result.id}
+														{#if meta.selected}
 															<span class="match-picker__mark">selected</span>
 														{/if}
 													</span>
@@ -4319,7 +4472,7 @@
 														{:else}
 															· no narrator listed
 														{/if}
-														{#if meta.state === 'ready'}
+														{#if meta.editionCount < 2 && meta.state === 'ready'}
 															{#if meta.runtime}
 																· {meta.runtime}
 															{:else}
@@ -4328,14 +4481,45 @@
 														{/if}
 													</span>
 													{#if meta.edition}
-														<span class="match-picker__row-edition">{meta.edition}</span>
+														<span class="match-picker__row-edition" class:match-picker__row-edition--wrap={meta.editionCount > 1}>{meta.edition}</span>
 													{/if}
 												</span>
 												{#if rYear}
 													<span class="match-picker__year">{rYear}</span>
 												{/if}
-												<span class="match__hit-btn">Select</span>
+												<span class="match__hit-btn">{chooseEdition ? 'Choose edition' : 'Select'}</span>
 											</button>
+											{#if hasSiblings && !chooseEdition}
+												<button
+													type="button"
+													class="match__text-action match__hit-edition-toggle"
+aria-expanded={expanded}
+														aria-controls={expanded ? `search-editions-${result.id}` : undefined}
+														aria-label="{expanded ? 'Hide' : 'Show'} {meta.editionCount} editions of {result.title}"
+														onclick={() => toggleSearchEditions(result.id)}
+												>
+													{expanded ? 'Hide' : 'Show'} {meta.editionCount} editions
+												</button>
+											{/if}
+											{#if hasSiblings && expanded}
+												<ul id="search-editions-{result.id}" class="match__hit-editions" aria-label="Editions of {result.title}">
+													{#each meta.editions as option (option.id)}
+														{@const editionSelected = c.selectedBookId === result.id && c.selectedReleaseId === option.id}
+														<li>
+															<button
+																type="button"
+																class="match__hit match__hit-edition"
+																class:match__hit--selected={editionSelected}
+																disabled={saving || removingMany}
+																onclick={() => pickSearchResult(result, option.id)}
+															>
+																{editionOptionLabel(option, meta.book.title)}
+																{#if editionSelected}<span class="match-picker__mark">selected</span>{/if}
+															</button>
+														</li>
+													{/each}
+												</ul>
+											{/if}
 										</li>
 									{/each}
 								</ul>
@@ -5710,6 +5894,11 @@
 		white-space: nowrap;
 	}
 
+	.match-picker__row-edition--wrap {
+		white-space: normal;
+		overflow-wrap: anywhere;
+	}
+
 	.match-picker__year {
 		font-size: 11.5px;
 		color: var(--m-muted);
@@ -5831,6 +6020,25 @@
 
 	.match__hit:hover .match__hit-btn {
 		text-decoration: underline;
+	}
+
+	.match__hit-edition-toggle {
+		margin-left: 8px;
+		min-height: 32px;
+	}
+
+	.match__hit-editions {
+		list-style: none;
+		margin: 0 0 4px 18px;
+		padding: 0;
+	}
+
+	.match__hit-edition {
+		min-height: 44px;
+		align-items: center;
+		justify-content: space-between;
+		font-size: 13px;
+		overflow-wrap: anywhere;
 	}
 
 	.match__hydration {

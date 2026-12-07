@@ -342,6 +342,9 @@
 		if (settings.metadata_extra_atoms != null && !['', 'preserve', 'clear'].includes(settings.metadata_extra_atoms)) {
 			return `Unsupported extra-atoms policy “${settings.metadata_extra_atoms}”.`;
 		}
+		if (settings.cover_resolution && !['original', 'detail', 'large', 'medium', 'small'].includes(settings.cover_resolution)) {
+			return `Unsupported cover resolution “${settings.cover_resolution}”.`;
+		}
 		return null;
 	}
 
@@ -386,6 +389,7 @@
 	const extraPinned = $derived(!!settings?.metadata_extra_atoms_pinned);
 	const fileModePinned = $derived(!!settings?.file_mode_pinned);
 	const chapterPolicy = $derived(settings?.metadata_chapters || 'write');
+	const coverResolutionPinned = $derived(!!settings?.cover_resolution_pinned);
 	function fieldChecked(field: string): boolean {
 		return selectionDefault || selectedFields.includes(field);
 	}
@@ -503,6 +507,13 @@
 				settings.m4b_merge_version = updated.m4b_merge_version;
 				settings.file_mode = updated.file_mode ?? settings.file_mode;
 				settings.file_mode_pinned = updated.file_mode_pinned ?? settings.file_mode_pinned;
+				// A page left open across a restart with
+				// PROCESSING_COVER_RESOLUTION set would otherwise keep
+				// showing the value it submitted in an enabled selector:
+				// copy both cover fields from the server's saved truth,
+				// like the file-mode pair above.
+				settings.cover_resolution = updated.cover_resolution ?? settings.cover_resolution;
+				settings.cover_resolution_pinned = updated.cover_resolution_pinned ?? settings.cover_resolution_pinned;
 				settings.audiobookdb_api_key_set = updated.audiobookdb_api_key_set;
 				settings.audiobookdb_api_key_env_managed = updated.audiobookdb_api_key_env_managed;
 				settings.audiobookdb_api_key_status = updated.audiobookdb_api_key_status ?? null;
@@ -1399,6 +1410,31 @@
 								supported — the engine reports an explicit error.
 							</p>
 						</fieldset>
+						<div class="settings-field col-span-full">
+							<label for="cover_resolution" class="settings-label">Cover art</label>
+							<select id="cover_resolution" bind:value={settings.cover_resolution} disabled={coverResolutionPinned}>
+								<option value="original">Original — full resolution (default)</option>
+								<option value="detail">Detail — 1200px</option>
+								<option value="large">Large — 768px</option>
+								<option value="medium">Medium — 384px</option>
+								<option value="small">Small — 192px</option>
+							</select>
+							<p class="settings-help">
+								The resolution of the cover embedded into the finished file,
+								fetched from AudiobookDB when the book is matched. Original
+								embeds the full-resolution artwork; the others use the
+								catalog's matching derivative. The choice applies when a book
+								is matched. Re-match an already-matched book to apply a new
+								choice. Saving metadata does not re-fetch the cover, and
+								already-queued jobs keep the cover they were captured with.
+							</p>
+							{#if coverResolutionPinned}
+								<p class="settings-help">
+									This setting is set by the deployment
+									(PROCESSING_COVER_RESOLUTION) and cannot be changed here.
+								</p>
+							{/if}
+						</div>
 						{#if !selectionDefault && selectedFields.length === 0}
 							<p class="settings-help">
 								Nothing is selected: processing will not touch embedded tags,

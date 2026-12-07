@@ -49,6 +49,51 @@ const (
 	ChaptersPolicyValuePreserve = "preserve"
 )
 
+// Cover resolution vocabulary: the resolution of the catalog cover embedded
+// into the output. "original" (the default) embeds the full-resolution
+// AudiobookDB original (sourceUrl); the derivative values embed the matching
+// AudiobookDB derivative of the image base key. The empty string is the
+// documented default ("original").
+const (
+	CoverResolutionOriginal = "original"
+	CoverResolutionDetail   = "detail"
+	CoverResolutionLarge    = "large"
+	CoverResolutionMedium   = "medium"
+	CoverResolutionSmall    = "small"
+)
+
+// CoverResolutions is the complete accepted vocabulary, in display order.
+var CoverResolutions = []string{
+	CoverResolutionOriginal,
+	CoverResolutionDetail,
+	CoverResolutionLarge,
+	CoverResolutionMedium,
+	CoverResolutionSmall,
+}
+
+// NormalizeCoverResolution trims and validates a cover-resolution value,
+// mapping the empty string to the documented default ("original"). It
+// returns an error naming the accepted vocabulary for an unknown value.
+func NormalizeCoverResolution(v string) (string, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return CoverResolutionOriginal, nil
+	}
+	for _, r := range CoverResolutions {
+		if v == r {
+			return v, nil
+		}
+	}
+	return "", fmt.Errorf("cover resolution %q is not %s", v, strings.Join(CoverResolutions, "/"))
+}
+
+// IsValidCoverResolution reports whether v (trimmed) is an accepted
+// cover-resolution value or the empty default.
+func IsValidCoverResolution(v string) bool {
+	_, err := NormalizeCoverResolution(v)
+	return err == nil
+}
+
 // NormalizeSelectableFields validates an explicit write selection: trims
 // each entry, rejects a field the vocabulary does not know (naming it), and
 // de-dupes. The empty result is a VALID explicit selection ("write nothing")

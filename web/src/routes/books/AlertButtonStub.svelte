@@ -19,6 +19,6 @@
 <div role="alert">
 	{#if children}{@render children()}{/if}
 	{#if onretry}
-		<button type="button" disabled={retryDisabled} onclick={onretry}>Retry</button>
+		<button type="button" aria-label="Retry" disabled={retryDisabled} onclick={onretry}>Retry</button>
 	{/if}
 </div>

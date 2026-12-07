@@ -180,6 +180,7 @@ The key environment variables are:
 | `PROCESSING_REGION` | Accepted for compatibility with older setups; no effect | `us` |
 | `PROCESSING_LOG_LEVEL` | Processing log level | `info` |
 | `PROCESSING_FILE_MODE` | How the finished `.m4b` relates to the source file: `copy`, `move`, `hardlink`, or `symlink`. Non-copy modes apply to single native `.m4a`/`.m4b` runs only; other runs fall back to `copy` with a job-log warning. While set, the pin wins at startup over the saved/YAML preference | `copy` |
+| `PROCESSING_COVER_RESOLUTION` | Resolution of the catalog cover embedded into the output: `original`, `detail` (1200px), `large` (768px), `medium` (384px), or `small` (192px). The cover is fetched from AudiobookDB when a book is matched; re-match to apply a new choice. While set, the pin wins over the saved/YAML preference | `original` |
 
 On Linux and macOS, symlink mode requires every source path component to be owned by root or the Bragibooks service account. If not, Bragibooks keeps the processed copy in the output directory and logs a warning. To use symlink mode, store the source under a tree owned by root or the service account.
 
@@ -202,6 +203,7 @@ processing:
   # metadata_fields: [title, authors, cover]  # omit for all supported fields
   # metadata_chapters: write                  # or: preserve
   # file_mode: copy                           # or: move, hardlink, symlink
+  # cover_resolution: original                # or: detail, large, medium, small
 ```
 
 Output-directory validation (saved output profiles and queue output-directory overrides) is platform-appropriate: the directory must be absolute, and on the Windows build `C:\...` and UNC roots are accepted alongside the `/`-prefixed paths used on Unix.

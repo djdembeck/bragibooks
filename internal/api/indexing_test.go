@@ -1843,6 +1843,74 @@ func TestListDirectoriesIndexMode(t *testing.T) {
 		if ev["title"] == "" {
 			t.Fatalf("evidence.title empty: %v", ev)
 		}
+		// Completed flag: a done book at a's source path marks it, a
+		// pending book at b's does not. Age a past the book's created_at
+		// (default datetime('now'), second-truncated): a same-second
+		// mtime could read as a replacement under the identity check.
+		aged := time.Now().Add(-time.Hour)
+		for _, p := range []string{filepath.Join(root, "a"), filepath.Join(root, "a", "x.mp3")} {
+			if err := os.Chtimes(p, aged, aged); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := db.Exec("INSERT INTO books (title, src_path, status) VALUES (?, ?, ?)",
+			"DoneA", filepath.Join(root, "a"), "done"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec("INSERT INTO books (title, src_path, status) VALUES (?, ?, ?)",
+			"FreshB", filepath.Join(root, "b"), "pending"); err != nil {
+			t.Fatal(err)
+		}
+		req2 := httptest.NewRequest(http.MethodGet, "/api/directories?path="+url.QueryEscape(root)+"&index=1", nil)
+		rec2 := httptest.NewRecorder()
+		h.ListDirectories(rec2, req2)
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("GET index mode (completed): status = %d, want 200 (body %s)", rec2.Code, rec2.Body.String())
+		}
+		var body2 map[string]any
+		if err := json.Unmarshal(rec2.Body.Bytes(), &body2); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		// The second response must still be the INDEXED shape: a
+		// filesystem fallback carries index state too, but its entries
+		// carry no evidence. An entry with a stored payload (a, probed
+		// to a degraded snapshot) must show evidence.
+		entries2, ok := body2["entries"].([]any)
+		if !ok {
+			t.Fatalf("entries = %T, want array", body2["entries"])
+		}
+		if len(entries2) != 2 {
+			t.Fatalf("entries = %d, want 2 (a, b)", len(entries2))
+		}
+		entryA, _ := entries2[0].(map[string]any)
+		if entryA["name"] != "a" {
+			t.Fatalf("first entry = %v, want dir a", entries2[0])
+		}
+		if _, ok := entryA["evidence"].(map[string]any); !ok {
+			t.Fatalf("entry a has no evidence (not the indexed shape): %s", rec2.Body.String())
+		}
+		// Both entries must carry an EXPLICIT boolean completed flag:
+		// a two-value lookup (not `== true`, which an absent field also
+		// passes as false) and a bool type assertion.
+		completed := map[string]bool{}
+		for _, e := range entries2 {
+			em, _ := e.(map[string]any)
+			name := em["name"].(string)
+			v, ok := em["completed"].(bool)
+			if !ok {
+				t.Fatalf("entry %s: completed is %T, want bool", name, em["completed"])
+			}
+			if _, dup := completed[name]; dup {
+				t.Fatalf("entry %s listed twice", name)
+			}
+			completed[name] = v
+		}
+		if v, ok := completed["a"]; !ok || !v {
+			t.Fatalf("entry a completed = %v (present = %v), want true", v, ok)
+		}
+		if v, ok := completed["b"]; !ok || v {
+			t.Fatalf("entry b completed = %v (present = %v), want false", v, ok)
+		}
 	})
 
 	t.Run("root-mismatch-falls-back-to-filesystem", func(t *testing.T) {

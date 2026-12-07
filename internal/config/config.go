@@ -113,6 +113,12 @@ type ProcessingConfig struct {
 	// (one .m4a/.m4b input); multi-input and transcoding runs fall back
 	// to copy.
 	FileMode string `mapstructure:"file_mode" yaml:"file_mode" json:"file_mode"`
+	// CoverResolution is the resolution of the catalog cover embedded
+	// into the output. "original" (default) embeds the full-resolution
+	// AudiobookDB original (sourceUrl); "detail"/"large"/"medium"/"small"
+	// embed the matching AudiobookDB derivative (1200/768/384/192px).
+	// The empty value is the documented default ("original").
+	CoverResolution string `mapstructure:"cover_resolution" yaml:"cover_resolution" json:"cover_resolution"`
 }
 
 // ConfigManager manages thread-safe config updates and persistence.
@@ -432,6 +438,20 @@ func (cm *ConfigManager) FileModeEnvManaged() bool {
 func ReassertFileModePin(cfg *Config) {
 	if v := os.Getenv("PROCESSING_FILE_MODE"); v != "" {
 		cfg.Processing.FileMode = strings.TrimSpace(v)
+	}
+}
+
+// CoverResolutionEnvManaged reports whether PROCESSING_COVER_RESOLUTION sets
+// the live cover resolution.
+func (cm *ConfigManager) CoverResolutionEnvManaged() bool {
+	return os.Getenv("PROCESSING_COVER_RESOLUTION") != ""
+}
+
+// ReassertCoverResolutionPin keeps PROCESSING_COVER_RESOLUTION active after a
+// settings save, mirroring ReassertFileModePin.
+func ReassertCoverResolutionPin(cfg *Config) {
+	if v := os.Getenv("PROCESSING_COVER_RESOLUTION"); v != "" {
+		cfg.Processing.CoverResolution = strings.TrimSpace(v)
 	}
 }
 
@@ -914,6 +934,9 @@ func applyEnvPriority(cfg *Config) {
 	if v := envVal("processing.file_mode"); v != "" {
 		cfg.Processing.FileMode = strings.TrimSpace(v)
 	}
+	if v := envVal("processing.cover_resolution"); v != "" {
+		cfg.Processing.CoverResolution = strings.TrimSpace(v)
+	}
 }
 
 // parseYAMLMap unmarshals raw YAML bytes into a generic map (nil on error).
@@ -1021,6 +1044,8 @@ func overrideKey(target, yamlOnly *Config, key string) {
 		target.Processing.MetadataExtraAtoms = yamlOnly.Processing.MetadataExtraAtoms
 	case "processing.file_mode":
 		target.Processing.FileMode = yamlOnly.Processing.FileMode
+	case "processing.cover_resolution":
+		target.Processing.CoverResolution = yamlOnly.Processing.CoverResolution
 	}
 }
 

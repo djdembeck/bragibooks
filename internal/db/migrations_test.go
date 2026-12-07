@@ -821,8 +821,12 @@ func TestRunMigrationsAtomicRollback(t *testing.T) {
 // while column d exists. Re-run must succeed as a no-op for v2.
 func TestRunMigrationsHealsMissingLogRow(t *testing.T) {
 	// Fresh copy: sibling tests may have appended failing statements to
-	// the shared testMigrations vars.
+	// the shared testMigrations vars. The shared var is restored on exit
+	// (defer), or later tests in the same run see the 3-entry test list
+	// instead of the production list.
+	old := migrations
 	migrations = append([]migration(nil), testMigrations...)
+	defer func() { migrations = old }()
 	db := openTestDB(t)
 
 	if err := RunMigrations(db); err != nil {
@@ -870,4 +874,123 @@ func columnCount(t *testing.T, db *sql.DB, table string) int {
 		t.Fatalf("pragma_table_info: %v", err)
 	}
 	return n
+}
+
+// indexExists reports whether the named index is present in sqlite_master.
+func indexExists(t *testing.T, db *sql.DB, name string) bool {
+	t.Helper()
+	var n int
+	if err := db.QueryRow(
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, name,
+	).Scan(&n); err != nil {
+		t.Fatalf("query index %s: %v", name, err)
+	}
+	return n > 0
+}
+
+// TestRunMigrationsV27V28Converge pins the v27/v28 convergence (finding: a
+// database that ran the previous PR revision's v27 — the cover_resolution
+// column only — has v27 in migration_log but no idx_books_status_src_path,
+// and v28's column add is skipped because the column already exists, so the
+// completion index was never created). Both v27 histories must converge on
+// the index: the old-path DB (v27 logged, column present, index absent)
+// converges through v28, the both-logged DB (v27 AND v28 logged, index
+// absent) converges through v29 (RunMigrations skips v27 and v28 by name),
+// and the current-path DB (v27 ran the index) is unaffected because the
+// index statements are IF NOT EXISTS.
+func TestRunMigrationsV27V28Converge(t *testing.T) {
+	// The package's migrations var is shared and earlier tests truncate it
+	// (the [:20]-[:24] fixtures); capture and restore so this test always
+	// runs the FULL production list, independent of in-file order.
+	old := migrations
+	t.Cleanup(func() { migrations = old })
+
+	t.Run("old v27 path converges through v28", func(t *testing.T) {
+		db := openTestDB(t)
+		// Simulate the old-path history: every migration through v27 has
+		// run, but v27 was the cover_resolution column, NOT the index.
+		if err := RunMigrations(db); err != nil {
+			t.Fatalf("RunMigrations: %v", err)
+		}
+		if !hasColumn(t, db, "settings", "cover_resolution") {
+			t.Fatal("settings.cover_resolution missing: the fixture is not the old-path shape")
+		}
+		// Remove the index v28 created and un-log v28 so the upgrade path
+		// re-runs exactly what the old-path DB sees: v27 logged, column
+		// present, index absent, v28 pending.
+		if _, err := db.Exec("DROP INDEX IF EXISTS idx_books_status_src_path"); err != nil {
+			t.Fatalf("drop index: %v", err)
+		}
+		if _, err := db.Exec("DELETE FROM migration_log WHERE name = 'v28'"); err != nil {
+			t.Fatalf("delete v28 log row: %v", err)
+		}
+		if indexExists(t, db, "idx_books_status_src_path") {
+			t.Fatal("index still present after the drop: the fixture is not the old-path shape")
+		}
+
+		if err := RunMigrations(db); err != nil {
+			t.Fatalf("RunMigrations convergence: %v", err)
+		}
+		if !indexExists(t, db, "idx_books_status_src_path") {
+			t.Error("idx_books_status_src_path missing after convergence: v28 must create it for both v27 histories")
+		}
+		if !hasColumn(t, db, "settings", "cover_resolution") {
+			t.Error("settings.cover_resolution missing after convergence")
+		}
+	})
+
+	t.Run("both-logged path converges through v29", func(t *testing.T) {
+		db := openTestDB(t)
+		// Simulate the both-logged history: every migration through v28
+		// has run (v27 AND v28 logged), but the completion index is
+		// absent — the previous PR revision's v27 was the cover_resolution
+		// column only and its v28 was the column add only. RunMigrations
+		// skips v27 and v28 by name, so only v29 can create the index.
+		if err := RunMigrations(db); err != nil {
+			t.Fatalf("RunMigrations: %v", err)
+		}
+		if _, err := db.Exec("DROP INDEX IF EXISTS idx_books_status_src_path"); err != nil {
+			t.Fatalf("drop index: %v", err)
+		}
+		// v27 and v28 stay logged (both-logged history); v29 is un-logged
+		// so the upgrade path re-runs exactly what that DB sees.
+		if _, err := db.Exec("DELETE FROM migration_log WHERE name = 'v29'"); err != nil {
+			t.Fatalf("delete v29 log row: %v", err)
+		}
+		if indexExists(t, db, "idx_books_status_src_path") {
+			t.Fatal("index still present after the drop: the fixture is not the both-logged shape")
+		}
+
+		if err := RunMigrations(db); err != nil {
+			t.Fatalf("RunMigrations convergence: %v", err)
+		}
+		if !indexExists(t, db, "idx_books_status_src_path") {
+			t.Error("idx_books_status_src_path missing after convergence: v29 must create it for the both-logged history")
+		}
+	})
+
+	t.Run("current v27 path is unaffected", func(t *testing.T) {
+		db := openTestDB(t)
+		if err := RunMigrations(db); err != nil {
+			t.Fatalf("RunMigrations: %v", err)
+		}
+		// The current-path v27 already created the index; v28's IF NOT
+		// EXISTS statement must not fail or duplicate it.
+		if !indexExists(t, db, "idx_books_status_src_path") {
+			t.Error("idx_books_status_src_path missing after a fresh run")
+		}
+		var n int
+		if err := db.QueryRow(
+			`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_books_status_src_path'`,
+		).Scan(&n); err != nil {
+			t.Fatalf("count index: %v", err)
+		}
+		if n != 1 {
+			t.Errorf("idx_books_status_src_path count = %d, want exactly 1", n)
+		}
+		// Re-applying is a no-op.
+		if err := RunMigrations(db); err != nil {
+			t.Fatalf("RunMigrations re-apply: %v", err)
+		}
+	})
 }

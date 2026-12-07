@@ -53,6 +53,12 @@ type Processor struct {
 	// metadataExtraAtoms is the saved engine non-core atom policy
 	// ("" or "preserve" default, "clear").
 	metadataExtraAtoms string
+	// coverResolution is the saved catalog cover resolution
+	// ("" / "original" default; "detail"/"large"/"medium"/"small").
+	// It is a capture-time property of the stored cover file, not a
+	// queue-time freeze, so it is read by the capture path, not
+	// QueueSnapshot.
+	coverResolution string
 }
 
 // Capabilities returns the verified engine capabilities, or nil before the
@@ -189,6 +195,7 @@ func (p *Processor) ApplyConfig(cfg *config.Config) {
 	p.PathFormat = cfg.Processing.PathFormat
 	p.LogLevel = cfg.Processing.LogLevel
 	p.FileMode = cfg.Processing.FileMode
+	p.coverResolution = cfg.Processing.CoverResolution
 }
 
 // NewProcessor creates a Processor with the given configuration.
@@ -235,6 +242,25 @@ func (p *Processor) ApplyWriteSelection(fields *[]string, chapters string, upstr
 	p.metadataExtraAtoms = extraAtoms
 }
 
+// ApplyCoverResolution refreshes the saved catalog cover resolution from the
+// loaded config (the startup path calls it after the DB settings load, since
+// ApplyWriteSelection carries only the write-selection fields).
+func (p *Processor) ApplyCoverResolution(resolution string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.coverResolution = resolution
+}
+
+// CoverResolutionSetting returns the processor's current catalog cover
+// resolution ("" / "original" = the documented default). The capture path
+// reads it to choose the cover's source resolution; it is not part of the
+// queue-time freeze.
+func (p *Processor) CoverResolutionSetting() string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.coverResolution
+}
+
 // ApplyConfigAndSelection refreshes the mutable settings AND the write
 // selection under ONE lock: a settings save changes both, and a queue
 // snapshot taken between two separate applies would freeze a mixed
@@ -256,6 +282,7 @@ func (p *Processor) ApplyConfigAndSelection(cfg *config.Config) {
 	p.metadataUpstreamOnly = cfg.Processing.MetadataUpstreamOnly
 	p.metadataExtraAtoms = cfg.Processing.MetadataExtraAtoms
 	p.FileMode = cfg.Processing.FileMode
+	p.coverResolution = cfg.Processing.CoverResolution
 }
 
 // ApplyConfigAndSelectionWithCapabilities is ApplyConfigAndSelection plus
@@ -283,6 +310,7 @@ func (p *Processor) ApplyConfigAndSelectionWithCapabilities(cfg *config.Config, 
 	p.metadataUpstreamOnly = cfg.Processing.MetadataUpstreamOnly
 	p.metadataExtraAtoms = cfg.Processing.MetadataExtraAtoms
 	p.FileMode = cfg.Processing.FileMode
+	p.coverResolution = cfg.Processing.CoverResolution
 	if caps != nil {
 		p.capabilities = caps
 	}
