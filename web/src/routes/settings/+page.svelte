@@ -1417,8 +1417,9 @@
 								fetched from AudiobookDB when the book is matched. Original
 								embeds the full-resolution artwork; the others use the
 								catalog's matching derivative. The choice applies when a book
-								is matched or its metadata is saved — already-queued jobs keep
-								the cover they were captured with.
+								is matched. Re-match an already-matched book to apply a new
+								choice. Saving metadata does not re-fetch the cover, and
+								already-queued jobs keep the cover they were captured with.
 							</p>
 							{#if coverResolutionPinned}
 								<p class="settings-help">

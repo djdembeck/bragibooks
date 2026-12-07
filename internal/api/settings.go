@@ -238,6 +238,11 @@ func (h *Handler) persistAPIEndpointState(w http.ResponseWriter, enabled bool, k
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf("save external API state: %v", err))
 			return false
 		}
+		if ferr := h.freezePinnedCoverResolution(&rbSnap); ferr != nil {
+			log.Printf("Warning: external API state file save failed and DB rollback also failed (cover-resolution pin freeze: %v; file error: %v)", ferr, err)
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("save external API state: %v", err))
+			return false
+		}
 		if rbErr := h.saveSettingsToDB(&rbSnap); rbErr != nil {
 			// Both stores now disagree and the rollback lost: report both,
 			// keep the live process on the previous state (it and the DB

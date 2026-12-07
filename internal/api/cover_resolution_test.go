@@ -6,7 +6,10 @@ import (
 	"log"
 	"net"
 	"os"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bragibooks/bragibooks/internal/audio"
@@ -20,6 +23,7 @@ import (
 // original/empty size returns the key unchanged; a foreign absolute URL
 // passes through untouched.
 func TestCoverDerivativeURL(t *testing.T) {
+	const baseURL = "https://cdn.example"
 	const key = "https://cdn.example/abc123def4567890"
 	cases := []struct {
 		name, baseKey, size, want string
@@ -33,11 +37,22 @@ func TestCoverDerivativeURL(t *testing.T) {
 		{"foreign url passthrough", "https://other.example/cover.png", audio.CoverResolutionLarge, "https://other.example/cover.png"},
 		{"local asset passthrough", "/covers/abc.jpg", audio.CoverResolutionSmall, "/covers/abc.jpg"},
 		{"empty key", "", audio.CoverResolutionDetail, ""},
+		// Case-insensitive patterns (the frontend's ADB_COVER_RE flag): a
+		// mixed-case derivative suffix is reduced to its base key, a mixed-case
+		// hex base key is still derivative-ready, and a mixed-case FOREIGN URL
+		// still passes through untouched (the origin gate is case-insensitive
+		// too).
+		{"mixed-case derivative swapped", key + "/MEDIUM.JPG", audio.CoverResolutionLarge, key + "/large.jpg"},
+		{"mixed-case webp derivative swapped", key + "/Small.WebP", audio.CoverResolutionMedium, key + "/medium.jpg"},
+		{"mixed-case relative hex key to detail", "/ABCDEF0123456789", audio.CoverResolutionDetail, "/ABCDEF0123456789/detail.jpg"},
+		{"mixed-case relative hex key to small", "/0123456789ABCDEF", audio.CoverResolutionSmall, "/0123456789ABCDEF/small.jpg"},
+		{"mixed-case foreign passthrough", "https://Other.Example/Cover.PNG", audio.CoverResolutionLarge, "https://Other.Example/Cover.PNG"},
+		{"mixed-case foreign derivative passthrough", "https://Other.Example/KEY/small.webp", audio.CoverResolutionLarge, "https://Other.Example/KEY/small.webp"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := coverDerivativeURL(tc.baseKey, tc.size); got != tc.want {
-				t.Errorf("coverDerivativeURL(%q, %q) = %q; want %q", tc.baseKey, tc.size, got, tc.want)
+			if got := coverDerivativeURL(tc.baseKey, tc.size, baseURL); got != tc.want {
+				t.Errorf("coverDerivativeURL(%q, %q, %q) = %q; want %q", tc.baseKey, tc.size, baseURL, got, tc.want)
 			}
 		})
 	}
@@ -198,5 +213,382 @@ func TestNormalizeCoverResolution(t *testing.T) {
 		t.Error("NormalizeCoverResolution(\"huge\"): want an error; got nil")
 	} else if !strings.Contains(err.Error(), "original/detail/large/medium/small") {
 		t.Errorf("error does not name the vocabulary: %v", err)
+	}
+}
+
+// ── coverTrustedOrigin ───────────────────────────────────────────────────
+
+// TestCoverTrustedOrigin pins the trusted-origin gate for the automatic
+// original-cover fetch: a sourceUrl on the catalog's own host or a subdomain
+// is trusted, an arbitrary host is not, and an empty base URL trusts
+// nothing. A catalog record whose sourceUrl points at an unrelated host must
+// not make the server contact that host during a normal Match save.
+func TestCoverTrustedOrigin(t *testing.T) {
+	const base = "https://audiobookdb.org"
+	cases := []struct {
+		name, raw, baseURL string
+		want               bool
+	}{
+		{"same host trusted", "https://audiobookdb.org/original.jpg", base, true},
+		{"subdomain trusted", "https://cdn.audiobookdb.org/original.jpg", base, true},
+		{"arbitrary host refused", "https://evil.example/original.jpg", base, false},
+		{"suffix trick refused", "https://audiobookdb.org.evil.example/x.jpg", base, false},
+		{"scheme mismatch refused", "http://audiobookdb.org/original.jpg", base, false},
+		{"empty base trusts nothing", "https://audiobookdb.org/original.jpg", "", false},
+		{"relative refused", "/original.jpg", base, false},
+		{"case-insensitive host", "https://CDN.AudiobookDB.ORG/original.jpg", base, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := coverTrustedOrigin(tc.raw, tc.baseURL); got != tc.want {
+				t.Errorf("coverTrustedOrigin(%q, %q) = %v; want %v", tc.raw, tc.baseURL, got, tc.want)
+			}
+		})
+	}
+}
+
+// ── storeCoverForBookResolved: original without sourceUrl ────────────────
+
+// TestStoreCoverForBookResolvedOriginalNoSourceURL pins the Image contract
+// path: a record with NO sourceUrl (or an untrusted one) must NOT fetch the
+// bare base key (which returns 404). It degrades directly to the detail
+// derivative so a book never embeds a 404 or goes coverless.
+func TestStoreCoverForBookResolvedOriginalNoSourceURL(t *testing.T) {
+	oldLookup := lookupCoverHost
+	lookupCoverHost = func(_ context.Context, host string) ([]string, error) {
+		if strings.HasPrefix(host, "cdn.example") {
+			return []string{"93.184.216.34"}, nil
+		}
+		return nil, net.UnknownNetworkError("no address")
+	}
+	t.Cleanup(func() { lookupCoverHost = oldLookup })
+	oldDial := coverDialContext
+	coverDialContext = func(_ context.Context, _ string, _ string) (net.Conn, error) {
+		return nil, errRefused
+	}
+	t.Cleanup(func() { coverDialContext = oldDial })
+
+	h := newTestHandler(t)
+	h.svc.CoversDir = t.TempDir()
+	h.svc.Processor = audio.NewProcessor("m4b-merge", h.svc.CoversDir, "", 1, "{author}/{title}", "info", "")
+	h.svc.Processor.ApplyCoverResolution(audio.CoverResolutionOriginal)
+
+	book := &audiobookdb.Book{
+		ID: "42",
+		Images: []audiobookdb.Image{
+			{ID: "b1", URL: "https://cdn.example/book-key", Width: 1000, Height: 1000},
+		},
+	}
+
+	logBuf := &strings.Builder{}
+	log.SetOutput(logBuf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	snap := &BookSnapshot{BookID: 1}
+	file, ok := h.storeCoverForBookResolved(context.Background(), 1, snap, book, nil, "")
+	if ok || file != "" {
+		t.Fatalf("store = (%q, %v); want (\"\", false) — every fetch fails", file, ok)
+	}
+	// The base key must NOT have been fetched (it returns 404); the degrade
+	// to the detail derivative is the only fetch the log shows.
+	if !strings.Contains(logBuf.String(), "degrading to the detail derivative") {
+		t.Errorf("no sourceUrl did not degrade to the detail derivative; log: %s", logBuf.String())
+	}
+	if strings.Contains(logBuf.String(), "book-key") && !strings.Contains(logBuf.String(), "detail") {
+		t.Errorf("the bare base key was fetched instead of degrading to the detail derivative; log: %s", logBuf.String())
+	}
+}
+
+// ── capture-path fixtures ────────────────────────────────────────────────
+
+// newCoverCatalogHandler builds a Handler whose catalog client carries the
+// base URL the cover fetch compares a cover URL against, and whose processor
+// serves the given cover resolution. The base URL must pass
+// audiobookdb.TrustedBaseURL at construction (a non-conforming URL is
+// blanked), so the fixtures use a real audiobookdb.org origin — the
+// production shape — rather than an arbitrary fixture host.
+func newCoverCatalogHandler(t *testing.T, baseURL, resolution string) *Handler {
+	t.Helper()
+	h := newTestHandler(t)
+	h.svc.CoversDir = t.TempDir()
+	h.svc.Processor = audio.NewProcessor("m4b-merge", h.svc.CoversDir, "", 1, "{author}/{title}", "info", "")
+	h.svc.Processor.ApplyCoverResolution(resolution)
+	av := new(atomic.Value)
+	av.Store(audiobookdb.NewClient("k", baseURL))
+	h.svc.AudiobookDB = av
+	return h
+}
+
+// coverFetchRecorder records every host a cover fetch asked DNS for. The
+// fetch's URL path is redacted from the log by design (see
+// TestCoverFetchErrorRedactsPathQueryAndCredentials), so the host the capture
+// contacted is the observable that pins WHICH destination a cover path chose.
+type coverFetchRecorder struct {
+	mu    sync.Mutex
+	hosts []string
+}
+
+func (r *coverFetchRecorder) add(host string) {
+	r.mu.Lock()
+	r.hosts = append(r.hosts, host)
+	r.mu.Unlock()
+}
+
+func (r *coverFetchRecorder) list() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.hosts)
+}
+
+func (r *coverFetchRecorder) saw(host string) bool {
+	return slices.Contains(r.list(), host)
+}
+
+// stubCoverFetch pins the cover-fetch seams and records the hosts resolved:
+// the catalog's own origin resolves to a public address, every other host
+// fails to resolve, and the pinned dial always refuses. No test depends on a
+// live address answering, and an untrusted host can never be reached.
+func stubCoverFetch(t *testing.T) *coverFetchRecorder {
+	t.Helper()
+	rec := &coverFetchRecorder{}
+	oldLookup := lookupCoverHost
+	lookupCoverHost = func(_ context.Context, host string) ([]string, error) {
+		rec.add(host)
+		// Exact hosts only: a prefix match would also answer for a
+		// suffix-trick host such as audiobookdb.org.evil.example.
+		switch host {
+		case "audiobookdb.org", "cdn.audiobookdb.org", "cdn.example":
+			return []string{"93.184.216.34"}, nil
+		}
+		return nil, net.UnknownNetworkError("no address for " + host)
+	}
+	t.Cleanup(func() { lookupCoverHost = oldLookup })
+	oldDial := coverDialContext
+	coverDialContext = func(_ context.Context, _ string, _ string) (net.Conn, error) {
+		return nil, errRefused
+	}
+	t.Cleanup(func() { coverDialContext = oldDial })
+	return rec
+}
+
+// ── storeCoverForBookResolved: cover-only backfill ───────────────────────
+
+// TestStoreCoverForBookResolvedBackfillsDerivative pins the cover-only
+// backfill path: when NO catalog image resolves (the persisted cover_image_url
+// is absent from both the book's and the release's images), the configured
+// resolution is still applied to the persisted derivative key by swapping its
+// suffix — so a backfill produces the chosen size instead of re-fetching the
+// persisted Medium derivative unchanged.
+func TestStoreCoverForBookResolvedBackfillsDerivative(t *testing.T) {
+	const baseURL = "https://audiobookdb.org"
+	const persisted = baseURL + "/abcdef0123456789/medium.jpg"
+
+	h := newCoverCatalogHandler(t, baseURL, audio.CoverResolutionSmall)
+	rec := stubCoverFetch(t)
+
+	// Which URL the backfill fetches for that persisted derivative key: the
+	// suffix swapped to the configured resolution, base key and origin kept.
+	if got := coverDerivativeURL(persisted, audio.CoverResolutionSmall, baseURL); got != baseURL+"/abcdef0123456789/small.jpg" {
+		t.Fatalf("backfill URL = %q; want the persisted key swapped to the small derivative", got)
+	}
+
+	logBuf := &strings.Builder{}
+	log.SetOutput(logBuf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	snap := &BookSnapshot{BookID: 1}
+	// No images on either record: resolveSelectedImage returns nil, the
+	// backfill branch.
+	file, ok := h.storeCoverForBookResolved(context.Background(), 1, snap, nil, nil, persisted)
+	if ok || file != "" {
+		t.Fatalf("store = (%q, %v); want (\"\", false) — the stubbed dial refuses every fetch", file, ok)
+	}
+	// The derivative swap APPLIED: the persisted URL was not fetched as-is.
+	if strings.Contains(logBuf.String(), "applies to catalog keys only") {
+		t.Errorf("the backfill logged the as-is fallback; the derivative swap did not apply; log: %s", logBuf.String())
+	}
+	if !strings.Contains(logBuf.String(), "cover download") {
+		t.Errorf("the backfill fetched nothing; log: %s", logBuf.String())
+	}
+	if !rec.saw("audiobookdb.org") {
+		t.Errorf("the swapped derivative never reached the catalog host; resolved: %v", rec.list())
+	}
+}
+
+// TestStoreCoverForBookResolvedBackfillForeignURLFallsBack pins the sibling
+// rule: a persisted URL that is NOT a derivative-ready catalog key (a foreign
+// absolute URL) gets no suffix swap — the resolution applies to catalog keys
+// only, so the persisted URL is fetched as-is and the swap marker is logged.
+func TestStoreCoverForBookResolvedBackfillForeignURLFallsBack(t *testing.T) {
+	const baseURL = "https://audiobookdb.org"
+	const persisted = "https://other.example/cover.png"
+
+	h := newCoverCatalogHandler(t, baseURL, audio.CoverResolutionSmall)
+	rec := stubCoverFetch(t)
+
+	if got := coverDerivativeURL(persisted, audio.CoverResolutionSmall, baseURL); got != persisted {
+		t.Fatalf("foreign URL = %q; want it unchanged (no derivative swap off the catalog origin)", got)
+	}
+
+	logBuf := &strings.Builder{}
+	log.SetOutput(logBuf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	snap := &BookSnapshot{BookID: 1}
+	file, ok := h.storeCoverForBookResolved(context.Background(), 1, snap, nil, nil, persisted)
+	if ok || file != "" {
+		t.Fatalf("store = (%q, %v); want (\"\", false) — every fetch fails", file, ok)
+	}
+	if !strings.Contains(logBuf.String(), "applies to catalog keys only") {
+		t.Errorf("a foreign persisted URL was swapped anyway; log: %s", logBuf.String())
+	}
+	if !rec.saw("other.example") {
+		t.Errorf("the persisted URL was not fetched as-is; resolved: %v", rec.list())
+	}
+}
+
+// ── resolveSelectedImage: differently sized catalog URLs ──────────────────
+
+// TestResolveSelectedImageMatchesDifferentlySizedDerivatives pins the
+// normalized comparison: Match persists the derivative URL it rewrote the
+// catalog image to (e.g. /medium.jpg), while the catalog record may carry the
+// SAME image under a different derivative (e.g. /small.webp). Both sides are
+// reduced to the content-addressed base key before comparing, so the image
+// still resolves. Under the old exact/one-sided comparison it matched neither
+// the persisted derivative nor its stripped key, and the persisted URL fell
+// through to the caller as a direct fetch of a derivative the operator never
+// selected at that size.
+func TestResolveSelectedImageMatchesDifferentlySizedDerivatives(t *testing.T) {
+	const base = "https://audiobookdb.org"
+	cases := []struct {
+		name      string
+		persisted string
+		imageURL  string
+		where     string // "release" or "book"
+		wantID    string
+		wantNil   bool
+	}{
+		{
+			name:      "persisted medium matches catalog small webp",
+			persisted: base + "/release-key/medium.jpg",
+			imageURL:  base + "/release-key/small.webp",
+			where:     "release",
+			wantID:    "cand",
+		},
+		{
+			name:      "persisted small matches catalog detail",
+			persisted: base + "/book-key/small.jpg",
+			imageURL:  base + "/book-key/detail.webp",
+			where:     "book",
+			wantID:    "cand",
+		},
+		{
+			name:      "persisted bare key matches catalog medium",
+			persisted: base + "/release-key",
+			imageURL:  base + "/release-key/medium.jpg",
+			where:     "release",
+			wantID:    "cand",
+		},
+		{
+			name:      "a different image still does not match",
+			persisted: base + "/release-key/medium.jpg",
+			imageURL:  base + "/other-key/small.webp",
+			where:     "release",
+			wantNil:   true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cand := audiobookdb.Image{ID: "cand", URL: tc.imageURL, Width: 800, Height: 800}
+			unrelated := audiobookdb.Image{ID: "other", URL: base + "/unrelated/medium.jpg", Width: 800, Height: 800}
+			release := &audiobookdb.Release{}
+			book := &audiobookdb.Book{}
+			if tc.where == "release" {
+				release.Images = []audiobookdb.Image{cand, unrelated}
+			} else {
+				book.Images = []audiobookdb.Image{cand, unrelated}
+			}
+
+			img := resolveSelectedImage(book, release, tc.persisted)
+			if tc.wantNil {
+				if img != nil {
+					t.Fatalf("resolveSelectedImage = %+v; want nil — a different image must never stand in for the selection", img)
+				}
+				return
+			}
+			if img == nil || img.ID != tc.wantID {
+				t.Fatalf("resolveSelectedImage = %+v; want the image with ID %q", img, tc.wantID)
+			}
+		})
+	}
+}
+
+// ── storeCoverForBookResolved: untrusted sourceUrl ────────────────────────
+
+// TestStoreCoverForBookResolvedSkipsUntrustedSourceURL pins the egress gate
+// on the capture path: a catalog image whose sourceUrl points at an arbitrary
+// host is NEVER fetched during a normal Match save (finding: egress-identity
+// disclosure). The original fetch falls through to the detail derivative on
+// the catalog's own origin instead, and the untrusted host is never resolved.
+func TestStoreCoverForBookResolvedSkipsUntrustedSourceURL(t *testing.T) {
+	const baseURL = "https://audiobookdb.org"
+	const untrusted = "https://evil.example/original.jpg"
+
+	h := newCoverCatalogHandler(t, baseURL, audio.CoverResolutionOriginal)
+	rec := stubCoverFetch(t)
+
+	book := &audiobookdb.Book{
+		ID: "42",
+		Images: []audiobookdb.Image{
+			{ID: "b1", URL: baseURL + "/book-key", Width: 1000, Height: 1000, SourceURL: untrusted},
+		},
+	}
+
+	logBuf := &strings.Builder{}
+	log.SetOutput(logBuf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	snap := &BookSnapshot{BookID: 1}
+	file, ok := h.storeCoverForBookResolved(context.Background(), 1, snap, book, nil, "")
+	if ok || file != "" {
+		t.Fatalf("store = (%q, %v); want (\"\", false) — every fetch fails", file, ok)
+	}
+	if rec.saw("evil.example") {
+		t.Errorf("the untrusted sourceUrl host was resolved: %v; the catalog's own origin must be the only egress", rec.list())
+	}
+	if !rec.saw("audiobookdb.org") {
+		t.Errorf("the detail-derivative fallback never reached the catalog host; resolved: %v", rec.list())
+	}
+	if !strings.Contains(logBuf.String(), "degrading to the detail derivative") {
+		t.Errorf("the untrusted original did not degrade to the detail derivative; log: %s", logBuf.String())
+	}
+}
+
+// TestStoreCoverForBookResolvedFetchesTrustedSourceURL is the positive
+// control: the gate is the ORIGIN, not "never fetch a sourceUrl". A sourceUrl
+// on the catalog's own origin or a subdomain IS fetched as the original, so
+// the skip above cannot be explained by the original fetch being disabled
+// outright.
+func TestStoreCoverForBookResolvedFetchesTrustedSourceURL(t *testing.T) {
+	const baseURL = "https://audiobookdb.org"
+	const trusted = "https://cdn.audiobookdb.org/original.jpg"
+
+	h := newCoverCatalogHandler(t, baseURL, audio.CoverResolutionOriginal)
+	rec := stubCoverFetch(t)
+
+	book := &audiobookdb.Book{
+		ID: "42",
+		Images: []audiobookdb.Image{
+			{ID: "b1", URL: baseURL + "/book-key", Width: 1000, Height: 1000, SourceURL: trusted},
+		},
+	}
+
+	snap := &BookSnapshot{BookID: 1}
+	file, ok := h.storeCoverForBookResolved(context.Background(), 1, snap, book, nil, "")
+	if ok || file != "" {
+		t.Fatalf("store = (%q, %v); want (\"\", false) — the stubbed dial refuses every fetch", file, ok)
+	}
+	if !rec.saw("cdn.audiobookdb.org") {
+		t.Errorf("the trusted sourceUrl was not fetched; resolved: %v", rec.list())
 	}
 }

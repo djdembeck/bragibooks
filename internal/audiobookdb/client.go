@@ -218,6 +218,17 @@ func (c *Client) APIKeyStatus() *APIKeyStatus {
 	return c.status.snapshot()
 }
 
+// BaseURL returns the client's configured catalog base URL ("" when unset or
+// the client is nil). The base URL passed the trusted-origin policy at
+// construction, so a cover fetch that restricts itself to this origin stays
+// within the catalog's own trusted boundary.
+func (c *Client) BaseURL() string {
+	if c == nil {
+		return ""
+	}
+	return c.baseURL
+}
+
 // ShareStatusFrom reuses previous's tracker when both clients use the same key
 // against the same endpoint. In-flight requests on previous then update the
 // status seen by this client. A base-URL-only change keeps the previous host's

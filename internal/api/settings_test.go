@@ -325,6 +325,62 @@ func TestSettingsAPIEndpointStateAbortsOnUnreadableRow(t *testing.T) {
 	}
 }
 
+// TestSettingsAPIEndpointStateRollbackKeepsPinnedCoverResolution guards the
+// ROLLBACK branch of the pin freeze (settings.go: the cover-resolution pin
+// frozen on the rollback snapshot): the endpoint-state flow writes the whole
+// row, then rewrites it from the pre-write snapshot when the YAML flag write
+// fails. That rollback snapshot is the LIVE config, which carries the
+// re-asserted PROCESSING_COVER_RESOLUTION pin — so without freezing the pin
+// on the rollback copy too, the failed flow would persist the deployment
+// pin's value into the durable row and overwrite the operator's stored cover
+// preference (the same leak the forward write's freeze exists to prevent).
+//
+// The live config must still report the pin afterwards: the rollback keeps
+// the process on the previous state and must not swap, and the pin governs
+// the live value regardless of what the row holds.
+func TestSettingsAPIEndpointStateRollbackKeepsPinnedCoverResolution(t *testing.T) {
+	t.Setenv("PROCESSING_COVER_RESOLUTION", "detail")
+	db := newSettingsTestDB(t)
+	h := newSettingsTestService(t, db)
+
+	const stored = "large"
+	seededKey := "bk_" + strings.Repeat("cd", 32)
+	if _, err := db.Exec(
+		"INSERT INTO settings (id, api_enabled, api_key_digest, cover_resolution) VALUES (1, 1, ?, ?)",
+		keyDigestOf(seededKey), stored,
+	); err != nil {
+		t.Fatal(err)
+	}
+	// The live config carries the pin's value: the contaminated copy the
+	// rollback snapshot is taken from.
+	cfg := *h.svc.Config.Config()
+	cfg.Processing.CoverResolution = "detail"
+	h.svc.Config.Store(&cfg)
+	h.svc.Config.SetAPIEndpointState(true, keyDigestOf(seededKey))
+
+	// Point the save target at a directory so the YAML write fails and the
+	// DB rollback runs (the same fault the saved-key rollback tests use).
+	h.svc.Config.SetConfigPath(t.TempDir())
+
+	code, got := settingsRoundTrip(t, h, http.MethodPost, "/api/settings/api-endpoint/regenerate")
+	if code != http.StatusInternalServerError {
+		t.Fatalf("regenerate with a failed YAML write = %d, want 500 (%v)", code, got)
+	}
+
+	var coverRes string
+	if err := db.QueryRow("SELECT cover_resolution FROM settings WHERE id = 1").Scan(&coverRes); err != nil {
+		t.Fatal(err)
+	}
+	if coverRes != stored {
+		t.Errorf("cover_resolution after the rollback = %q, want the stored %q (the pin must not ride into the row through the rollback snapshot)", coverRes, stored)
+	}
+	// The live process keeps the pinned value: a failed flow swaps nothing,
+	// and the pin outranks the store.
+	if got := h.svc.Config.Config().Processing.CoverResolution; got != "detail" {
+		t.Errorf("live cover_resolution = %q, want the environment override %q", got, "detail")
+	}
+}
+
 // TestSettingsAPIEndpointEnvManaged pins the deployment-managed rule:
 // enable and disable are refused, but GET reports env_managed.
 func TestSettingsAPIEndpointEnvManaged(t *testing.T) {

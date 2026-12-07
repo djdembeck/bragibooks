@@ -202,6 +202,24 @@ func (h *Handler) getAudiobookDB() *audiobookdb.Client {
 	return h.svc.AudiobookDB.Load().(*audiobookdb.Client)
 }
 
+// getAudiobookDBNilSafe returns the current audiobookdb.Client, or nil when
+// the atomic is unset or holds no client (the capture tests build a handler
+// without one). The cover fetch reads the client only for its trusted base
+// URL; a nil client yields an empty base URL, which trusts nothing.
+func (h *Handler) getAudiobookDBNilSafe() *audiobookdb.Client {
+	if h.svc.AudiobookDB == nil {
+		return nil
+	}
+	v := h.svc.AudiobookDB.Load()
+	if v == nil {
+		return nil
+	}
+	if c, ok := v.(*audiobookdb.Client); ok {
+		return c
+	}
+	return nil
+}
+
 // RegisterRoutes mounts all API routes on the given chi router behind the
 // auth middleware (token or loopback-LAN, see auth.go). The /api/health
 // route is intentionally NOT mounted here: the caller serves it at the

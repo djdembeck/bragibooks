@@ -1196,25 +1196,78 @@ func chaptersFromADB(chs []audiobookdb.Chapter) ([]SnapshotChapter, bool) {
 
 // adbDerivativeSuffix matches an existing AudiobookDB derivative suffix on
 // a cover URL (`/small.jpg`, `/medium.webp`, ...). It mirrors the frontend's
-// ADB_COVER_RE so a stored derivative key can be reduced to its base key
-// before a different derivative is appended.
-var adbDerivativeSuffix = regexp.MustCompile(`/(small|medium|large|detail)\.(jpg|jpeg|png|webp)$`)
+// ADB_COVER_RE, including its case-insensitive flag, so a stored derivative
+// key can be reduced to its base key before a different derivative is
+// appended.
+var adbDerivativeSuffix = regexp.MustCompile(`(?i)/(small|medium|large|detail)\.(jpg|jpeg|png|webp)$`)
 
 // adbBaseKeyMatches a content-addressed base key (a long hex run) so a bare
-// key is recognized as derivative-ready before a suffix is appended.
-var adbBaseKey = regexp.MustCompile(`/[a-f0-9]{16,}$`)
+// key is recognized as derivative-ready before a suffix is appended. The
+// match is case-insensitive like the frontend's helper, so a mixed-case key
+// is recognized rather than treated as a foreign URL.
+var adbBaseKey = regexp.MustCompile(`(?i)/[a-f0-9]{16,}$`)
+
+// coverBaseKey reduces a cover URL to its content-addressed base key by
+// stripping a trailing AudiobookDB derivative suffix (`/small.webp`,
+// `/medium.jpg`, ...). A URL with no derivative suffix (a bare base key or a
+// foreign URL) is returned unchanged. Normalizing BOTH sides of the
+// selected-image lookup lets an already-sized catalog URL match the
+// derivative Match persisted: Match rewrites the catalog URL to `/medium.jpg`
+// before storing it, so a catalog image recorded as `/small.webp` would
+// otherwise match neither the persisted Medium URL nor its stripped key.
+func coverBaseKey(u string) string {
+	return adbDerivativeSuffix.ReplaceAllString(u, "")
+}
+
+// coverTrustedOrigin reports whether a cover URL's origin is trusted for an
+// automatic fetch: it must be absolute, and its host must be the catalog
+// base host or one of its subdomains (the same trusted-origin policy the
+// catalog base URL was validated against at client construction). A catalog
+// record whose sourceUrl points at an arbitrary host is NOT trusted, so the
+// server never contacts it during a normal Match save (finding:
+// egress-identity disclosure / reachability of public services that trust
+// the server's identity). An empty base URL (no catalog configured) trusts
+// nothing.
+func coverTrustedOrigin(raw, baseURL string) bool {
+	if baseURL == "" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return false
+	}
+	b, err := url.Parse(baseURL)
+	if err != nil || b.Scheme == "" || b.Host == "" {
+		return false
+	}
+	if !strings.EqualFold(u.Scheme, b.Scheme) {
+		return false
+	}
+	baseHost := strings.ToLower(strings.TrimSuffix(b.Hostname(), "."))
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	return host == baseHost || strings.HasSuffix(host, "."+baseHost)
+}
 
 // coverDerivativeURL returns the AudiobookDB derivative URL for the requested
 // size. An empty size (or "original") returns the base key unchanged. A
-// derivative-ready key (a bare base key or an already-sized derivative) gets
-// the suffix swapped in; a foreign absolute URL passes through untouched (it
-// is not an AudiobookDB key, so appending a suffix would produce a dead path).
-func coverDerivativeURL(baseKey, size string) string {
+// derivative-ready catalog key (a bare base key or an already-sized derivative
+// on the catalog's own trusted origin) gets the suffix swapped in; a foreign
+// absolute URL passes through untouched (it is not an AudiobookDB key, so
+// appending a suffix would produce a dead path or fetch a different image).
+func coverDerivativeURL(baseKey, size, baseURL string) string {
 	if baseKey == "" || size == "" || size == audio.CoverResolutionOriginal {
 		return baseKey
 	}
-	if !adbBaseKey.MatchString(baseKey) && !adbDerivativeSuffix.MatchString(baseKey) {
-		// A local asset or foreign absolute URL: render as-is.
+	// Check if it's a derivative-ready catalog key. A foreign absolute URL
+	// (different host from baseURL) is not an AudiobookDB key and passes
+	// through unchanged. Relative paths and bare keys are catalog keys.
+	if u, err := url.Parse(baseKey); err == nil && u.Scheme != "" && u.Host != "" {
+		// Absolute URL: only swap if it's on the catalog's trusted origin.
+		if !coverTrustedOrigin(baseKey, baseURL) {
+			return baseKey
+		}
+	} else if !adbBaseKey.MatchString(baseKey) && !adbDerivativeSuffix.MatchString(baseKey) {
+		// A local asset or relative path that is not a catalog key: as-is.
 		return baseKey
 	}
 	return adbDerivativeSuffix.ReplaceAllString(baseKey, "") + "/" + size + ".jpg"
@@ -1251,17 +1304,17 @@ func resolveSelectedImage(book *audiobookdb.Book, release *audiobookdb.Release, 
 	// falling back to book-level images here would capture a different cover
 	// than the operator saw at Match.
 	if persistedURL != "" {
-		base := adbDerivativeSuffix.ReplaceAllString(persistedURL, "")
+		persistedBase := coverBaseKey(persistedURL)
 		if release != nil {
 			for _, img := range release.Images {
-				if img.URL == persistedURL || img.URL == base {
+				if coverBaseKey(img.URL) == persistedURL || coverBaseKey(img.URL) == persistedBase {
 					return &img
 				}
 			}
 		}
 		if book != nil {
 			for _, img := range book.Images {
-				if img.URL == persistedURL || img.URL == base {
+				if coverBaseKey(img.URL) == persistedURL || coverBaseKey(img.URL) == persistedBase {
 					return &img
 				}
 			}
@@ -1318,6 +1371,13 @@ func (h *Handler) storeCoverForBook(ctx context.Context, bookID int64, s *BookSn
 // resolution. It is the capture path's cover producer: the resolution comes
 // from the live setting, so a re-Match or a metadata re-save re-produces the
 // cover at the current resolution.
+//
+// The automatic original-cover fetch is restricted to the catalog's own
+// trusted origin: a sourceUrl from a catalog record that points at an
+// arbitrary host is never fetched, so a normal Match save cannot make the
+// server contact an unrelated public service (finding: egress-identity
+// disclosure). A trusted sourceUrl is fetched as-is; a derivative URL is
+// always a catalog key, so it is fetched without the origin check.
 func (h *Handler) storeCoverForBookResolved(ctx context.Context, bookID int64, s *BookSnapshot, book *audiobookdb.Book, release *audiobookdb.Release, persistedURL string) (string, bool) {
 	resolution := audio.CoverResolutionOriginal
 	if h.svc.Processor != nil {
@@ -1325,42 +1385,55 @@ func (h *Handler) storeCoverForBookResolved(ctx context.Context, bookID int64, s
 			resolution = r
 		}
 	}
+	baseURL := h.getAudiobookDBNilSafe().BaseURL()
 	img := resolveSelectedImage(book, release, persistedURL)
 	if img == nil {
-		// No catalog image to resolve: the persisted URL itself (a direct
-		// or foreign URL) is the fetch source. A derivative request only
-		// applies to a catalog key, so a non-original resolution on a
-		// foreign URL falls back to the original.
+		// No catalog image to resolve. The persisted URL is still the
+		// operator's selection: when it is a derivative-ready catalog key
+		// (a bare base key or an already-sized derivative), the requested
+		// resolution is honored by swapping the derivative suffix, so a
+		// cover-only backfill (no release images) still produces the chosen
+		// size instead of fetching the persisted Medium derivative
+		// unchanged (finding: a selected release cover absent from the
+		// book's images always missed). A foreign or local URL is not a
+		// catalog key, so a derivative request on it falls back to the
+		// original and the persisted URL is fetched as-is.
 		if resolution != audio.CoverResolutionOriginal {
-			log.Printf("snapshot %d: cover resolution %q applies to catalog keys only; fetching the persisted URL as-is", bookID, resolution)
+			if swapped := coverDerivativeURL(persistedURL, resolution, baseURL); swapped != persistedURL {
+				if file, ok := h.storeCoverForBook(ctx, bookID, s, swapped); ok {
+					return file, true
+				}
+			} else {
+				log.Printf("snapshot %d: cover resolution %q applies to catalog keys only; fetching the persisted URL as-is", bookID, resolution)
+			}
 		}
 		return h.storeCoverForBook(ctx, bookID, s, persistedURL)
 	}
-	sourceURL := persistedURL
+	// The non-original sizes fetch a catalog derivative, which is always a
+	// catalog key; the original prefers the image's sourceUrl.
+	var sourceURL string
 	if resolution == audio.CoverResolutionOriginal {
-		// The full-resolution original: prefer the image's sourceUrl, falling
-		// back to its base key (which the catalog serves as the original when
-		// no derivative is requested) or the persisted URL.
-		if img.SourceURL != "" {
+		// The full-resolution original: prefer the image's sourceUrl, but
+		// only when it is on the catalog's own trusted origin. A sourceUrl
+		// on an arbitrary host is skipped so the server never contacts it.
+		if img.SourceURL != "" && coverTrustedOrigin(img.SourceURL, baseURL) {
 			sourceURL = img.SourceURL
-		} else if img.URL != "" {
-			sourceURL = img.URL
 		}
 	} else {
-		sourceURL = coverDerivativeURL(img.URL, resolution)
+		sourceURL = coverDerivativeURL(img.URL, resolution, baseURL)
 	}
-	if sourceURL == "" {
-		return "", false
+	if sourceURL != "" {
+		if file, ok := h.storeCoverForBook(ctx, bookID, s, sourceURL); ok {
+			return file, true
+		}
 	}
-	if file, ok := h.storeCoverForBook(ctx, bookID, s, sourceURL); ok {
-		return file, true
-	}
-	// The original fetch failed (a full-resolution original can exceed the
-	// engine's 5 MiB limit, or the sourceUrl can be unavailable). Degrade to
-	// the largest derivative so a book never goes coverless from an
-	// oversized original; log the fallback.
+	// The original is unavailable (no sourceUrl, or an untrusted one) or its
+	// fetch failed (an oversized original, an unavailable source). The bare
+	// base key returns 404 (the Image contract), so degrade directly to the
+	// detail derivative (the largest) rather than fetching the base key and
+	// embedding a 404; log the fallback.
 	if resolution == audio.CoverResolutionOriginal {
-		if detail := coverDerivativeURL(img.URL, audio.CoverResolutionDetail); detail != "" && detail != sourceURL {
+		if detail := coverDerivativeURL(img.URL, audio.CoverResolutionDetail, baseURL); detail != "" {
 			log.Printf("snapshot %d: original cover unavailable, degrading to the detail derivative", bookID)
 			if file, ok := h.storeCoverForBook(ctx, bookID, s, detail); ok {
 				return file, true
