@@ -3270,7 +3270,7 @@ func (h *Handler) StartReprocess(w http.ResponseWriter, r *http.Request) {
 			Binding: reprocessBinding(req),
 			Reprocess: &upgradeReprocessState{
 				BookID:       req.BookID,
-				SrcPaths:     append([]string(nil), args.SrcPaths...),
+				SrcPaths:     append([]string(nil), resolved...),
 				CompletedDir: completedDir,
 			},
 		}

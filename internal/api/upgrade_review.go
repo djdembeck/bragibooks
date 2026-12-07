@@ -795,8 +795,12 @@ func (h *Handler) confirmProcessing(w http.ResponseWriter, r *http.Request, req 
 		Token:     req.UpgradeReviewToken,
 		Decisions: req.UpgradeDecisions,
 		Binding:   requestBinding(req),
-		Items: func(*upgradeReviewState) ([]queueBatchItem, int, string) {
-			return collectUpgradeInputs(req)
+		Items: func(state *upgradeReviewState) ([]queueBatchItem, int, string) {
+			items, status, message := collectUpgradeInputs(req)
+			if status != 0 {
+				return items, status, message
+			}
+			return mergeArchivedReviewItems(req, items, state), 0, ""
 		},
 		BatchID: uuid.NewString(),
 	})
@@ -831,7 +835,15 @@ func reprocessUpgradeItems(state *upgradeReviewState) ([]queueBatchItem, int, st
 		return nil, http.StatusConflict, "review is not a reprocess review; start again"
 	}
 	reprocess := state.Reprocess
-	resolved, _, _, missing := locateInputs(reprocess.SrcPaths, reprocess.CompletedDir)
+	resolved := make([]string, 0, len(reprocess.SrcPaths))
+	var missing []string
+	for _, path := range reprocess.SrcPaths {
+		if !isLocatedInput(path) {
+			missing = append(missing, filepath.Base(path))
+			continue
+		}
+		resolved = append(resolved, path)
+	}
 	if len(missing) > 0 {
 		return nil, http.StatusBadRequest, "Original input files not found: " + strings.Join(missing, ", ")
 	}
@@ -1381,6 +1393,36 @@ func collectUpgradeInputs(req StartProcessingRequest) ([]queueBatchItem, int, st
 		items = append(items, queueBatchItem{BookID: bookID, SrcPaths: paths, Source: srcDir})
 	}
 	return items, 0, ""
+}
+
+// mergeArchivedReviewItems keeps a queue-fallback item whose source no longer
+// yields audio in the confirmation set. The review verified its archived
+// inputs and the worker re-verifies them; the request still names the same
+// source path, so reusing the reviewed item is safer than a fresh basename
+// lookup.
+func mergeArchivedReviewItems(req StartProcessingRequest, scanned []queueBatchItem, state *upgradeReviewState) []queueBatchItem {
+	if state == nil {
+		return scanned
+	}
+	byBook := make(map[int64]queueBatchItem, len(scanned))
+	for _, item := range scanned {
+		byBook[item.BookID] = item
+	}
+	merged := make([]queueBatchItem, 0, len(req.BookIDs))
+	for i, bookID := range req.BookIDs {
+		if item, ok := byBook[bookID]; ok {
+			merged = append(merged, item)
+			continue
+		}
+		srcDir := req.SrcDirs[i%len(req.SrcDirs)]
+		for _, item := range state.Items {
+			if item.BookID == bookID && item.ArchivedInputs != nil && filepath.Clean(item.Source) == filepath.Clean(srcDir) {
+				merged = append(merged, item)
+				break
+			}
+		}
+	}
+	return merged
 }
 
 func (h *Handler) returnFreshUpgradeReview(w http.ResponseWriter, oldToken string, oldState, nextState *upgradeReviewState, review *UpgradeReview) {

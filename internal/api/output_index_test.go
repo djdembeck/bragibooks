@@ -93,12 +93,10 @@ func TestOutputIndexFindsIdentityAndSuggestionWithQuality(t *testing.T) {
 	if _, err := svc.db.Exec(`INSERT INTO output_profiles(name, output_dir, output_scheme) VALUES('Shelf', ?, '')`, profileRoot); err != nil {
 		t.Fatal(err)
 	}
-	// Recoverable hidden staging media and symlinked media are not indexed.
+	// Recoverable hidden staging media is not indexed. Symlinked media makes
+	// coverage incomplete; that rule has its own scan test.
 	if err := os.WriteFile(filepath.Join(root, ".m4b-merge-staging-42.m4b"), []byte("staging"), 0o644); err != nil {
 		t.Fatal(err)
-	}
-	if err := os.Symlink(mediaPath, filepath.Join(root, "alias.m4b")); err == nil {
-		t.Cleanup(func() { _ = os.Remove(filepath.Join(root, "alias.m4b")) })
 	}
 
 	status := scanOutputIndexForTest(t, svc)

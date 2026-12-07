@@ -423,6 +423,23 @@ func recoverUpgradeJobMedia(jobID string, args *jobArgs) (string, error) {
 			notes = append(notes, "produced output retained at "+action.OutputRecoveryPath)
 		}
 	}
+	// A keep-both or retire-only job publishes at DestinationPath and has no
+	// exact prior file to restore. If the process stopped before the success
+	// transaction, the new output is still there, and no other recovery path
+	// names it. Report it so the orphan sweep leaves its location visible.
+	if action.Replace == nil && action.DestinationPath != "" {
+		recoveryExists := false
+		if action.OutputRecoveryPath != "" {
+			if _, err := os.Lstat(action.OutputRecoveryPath); err == nil {
+				recoveryExists = true
+			}
+		}
+		if !recoveryExists {
+			if info, err := os.Lstat(action.DestinationPath); err == nil && info.Mode().IsRegular() {
+				notes = append(notes, "produced output retained at "+action.DestinationPath)
+			}
+		}
+	}
 	if len(failures) > 0 {
 		return strings.Join(notes, "; "), errors.New(strings.Join(failures, "; "))
 	}
