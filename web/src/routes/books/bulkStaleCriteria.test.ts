@@ -610,4 +610,51 @@ describe('books re-match: mid-loop 409 skip and hard-failure retry wiring', () =
 		);
 		expect(target.textContent).not.toContain('API 502: upstream exploded');
 	});
+
+	it('rematch: a current-run skip deselected during the refresh does not block /match', async () => {
+		await mountPage();
+		await selectAllRows();
+		// Book 2 is refused with 409 mid-loop (a current-run skip, stays
+		// selected); books 1 and 3 succeed and are pruned. Gate the post-run
+		// catalog refresh so the deselection lands while it is pending.
+		const gate = Promise.withResolvers<BooksListResponse>();
+		let refreshArmed = false;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				if (refreshArmed) return gate.promise;
+				return listResponse();
+			}
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/jobs?limit=1') return { jobs: [] };
+			if (/^\/books\/\d+$/.test(path)) return bookFixture(Number(path.split('/')[2]));
+			return {};
+		});
+		putMock.mockImplementation(async (path: string) => {
+			if (path === '/books/2') throw new ApiError(409, 'a processing job owns this book');
+			return Promise.resolve();
+		});
+
+		await confirmRematch('Re-match 3 books');
+		// The loop has run; arm the refresh gate on the NEXT catalog read so
+		// the post-run loadBooks() blocks here.
+		refreshArmed = true;
+		// The only remaining selected book is the 409 skip (books 1 and 3
+		// were pruned). Deselect it while the refresh is pending: the
+		// selection becomes empty.
+		rowCheckbox(2).checked = false;
+		rowCheckbox(2).dispatchEvent(new Event('change', { bubbles: true }));
+		flushSync();
+
+		// Let the refresh settle: with the deselected skip no longer selected,
+		// the live-selection check excludes it, so nothing remains skipped and
+		// the page navigates to /match without a stale skip message.
+		gate.resolve(listResponse());
+		await vi.waitFor(
+			() => {
+				expect(gotoMock.mock.calls.map((c) => c[0])).toContain('/match');
+			},
+			{ timeout: 4000 }
+		);
+		expect(target.textContent).not.toContain('skipped');
+	});
 });

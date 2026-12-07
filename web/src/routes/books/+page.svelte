@@ -729,19 +729,22 @@
 					stale = true;
 					return;
 				}
-				// Count the skips AFTER the refresh: a saved skip the user
+				// Count the skips AFTER the refresh: a skip the user
 				// unchecked and re-checked while the refresh was pending must
-				// still suppress the navigation. Only a success clears the
-				// saved set, so the saved ids are still the books to intersect
-				// with the live selection here.
+				// still suppress the navigation. Intersect BOTH skip sources —
+				// the saved set and this run's skips — with the live
+				// selection, so a book deselected during the refresh is not
+				// reported as still selected. Only a success clears the saved
+				// set, so the saved ids are still the books to intersect here.
 				const selectedIds = new Set(effectiveSelectedIds());
 				const dialogSkipped = rematchSkipped.filter((b) => selectedIds.has(b.id)).length;
+				const runSkipped = skippedBooks.filter((b) => selectedIds.has(b.id)).length;
 				if (!failed) rematchSkipped = [];
 				if (failed) {
 					bulkError = failed;
 					bulkErrorAction = 'rematch';
 				} else {
-					const skippedTotal = skippedBooks.length + dialogSkipped;
+					const skippedTotal = runSkipped + dialogSkipped;
 					showBulkSuccess(
 						`${done} book${done === 1 ? '' : 's'} sent back to Match.` +
 							(skippedTotal > 0
