@@ -71,9 +71,9 @@ export interface PickClosestReleases {
 	ranked: ReleaseScore[];
 }
 
-/** Single position words a title or subtitle may spell out (ported from the
- *  match page). */
-const POSITION_WORDS: Record<string, number> = {
+/** Single position words a title or subtitle may spell out. Shared with the
+ *  match page so both sides read positions with the same vocabulary. */
+export const POSITION_WORDS: Record<string, number> = {
 	one: 1,
 	two: 2,
 	three: 3,
@@ -95,20 +95,22 @@ const POSITION_WORDS: Record<string, number> = {
  *  reads 3, "Book 3, Unabridged" reads none). A colon segment is not
  *  scanned: its trailing number is subtitle content, not the position. A
  *  4-digit number is a year, not a position. A range ("Books 1-3") asserts
- *  two positions, so it reads null. Ported from the match page. */
-function positionFromText(text: string | null | undefined): number | null {
+ *  two positions, so it reads null. Shared with the match page so the
+ *  scorer and the page read positions with the same rules. */
+export function positionFromText(text: string | null | undefined): number | null {
 	if (!text) return null;
 	// The subtitle boundary is ": " (a colon WITH a following space), so the
 	// colon inside "Carre: Starship" is part of the title. A stripped author
 	// credit leaves " : Starship …", whose leading separator would poison the
 	// read; trim it first.
 	const segment = (text.replace(/^\s*[-–—:]+/, '').split(/:\s/)[0] ?? text).trim();
-	// A range ("Books 1-3", "1-3") asserts two positions, so it reads no
-	// single position: the documented rule the Go port enforces with
-	// inlineRangePattern. Checked before tokenizing so a box set/omnibus is
-	// not treated as asserting its range endpoint.
+	// A range ("Books 1-3", "Books 1–3", "1—3") asserts two positions, so it
+	// reads no single position: the documented rule the Go port enforces with
+	// inlineRangePattern (`[0-9]+\s*[-–—]\s*[0-9]+`, any digit count, hyphen,
+	// en dash, and em dash). Checked before tokenizing so a box set/omnibus
+	// is not treated as asserting its range endpoint.
 	const lowerSegment = segment.toLowerCase();
-	if (/\b\d{1,3}\s*-\s*\d{1,3}\b/.test(lowerSegment)) return null;
+	if (/[0-9]+\s*[-–—]\s*[0-9]+/.test(lowerSegment)) return null;
 	// "#3" tokenizes as one token so the ordinal form is read as a unit;
 	// every other word/number token is alphanumeric.
 	const tokens = lowerSegment.match(/#[0-9]{1,3}|[a-z0-9]+/g);
@@ -148,10 +150,15 @@ function positionFromText(text: string | null | undefined): number | null {
  *  `Number N`, and their word forms. A bare number is NEVER a position here,
  *  which is what lets a title's later colon segments ("Warlock: Book 2",
  *  "Warlock: 2") be read safely: only an explicit marker asserts. */
-function explicitPositionFromText(text: string | null | undefined): number | null {
+export function explicitPositionFromText(text: string | null | undefined): number | null {
 	if (!text) return null;
 	const segment = (text.replace(/^\s*[-–—:]+/, '').split(/:\s/)[0] ?? text).trim();
-	const tokens = segment.toLowerCase().match(/#[0-9]{1,3}|[a-z0-9]+/g);
+	// The same range rule as positionFromText: a later colon segment
+	// ("Collection: Volume 1-3") asserts a range, not a single position, so
+	// it reads none. Checked before tokenizing.
+	const lowerSegment = segment.toLowerCase();
+	if (/[0-9]+\s*[-–—]\s*[0-9]+/.test(lowerSegment)) return null;
+	const tokens = lowerSegment.match(/#[0-9]{1,3}|[a-z0-9]+/g);
 	if (!tokens) return null;
 	for (let i = tokens.length - 1; i >= 0; i--) {
 		const token = tokens[i];
@@ -179,7 +186,7 @@ function explicitPositionFromText(text: string | null | undefined): number | nul
  *  `: `-separated segment uses the full position rules, later segments only
  *  explicit markers (#N, Book N, Volume N, Number N, word forms) — never a
  *  bare number. "Warlock: Book 2" reads 2; "Warlock: 2" reads none. */
-function titlePosition(title: string | null | undefined): number | null {
+export function titlePosition(title: string | null | undefined): number | null {
 	if (!title) return null;
 	const trimmed = title.replace(/^\s*[-–—:]+/, '');
 	const segments = trimmed.split(/:\s/);
@@ -205,8 +212,8 @@ function releasePosition(release: ReleaseScoreInput['release']): number | null {
 
 /** Splits one credit tag into normalized names: `,`/`;`/`&`/`and`
  *  separators (the Go creditSeparator), whitespace-trimmed and lowercased.
- *  Ported from the match page (mirrors the Go splitCreditNames). */
-function splitCreditNames(value: string): string[] {
+ *  Shared with the match page (mirrors the Go splitCreditNames). */
+export function splitCreditNames(value: string): string[] {
 	const parts = value.split(/\s*(?:,|;|&|\band\b)\s*/i);
 	const out: string[] = [];
 	for (const part of parts) {
@@ -237,17 +244,17 @@ function sourceNarratorNames(sourceNarrators: string[]): string[] {
 	return names;
 }
 
-/** The release's runtime in ms (ported from the match page): runtimeLengthMs
- *  when present, else runtimeLengthSec × 1000, else 0 (unknown). */
-function releaseRuntimeMs(release: ReleaseScoreInput['release']): number {
+/** The release's runtime in ms: runtimeLengthMs when present, else
+ *  runtimeLengthSec × 1000, else 0 (unknown). Shared with the match page. */
+export function releaseRuntimeMs(release: ReleaseScoreInput['release']): number {
 	if (release.runtimeLengthMs) return release.runtimeLengthMs;
 	if (release.runtimeLengthSec) return release.runtimeLengthSec * 1000;
 	return 0;
 }
 
-/** The UTC year of a date string, or '' when it does not parse (ported from
- *  the match page). */
-function yearOf(value: string | null | undefined): string {
+/** The UTC year of a date string, or '' when it does not parse. Shared with
+ *  the match page. */
+export function yearOf(value: string | null | undefined): string {
 	if (!value) return '';
 	const date = new Date(value);
 	return Number.isNaN(date.getTime()) ? '' : String(date.getUTCFullYear());

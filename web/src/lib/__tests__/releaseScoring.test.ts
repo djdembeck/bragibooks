@@ -270,6 +270,33 @@ describe('pickClosestRelease', () => {
 		expect(bareRange.volumeConflict).toBe(false);
 	});
 
+	it('reads no position from an en dash or em dash range', () => {
+		// The Go port's inlineRangePattern covers hyphen, en dash, and em
+		// dash: "Collection Books 1–3" and "Collection 1—3" read no position
+		// and never conflict with a source volume claim.
+		const enDash = scoreRelease(input({ volume: 3, release: { id: 'r', title: 'Collection Books 1–3' } }));
+		expect(enDash.volumeConflict).toBe(false);
+		const emDash = scoreRelease(input({ volume: 3, release: { id: 'r', title: 'Collection 1—3' } }));
+		expect(emDash.volumeConflict).toBe(false);
+	});
+
+	it('reads no position from a range in a later colon segment', () => {
+		// The explicit-marker parser carries the same range rule: "Collection:
+		// Volume 1-3" asserts a range in its later segment, not Book 1.
+		const later = scoreRelease(input({ volume: 3, release: { id: 'r', title: 'Collection: Volume 1-3' } }));
+		expect(later.volumeConflict).toBe(false);
+		// An explicit marker WITHOUT a range still reads: "Collection: Book 2".
+		const marker = scoreRelease(input({ volume: 2, release: { id: 'r', title: 'Collection: Book 2' } }));
+		expect(marker.volumeConflict).toBe(false);
+	});
+
+	it('still reads a plain "Book 3" as a position', () => {
+		const plain = scoreRelease(input({ volume: 3, release: { id: 'r', title: 'Warlock Book 3' } }));
+		expect(plain.volumeConflict).toBe(false);
+		const wrong = scoreRelease(input({ volume: 4, release: { id: 'r', title: 'Warlock Book 3' } }));
+		expect(wrong.volumeConflict).toBe(true);
+	});
+
 	it('leaves the pick open when narrator tags are missing and siblings tie', () => {
 		const inputs = [
 			input({ release: { id: 'a', people: [narrator('Ann Reader')] } }),

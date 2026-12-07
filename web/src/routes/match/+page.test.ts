@@ -3984,18 +3984,26 @@ describe('match catalog search', () => {
 		toggle.click();
 		flushSync();
 		const editions = [...row.querySelectorAll<HTMLButtonElement>('ul[aria-label="Editions of The Hunger Games"] button')];
+		// The visible edition choices order closest-first: the scorer ranks
+		// the maslany edition (narrator match, closer runtime) above the
+		// mccormick sibling regardless of the book's own release order.
 		expect(editions.map((button) => button.textContent)).toEqual([
-			expect.stringContaining('Carolyn McCormick'),
 			expect.stringContaining('Tatiana Maslany'),
+			expect.stringContaining('Carolyn McCormick'),
 			expect.stringContaining('Full Cast')
 		]);
-		expect(editions[1].textContent).toContain('10h');
-		expect(editions[1].textContent).toContain('2018');
-		expect(editions[1].textContent).toContain('Scholastic Audio');
+		expect(editions[0].textContent).toContain('10h');
+		expect(editions[0].textContent).toContain('2018');
+		expect(editions[0].textContent).toContain('Scholastic Audio');
 		expect(hungerHit()?.textContent).toContain('Novel');
 		expect(component.getCandidates()[0].selectedReleaseId).toBe('mccormick');
 		hungerHit()!.click();
-		await vi.waitFor(() => expect(component.getCandidates()[0].selectedReleaseId).toBe('maslany'));
+		// A book-level pick of the ALREADY-selected book keeps the operator's
+		// chosen edition: the scorer's closest suggestion (maslany) is not an
+		// edition choice the operator made, so the confirmation must not reset
+		// the selection to it. The fast path is synchronous; the waitFor only
+		// ever waits when a broken guard starts the re-fetch chain.
+		await vi.waitFor(() => expect(component.getCandidates()[0].selectedReleaseId).toBe('mccormick'));
 		editions[2].click();
 		const save = target.querySelector<HTMLButtonElement>('.match__save')!;
 		await vi.waitFor(() => expect(save.disabled).toBe(false));
@@ -4005,6 +4013,117 @@ describe('match catalog search', () => {
 			audiobookdb_release_id: 'cast'
 		})));
 		expect(putMock.mock.calls[0][1]).not.toHaveProperty('source_release_hints');
+	});
+
+	it('orders the visible edition choices closest-first with the closer sibling last', async () => {
+		// The closer sibling (maslany: narrator match, closer runtime) starts
+		// LAST in book.releases: the scorer's ranking must still surface it
+		// first in the search-editions list, while the automatic selection
+		// stays on the catalog-matched edition (mccormick).
+		const releases = [
+			{ id: 'mccormick', title: 'The Hunger Games' },
+			{ id: 'cast', title: 'The Hunger Games: Dramatized Adaptation' },
+			{ id: 'maslany', title: 'The Hunger Games' }
+		];
+		wireHungerGames({ releases, pending: { source_asin: { status: 'present', value: 'B00B5HZGUG' } } });
+		putMock.mockResolvedValue({});
+		await mountAndSettle();
+		expect(component.getCandidates()[0].selectedReleaseId).toBe('mccormick');
+		await enterFocused();
+		const input = openSearchPanel();
+		input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+		input.closest('details')!.dispatchEvent(new Event('toggle'));
+		flushSync();
+		await vi.waitFor(() => expect(hungerHit()?.textContent).toContain('Closest edition: Tatiana Maslany'));
+		const row = hungerHit()!.parentElement!;
+		const toggle = row.querySelector<HTMLButtonElement>('.match__hit-edition-toggle')!;
+		expect(toggle.textContent).toContain('3 editions');
+		toggle.click();
+		flushSync();
+		const editions = [...row.querySelectorAll<HTMLButtonElement>('ul[aria-label="Editions of The Hunger Games"] button')];
+		expect(editions.map((button) => button.textContent)).toEqual([
+			expect.stringContaining('Tatiana Maslany'),
+			expect.stringContaining('Carolyn McCormick'),
+			expect.stringContaining('Full Cast')
+		]);
+		// The automatic selection is unchanged: the catalog-matched edition.
+		expect(component.getCandidates()[0].selectedReleaseId).toBe('mccormick');
+	});
+
+	it('orders the focused-mode edition select closest-first', async () => {
+		// The edition select (focused mode) lists the scorer's ranking, not
+		// the book's raw release order: the closer sibling starts LAST in
+		// book.releases but must appear first in the select. The search panel
+		// hydrates every sibling's details (the ranking needs them all), then
+		// the change panel's select renders the ranked order.
+		const releases = [
+			{ id: 'mccormick', title: 'The Hunger Games' },
+			{ id: 'cast', title: 'The Hunger Games: Dramatized Adaptation' },
+			{ id: 'maslany', title: 'The Hunger Games' }
+		];
+		wireHungerGames({ releases, pending: { source_asin: { status: 'present', value: 'B00B5HZGUG' } } });
+		await mountAndSettle();
+		expect(component.getCandidates()[0].selectedReleaseId).toBe('mccormick');
+		await enterFocused();
+		const input = openSearchPanel();
+		input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+		input.closest('details')!.dispatchEvent(new Event('toggle'));
+		flushSync();
+		await vi.waitFor(() => expect(hungerHit()?.textContent).toContain('Closest edition: Tatiana Maslany'));
+		const select = mountTarget!.querySelector<HTMLSelectElement>('select#match-edition-7');
+		expect(select).not.toBeNull();
+		expect(Array.from(select!.options).map((option) => option.value)).toEqual([
+			'maslany',
+			'mccormick',
+			'cast'
+		]);
+		expect(component.getCandidates()[0].selectedReleaseId).toBe('mccormick');
+	});
+
+	it('keeps the operator\'s chosen edition when a loaded book is re-picked', async () => {
+		// The row holds the ASIN-selected book with edition mccormick while
+		// the scorer's closest edition is maslany. A book-level re-pick of
+		// the loaded book must keep mccormick: the scorer's suggestion is not
+		// an edition choice the operator made. The old behavior passed the
+		// suggestion, so sameLoaded failed and the re-fetch chain reset the
+		// selection to maslany. A gated canonical-detail fetch proves the
+		// re-pick took the fast path: the initial ASIN-path fetch resolves;
+		// a re-pick's re-fetch (a broken guard) would hang on the gate.
+		const releases = [
+			{ id: 'mccormick', title: 'The Hunger Games' },
+			{ id: 'cast', title: 'The Hunger Games: Dramatized Adaptation' },
+			{ id: 'maslany', title: 'The Hunger Games' }
+		];
+		wireHungerGames({ releases, pending: { source_asin: { status: 'present', value: 'B00B5HZGUG' } } });
+		const { promise: gate, resolve: releaseGate } = Promise.withResolvers<unknown>();
+		const base = getMock.getMockImplementation()!;
+		let detailCalls = 0;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search/books/hunger-games')) {
+				detailCalls += 1;
+				return detailCalls === 1 ? base(path) : gate;
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		expect(component.getCandidates()[0].selectedReleaseId).toBe('mccormick');
+		await enterFocused();
+		const input = openSearchPanel();
+		input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+		input.closest('details')!.dispatchEvent(new Event('toggle'));
+		flushSync();
+		await vi.waitFor(() => expect(hungerHit()?.textContent).toContain('Closest edition: Tatiana Maslany'));
+		// Re-pick the loaded book (the UI's book-level action): the fast path
+		// keeps the operator's edition and never reaches the gated detail.
+		hungerHit()!.click();
+		// The fast path returns synchronously; yield macrotask turns so the
+		// click's .then chain completes, then release the gate so a broken
+		// guard's re-fetch chain can finish before the assertions read state.
+		await new Promise<void>((r) => setTimeout(r, 0));
+		releaseGate(base('/search/books/hunger-games'));
+		await new Promise<void>((r) => setTimeout(r, 0));
+		expect(component.getCandidates()[0].selectedReleaseId).toBe('mccormick');
+		expect(detailCalls).toBe(1); // only the initial ASIN-path fetch
 	});
 
 	async function mountUnmatched() {
@@ -4409,6 +4528,86 @@ describe('match lookup queue', () => {
 		expect(component.getCandidates()[0].selectedBookId).toBe('b1');
 		expect(component.getCandidates()[0].error).toBeNull();
 		expect(target.querySelector('.batch__progress')).toBeNull();
+	}, 15000);
+	it('a release-detail 429 retries the row instead of settling it book-only', async () => {
+		// The title path selects the book, then a sibling's release detail
+		// 429s. The row must NOT settle as a book-only match: the 429
+		// propagates to the queue's bounded retry path, which re-runs the
+		// lookup after the cooldown; the retry loads the details and the
+		// scorer singles out the narrator-matched edition. The old behavior
+		// swallowed the 429 (return null), settled the row book-only, and
+		// never retried — the release-detail call count exposes it (1 vs 3).
+		let releaseCalls = 0;
+		let detail429 = false;
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				// The source carries a narrator claim so the scorer can single
+				// out the matching edition once the details load.
+				return {
+					books: [{ ...pendingBooks(1)[0], source_release_hints: { narrators: ['Ann Reader'], runtime_ms: 3600000 } }],
+					total: 1,
+					page: 0,
+					limit: 100
+				};
+			}
+			if (path.startsWith('/search?')) {
+				return {
+					results: [
+						{
+							type: 'books',
+							data: {
+								id: 'b1',
+								title: 'Book 1',
+								releases: [{ id: 'r1' }, { id: 'r2' }]
+							}
+						}
+					]
+				};
+			}
+			if (path.startsWith('/search/books/')) {
+				return {
+					id: 'b1',
+					title: 'Book 1',
+					releases: [{ id: 'r1' }, { id: 'r2' }]
+				};
+			}
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				releaseCalls += 1;
+				if (!detail429) {
+					detail429 = true;
+					throw new ApiErrorStub(429, 'rate limit', 30);
+				}
+				return {
+					id,
+					title: 'Book 1',
+					runtimeLengthMs: id === 'r2' ? 3600000 : 1800000,
+					runtimeLengthSec: id === 'r2' ? 3600 : 1800,
+					people: [
+						{ role: { name: 'Narrator' }, person: { id, name: id === 'r2' ? 'Ann Reader' : 'Bob Reader' } }
+					]
+				};
+			}
+			return base(path);
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		// The first pass 429s on the sibling detail: the row is failed with
+		// the rate-limit message and the queue pauses for the retry.
+		await vi.waitUntil(
+			() => component.getCandidates()[0]?.error != null,
+			{ timeout: 4000, interval: 5 }
+		);
+		expect(component.getCandidates()[0].error.rateLimited).toBe(true);
+		// The retry runs after the cooldown: the detail fetches again and the
+		// row settles with the scorer's edition (never book-only).
+		await vi.waitUntil(() => releaseCalls >= 3, { timeout: 4000, interval: 5 });
+		await settleRows();
+		expect(component.getCandidates()[0].error).toBeNull();
+		expect(component.getCandidates()[0].selectedReleaseId).toBe('r2');
 	}, 15000);
 });
 
@@ -5528,6 +5727,7 @@ describe('match retry controls', () => {
 		expect(component.getCandidates()[1].error).toBeNull();
 		expect(component.getCandidates()[2].error).toBeNull();
 	}, 15000);
+
 
 	it('a selected row paused by a 429 does not let the auto-retry overwrite the selection', async () => {
 		// autoMatch selects the record BEFORE the detail fetch throws 429, so

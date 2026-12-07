@@ -335,11 +335,15 @@ func volumeFromRawPart(value string) int {
 }
 
 // collectVolumeAssertions collects all volume assertions from a snapshot's
-// RawTags `part` values. Returns the single assertion if all files agree,
-// or 0 if there are conflicts or no assertions.
-func collectVolumeAssertions(snap *audio.SourceMetadata) int {
+// RawTags `part` values. Returns the single assertion if every file agrees.
+// conflict reports whether the files DISAGREE (different volume-style part
+// values): it distinguishes a conflict from missing evidence (no volume-style
+// part values at all), so the caller can suppress the title fallback on a
+// conflict while still falling back when the raw tags carry no claim. When
+// no part value parses as a volume, the return is 0 with no conflict.
+func collectVolumeAssertions(snap *audio.SourceMetadata) (volume int, conflict bool) {
 	if snap == nil || len(snap.RawTags) == 0 {
-		return 0
+		return 0, false
 	}
 
 	first := -1 // -1 = unset
@@ -356,8 +360,40 @@ func collectVolumeAssertions(snap *audio.SourceMetadata) int {
 			first = v
 		} else if first != v {
 			// Conflict: different volume assertions across files.
+			return 0, true
+		}
+	}
+	if first < 0 {
+		// No volume-style part value parsed: no assertion, no conflict.
+		return 0, false
+	}
+	return first, false
+}
+
+// titleVolumeAssertions reads the volume assertions from a snapshot's title
+// field values — every retained value, distinct first-seen order — and the
+// fallback title when the field carries no value. It returns the shared
+// assertion when every value agrees, or 0 when the values conflict or assert
+// no position. A value with no position assertion (0) carries no claim and
+// never conflicts: only positive assertions are compared.
+func titleVolumeAssertions(snap *audio.SourceMetadata, fallbackTitle string) int {
+	if snap == nil {
+		return positionFromText(fallbackTitle)
+	}
+	if _, ok := firstPartValue(snap, audio.FieldTitle); !ok {
+		return positionFromText(fallbackTitle)
+	}
+	first := 0
+	for _, value := range distinctValues(snap.Fields[audio.FieldTitle].Values) {
+		v := positionFromText(value)
+		if v <= 0 {
+			continue
+		}
+		if first != 0 && first != v {
+			// Conflict: the retained title values disagree.
 			return 0
 		}
+		first = v
 	}
 	return first
 }
@@ -400,29 +436,34 @@ func deriveSourceReleaseHints(snap *audio.SourceMetadata, fallbackTitle string) 
 		language, _ = firstPartValue(snap, audio.FieldLanguage)
 	}
 
-	// Volume: read from title text first, then from raw part tags.
-	// If both yield assertions and they conflict, yield none.
-	titleForVolume := fallbackTitle
-	if snap != nil {
-		if t, ok := firstPartValue(snap, audio.FieldTitle); ok {
-			titleForVolume = t
-		}
-	}
-	titleVolume := positionFromText(titleForVolume)
-	rawVolume := collectVolumeAssertions(snap)
-
+	// Volume: read from the title values first, then from raw part tags.
+	// An incomplete snapshot carries no volume claim at all (the same gate
+	// the other fields use): a partial pass may have missed a file whose
+	// title or part tag disagrees. A raw-part CONFLICT suppresses the title
+	// fallback — the tags say the source is not one volume — while raw
+	// tags with no assertion still let the title stand. If title and raw
+	// assertions disagree, yield none.
 	var volume int
-	if titleVolume > 0 && rawVolume > 0 {
-		if titleVolume != rawVolume {
-			// Conflict: yield none.
+	if complete {
+		titleVolume := titleVolumeAssertions(snap, fallbackTitle)
+		rawVolume, rawConflict := collectVolumeAssertions(snap)
+
+		if rawConflict {
+			// The raw part values contradict each other: no volume claim,
+			// and the title fallback is suppressed with it.
 			volume = 0
-		} else {
+		} else if titleVolume > 0 && rawVolume > 0 {
+			if titleVolume != rawVolume {
+				// Conflict: yield none.
+				volume = 0
+			} else {
+				volume = titleVolume
+			}
+		} else if titleVolume > 0 {
 			volume = titleVolume
+		} else if rawVolume > 0 {
+			volume = rawVolume
 		}
-	} else if titleVolume > 0 {
-		volume = titleVolume
-	} else if rawVolume > 0 {
-		volume = rawVolume
 	}
 
 	return &models.SourceReleaseHints{
