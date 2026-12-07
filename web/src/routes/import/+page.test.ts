@@ -400,15 +400,19 @@ describe('import ASIN-detected filter', () => {
 		await vi.advanceTimersByTimeAsync(0);
 		expect(rowNames()).toEqual(['book-a']);
 
-		// Now search for a no-ASIN name: the ASIN filter drops it, the
-		// empty state names the ASIN filter, and Clear resets both.
+		// Now search for a no-ASIN name: the ASIN filter drops it. The
+		// listing carries evidence-less rows (book-d, loose.m4b), so the
+		// empty state must not claim a definitive ASIN absence; it shows
+		// the plain "No entries match your filter." message. Clear resets
+		// both filters.
 		box.checked = true;
 		box.dispatchEvent(new Event('change', { bubbles: true }));
 		searchInput.value = 'book-c';
 		searchInput.dispatchEvent(new Event('input', { bubbles: true }));
 		await vi.advanceTimersByTimeAsync(0);
 		expect(rowNames()).toEqual([]);
-		expect(target.textContent).toContain('No entries with an ASIN match your filter');
+		expect(target.textContent).toContain('No entries match your filter');
+		expect(target.textContent).not.toContain('No entries with an ASIN');
 
 		const clear = [...target.querySelectorAll('button')].find(
 			(b) => b.textContent?.trim() === 'Clear filter'
@@ -555,9 +559,10 @@ describe('import ASIN-detected filter', () => {
 
 	it('does not claim a definitive absence when rows are unprobed', async () => {
 		// An exhausted extraction budget publishes rows with an
-		// 'unknown' ASIN inside a valid evidence projection. The ASIN
-		// filter still runs (the listing carries a projection), but the
-		// empty state must not claim every row was checked.
+		// 'unknown' ASIN inside a valid evidence projection, and a row
+		// without an evidence projection. The ASIN filter still runs (the
+		// listing carries a projection), but the empty state must not claim
+		// every row was checked.
 		getMock.mockImplementation(async (path: string) => {
 			if (path === '/settings') return { ...settingsFixture(), indexing_enabled: true };
 			if (path.startsWith('/directories')) {
@@ -579,6 +584,13 @@ describe('import ASIN-detected filter', () => {
 							size: 0,
 							mod_time: '2026-01-02T03:04:05Z',
 							evidence: { title: 'Book B' }
+						},
+						{
+							name: 'book-c',
+							type: 'dir',
+							path: '/in/book-c',
+							size: 0,
+							mod_time: '2026-01-02T03:04:05Z'
 						}
 					],
 					index: {

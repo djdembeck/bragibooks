@@ -344,11 +344,14 @@
 	// A directory-wide "no ASINs" claim needs every row to hold a definite
 	// ASIN answer ('missing' proves a complete extraction pass found none;
 	// 'present'/'ambiguous' are definite too, they just match the filter).
-	// 'unknown' rows were never checked — an exhausted extraction budget
-	// publishes them with a valid evidence projection — so a listing that
-	// contains one cannot support a definitive absence claim.
+	// A row without an evidence projection, an asin projection, or with an
+	// 'unknown' status was never checked, so a listing that contains one
+	// cannot support a definitive absence claim.
 	function fullyProbed(): boolean {
-		return entries.every((e) => e.evidence?.asin?.status !== 'unknown');
+		return entries.every((e) => {
+			const s = e.evidence?.asin?.status;
+			return s === 'present' || s === 'ambiguous' || s === 'missing';
+		});
 	}
 
 	function filterAndSort() {
