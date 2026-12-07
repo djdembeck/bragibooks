@@ -75,12 +75,33 @@ describe('Modal native close lifecycle', () => {
 	it('closes on a backdrop click', () => {
 		const probe = mountProbe();
 		try {
-			// The backdrop is the <dialog> element's own area: a click that
-			// targets the dialog (not its content) closes it.
+			// The backdrop is the <dialog> element's own area: a press and
+			// release on the dialog (not its content) close it.
+			probe.dialog.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+			probe.dialog.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
 			probe.dialog.dispatchEvent(new MouseEvent('click', { bubbles: true }));
 			flushSync();
 			expect(probe.dialog.open).toBe(false);
 			expect(probe.boundText()).toBe('closed');
+		} finally {
+			probe.teardown();
+		}
+	});
+
+	it('keeps the dialog open when a backdrop press ends inside the modal', () => {
+		const probe = mountProbe();
+		try {
+			// Press the backdrop, release over the content: the click lands
+			// on the <dialog> (the common ancestor), but the release was
+			// inside — a drag across the boundary must not close.
+			probe.dialog.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+			(probe.dialog.firstElementChild as Element).dispatchEvent(
+				new PointerEvent('pointerup', { bubbles: true })
+			);
+			probe.dialog.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+			flushSync();
+			expect(probe.dialog.open).toBe(true);
+			expect(probe.boundText()).toBe('open');
 		} finally {
 			probe.teardown();
 		}
@@ -96,6 +117,8 @@ describe('Modal native close lifecycle', () => {
 		flushSync();
 		try {
 			const dialog = target.querySelector('dialog') as HTMLDialogElement;
+			dialog.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+			dialog.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
 			dialog.dispatchEvent(new MouseEvent('click', { bubbles: true }));
 			flushSync();
 			expect(dialog.open).toBe(true);

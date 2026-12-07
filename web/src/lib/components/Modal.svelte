@@ -31,6 +31,7 @@
 
 	let dialog: HTMLDialogElement | undefined = $state();
 	let pressTarget: EventTarget | null = null;
+	let releaseTarget: EventTarget | null = null;
 
 	$effect(() => {
 		if (!dialog) return;
@@ -50,16 +51,23 @@
 
 	function onPointerDown(e: PointerEvent) {
 		pressTarget = e.target;
+		releaseTarget = null;
+	}
+
+	function onPointerUp(e: PointerEvent) {
+		releaseTarget = e.target;
 	}
 
 	function onBackdropClick(e: MouseEvent) {
-		// A press inside the dialog content followed by a release on the
-		// backdrop produces a click whose target is the <dialog> element
-		// (Pointer Events click-target rule). Only close when both the
-		// press and release targets are the dialog element itself (a true
-		// backdrop press-and-release).
+		// A press on one side of the dialog boundary and a release on the
+		// other clicks the <dialog> element (the Pointer Events common-
+		// ancestor rule): press content + release backdrop, or press
+		// backdrop + release content, both produce click.target === dialog.
+		// Only close when press, release, and click ALL landed on the
+		// dialog element itself (a true backdrop press-and-release).
 		if (e.target !== dialog) return;
 		if (e.target !== pressTarget) return;
+		if (e.target !== releaseTarget) return;
 		requestClose();
 	}
 
@@ -93,6 +101,7 @@
 	onkeydown={onKeydown}
 	oncancel={onCancel}
 	onpointerdown={onPointerDown}
+	onpointerup={onPointerUp}
 	onclick={onBackdropClick}
 >
 	<div class="flex flex-col max-h-[80vh]">

@@ -1,6 +1,6 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { BooksListResponse, BookWithPeople } from '#lib/types.js';
+import type { BooksListResponse, BookWithPeople, ProcessingJob } from '#lib/types.js';
 // vi.mock hoists above these, so the factories can name the stubs directly.
 import AlertButtonStub from './AlertButtonStub.svelte';
 import ButtonStub from './ButtonStub.svelte';
@@ -109,6 +109,10 @@ function bookFixture(id: number): BookWithPeople {
 
 function listResponse(): BooksListResponse {
 	return { books: [bookFixture(1), bookFixture(2), bookFixture(3)], total: 3, page: 0, limit: 20 };
+}
+
+function jobFixture(bookId: number, status: ProcessingJob['status']): ProcessingJob {
+	return { id: `job-${bookId}-${status}`, book_id: bookId, status, action: 'import' } as ProcessingJob;
 }
 
 function wireApi() {
@@ -497,6 +501,113 @@ describe('books re-match: mid-loop 409 skip and hard-failure retry wiring', () =
 			{ timeout: 4000 }
 		);
 		// The retry succeeded: no error alert, and the catalog navigated.
+		expect(target.textContent).not.toContain('API 502: upstream exploded');
+	});
+
+	it('rematch: an in-loop skip survives a hard failure and keeps the catalog on a successful retry', async () => {
+		await mountPage();
+		await selectAllRows();
+		// Book 1 is refused with 409 mid-loop (an in-loop skip: it stays
+		// selected); book 2 then fails hard, so the loop breaks with the
+		// survivors [2, 3] — the earlier skip is NOT among them.
+		let book2Failed = true;
+		putMock.mockImplementation(async (path: string) => {
+			if (path === '/books/1') throw new ApiError(409, 'a processing job owns this book');
+			if (path === '/books/2' && book2Failed) {
+				book2Failed = false;
+				throw new ApiError(502, 'upstream exploded');
+			}
+			return Promise.resolve();
+		});
+
+		await confirmRematch('Re-match 3 books');
+		await vi.waitFor(
+			() => {
+				expect(target.textContent).toContain('API 502: upstream exploded');
+			},
+			{ timeout: 4000 }
+		);
+		// The hard failure keeps the in-loop skip: book 1 stays selected.
+		expect(rowCheckbox(1).checked).toBe(true);
+
+		const retryButton = [...target.querySelectorAll<HTMLButtonElement>('button')].find(
+			(b) => b.textContent?.trim() === 'Retry'
+		);
+		if (!retryButton) throw new Error('Alert Retry button not rendered');
+
+		// Clear the first run's calls so the retry's own PUTs are unambiguous.
+		putMock.mockClear();
+
+		// Retry re-runs the survivors [2, 3] — book 1 is NOT re-PUT (it was
+		// skipped before the failed book) — and book 2 now succeeds. The
+		// saved skip keeps the page on the catalog instead of /match.
+		retryButton.click();
+		await vi.waitFor(
+			() => {
+				expect(putMock.mock.calls.map((c) => c[0])).toEqual(['/books/2', '/books/3']);
+			},
+			{ timeout: 4000 }
+		);
+		// The successful retry stayed on the catalog: the saved skip (book 1)
+		// is still selected, so the skip count suppresses the /match nav.
+		expect(gotoMock.mock.calls.map((c) => c[0])).not.toContain('/match');
+		expect(target.textContent).toContain('1 skipped');
+	});
+
+	it('rematch: unchecking a skipped book lets a successful retry navigate to /match', async () => {
+		await mountPage();
+		await selectAllRows();
+		// The confirmation's job list shows an active job for book 1: it is
+		// skipped at confirmation (dialog-time skip, stays selected). Books
+		// 2-3 are confirmed; book 2 then fails hard mid-loop.
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) return listResponse();
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/jobs?limit=1') return { jobs: [jobFixture(1, 'running')] };
+			if (/^\/books\/\d+$/.test(path)) return bookFixture(Number(path.split('/')[2]));
+			return {};
+		});
+		let book2Failed = true;
+		putMock.mockImplementation(async (path: string) => {
+			if (path === '/books/2' && book2Failed) {
+				book2Failed = false;
+				throw new ApiError(502, 'upstream exploded');
+			}
+			return Promise.resolve();
+		});
+
+		await confirmRematch('Re-match 2 books');
+		await vi.waitFor(
+			() => {
+				expect(target.textContent).toContain('API 502: upstream exploded');
+			},
+			{ timeout: 4000 }
+		);
+		// The skipped book stays selected after the hard failure.
+		expect(rowCheckbox(1).checked).toBe(true);
+
+		// The user unchecks the skipped book before retrying: it is no
+		// longer selected, so it must not count as a skip.
+		rowCheckbox(1).checked = false;
+		rowCheckbox(1).dispatchEvent(new Event('change', { bubbles: true }));
+		flushSync();
+
+		const retryButton = [...target.querySelectorAll<HTMLButtonElement>('button')].find(
+			(b) => b.textContent?.trim() === 'Retry'
+		);
+		if (!retryButton) throw new Error('Alert Retry button not rendered');
+		putMock.mockClear();
+
+		// Retry re-runs the confirmed survivors [2, 3]; both succeed. With
+		// the skipped book deselected, nothing remains skipped, so the page
+		// navigates to /match.
+		retryButton.click();
+		await vi.waitFor(
+			() => {
+				expect(gotoMock.mock.calls.map((c) => c[0])).toContain('/match');
+			},
+			{ timeout: 4000 }
+		);
 		expect(target.textContent).not.toContain('API 502: upstream exploded');
 	});
 });

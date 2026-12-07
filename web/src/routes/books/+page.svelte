@@ -641,7 +641,7 @@
 		const requestedGen = criteriaGen;
 		let failed: CleanedAdbError | null = null;
 		let done = 0;
-		let skippedNow = 0;
+		let skippedBooks: BookWithPeople[] = [];
 		let survivors: BookWithPeople[] = [];
 		let stale = false;
 		try {
@@ -675,7 +675,7 @@
 					break;
 				}
 				if (inFlight.has(book.id)) {
-					skippedNow++;
+					skippedBooks.push(book);
 					continue;
 				}
 				try {
@@ -695,7 +695,7 @@
 					// prune) — a hard error keeps the survivors (this book
 					// onward) in rematchList for the Retry.
 					if (e instanceof ApiError && e.status === 409) {
-						skippedNow++;
+						skippedBooks.push(book);
 					} else {
 						failed = toCleanedError(e);
 						// This book and every one after it stay in the list,
@@ -707,12 +707,23 @@
 			}
 			confirmRematchOpen = false;
 			rematchList = failed ? survivors : [];
-			// The dialog-time skips (rematchSkipped) count for the navigation
-			// decision. On a hard failure, keep them so the next run's
-			// dialogSkipped includes the previous run's skips; only clear on
-			// success (the confirmation is finished).
-			const dialogSkipped = rematchSkipped.length;
-			if (!failed) rematchSkipped = [];
+			// Count the saved skips still selected BEFORE any bookkeeping:
+			// a book the user unchecked before the retry is no longer
+			// selected, so it must not suppress the navigation or appear in
+			// the skip message.
+			const selectedIds = new Set(effectiveSelectedIds());
+			const dialogSkipped = rematchSkipped.filter((b) => selectedIds.has(b.id)).length;
+			// A hard failure merges this run's in-loop skips into the saved
+			// set: the survivors start at the failed book, so Retry never
+			// re-runs the earlier-skipped books, and dropping them would lose
+			// their selection when the retry succeeds with no new skips. Only
+			// a success clears the set (the confirmation is finished).
+			if (failed) {
+				const savedIds = new Set(rematchSkipped.map((b) => b.id));
+				rematchSkipped = [...rematchSkipped, ...skippedBooks.filter((b) => !savedIds.has(b.id))];
+			} else {
+				rematchSkipped = [];
+			}
 			// A hard failure keeps the confirmed ids for the Alert Retry (the
 			// retry re-runs confirmed∩selected); a successful run's
 			// confirmation is finished, so its ids are dropped.
@@ -730,7 +741,7 @@
 					bulkError = failed;
 					bulkErrorAction = 'rematch';
 				} else {
-					const skippedTotal = skippedNow + dialogSkipped;
+					const skippedTotal = skippedBooks.length + dialogSkipped;
 					showBulkSuccess(
 						`${done} book${done === 1 ? '' : 's'} sent back to Match.` +
 							(skippedTotal > 0
