@@ -490,6 +490,12 @@
 			// A superseded request must not close the dialog or set the error
 			// a newer invocation owns.
 			if (requestSeq !== removeRequestSeq) return;
+			// Same criteria-mismatch guard as the success path: a stale
+			// rejection (the dialog was already cancelled/dismissed and the
+			// criteria changed) must not close anything or overwrite the
+			// current error/action — the user's in-flight operation on the
+			// new selection owns the surface.
+			if (criteriaGen !== requestedGen) return;
 			confirmRemoveOpen = false;
 			bulkError = toCleanedError(e);
 			// Nothing was deleted — Retry rebuilds the confirmation list

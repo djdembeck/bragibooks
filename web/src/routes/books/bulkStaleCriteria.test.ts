@@ -417,13 +417,23 @@ describe('books bulk operations under a mid-batch criteria change', () => {
 		// NOT delete the old survivors against the NEW criteria generation.
 		await mountPage();
 		await selectAllRows();
-		// Park the first delete on a gate so the criteria change can land
-		// while the delete is in flight, then make it FAIL after the change.
-		const gate = Promise.withResolvers<void>();
-		const fail = new Error('server refused');
-		delMock.mockImplementation((path: string) =>
-			path === '/books/1' ? gate.promise : Promise.resolve()
-		);
+		// Install the delete/reload mocks BEFORE opening the confirmation:
+		// the confirmation captures the book list, so the default 3-book
+		// response must not leak into the dialog under test.
+		const reloadGate = Promise.withResolvers<BooksListResponse>();
+		getMock.mockImplementation((path: string) => {
+			if (path.startsWith('/books?')) return reloadGate.promise;
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/jobs?limit=1') return { jobs: [] };
+			if (/^\/books\/\d+$/.test(path)) return bookFixture(Number(path.split('/')[2]));
+			return {};
+		});
+		// The first delete succeeds; the second is refused. The survivors
+		// (Book 2 and everything after it) stay listed in the dialog, which
+		// must stay open while the catalog reload it kicks off is parked, so
+		// the criteria change lands on the OPEN survivor dialog.
+		delMock.mockResolvedValueOnce(undefined);
+		delMock.mockRejectedValueOnce(new Error('server refused'));
 
 		bulkButton('Remove').click();
 		await vi.waitFor(
@@ -435,28 +445,40 @@ describe('books bulk operations under a mid-batch criteria change', () => {
 		bulkButton('Remove 3 books').click();
 		await vi.waitFor(
 			() => {
-				expect(delMock.mock.calls.map((c) => c[0])).toEqual(['/books/1']);
-			},
-			{ timeout: 4000 }
-		); // loop parked on book 1
-
-		// The criteria change lands while the failed delete is in flight.
-		await changeFilter();
-		gate.reject(fail);
-		await vi.waitFor(
-			() => {
-				expect(delMock).toHaveBeenCalledTimes(1);
+				expect(delMock).toHaveBeenCalledTimes(2);
 			},
 			{ timeout: 4000 }
 		);
-		await Promise.resolve();
-		await Promise.resolve();
 
-		// The stale-criteria path: the dialog is closed (no confirmable old
-		// list) and the survivor list is discarded. Only the parked delete
-		// fired; books 2 and 3 were never deleted.
+		// The partial-failure survivor dialog is open with the survivors
+		// listed (the failed book and everything after it), the reload it
+		// triggered still pending.
+		const dialog = target.querySelector('[role="dialog"]');
+		expect(dialog).not.toBeNull();
+		expect(Array.from(dialog!.querySelectorAll('li')).map((li) => li.textContent)).toEqual([
+			'Book 2',
+			'Book 3'
+		]);
+		expect(listGetCount()).toBe(2); // the survivor dialog's own catalog reload is parked on the gate
+
+		// The criteria change lands while the dialog is open: the survivor
+		// list belongs to the old criteria and must be discarded, not left
+		// confirmable. Wait for the change itself to close the dialog
+		// BEFORE resolving the reload, so no further click can land on the
+		// survivor dialog's confirm button while the list is still stale.
+		await changeFilter();
+		await vi.waitFor(() => expect(target.querySelector('[role="dialog"]')).toBeNull(), { timeout: 4000 });
+		reloadGate.resolve(listResponse());
+		// The dialog stays closed after the reload resolves: the stale
+		// survivor list is discarded, not re-armed for confirmation.
+		await Promise.resolve();
+		await Promise.resolve();
 		expect(target.querySelector('[role="dialog"]')).toBeNull();
-		expect(delMock.mock.calls.map((c) => c[0])).toEqual(['/books/1']);
+		// The reload's stale-results guard suppressed the survivor error
+		// messaging (bulkError/bulkErrorAction were not armed), so the
+		// discarded list leaves no Retry path — the survivors are not
+		// deleted, and only the two deletes already fired ever ran.
+		expect(delMock.mock.calls.map((c) => c[0])).toEqual(['/books/1', '/books/2']);
 	});
 
 	it('requeue: a criteria change during the per-book fetch discards the dispatch', async () => {
@@ -545,5 +567,72 @@ describe('books bulk operations under a mid-batch criteria change', () => {
 		expect(dialog).not.toBeNull();
 		expect(dialog!.textContent).toContain('Loading the list…');
 		expect(dialog!.querySelector('[role="alert"]')).toBeNull();
+	});
+
+	it('remove: a stale confirmation rejection does not overwrite a later bulk error', async () => {
+		// Regression for the stale-confirmation hazard: the Cancel/beforeClose
+		// path only gates on busy, so the confirmation can be dismissed while
+		// its /jobs?limit=1 fetch is still resolving. A filter change in that
+		// window bumps criteriaGen and clears the selection; a Mark as done on
+		// the new selection can then fail and arm bulkError with
+		// bulkErrorAction='done'. When the STALE confirmation rejects, the
+		// criteria guard must make it a no-op: it must NOT close anything,
+		// overwrite the current error, or flip Retry from re-running Mark as
+		// done to rebuilding a confirmation list.
+		await mountPage();
+		await selectAllRows();
+		// The confirmation's active-jobs fetch parks on its own gate; its
+		// rejection is held until the Mark as done failure has armed the
+		// surface. The put failure arms bulkError with action 'done'.
+		const jobsGate = Promise.withResolvers<{ jobs: [] }>();
+		const jobsFail = new Error('jobs fetch failed');
+		let jobsCall = 0;
+		const failPut = new Error('server refused');
+		putMock.mockImplementation((path: string) => (path === '/books/1' ? Promise.reject(failPut) : Promise.resolve()));
+		getMock.mockImplementation((path: string) => {
+			if (path === '/jobs?limit=1') return ++jobsCall === 1 ? jobsGate.promise : Promise.resolve({ jobs: [] });
+			if (path.startsWith('/books?')) return listResponse();
+			if (path === '/output-profiles') return { profiles: [] };
+			return {};
+		});
+
+		bulkButton('Remove').click(); // opens the confirmation, jobs fetch parked on gate
+		await vi.waitFor(() => expect(target.querySelector('[role="dialog"]')).not.toBeNull(), { timeout: 4000 });
+		expect(target.textContent).toContain('Loading the list…');
+
+		// Dismiss the dialog (Cancel only gates on busy) and change the
+		// criteria: the confirmation's list belongs to the old generation.
+		const cancel = [...target.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === 'Cancel');
+		expect(cancel).not.toBeUndefined();
+		cancel!.click();
+		flushSync();
+		expect(target.querySelector('[role="dialog"]')).toBeNull();
+
+		await changeFilter();
+		await selectAllRows();
+
+		// Mark as done on the new selection fails, arming the error surface.
+		bulkButton('Mark as done').click();
+		await vi.waitFor(
+			() => {
+				expect(putMock).toHaveBeenCalledWith('/books/1', { status: 'done' });
+				expect(target.querySelector('[role="alert"]')?.textContent).toContain('server refused');
+			},
+			{ timeout: 4000 }
+		);
+
+		// The stale confirmation rejects: the criteria guard must make it a
+		// no-op — the error stays the Mark as done failure, not the jobs
+		// failure, and no new confirmation list is built.
+		jobsGate.reject(jobsFail);
+		await Promise.resolve();
+		await Promise.resolve();
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(target.querySelector('[role="alert"]')?.textContent).toContain('server refused');
+		expect(target.querySelector('[role="alert"]')?.textContent).not.toContain('jobs fetch failed');
+		expect(target.querySelector('[role="dialog"]')).toBeNull();
+		expect(getMock.mock.calls.filter((c) => c[0] === '/jobs?limit=1').length).toBe(1); // no second confirmation ran
 	});
 });
