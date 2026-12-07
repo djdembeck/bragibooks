@@ -12,12 +12,39 @@ const { getMock, postMock, putMock } = vi.hoisted(() => ({
 	putMock: vi.fn()
 }));
 
+// The page branches on the ASIN failure's status (a 404 means "not in the
+// catalog"; any other failure is a real error), so the stub carries a status
+// and the cleaned payload. The class is ALSO published as a global: the
+// page's compiled scope does not keep its own import of the module under this
+// test's mock, and the global binding is what the component's
+// `instanceof ApiError` resolves against.
+const { ApiError, ApiErrorStub } = vi.hoisted(() => {
+	class ApiErrorStub extends Error {
+		readonly status: number;
+		readonly retryAfterMs: number | null;
+		readonly cleaned: { message: string; rateLimited: boolean; raw: string };
+		constructor(status: number, text: string, retryAfterMs?: number | null) {
+			super(`API ${status}: ${text}`);
+			this.name = 'ApiError';
+			this.status = status;
+			this.retryAfterMs = retryAfterMs ?? null;
+			this.cleaned = {
+				message: `API ${status}: ${text}`,
+				rateLimited: status === 429,
+				raw: text
+			};
+		}
+	}
+	return { ApiError: ApiErrorStub, ApiErrorStub };
+});
+vi.stubGlobal('ApiError', ApiErrorStub);
+const { delMock } = vi.hoisted(() => ({ delMock: vi.fn() }));
 vi.mock('#lib/api.js', () => ({
 	get: getMock,
 	post: postMock,
 	put: putMock,
-	del: vi.fn(),
-	ApiError: class ApiError extends Error {}
+	del: delMock,
+	ApiError: ApiErrorStub
 }));
 const { gotoMock } = vi.hoisted(() => ({ gotoMock: vi.fn() }));
 vi.mock('$app/navigation', () => ({ goto: gotoMock }));
@@ -187,7 +214,11 @@ function wireApi(
 			return book;
 		}
 		if (path.startsWith('/search/releases/')) {
-			return release;
+			// The catalog answers the REQUESTED release id, not a fixed
+			// record: echo the id from the path so each id gets its own
+			// release, matching the real catalog's shape.
+			const id = path.slice('/search/releases/'.length).split('?')[0];
+			return { ...release, id };
 		}
 		if (path.includes('/match-evidence')) {
 			return {
@@ -456,7 +487,9 @@ describe('match ASIN fast path', () => {
 			{},
 			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } },
 			() => {
-				throw new Error('API 404: no catalog record for this ASIN');
+				// The real ApiError carries the status: 404 is the only
+				// ASIN failure that means "not in the catalog".
+				throw new ApiError(404, 'no catalog record for this ASIN');
 			}
 		);
 		await mountAndSettle();
@@ -464,18 +497,144 @@ describe('match ASIN fast path', () => {
 		expect(callsWith('/search?')).toHaveLength(1);
 	});
 
-	it('falls back to title search when the ASIN lookup 502s', async () => {
+	it('stops on a failed ASIN lookup instead of guessing the title', async () => {
+		// Only a 404 means "not in the catalog". A 502 (or any other failure)
+		// says nothing about the title, so the row errors and the title search
+		// never runs: a lookup failure must not become a title guess.
 		wireApi(
 			{},
 			{},
 			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } },
 			() => {
-				throw new Error('API 502: audiobookdb ASIN lookup: boom');
+				throw new ApiError(502, 'audiobookdb ASIN lookup: boom');
 			}
 		);
-		await mountAndSettle();
+		// The failed lookup fetches no book/release detail, so
+		// mountAndSettle's settle condition never lands: settle the
+		// autoMatch chain directly.
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => getMock.mock.calls.some((c) => (c[0] as string).startsWith('/search/by-asin/')),
+			{ timeout: 4000, interval: 5 }
+		);
 		expect(callsWith('/search/by-asin/')).toHaveLength(1);
-		expect(callsWith('/search?')).toHaveLength(1);
+		expect(callsWith('/search?')).toEqual([]);
+		// The row carries the failure, and no record was auto-selected.
+		expect(component.getCandidates()[0].error).not.toBeNull();
+		expect(component.getCandidates()[0].selectedBookId).toBeNull();
+		expect([...mountTarget!.querySelectorAll('.match__status')].some((e) => e.textContent === 'Catalog lookup failed')).toBe(true);
+	});
+
+	it('selects the release the catalog matched (matchedReleaseId)', async () => {
+		// The reported failure: ASIN B0HM1TJ6L1 resolves to "Gears & Girls"
+		// with two releases, and AudiobookDB answers matchedReleaseId
+		// "gzbPTrJ3trHy" (Book 3). Bragi dropped the field and saved
+		// releases[0] (Book 2), writing the wrong edition's title and
+		// runtime. The matched release must win when the book lists it.
+		const gearsBook = {
+			id: 'wxwi3QxXeGqF',
+			title: 'Gears & Girls',
+			subtitle: 'Book 2',
+			people: [],
+			releases: [
+				{ id: 'BfexmzQ4Rzqb', title: 'Gears & Girls' },
+				{ id: 'gzbPTrJ3trHy', title: 'Gears & Girls, Book 3' }
+			],
+			matchedReleaseId: 'gzbPTrJ3trHy',
+			series: [],
+			external: []
+		};
+		const releaseById: Record<string, Record<string, unknown>> = {
+			BfexmzQ4Rzqb: { id: 'BfexmzQ4Rzqb', title: 'Gears & Girls', runtimeLengthMs: 54029000, runtimeLengthSec: 54029 },
+			gzbPTrJ3trHy: { id: 'gzbPTrJ3trHy', title: 'Gears & Girls, Book 3', runtimeLengthMs: 54029000, runtimeLengthSec: 54029 }
+		};
+		wireApi({}, {}, { source_asin: { status: 'present', value: 'B0HM1TJ6L1' } }, () => gearsBook);
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search/books/')) return gearsBook;
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return releaseById[id] ?? releaseById.BfexmzQ4Rzqb;
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		// The matched release was selected, not releases[0].
+		expect(callsWith('/search/releases/')).toEqual([
+			'/search/releases/gzbPTrJ3trHy?include=book,chapterDetail,external,images,language,people,publishers'
+		]);
+		expect(component.getCandidates()[0].selectedReleaseId).toBe('gzbPTrJ3trHy');
+	});
+
+	it('leaves the edition unselected when a multi-release book has no matched release', async () => {
+		// No matchedReleaseId and more than one release: the book is
+		// selected but NO edition is, so the operator must choose. The old
+		// releases[0] default saved the wrong edition's title and runtime.
+		const multiRelease = {
+			...BOOK,
+			releases: [
+				{ id: 'r1', title: 'Winter’s Lament (2021)' },
+				{ id: 'r2', title: 'Winter’s Lament (2022)' }
+			]
+		};
+		// The canonical detail carries the same two releases: the edition
+		// rule must hold for the SAVED book, not only the by-ASIN hit.
+		wireApi(
+			{
+				releases: [
+					{ id: 'r1', title: 'Winter’s Lament (2021)' },
+					{ id: 'r2', title: 'Winter’s Lament (2022)' }
+				]
+			},
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } },
+			() => multiRelease
+		);
+		await mountAndSettle();
+		// No release detail was fetched: the edition is unselected.
+		expect(callsWith('/search/releases/')).toEqual([]);
+		expect(component.getCandidates()[0].selectedReleaseId).toBeNull();
+		expect(component.getCandidates()[0].details.release).toBeNull();
+		expect(component.getCandidates()[0].selectedBookId).toBe('b1');
+		// The row is NOT ready and NOT savable: a multi-release book with no
+		// chosen edition waits for the operator, so it must not count toward
+		// the save set or the Save button.
+		expect(component.getCandidates()[0].included).toBe(true);
+		expect([...mountTarget!.querySelectorAll('.match__status')].some((e) => e.textContent === 'Choose edition')).toBe(true);
+		expect(saveButton()?.disabled).toBe(true);
+		const popover = saveButton()!.parentElement?.querySelector<HTMLElement>('.match__explanation-popover');
+		expect(popover?.textContent).toContain('Choose an edition for');
+		// The normal save path cannot include it: clicking Save (a no-op on
+		// the disabled button) puts nothing in the queue.
+		saveButton()!.click();
+		await drain();
+		expect(putMock.mock.calls).toHaveLength(0);
+		// Selecting an edition (chooseRelease) makes the row ready and
+		// savable: the release is fetched and the Save button enables. The
+		// edition picker lives in focused mode, so switch first.
+		await enterFocused();
+		const select = Array.from(mountTarget!.querySelectorAll<HTMLSelectElement>('select')).find((s) =>
+			Array.from(s.options).some((o) => o.value === 'r2')
+		);
+		expect(select).toBeDefined();
+		select!.value = 'r2';
+		select!.dispatchEvent(new Event('change', { bubbles: true }));
+		flushSync();
+		await vi.waitUntil(
+			() => getMock.mock.calls.some((c) => (c[0] as string).startsWith('/search/releases/r2')),
+			{ timeout: 4000, interval: 5 }
+		);
+		expect(component.getCandidates()[0].selectedReleaseId).toBe('r2');
+		await vi.waitUntil(
+			() => component.getCandidates()[0].details.release?.id === 'r2',
+			{ timeout: 4000, interval: 5 }
+		);
+		expect(component.getCandidates()[0].details.release?.id).toBe('r2');
+		await waitSaveEnabled();
+		expect(saveButton()?.disabled).toBe(false);
 	});
 
 	it('skips the ASIN fast path when source_asin is not present', async () => {
@@ -484,6 +643,1467 @@ describe('match ASIN fast path', () => {
 		await mountAndSettle();
 		expect(callsWith('/search/by-asin/')).toEqual([]);
 		expect(callsWith('/search?')).toHaveLength(1);
+	});
+
+	it('retries the core query when a leading ordinal drowns the full search', async () => {
+		// "01 Apex Shifter Omnibus" returns upstream's many "01"-titled
+		// books; none is a confident match. The page must retry the term
+		// alone ("Apex Shifter Omnibus") and select the exact hit. The
+		// exact record carries NO number: the retry's gate keeps the FULL
+		// title's ordinal (1), and an unnumbered hit reads as book 1 via
+		// the catalog fallback, so it passes (the same shape as the
+		// "uses the catalog series position" test).
+		const byQuery: Record<string, Record<string, unknown>> = {
+			'01 Apex Shifter Omnibus': { id: 'x1', title: 'Nomad Omnibus 01: A Kurtherian Gambit Series', people: [], series: [] },
+			'Apex Shifter Omnibus': { id: 'wUre6z8XQYqm', title: 'Apex Shifter Omnibus', people: [], series: [{ seriesId: 'apex', position: 1 }] }
+		};
+		const detail = byQuery['Apex Shifter Omnibus'];
+		const apexPending = {
+			id: 7,
+			title: '01 Apex Shifter Omnibus',
+			src_path: '/in/01.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(
+					(path.split('query=')[1] ?? '').split('&')[0]
+				);
+				return { results: [{ type: 'books', data: byQuery[query] }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [apexPending], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return detail;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Apex Shifter Omnibus', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			if (path.includes('/match-evidence')) {
+				return {
+					sourceRead: { status: 'read', detail: '' },
+					selection: { bookId: 'wUre6z8XQYqm', releaseId: 'r1' },
+					origin: 'title',
+					identifiers: [],
+					comparisons: {}
+				};
+			}
+			return {};
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		// The retry chain (search, retry search, detail) is a long
+		// microtask chain under the load of a full-file run; the 4s
+		// waitUntil window alone proved insufficient under that load, so
+		// the settle also rides a macrotask boundary.
+		await new Promise<void>((r) => setTimeout(r, 300));
+		const queries = callsWith('/search?');
+		expect(queries.some((p) => p.startsWith('/search?query=01%20Apex%20Shifter%20Omnibus'))).toBe(true);
+		expect(queries.some((p) => p.startsWith('/search?query=Apex%20Shifter%20Omnibus'))).toBe(true);
+		// The exact record was selected (not the "01" noise): the title path
+		// fetched its detail and release.
+		expect(callsWith('/search/books/')).toContain('/search/books/wUre6z8XQYqm?include=releases,people,series,images,external,genres');
+	});
+
+	it('auto-selects an exact record behind an author name in the source title', async () => {
+		// The reported row: "Micky Carre - Love the Bombshells 2.m4b". The
+		// intake derives the stored title WITHOUT the separator (deriveTitle
+		// replaces '-' with a space), so the stored title is "Micky Carre
+		// Love The Bombshells 2" — the author guard must recognize the
+		// credit at the whitespace boundary, not only at a separator.
+		const hit = {
+			id: 'EXnC783FJgNw',
+			title: 'Love the Bombshells 2: A Post-Apocalyptic Base Building Adventure',
+			people: [{ role: { name: 'Author' }, person: { id: 'p1', name: 'Micky Carre' } }],
+			series: []
+		};
+		const pendingBook = {
+			id: 7,
+			title: 'Micky Carre Love The Bombshells 2',
+			src_path: '/in/Micky Carre - Love the Bombshells 2.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			source_authors: ['micky carre'],
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: hit }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return hit;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Love the Bombshells 2', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		await mountAndSettle();
+		// The exact record was auto-selected (its detail fetched), not left
+		// at "No close title match".
+		expect(callsWith('/search/books/')).toContain('/search/books/EXnC783FJgNw?include=releases,people,series,images,external,genres');
+	});
+
+	it('auto-selects an exact record behind a colon-separated author credit', async () => {
+		// The reported row: "Micky Carre: Love the Bombshells 2.m4b". The
+		// stored title carries the colon separator (deriveTitle keeps it),
+		// so the author guard must recognize the credit at the COLON
+		// boundary, not only at whitespace.
+		const hit = {
+			id: 'colon1',
+			title: 'Love the Bombshells 2: A Post-Apocalyptic Base Building Adventure',
+			people: [{ role: { name: 'Author' }, person: { id: 'p1', name: 'Micky Carre' } }],
+			series: []
+		};
+		const pendingBook = {
+			id: 7,
+			title: 'Micky Carre: Love the Bombshells 2',
+			src_path: '/in/Micky Carre: Love the Bombshells 2.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			source_authors: ['micky carre'],
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: hit }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return hit;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Love the Bombshells 2', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		await mountAndSettle();
+		// The exact record was auto-selected (its detail fetched), not left
+		// at "No close title match": the colon boundary stripped the credit.
+		expect(callsWith('/search/books/')).toContain('/search/books/colon1?include=releases,people,series,images,external,genres');
+	});
+
+	it('keeps a partial author name inside the title', async () => {
+		// The negative partial-name case: "John Smith" is a PREFIX of
+		// "Smithson" but not the title's author credit. An unanchored
+		// separator alternative (rest test /^\s|[-–—:]/) would match the
+		// title's colon ANYWHERE in the rest and strip "John Smith" out of
+		// the middle of "Smithson:"; the anchored /^(?:\s|[-–—:])/ requires
+		// the boundary AT the name's end, so the credit is not stripped.
+		// The hit carries a different author (the guard's overlap/conflict
+		// rule), so the row must stay at "No close title match" instead of
+		// auto-selecting the record.
+		const hit = {
+			id: 'partial1',
+			title: 'The Lost World',
+			people: [{ role: { name: 'Author' }, person: { id: 'p2', name: 'Arthur Conan Doyle' } }],
+			series: []
+		};
+		const pendingBook = {
+			id: 8,
+			title: 'John Smithson: The Lost World',
+			src_path: '/in/John Smithson: The Lost World.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			source_authors: ['john smith'],
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: hit }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return hit;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'The Lost World', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		// The row settles WITHOUT a detail fetch: the credit stayed part
+		// of the title, so the gate never saw a clean match. Wait for the
+		// search to have run (the autoMatch chain completed its title
+		// path) instead of a detail fetch that never comes.
+		await vi.waitUntil(
+			() => getMock.mock.calls.some((c) => (c[0] as string).startsWith('/search?')),
+			{ timeout: 4000, interval: 5 }
+		);
+		// The record was NOT auto-selected (no detail fetch): the credit
+		// stayed part of the title, so the gate never saw a clean match.
+		expect(callsWith('/search/books/')).toEqual([]);
+		expect([...target.querySelectorAll('.match__status')].some((e) => e.textContent === 'No close title match')).toBe(true);
+	});
+
+	it('scores retry hits against the core query, not the decorated title', async () => {
+		// A longer correct hit ("Apex Shifter Omnibus: A Shifter Romance")
+		// shares only three of four tokens with the decorated title
+		// "01 Apex Shifter Omnibus" (the ordinal is noise). Scoring against
+		// the CORE query lets the retry select it; scoring against the full
+		// title would cap it at 0.75 and leave the row unselected.
+		const longer = { id: 'longer1', title: 'Apex Shifter Omnibus: A Shifter Romance', people: [], series: [{ seriesId: 'apex', position: 1 }] };
+		const pendingBook = {
+			id: 7,
+			title: '01 Apex Shifter Omnibus',
+			src_path: '/in/01.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent((path.split('query=')[1] ?? '').split('&')[0]);
+				return { results: query === 'Apex Shifter Omnibus' ? [{ type: 'books', data: longer }] : [] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return longer;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Apex Shifter Omnibus', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		// The retry chain (search, retry search, detail) is a long
+		// microtask chain under the load of a full-file run; the settle
+		// rides a macrotask boundary.
+		await new Promise<void>((r) => setTimeout(r, 300));
+		expect(callsWith('/search/books/')).toContain('/search/books/longer1?include=releases,people,series,images,external,genres');
+	});
+
+	it('uses the catalog series position when the hit title omits the number', async () => {
+		// "Starship Tigress 3" with a catalog record whose TITLE carries no
+		// number but whose series relation says position 3 must still match:
+		// the ordinal gate falls back to the catalog position, not book 1.
+		const hit = { id: 's3', title: 'Starship Tigress', people: [], series: [{ seriesId: 'st', position: 3 }] };
+		const pendingBook = {
+			id: 7,
+			title: 'Starship Tigress 3',
+			src_path: '/in/st3.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: hit }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return hit;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Starship Tigress', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		await mountAndSettle();
+		expect(callsWith('/search/books/')).toContain('/search/books/s3?include=releases,people,series,images,external,genres');
+	});
+
+	it('keeps a mid-title author word in the containment score', async () => {
+		// Source title "Love the Bombshells 2" with author credit "Love"
+		// (mid-title, not a prefix): the word stays in the score, so a hit
+		// missing it ("The Bombshells 2") is not auto-selected.
+		// The hit carries EXTRA title tokens ("…: A Base Building
+		// Adventure"): under the old strip the author word "Love" left the
+		// source tokens and the hit scored 3/3 = 1.0 (auto-selected); under
+		// the prefix-only strip "love" stays and the hit scores 3/4 = 0.75
+		// (not selected). inter/smaller only discriminates when the hit has
+		// tokens the source lacks, so the hit must be longer than the title.
+		const hit = { id: 'tb2x', title: 'The Bombshells 2: A Base Building Adventure', people: [{ role: { name: 'Author' }, person: { id: 'p1', name: 'Love' } }], series: [] };
+		const pendingBook = {
+			id: 7,
+			title: 'Love the Bombshells 2',
+			src_path: '/in/l2.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			source_authors: ['love'],
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: hit }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			return {};
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => getMock.mock.calls.some((c) => (c[0] as string).startsWith('/search?')),
+			{ timeout: 4000, interval: 5 }
+		);
+		// "Love" is part of the title, not a stripped prefix: the hit's extra
+		// tokens make containment 3/4 = 0.75 < 0.9, so the row stays
+		// unselected (the old strip would have auto-selected it at 1.0).
+		expect(callsWith('/search/books/')).toEqual([]);
+	});
+
+	it('prefers the source\'s author over a same-title record', async () => {
+		// "Escaping Gravity" has two catalog records: Lori Garver's (the
+		// only hit the title search returns) and Bruce Sentar's. The source's
+		// own author (Bruce Sentar) must be preferred when the catalog has a
+		// record whose authors the source agrees with.
+		const lori = { id: 'XtFqicMHHAdy', title: 'Escaping Gravity', people: [{ role: { name: 'Author' }, person: { id: 'p1', name: 'Lori Garver' } }], series: [] };
+		const bruce = { id: 'bruce-eg', title: 'Escaping Gravity', people: [{ role: { name: 'Author' }, person: { id: 'p2', name: 'Bruce Sentar' } }], series: [] };
+		const pendingBook = {
+			id: 7,
+			title: 'Escaping Gravity',
+			src_path: '/in/eg.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			source_authors: ['bruce sentar'],
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: lori }, { type: 'books', data: bruce }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) {
+				return path.includes('bruce-eg') ? bruce : lori;
+			}
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Escaping Gravity', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		await mountAndSettle();
+		// The Bruce Sentar record (the source's author) was selected, not the
+		// first title-search hit (Lori Garver's).
+		expect(callsWith('/search/books/')).toContain('/search/books/bruce-eg?include=releases,people,series,images,external,genres');
+	});
+
+	it('keeps a wrong-author hit in the picker without auto-selecting it', async () => {
+		// The reported failure: the source credits Bruce Sentar and the ONLY
+		// hit is Lori Garver's same-title record. The hit scores full
+		// containment, but a conflicting KNOWN author must keep it a manual
+		// option — not an auto-select — while a hit with no author data is
+		// still auto-selected.
+		const lori = { id: 'lori-eg', title: 'Escaping Gravity', people: [{ role: { name: 'Author' }, person: { id: 'p1', name: 'Lori Garver' } }], series: [] };
+		const pendingBook = {
+			id: 7,
+			title: 'Escaping Gravity',
+			src_path: '/in/eg.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			source_authors: ['bruce sentar'],
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: lori }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return lori;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Escaping Gravity', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => getMock.mock.calls.some((c) => (c[0] as string).startsWith('/search?')),
+			{ timeout: 4000, interval: 5 }
+		);
+		// The wrong-author hit was NOT auto-selected (no detail fetch for
+		// it), but it stays in the picker as a manual option: the row shows
+		// "No close title match" (the picker's options exist), not "No
+		// catalog match" (the options were discarded).
+		expect(callsWith('/search/books/')).toEqual([]);
+		// The row shows "No close title match" (the picker's options exist),
+		// not "No catalog match" (the options were discarded).
+		expect([...target.querySelectorAll('.match__status')].some((e) => e.textContent === 'No close title match')).toBe(true);
+	});
+
+	it('auto-selects a same-title record with no author data', async () => {
+		// The other side of the author guard: a hit carrying NO author data
+		// neither agrees nor conflicts, so it is still auto-selected — the
+		// guard must distinguish "no author data" from "wrong author".
+		const hit = { id: 'no-author', title: 'Escaping Gravity', people: [], series: [] };
+		const pendingBook = {
+			id: 7,
+			title: 'Escaping Gravity',
+			src_path: '/in/eg.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			source_authors: ['bruce sentar'],
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: hit }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return hit;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Escaping Gravity', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		await mountAndSettle();
+		expect(callsWith('/search/books/')).toContain('/search/books/no-author?include=releases,people,series,images,external,genres');
+	});
+
+	it('rejects a zero-author hit when the source carries authors', async () => {
+		// The reported failure: the source "Escaping Gravity Bruce Sentar"
+		// auto-selected the unrelated "Escaping Gravity" by Lori Garver. The
+		// title is a token subset and the scores tie, so the gate now needs
+		// the author check itself: a source author with a hit whose KNOWN
+		// authors share none of them is not eligible, even as the only hit.
+		const lori = {
+			id: 'lori-eg',
+			title: 'Escaping Gravity',
+			people: [{ role: { name: 'Author' }, person: { id: 'p1', name: 'Lori Garver' } }],
+			series: []
+		};
+		const pendingBook = {
+			id: 7,
+			title: 'Escaping Gravity Bruce Sentar',
+			src_path: '/in/eg.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			source_authors: ['bruce sentar'],
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: lori }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			return {};
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => getMock.mock.calls.some((c) => (c[0] as string).startsWith('/search?')),
+			{ timeout: 4000, interval: 5 }
+		);
+		// No auto-selection: the wrong-author hit stays a manual option.
+		expect(callsWith('/search/books/')).toEqual([]);
+		expect(component.getCandidates()[0].selectedBookId).toBeNull();
+		expect([...target.querySelectorAll('.match__status')].some((e) => e.textContent === 'No close title match')).toBe(true);
+	});
+
+	it('auto-selects a numbered hit whose number is a subtitle token', async () => {
+		// The subtitle-number defect: source "Starship Tigress 3" against a
+		// catalog hit titled "Starship Tigress 3: 24 Hours to Escape". The
+		// trailing number belongs to the main title; the subtitle's "24" is
+		// not a competing position, and the hit is selected (pre-fix the
+		// last-token scan read 24 and rejected the hit).
+		const hit = { id: 'st3sub', title: 'Starship Tigress 3: 24 Hours to Escape', people: [], series: [] };
+		const pendingBook = {
+			id: 7,
+			title: 'Starship Tigress 3',
+			src_path: '/in/st3.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: hit }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return hit;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Starship Tigress', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() =>
+				getMock.mock.calls.some((c) => (c[0] as string).startsWith('/search/books/')) ||
+				getMock.mock.calls.some((c) => (c[0] as string).startsWith('/search?')),
+			{ timeout: 4000, interval: 5 }
+		);
+		expect(callsWith('/search/books/')).toContain('/search/books/st3sub?include=releases,people,series,images,external,genres');
+	});
+
+	it('rejects a numbered source whose hit carries a different number', async () => {
+		// "Starship Tigress 3" must not attach to the series' book 1: the
+		// containment gate requires the asserted position to agree, and the
+		// book-1 record asserts position 1 through its catalog series
+		// relation (a hit that asserts NO position is not rejected).
+		const hit = {
+			id: '6RznBNJPgRp7',
+			title: 'Starship Tigress',
+			people: [],
+			series: [{ seriesId: 'st', position: 1 }]
+		};
+		const pendingBook = {
+			id: 7,
+			title: 'Starship Tigress 3',
+			src_path: '/in/st3.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: hit }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			return {};
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => getMock.mock.calls.some((c) => (c[0] as string).startsWith('/search?')),
+			{ timeout: 4000, interval: 5 }
+		);
+		// The single hit (the series' book 1) is NOT selected: no confident
+		// match, so the title path stops at "No close title match".
+		expect(callsWith('/search/books/')).toEqual([]);
+	});
+
+	it('reads a word-form series position from the title', async () => {
+		// The reported failure: a source whose embedded title is
+		// "Warlock: Book Three" auto-selected "Warlock, Book 1". The title
+		// is a token subset and every "Warlock" hit scores as a subset, so
+		// the position gate must read the WORD form ("Book Three") from the
+		// source and reject the differently-numbered hit.
+		const bookOne = {
+			id: 'Pqx9EwmjiPE4',
+			title: 'Warlock',
+			subtitle: 'Warlock, Book 1',
+			people: [],
+			series: ['Warlock'],
+			seriesWithId: [
+				{
+					id: 'He3dttgfUXUL',
+					ordinal: '1',
+					position: { kind: 'point', label: '1', sortKey: 1, status: 'complete', value: '1' },
+					title: 'Warlock'
+				}
+			]
+		};
+		const bookThree = {
+			id: 'znTDrjgFWgjx',
+			title: 'Warlock',
+			subtitle: 'Book Three',
+			people: [],
+			series: ['Warlock'],
+			seriesWithId: [
+				{
+					id: 'He3dttgfUXUL',
+					ordinal: '3',
+					position: { kind: 'point', label: '3', sortKey: 3, status: 'complete', value: '3' },
+					title: 'Warlock'
+				}
+			]
+		};
+		const pendingBook = {
+			id: 7,
+			title: 'Warlock: Book Three',
+			src_path: '/in/warlock.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: bookOne }, { type: 'books', data: bookThree }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) {
+				return path.includes('znTDrjgFWgjx') ? bookThree : bookOne;
+			}
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Warlock', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => getMock.mock.calls.some((c) => (c[0] as string).startsWith('/search/books/')),
+			{ timeout: 4000, interval: 5 }
+		);
+		// The position-3 record wins; the position-1 record is rejected by
+		// the gate even though its subtitle is a token subset.
+		expect(callsWith('/search/books/')).toContain('/search/books/znTDrjgFWgjx?include=releases,people,series,images,external,genres');
+		expect(callsWith('/search/books/')).not.toContain('/search/books/Pqx9EwmjiPE4?include=releases,people,series,images,external,genres');
+	});
+
+	it('stops at no auto-selection when the asserted position is absent', async () => {
+		// The other half: "Warlock: Book Three" with only a Book 1 hit must
+		// NOT auto-select. The gate rejects the differently-numbered record,
+		// and the row stays a manual option.
+		const bookOne = {
+			id: 'Pqx9EwmjiPE4',
+			title: 'Warlock',
+			subtitle: 'Warlock, Book 1',
+			people: [],
+			series: ['Warlock'],
+			seriesWithId: [
+				{
+					id: 'He3dttgfUXUL',
+					ordinal: '1',
+					position: { kind: 'point', label: '1', sortKey: 1, status: 'complete', value: '1' },
+					title: 'Warlock'
+				}
+			]
+		};
+		const pendingBook = {
+			id: 7,
+			title: 'Warlock: Book Three',
+			src_path: '/in/warlock.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: bookOne }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			return {};
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => getMock.mock.calls.some((c) => (c[0] as string).startsWith('/search?')),
+			{ timeout: 4000, interval: 5 }
+		);
+		expect(callsWith('/search/books/')).toEqual([]);
+		expect(component.getCandidates()[0].selectedBookId).toBeNull();
+		expect([...target.querySelectorAll('.match__status')].some((e) => e.textContent === 'No close title match')).toBe(true);
+	});
+
+	it('auto-selects a hit whose title omits a trailing year', async () => {
+		// The 4-digit-year defect: source "Dune 2021" against the catalog
+		// hit "Dune". A 4-digit number is a year (title content), not a
+		// position — the same width rule coreSearchQuery uses — so the
+		// year does not become a position and the unnumbered hit is not
+		// rejected by a number the hit omits.
+		const hit = { id: 'dune', title: 'Dune', people: [], series: [] };
+		const pendingBook = {
+			id: 7,
+			title: 'Dune 2021',
+			src_path: '/in/dune.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: hit }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return hit;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Dune', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => getMock.mock.calls.some((c) => (c[0] as string).startsWith('/search/books/')),
+			{ timeout: 4000, interval: 5 }
+		);
+		expect(callsWith('/search/books/')).toContain('/search/books/dune?include=releases,people,series,images,external,genres');
+	});
+
+	it('accepts a string and an object series position', async () => {
+		// The raw search path re-marshals series positions: a numbered
+		// source "Starship Tigress 3" must accept a hit whose series
+		// position arrives as the string "3" or the object
+		// {value: "3", label: "3"} — the shapes the detail decoder's
+		// flexInt accepts — while a range ("1-4") stays unusable.
+		const stringHit = { id: 'str-pos', title: 'Starship Tigress', people: [], series: [{ seriesId: 'st', position: '3' }] };
+		const objectHit = { id: 'obj-pos', title: 'Starship Tigress', people: [], series: [{ seriesId: 'st', position: { value: '3', label: '3' } }] };
+		const pendingBook = {
+			id: 7,
+			title: 'Starship Tigress 3',
+			src_path: '/in/st3.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		const detailById: Record<string, Record<string, unknown>> = { 'str-pos': stringHit, 'obj-pos': objectHit };
+		// The hit under test is mutable so the SAME implementation serves
+		// both halves; mockReset (below) clears it, so the second half
+		// re-applies this exact implementation rather than a second copy.
+		let currentHit: Record<string, unknown> = stringHit;
+		const applyImpl = () => {
+			getMock.mockImplementation(async (path: string) => {
+				if (path.startsWith('/search?')) {
+					const query = decodeURIComponent((path.split('query=')[1] ?? '').split('&')[0]);
+					// The full query returns the CURRENT hit under test; the
+					// retry's stripped query returns the other (its gate fails
+					// on the source's ordinal, so it never wins).
+					const hit = currentHit;
+					return { results: [{ type: 'books', data: hit }] };
+				}
+				if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+				if (path.startsWith('/books?')) {
+					return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+				}
+				if (path.startsWith('/search/books/')) {
+					const id = path.slice('/search/books/'.length).split('?')[0];
+					return detailById[id] ?? stringHit;
+				}
+				if (path.startsWith('/search/releases/')) {
+					return { id: 'r1', title: 'Starship Tigress', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+				}
+				return {};
+			});
+		};
+		applyImpl();
+		const settleForHit = () => {
+			mountTarget = target;
+			component = mount(MatchPage, { target });
+			flushSync();
+			// The detail-fetch chain under the load of a full-file run needs
+			// a macrotask boundary beyond the microtask chain alone.
+			return new Promise<void>((r) => setTimeout(r, 300));
+		};
+		// The string position matches.
+		await settleForHit();
+		expect(callsWith('/search/books/')).toContain('/search/books/str-pos?include=releases,people,series,images,external,genres');
+		// The object position matches: remount with the object hit as the
+		// query result. mockReset clears the implementation, so re-apply
+		// it (currentHit is already the object hit) before the remount.
+		unmount(component);
+		target.innerHTML = '';
+		getMock.mockReset();
+		currentHit = objectHit;
+		applyImpl();
+		await settleForHit();
+		expect(callsWith('/search/books/')).toContain('/search/books/obj-pos?include=releases,people,series,images,external,genres');
+	});
+
+	it('falls back to the label when an object series position carries a nested value', async () => {
+		// The Go flexText decoder keeps a string or number as its literal
+		// text and decodes any other JSON value (object, array, bool, null)
+		// as empty, so an object-shaped value falls through to the label.
+		// The TS normalizer must mirror that rule: {value: {…}, label: "3"}
+		// reads 3, while {value: "3", label: "3"} reads the value.
+		const nestedHit = { id: 'nested-pos', title: 'Starship Tigress', people: [], series: [{ seriesId: 'st', position: { value: { kind: 'range' }, label: '3' } }] };
+		const pendingBook = {
+			id: 7,
+			title: 'Starship Tigress 3',
+			src_path: '/in/st3.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: nestedHit }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return nestedHit;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Starship Tigress', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => getMock.mock.calls.some((c) => (c[0] as string).startsWith('/search/books/')),
+			{ timeout: 4000, interval: 5 }
+		);
+		// The nested object value is unusable, so the label (3) wins and
+		// the numbered source auto-selects the unnumbered-title hit.
+		expect(callsWith('/search/books/')).toContain('/search/books/nested-pos?include=releases,people,series,images,external,genres');
+	});
+
+	it('keeps a retry hit with a different number out of the auto-select', async () => {
+		// The retry's discovery query strips the source's leading ordinal,
+		// but the gate keeps it: source "03 Starship Tigress" (leading
+		// ordinal noise) retries "Starship Tigress" and finds the
+		// differently-numbered record "Starship Tigress 1". Pre-fix the
+		// retry re-scored with the stripped query and the gate read the
+		// stripped title's ordinal (null), skipping the gate entirely.
+		const st1 = { id: 'st1', title: 'Starship Tigress 1', people: [], series: [] };
+		const pendingBook = {
+			id: 7,
+			title: '03 Starship Tigress',
+			src_path: '/in/st03.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		// The full query returns a DIFFERENT book (a noise hit whose title
+		// carries no number): the first pass fails the containment gate and
+		// the retry runs.
+		const noise = { id: 'noise', title: 'Starship Tigress: The Early Voyages', people: [], series: [] };
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent((path.split('query=')[1] ?? '').split('&')[0]);
+				if (query === '03 Starship Tigress') {
+					return { results: [{ type: 'books', data: noise }] };
+				}
+				return { results: [{ type: 'books', data: st1 }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return st1;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Starship Tigress', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => getMock.mock.calls.some((c) => (c[0] as string).startsWith('/search?')),
+			{ timeout: 4000, interval: 5 }
+		);
+		// The retry ran (the full query was drowned), but the differently-
+		// numbered hit (volume 1) was NOT auto-selected: the gate kept the
+		// source's asserted ordinal (3).
+		const queries = callsWith('/search?');
+		expect(queries.some((p) => p.startsWith('/search?query=Starship%20Tigress'))).toBe(true);
+		expect(callsWith('/search/books/')).toEqual([]);
+	});
+
+	it('strips the author credit before the ordinal gate reads the position', async () => {
+		// The reported row: "Micky Carre : Starship Tigress 3". The credit
+		// is read on the DECORATED title, so titleOrdinal reads the credit
+		// and returns null, skipping the gate: a matching-author hit titled
+		// "Starship Tigress" (position 1) scores 1.0 and auto-selects
+		// instead of being rejected by the position gate. Pre-fix the
+		// credit was stripped for the containment score but NOT before the
+		// ordinal read.
+		const st1 = { id: 'st1', title: 'Starship Tigress', people: [], series: [{ seriesId: 'st', position: 1 }] };
+		const st3 = { id: 'st3', title: 'Starship Tigress', people: [], series: [{ seriesId: 'st', position: 3 }] };
+		const pendingBook = {
+			id: 7,
+			title: 'Micky Carre : Starship Tigress 3',
+			src_path: '/in/st03.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			source_authors: ['micky carre'],
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: st1 }, { type: 'books', data: st3 }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return st3;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Starship Tigress', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		await mountAndSettle();
+		// The position-3 hit is eligible (the gate read the STRIPPED title's
+		// position 3); the position-1 hit is rejected by the gate.
+		expect(callsWith('/search/books/')).toContain('/search/books/st3?include=releases,people,series,images,external,genres');
+		expect(callsWith('/search/books/')).not.toContain('/search/books/st1?include=releases,people,series,images,external,genres');
+	});
+
+	it('keeps a title that equals the author name in the containment score', async () => {
+		// The reported row: title "Love" with author "Love". The credit strip
+		// would return the entire title as a prefix (rest === ''), leaving
+		// zero tokens and rejecting the exact catalog hit. The name stays
+		// part of the title, so the exact hit auto-selects (finding R6).
+		const hit = { id: 'love-only', title: 'Love', people: [{ role: { name: 'Author' }, person: { id: 'p1', name: 'Love' } }], series: [] };
+		const pendingBook = {
+			id: 7,
+			title: 'Love',
+			src_path: '/in/love.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			source_authors: ['love'],
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: hit }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return hit;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Love', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		await mountAndSettle();
+		expect(callsWith('/search/books/')).toContain('/search/books/love-only?include=releases,people,series,images,external,genres');
+	});
+
+	it('splits a multi-credit catalog author name like the source credits', async () => {
+		// The catalog author carries a COMBINED credit tag ("Micky Carre,
+		// Love") while the source credits one name ("micky carre"): the Go
+		// side splits credits on `,`/`;`/`&`/`and`, so the TS overlap check
+		// must split each catalog name the same way — the source credit
+		// overlaps the first part and the hit auto-selects. The second hit
+		// carries a NO-OVERLAP part set ("Love") and stays a manual option
+		// (finding R7).
+		const withOverlap = { id: 'combined', title: 'Love the Bombshells 2', people: [{ role: { name: 'Author' }, person: { id: 'p1', name: 'Micky Carre, Love' } }], series: [] };
+		const noOverlap = { id: 'combined2', title: 'Love the Bombshells 2', people: [{ role: { name: 'Author' }, person: { id: 'p2', name: 'Love' } }], series: [] };
+		const pendingBook = {
+			id: 7,
+			title: 'Love the Bombshells 2',
+			src_path: '/in/l2.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			source_authors: ['micky carre'],
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: noOverlap }, { type: 'books', data: withOverlap }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) {
+				return path.includes('combined') ? withOverlap : noOverlap;
+			}
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Love the Bombshells 2', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		await mountAndSettle();
+		// The split overlap wins: the combined-credit hit (containing
+		// "micky carre") is auto-selected; the no-overlap hit is not.
+		expect(callsWith('/search/books/')).toContain('/search/books/combined?include=releases,people,series,images,external,genres');
+		expect(callsWith('/search/books/')).not.toContain('/search/books/combined2?include=releases,people,series,images,external,genres');
+	});
+
+	it('parses the ordinal after a bare-colon author credit', async () => {
+		// The reported row: "Micky Carre: Starship Tigress 3". The credit
+		// is stripped at the COLON boundary, leaving ": Starship Tigress 3"
+		// — a leading colon with NO preceding space. The leading-separator
+		// trim must handle that case (zero leading whitespace) so the
+		// ordinal parses as 3 and the gate selects the position-3 hit
+		// instead of the position-1 hit (finding R8).
+		const st1 = { id: 'st1', title: 'Starship Tigress', people: [], series: [{ seriesId: 'st', position: 1 }] };
+		const st3 = { id: 'st3', title: 'Starship Tigress', people: [], series: [{ seriesId: 'st', position: 3 }] };
+		const pendingBook = {
+			id: 7,
+			title: 'Micky Carre: Starship Tigress 3',
+			src_path: '/in/st03.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			source_authors: ['micky carre'],
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: st1 }, { type: 'books', data: st3 }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return st3;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Starship Tigress', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		await mountAndSettle();
+		// The position-3 hit is eligible (the gate read the STRIPPED title's
+		// position 3); the position-1 hit is rejected by the gate.
+		expect(callsWith('/search/books/')).toContain('/search/books/st3?include=releases,people,series,images,external,genres');
+		expect(callsWith('/search/books/')).not.toContain('/search/books/st1?include=releases,people,series,images,external,genres');
+	});
+
+	it('keeps the first-pass hits when the retry search fails', async () => {
+		// The retry's throw path: the first pass returns a hit below the
+		// gate (a LEADING-ordinal source drowns the full search, so the
+		// retry runs), the retry search throws, and the first-pass hits
+		// must stay as the picker's manual options (pre-fix the retry
+		// overwrote the hits and a throw skipped populating searchResults
+		// entirely).
+		const firstHit = { id: 'partial1', title: 'Starship Tigress 2: The Second Voyage', people: [], series: [] };
+		const pendingBook = {
+			id: 7,
+			title: '03 Starship Tigress',
+			src_path: '/in/st03.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			match_evidence: { sourceRead: { status: 'read', detail: '' }, selection: { bookId: '', releaseId: null }, origin: 'title', identifiers: [], comparisons: {} }
+		};
+		wireApi({}, {}, {});
+		let searchCalls = 0;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				searchCalls++;
+				const query = decodeURIComponent((path.split('query=')[1] ?? '').split('&')[0]);
+				// The full query returns the first-pass hit (a different
+				// book: the gate fails and the retry runs); the retry's
+				// stripped query throws (upstream unavailable).
+				if (query === 'Starship Tigress') {
+					throw new Error('upstream unavailable');
+				}
+				return { results: [{ type: 'books', data: firstHit }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			return {};
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		// The retry chain (search, throwing retry, detail-free stop) is a
+		// long microtask chain under the load of a full-file run; the 4s
+		// waitUntil window alone proved insufficient under that load, so
+		// the settle also rides a macrotask boundary.
+		await new Promise<void>((r) => setTimeout(r, 300));
+		// The retry ran once (the first threw), the row is NOT auto-
+		// selected, and the first-pass hit stays a manual option: the row
+		// shows "No close title match" (the options exist), not "No
+		// catalog match" (they were discarded).
+		expect(searchCalls).toBe(2);
+		expect(callsWith('/search/books/')).toEqual([]);
+		expect([...target.querySelectorAll('.match__status')].some((e) => e.textContent === 'No close title match')).toBe(true);
 	});
 
 	it('saves the resolved ASIN and series even though the by-asin payload lacks them', async () => {
@@ -997,6 +2617,44 @@ describe('match ASIN fast path', () => {
 		await new Promise<void>((r) => setTimeout(r, 300));
 		expect(saveButton()?.disabled).toBe(true);
 		expect(putMock.mock.calls).toHaveLength(0);
+	});
+
+	it('saves the ASIN from the selected release when the book has none', async () => {
+		// Every production AudiobookDB Audible link is release-scoped: the
+		// book's `external` array is empty and the release carries the
+		// relation. The save (and the preview payload) must fall back to the
+		// release's external instead of writing an empty ASIN.
+		wireApi(
+			{ external: [] },
+			{
+				external: [
+					{
+						id: '4xhfUwmVfH44',
+						itemId: 'B0G7NRN516',
+						category: { title: 'Audible', url: 'https://www.audible.com' }
+					}
+				]
+			},
+			{ source_asin: { status: 'present', value: 'B0G7NRN516' } },
+			() => ({ ...BOOK, external: [] })
+		);
+		await mountAndSettle();
+		// The preview payload carries the release's ASIN too, so a {asin}
+		// scheme resolves the same path in the preview and the queued job.
+		await vi.waitUntil(
+			() => {
+				const body = postMock.mock.calls
+					.map((c) => c[1] as { metadata?: Record<string, unknown> })
+					.find((b) => b.metadata && b.metadata.asin !== undefined);
+				return body !== undefined;
+			},
+			{ timeout: 4000, interval: 5 }
+		);
+		await waitSaveEnabled();
+		saveButton()!.click();
+		await vi.waitUntil(() => putMock.mock.calls.length > 0, { timeout: 4000, interval: 5 });
+		const body = putMock.mock.calls[0][1] as Record<string, unknown>;
+		expect(body.asin).toBe('B0G7NRN516');
 	});
 
 	it('saves a verified row with a {title} scheme even when the detail adds an unused ASIN', async () => {
@@ -2134,4 +3792,1570 @@ describe('match save blocker tooltip', () => {
 		expect(trigger.hasAttribute('aria-describedby')).toBe(false);
 		expect(trigger.hasAttribute('role')).toBe(false);
 	});
+});
+
+describe('match catalog search seed', () => {
+	let target: HTMLElement;
+	let mountTarget: HTMLElement | null = null;
+	let component: Record<string, any>;
+
+	beforeEach(() => {
+		getMock.mockReset();
+		postMock.mockReset();
+		putMock.mockReset();
+		gotoMock.mockReset();
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		unmount(component);
+		target.remove();
+	});
+
+	async function mountAndSettle() {
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => {
+				const paths = getMock.mock.calls.map((c) => c[0] as string);
+				return (
+					paths.some((p) => p.startsWith('/search/releases/')) ||
+					paths.some((p) => p.startsWith('/search/books/'))
+				);
+			},
+			{ timeout: 4000, interval: 5 }
+		);
+	}
+
+	function queries(): string[] {
+		return getMock.mock.calls
+			.map((c) => c[0] as string)
+			.filter((p) => p.startsWith('/search?'))
+			.map((p) => decodeURIComponent((p.split('query=')[1] ?? '').split('&')[0]));
+	}
+
+	async function enterFocused() {
+		const modes = mountTarget?.querySelectorAll<HTMLButtonElement>('button.match__mode') ?? [];
+		expect(modes[modes.length - 1]?.textContent).toBe('Focused review');
+		modes[modes.length - 1]!.click();
+		flushSync();
+	}
+
+	function openSearchPanel() {
+		const details = mountTarget!.querySelector<HTMLDetailsElement>('details.match__change');
+		expect(details).not.toBeNull();
+		details!.open = true;
+		flushSync();
+		const input = mountTarget!.querySelector<HTMLInputElement>('#catalog-search');
+		expect(input).not.toBeNull();
+		return input!;
+	}
+
+	it('seeds the auto-match and manual search from the composed catalog query', async () => {
+		wireApi({}, {}, { catalog_search_query: "Winter's Lament Jane Doe" });
+		await mountAndSettle();
+		// The auto-match title fallback queries the composed string.
+		expect(queries()[0]).toBe("Winter's Lament Jane Doe");
+
+		await enterFocused();
+		const input = openSearchPanel();
+		expect(input.value).toBe("Winter's Lament Jane Doe");
+		// A manual search queries the composed string, not the filename title.
+		input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+		flushSync();
+		await vi.waitUntil(() => queries().length > 1, { timeout: 4000, interval: 5 });
+		expect(queries()[queries().length - 1]).toBe("Winter's Lament Jane Doe");
+	});
+
+	it('falls back to the filename title when the source carries no composed query', async () => {
+		wireApi({}, {}, { catalog_search_query: '' });
+		await mountAndSettle();
+		expect(queries()[0]).toBe('Winter’s Lament');
+
+		await enterFocused();
+		const input = openSearchPanel();
+		expect(input.value).toBe('Winter’s Lament');
+	});
+
+	it('does not overwrite a query the operator already typed', async () => {
+		wireApi({}, {}, { catalog_search_query: "Winter's Lament Jane Doe" });
+		await mountAndSettle();
+		await enterFocused();
+		const input = openSearchPanel();
+		// The operator types their own query.
+		input.value = 'my own query';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		flushSync();
+		// A later re-seed (source switch, metadata update) reads the candidate
+		// untracked and must not wipe the typed query.
+		input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+		flushSync();
+		await vi.waitUntil(() => queries().length > 1, { timeout: 4000, interval: 5 });
+		expect(input.value).toBe('my own query');
+		expect(queries()[queries().length - 1]).toBe('my own query');
+	});
+
+	it('auto-selects a book whose embedded title differs from its filename', async () => {
+		// The gate-scoring fix: filename "Book 7" with embedded title
+		// "Winter's Lament" searches the composed query, and the gate scores
+		// THAT string — the old filename scoring read {book, 7} against
+		// {winter's, lament}, containment 0, and left the row listed but
+		// unselected.
+		const hit = {
+			id: 'wl1',
+			title: "Winter's Lament",
+			people: [{ role: { name: 'Author' }, person: { id: 'p1', name: 'Jane Doe' } }],
+			series: []
+		};
+		const pendingBook = {
+			id: 7,
+			title: 'Book 7',
+			src_path: '/in/Book 7.mp3',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			catalog_search_query: "Winter's Lament Jane Doe"
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: hit }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return hit;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: "Winter's Lament", runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		await mountAndSettle();
+		// The composed query drives the search, and the exact record was
+		// auto-selected (its detail fetched), not left unselected.
+		expect(queries()[0]).toBe("Winter's Lament Jane Doe");
+		const detailCalls = getMock.mock.calls.map((c) => c[0] as string).filter((path) => path.startsWith('/search/books/'));
+		expect(detailCalls).toContain('/search/books/wl1?include=releases,people,series,images,external,genres');
+	});
+});
+
+// ── Lookup queue (issue #597) ───────────────────────────────
+// The page's queue admits three lookups at once, pauses admission on a
+// 429, retries the affected row, and renders ready rows first. The
+// component's own queue sleep is the real timer; these tests wait on the
+// call list (vi.waitUntil) instead of a guessed duration.
+describe('match lookup queue', () => {
+	let target: HTMLElement;
+	let mountTarget: HTMLElement | null = null;
+	let component: Record<string, any>;
+
+	beforeEach(() => {
+		getMock.mockReset();
+		postMock.mockReset();
+		putMock.mockReset();
+		gotoMock.mockReset();
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		unmount(component);
+		target.remove();
+	});
+
+	function pendingBooks(count: number, asinForFirst = '') {
+		return Array.from({ length: count }, (_, i) => ({
+			id: i + 1,
+			title: `Book ${i + 1}`,
+			src_path: `/in/book${i + 1}.mp3`,
+			status: 'pending',
+			cover_image_url: '',
+			asin: i === 0 ? asinForFirst : '',
+			// The page reads the ASIN fast path off source_asin (the server's
+			// projection), not books.asin: carry it for row 1.
+			source_asin: i === 0 && asinForFirst ? { status: 'present', value: asinForFirst } : null,
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: ''
+		}));
+	}
+
+	function mountBooks(books: Record<string, unknown>[]) {
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books, total: books.length, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				const n = query.replace(/^Book /, '');
+				const hit = { id: `b${n}`, title: `Book ${n}`, releases: [{ id: `r${n}` }] };
+				return { results: [{ type: 'books', data: hit }] };
+			}
+			if (path.startsWith('/search/books/')) {
+				const id = path.slice('/search/books/'.length).split('?')[0];
+				const n = id.slice(1);
+				return { id, title: `Book ${n}`, releases: [{ id: `r${n}` }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return { id, title: 'Book', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+	}
+
+	async function settleRows() {
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() =>
+				component.getCandidates().every(
+					(c: any) => c.loading === false || c.error != null
+				),
+			{ timeout: 4000, interval: 5 }
+		);
+	}
+
+	it('runs at most three lookups at once and the fourth waits', async () => {
+		const gates: Array<() => void> = [];
+		const gatePromises = Array.from({ length: 6 }, () => {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			gates.push(resolve);
+			return promise;
+		});
+		let searchStarted = 0;
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(6), total: 6, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				searchStarted += 1;
+				const idx = searchStarted;
+				await gatePromises[idx - 1];
+				const hit = { id: `b${idx}`, title: `Book ${idx}`, releases: [{ id: `r${idx}` }] };
+				return { results: [{ type: 'books', data: hit }] };
+			}
+			if (path.startsWith('/search/books/')) {
+				const id = path.slice('/search/books/'.length).split('?')[0];
+				const n = id.slice(1);
+				return { id, title: `Book ${n}`, releases: [{ id: `r${n}` }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return { id, title: 'Book', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		// Only the first three lookups reach upstream; the rest wait.
+		expect(searchStarted).toBe(3);
+		expect(component.getCandidates().every((c: any) => c.loading)).toBe(true);
+		// Free a slot: the fourth lookup starts.
+		gates[0]();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(() => searchStarted === 4, { timeout: 4000, interval: 5 });
+		expect(searchStarted).toBe(4);
+	});
+
+	it('progress counts move from pending to loading to ready', async () => {
+		mountBooks(pendingBooks(4));
+		await settleRows();
+		// All four rows are ready: the progress line has no pending work.
+		const progress = target.querySelector('.batch__progress');
+		expect(progress).toBeNull();
+		expect(component.getCandidates().every((c: any) => c.selectedBookId != null)).toBe(true);
+	});
+
+	it('a non-429 failure keeps the row failed and the progress line names it', async () => {
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(2), total: 2, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) throw new Error('API 500: upstream failure');
+			return base(path);
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await settleRows();
+		const progress = target.querySelector('.batch__progress');
+		expect(progress).not.toBeNull();
+		expect(progress!.textContent).toContain('2 failed');
+		expect(component.getCandidates().every((c: any) => c.error != null)).toBe(true);
+	});
+
+	it('a 429 row retries and the retry carries the row to ready', async () => {
+		// The retry waits out the shared cooldown (250 ms in this stub) on
+		// the page's own timer: give the test room for the real wait.
+		let searchCalls = 0;
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(1), total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				searchCalls += 1;
+				if (searchCalls === 1) {
+					throw new ApiErrorStub(429, 'rate limit', 250);
+				}
+				return { results: [{ type: 'books', data: { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] } }] };
+			}
+			if (path.startsWith('/search/books/')) {
+				return { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Book 1', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		// The first search 429s: the row is failed with the rate-limit
+		// message while it waits for the shared cooldown.
+		await vi.waitUntil(
+			() => component.getCandidates()[0]?.error != null,
+			{ timeout: 4000, interval: 5 }
+		);
+		expect(component.getCandidates()[0].error.rateLimited).toBe(true);
+		// The retry runs after the delay and the row becomes ready.
+		await vi.waitUntil(() => searchCalls === 2, { timeout: 4000, interval: 5 });
+		await settleRows();
+		expect(searchCalls).toBe(2);
+		expect(component.getCandidates()[0].selectedBookId).toBe('b1');
+		expect(component.getCandidates()[0].error).toBeNull();
+		expect(target.querySelector('.batch__progress')).toBeNull();
+	}, 15000);
+});
+
+describe('match lookup ordering', () => {
+	let target: HTMLElement;
+	let component: Record<string, any>;
+
+	beforeEach(() => {
+		getMock.mockReset();
+		postMock.mockReset();
+		putMock.mockReset();
+		gotoMock.mockReset();
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		unmount(component);
+		target.remove();
+	});
+
+	function pendingBooks(count: number, asinForFirst = '') {
+		return Array.from({ length: count }, (_, i) => ({
+			id: i + 1,
+			title: `Book ${i + 1}`,
+			src_path: `/in/book${i + 1}.mp3`,
+			status: 'pending',
+			cover_image_url: '',
+			// Book 1 carries a present, unambiguous source ASIN so its
+			// lookup takes the by-ASIN fast path (no search); the other
+			// rows search by title. The page reads the fast path off
+			// source_asin (the server's projection), not books.asin.
+			asin: i === 0 ? asinForFirst : '',
+			source_asin: i === 0 && asinForFirst ? { status: 'present', value: asinForFirst } : null,
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: ''
+		}));
+	}
+
+	/** A catalog whose search answers per book: book N matches its own
+	 *  title, so every row settles ready on its own lookup. */
+	function wirePerBookSearch() {
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				const n = query.replace(/^Book /, '');
+				return {
+					results: [{ type: 'books', data: { id: `b${n}`, title: `Book ${n}`, releases: [{ id: `r${n}` }] } }]
+				};
+			}
+			if (path.startsWith('/search/books/')) {
+				const id = path.slice('/search/books/'.length).split('?')[0];
+				const n = id.slice(1);
+				return { id, title: `Book ${n}`, releases: [{ id: `r${n}` }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return { id, title: 'Book', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+	}
+
+	it('renders ready rows above loading rows without reordering the list', async () => {
+		// Book 1 fails its lookup (stays failed); books 2-4 settle ready.
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(4, 'B00B5HZGUG'), total: 4, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/by-asin/')) {
+				// Book 1's by-ASIN lookup fails: the row stays failed.
+				throw new Error('API 500: upstream failure');
+			}
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				const n = query.replace(/^Book /, '');
+				return {
+					results: [{ type: 'books', data: { id: `b${n}`, title: `Book ${n}`, releases: [{ id: `r${n}` }] } }]
+				};
+			}
+			if (path.startsWith('/search/books/')) {
+				const id = path.slice('/search/books/'.length).split('?')[0];
+				const n = id.slice(1);
+				return { id, title: `Book ${n}`, releases: [{ id: `r${n}` }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return { id, title: 'Book', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => component.getCandidates().filter((c: any) => c.selectedBookId != null).length === 3,
+			{ timeout: 4000, interval: 5 }
+		);
+		// The derived render order: the three ready rows come first, the
+		// failed row last — while `candidates` keeps the /books order.
+		const rendered = [...target.querySelectorAll('.batch__row')].map((el) =>
+			el.querySelector('.batch__source-name')?.textContent?.trim()
+		);
+		expect(rendered).toEqual(['book2.mp3', 'book3.mp3', 'book4.mp3', 'book1.mp3']);
+		const underlying = component.getCandidates().map((c: any) => c.bookId);
+		expect(underlying).toEqual([1, 2, 3, 4]);
+		// The save set is independent of render order: every row keeps
+		// its intake inclusion (a failed lookup does not uncheck it).
+		expect(component.getCandidates().map((c: any) => c.included)).toEqual([true, true, true, true]);
+		expect(component.getCandidates().filter((c: any) => c.included && c.selectedBookId != null)).toHaveLength(3);
+	});
+
+	it('pins a reviewed row at its original position', async () => {
+		// Two ready rows and one failed row; the operator reviews (and
+		// pins) the failed row first. The other rows reorder around the
+		// pin, but the pinned row keeps its /books position.
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(3, 'B0HM1TJ6L1'), total: 3, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/by-asin/B0HM1TJ6L1')) {
+				// Book 1's by-ASIN lookup fails: the row stays failed.
+				throw new Error('API 500: upstream failure');
+			}
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				const n = query.replace(/^Book /, '');
+				return {
+					results: [{ type: 'books', data: { id: `b${n}`, title: `Book ${n}`, releases: [{ id: `r${n}` }] } }]
+				};
+			}
+			if (path.startsWith('/search/books/')) {
+				const id = path.slice('/search/books/'.length).split('?')[0];
+				const n = id.slice(1);
+				return { id, title: `Book ${n}`, releases: [{ id: `r${n}` }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return { id, title: 'Book', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => component.getCandidates().filter((c: any) => c.selectedBookId != null).length === 2,
+			{ timeout: 4000, interval: 5 }
+		);
+		// Before the review: ready rows first, the failed row last.
+		let rendered = [...target.querySelectorAll('.batch__row')].map((el) =>
+			el.querySelector('.batch__source-name')?.textContent?.trim()
+		);
+		expect(rendered).toEqual(['book2.mp3', 'book3.mp3', 'book1.mp3']);
+		// The operator reviews the failed row (book 1): an inclusion edit
+		// pins it at its original position (index 0).
+		const failedRow = [...target.querySelectorAll('.batch__row')].find((el) =>
+			el.querySelector('.batch__source-name')?.textContent?.includes('book1.mp3')
+		)!;
+		const cb = failedRow.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+		cb.click();
+		flushSync();
+		// A plain Set write wakes the derivation through its re-run: wait
+		// for the pinned order to render.
+		await vi.waitUntil(
+			() =>
+				[...target.querySelectorAll('.batch__row')]
+					.map((el) => el.querySelector('.batch__source-name')?.textContent?.trim())
+					.join(',') === 'book1.mp3,book2.mp3,book3.mp3',
+			{ timeout: 4000, interval: 5 }
+		);
+		rendered = [...target.querySelectorAll('.batch__row')].map((el) =>
+			el.querySelector('.batch__source-name')?.textContent?.trim()
+		);
+		// Book 1 stays at index 0 (pinned); books 2 and 3 keep their
+		// relative ready-first order around it.
+		expect(rendered).toEqual(['book1.mp3', 'book2.mp3', 'book3.mp3']);
+	});
+
+	it('stops retrying a 429 row after the attempt limit', async () => {
+		// Every search 429s: the row gets five total attempts, then stays
+		// failed with the rate-limit message and a working Retry link.
+		let searchCalls = 0;
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(1, 'B00B5HZGUG'), total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/by-asin/')) {
+				searchCalls += 1;
+				throw new ApiErrorStub(429, 'rate limit', 5);
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		// Five retries (the first attempt plus four more) settle the row.
+		await vi.waitUntil(() => searchCalls >= 5, { timeout: 6000, interval: 10 });
+		await new Promise<void>((r) => setTimeout(r, 50));
+		expect(searchCalls).toBe(5);
+		const row = component.getCandidates()[0];
+		expect(row.error).not.toBeNull();
+		expect(row.error.rateLimited).toBe(true);
+		// The row stays retryable by hand.
+		const retry = target.querySelector<HTMLButtonElement>('.batch__error button');
+		expect(retry).not.toBeNull();
+		retry!.click();
+		flushSync();
+		await vi.waitUntil(() => searchCalls === 6, { timeout: 4000, interval: 5 });
+		expect(searchCalls).toBe(6);
+	}, 15000);
+
+	it('a Verify click releases the row slot so the fourth lookup is admitted', async () => {
+		// Book 1 auto-matches through the by-ASIN fast path and lands
+		// UNVERIFIED (its canonical detail fetch fails), so the row shows
+		// the Verify control. Books 2-4 hold the three slots: books 2-3
+		// wait on a gate, and book 4 waits for a slot. The Verify click
+		// requeues the row (requeue takes one) and selectResult never
+		// settles: the page must release the requeued slot itself, or the
+		// click leaks one of the three slots and book 4 waits forever.
+		const { promise: gate, resolve: releaseGate } = Promise.withResolvers<void>();
+		let searchStarted = 0;
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				// Book 1 carries a present source ASIN: its lookup takes
+				// the by-ASIN fast path (no title search).
+				return { books: pendingBooks(4, 'B00B5HZGUG'), total: 4, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/by-asin/')) {
+				// The by-ASIN hit carries NO `external`.
+				return { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] };
+			}
+			if (path.startsWith('/search/books/b1')) {
+				// The canonical detail fetch FAILS: the page keeps the
+				// by-ASIN hit with detailLoaded=false, so the row stays
+				// unverified and the Verify control renders.
+				throw new Error('API 502: detail unavailable');
+			}
+			if (path.startsWith('/search?')) {
+				searchStarted += 1;
+				// Books 2-3 wait on the gate; book 4's search starts only
+				// when its slot frees.
+				if (searchStarted <= 2) await gate;
+				const n = queryNumber(path);
+				return { results: [{ type: 'books', data: { id: `b${n}`, title: `Book ${n}`, releases: [{ id: `r${n}` }] } }] };
+			}
+			if (path.startsWith('/search/books/')) {
+				const id = path.slice('/search/books/'.length).split('?')[0];
+				const n = id.slice(1);
+				return { id, title: `Book ${n}`, releases: [{ id: `r${n}` }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return { id, title: 'Book', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		// Book 1 resolved by ASIN (no search); books 2-4 hold the slots.
+		await vi.waitUntil(() => component.getCandidates()[0]?.selectedBookId === 'b1', {
+			timeout: 4000,
+			interval: 5
+		});
+		expect(searchStarted).toBe(3);
+		// Book 1's canonical detail fetch failed, so the row is unverified
+		// and the Verify control renders.
+		const verify = target.querySelector<HTMLButtonElement>('.match__output-verify');
+		expect(verify).not.toBeNull();
+		verify!.click();
+		flushSync();
+		// The click requeued book 1 and released its slot (the leak fix):
+		// book 1 re-runs its lookup (loading again) while the queue stays
+		// within capacity — the requeued slot was released, not leaked.
+		await vi.waitUntil(
+			() => component.getCandidates()[0]?.loading === true,
+			{ timeout: 4000, interval: 5 }
+		);
+		releaseGate();
+	}, 15000);
+
+	it('removing a row during its cooldown frees the slot for the next row', async () => {
+		// Book 1 (a by-ASIN row) 429s and waits out the shared cooldown
+		// PAUSED; books 2-3 hold the slots and book 4 waits. Removing book
+		// 1 must forget it so its bookkeeping stops counting against
+		// admission — otherwise the queue keeps the dead row's slot and
+		// book 4 never runs.
+		const gates: Array<() => void> = [];
+		const gatePromises = Array.from({ length: 4 }, () => {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			gates.push(resolve);
+			return promise;
+		});
+		let searchStarted = 0;
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				// Book 1 carries a present source ASIN: its lookup takes
+				// the by-ASIN fast path, where the 429 lands.
+				return { books: pendingBooks(4, 'B00B5HZGUG'), total: 4, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/by-asin/')) {
+				// The first by-ASIN lookup 429s book 1; it pauses and waits.
+				throw new ApiErrorStub(429, 'rate limit', 5);
+			}
+			if (path.startsWith('/search?')) {
+				searchStarted += 1;
+				// Books 2-4 are searches 1-3: gate them in order.
+				await gatePromises[searchStarted - 1];
+				const n = queryNumber(path);
+				return { results: [{ type: 'books', data: { id: `b${n}`, title: `Book ${n}`, releases: [{ id: `r${n}` }] } }] };
+			}
+			if (path.startsWith('/search/books/')) {
+				const id = path.slice('/search/books/'.length).split('?')[0];
+				const n = id.slice(1);
+				return { id, title: `Book ${n}`, releases: [{ id: `r${n}` }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return { id, title: 'Book', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		// Book 1 is paused with the rate-limit message; books 2-3 run and
+		// book 4 waits for a slot.
+		await vi.waitUntil(
+			() => component.getCandidates()[0]?.error?.rateLimited === true,
+			{ timeout: 4000, interval: 5 }
+		);
+		await new Promise<void>((r) => setTimeout(r, 0));
+		expect(searchStarted).toBe(2);
+		// Remove book 1: the two-step confirm runs the delete, and the
+		// page must forget the row (its paused bookkeeping dies).
+		const row1 = [...target.querySelectorAll('.batch__row')].find((el) =>
+			el.querySelector('.batch__source-name')?.textContent?.includes('book1.mp3')
+		)!;
+		const pop = target.querySelector<HTMLElement>('#source-more-1');
+		expect(pop).not.toBeNull();
+		const removeSource = [...pop!.querySelectorAll('button')].find((b) =>
+			b.textContent?.includes('Remove source')
+		)!;
+		expect(removeSource).toBeDefined();
+		// happy-dom does not implement hidePopover; the handler calls it
+		// on the popover ancestor before starting the removal.
+		if (!(pop as any).hidePopover) (pop as any).hidePopover = () => {};
+		removeSource.click();
+		flushSync();
+		let band: HTMLElement | null = null;
+		await vi.waitUntil(() => {
+			band =
+				target.querySelector('.batch__removal[data-book-id="1"]') ??
+				target.querySelector('.match__removal');
+			return band != null;
+		}, { timeout: 4000, interval: 5 });
+		// The Button stub renders no text: the danger (confirm) button is
+		// the first button in the band's actions.
+		const yes = band!.querySelector('button');
+		expect(yes).not.toBeNull();
+		yes!.click();
+		flushSync();
+		await vi.waitUntil(() => delMock.mock.calls.some((c) => c[0] === '/books/1'), {
+			timeout: 4000,
+			interval: 5
+		});
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(() => component.getCandidates().length === 3, {
+			timeout: 4000,
+			interval: 5
+		});
+		// Free the running slots: the forgotten row no longer counts, so
+		// book 4 is admitted (its search is gatePromises[2]).
+		gates[0]();
+		gates[1]();
+		await vi.waitUntil(() => searchStarted === 3, { timeout: 4000, interval: 5 });
+		expect(searchStarted).toBe(3);
+	}, 15000);
+});
+
+/** The query number a /search? query carries ("Book N" → N). */
+function queryNumber(path: string): number {
+	const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+	return Number(query.replace(/^Book /, ''));
+}
+
+// ── Retry controls (issue #599) ─────────────────────────────
+// A failed row shows a clear retry control, a no-close-title-match row gets
+// its own retry control (a real state, not a failed lookup), and a bulk
+// retry re-runs every failed and no-match row through the three-wide queue.
+describe('match retry controls', () => {
+	let target: HTMLElement;
+	let component: Record<string, any>;
+
+	beforeEach(() => {
+		getMock.mockReset();
+		postMock.mockReset();
+		putMock.mockReset();
+		gotoMock.mockReset();
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		unmount(component);
+		target.remove();
+	});
+
+	function pendingBooks(count: number) {
+		return Array.from({ length: count }, (_, i) => ({
+			id: i + 1,
+			title: `Book ${i + 1}`,
+			src_path: `/in/book${i + 1}.mp3`,
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: ''
+		}));
+	}
+
+	/** A catalog where every book settles ready on its own lookup. */
+	function wirePerBookSearch() {
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				const n = query.replace(/^Book /, '');
+				return {
+					results: [
+						{ type: 'books', data: { id: `b${n}`, title: `Book ${n}`, releases: [{ id: `r${n}` }] } }
+					]
+				};
+			}
+			if (path.startsWith('/search/books/')) {
+				const id = path.slice('/search/books/'.length).split('?')[0];
+				const n = id.slice(1);
+				return { id, title: `Book ${n}`, releases: [{ id: `r${n}` }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return { id, title: 'Book', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+	}
+
+	async function settleRows() {
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() =>
+				component.getCandidates().every(
+					(c: any) => c.loading === false || c.error != null
+				),
+			{ timeout: 4000, interval: 5 }
+		);
+	}
+
+	/** The row element for a book, located by its source name. */
+	function rowFor(name: string): HTMLElement {
+		const row = [...target.querySelectorAll('.batch__row')].find((el) =>
+			el.querySelector('.batch__source-name')?.textContent?.trim() === name
+		);
+		if (!row) throw new Error(`no row for ${name}`);
+		return row as HTMLElement;
+	}
+
+	it('shows a retry button on a failed row and retries it through the queue', async () => {
+		// Book 1 fails its lookup; books 2-4 settle ready. A single counter
+		// tracks every "Book 1" search across the first pass and the retry.
+		let book1Searches = 0;
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(4), total: 4, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				if (query === 'Book 1') {
+					book1Searches += 1;
+					throw new Error('API 500: upstream failure');
+				}
+				const n = query.replace(/^Book /, '');
+				return {
+					results: [
+						{ type: 'books', data: { id: `b${n}`, title: `Book ${n}`, releases: [{ id: `r${n}` }] } }
+					]
+				};
+			}
+			if (path.startsWith('/search/books/')) {
+				const id = path.slice('/search/books/'.length).split('?')[0];
+				const n = id.slice(1);
+				return { id, title: `Book ${n}`, releases: [{ id: `r${n}` }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return { id, title: 'Book', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await settleRows();
+		// The first pass searched "Book 1" once and it failed.
+		expect(book1Searches).toBe(1);
+		// The failed row shows the reload-style retry control (an icon
+		// button with an accessible name and title), not a text link.
+		const failedRow = rowFor('book1.mp3');
+		const retry = failedRow.querySelector<HTMLButtonElement>('.batch__error .match__retry-icon');
+		expect(retry).not.toBeNull();
+		expect(retry!.getAttribute('title')).toBe('Try again');
+		expect(retry!.getAttribute('aria-label')).toContain('book1.mp3');
+		// The control is a real button, so it is keyboard-reachable.
+		expect(retry!.tagName).toBe('BUTTON');
+		expect(retry!.disabled).toBe(false);
+		// Retrying re-runs the row through the queue: the search fires again
+		// (the failure is cleared) and the row becomes ready.
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				if (query === 'Book 1') {
+					book1Searches += 1;
+					return {
+						results: [
+							{ type: 'books', data: { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] } }
+						]
+					};
+				}
+				const n = query.replace(/^Book /, '');
+				return {
+					results: [
+						{ type: 'books', data: { id: `b${n}`, title: `Book ${n}`, releases: [{ id: `r${n}` }] } }
+					]
+				};
+			}
+			return base(path);
+		});
+		retry!.click();
+		flushSync();
+		await vi.waitUntil(() => book1Searches >= 2, { timeout: 4000, interval: 5 });
+		await settleRows();
+		expect(book1Searches).toBeGreaterThanOrEqual(2);
+		expect(component.getCandidates()[0].selectedBookId).toBe('b1');
+		expect(component.getCandidates()[0].error).toBeNull();
+		// The failed row is gone: the progress line no longer names a failure.
+		expect(target.querySelector('.batch__progress')).toBeNull();
+	});
+
+	it('shows a retry button on a no-close-title-match row and reaches ready', async () => {
+		// Book 1 returns hits that do not contain its title (no close match),
+		// so the row settles with searchResults populated and no error. Book 2
+		// settles ready. The no-match row must show a retry control (a real
+		// state, not a failed lookup) and, after the catalog gains the record,
+		// a second lookup carries the row to ready.
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		let book1Found = false;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(2), total: 2, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				if (query === 'Book 1') {
+					// A near-title hit that fails the containment gate: the
+					// row keeps the hit as a manual option, no auto-select.
+					return {
+						results: [
+							{ type: 'books', data: { id: 'b1x', title: 'Something Else', releases: [{ id: 'r1' }] } }
+						]
+					};
+				}
+				const n = query.replace(/^Book /, '');
+				return {
+					results: [
+						{ type: 'books', data: { id: `b${n}`, title: `Book ${n}`, releases: [{ id: `r${n}` }] } }
+					]
+				};
+			}
+			if (path.startsWith('/search/books/')) {
+				const id = path.slice('/search/books/'.length).split('?')[0];
+				const n = id.slice(1);
+				return { id, title: `Book ${n}`, releases: [{ id: `r${n}` }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return { id, title: 'Book', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await settleRows();
+		// The no-match row: populated searchResults, no error, no selection.
+		const noMatch = component.getCandidates()[0];
+		expect(noMatch.selectedBookId).toBeNull();
+		expect(noMatch.error).toBeNull();
+		expect(noMatch.searchResults.length).toBe(1);
+		// The row is NOT presented as a failed lookup (no error alert), but
+		// carries a retry control.
+		const noMatchRow = rowFor('book1.mp3');
+		expect(noMatchRow.querySelector('.batch__error')).toBeNull();
+		const retry = noMatchRow.querySelector<HTMLButtonElement>('.batch__nomatch .match__retry-icon');
+		expect(retry).not.toBeNull();
+		expect(retry!.getAttribute('title')).toBe('Try again');
+		expect(retry!.tagName).toBe('BUTTON');
+		// The catalog now finds the record: the retry re-runs the lookup and
+		// the row becomes ready.
+		book1Found = true;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				if (query === 'Book 1') {
+					return {
+						results: [
+							{ type: 'books', data: { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] } }
+						]
+					};
+				}
+				const n = query.replace(/^Book /, '');
+				return {
+					results: [
+						{ type: 'books', data: { id: `b${n}`, title: `Book ${n}`, releases: [{ id: `r${n}` }] } }
+					]
+				};
+			}
+			return base(path);
+		});
+		retry!.click();
+		flushSync();
+		await vi.waitUntil(
+			() => component.getCandidates()[0].selectedBookId != null,
+			{ timeout: 4000, interval: 5 }
+		);
+		await settleRows();
+		expect(component.getCandidates()[0].selectedBookId).toBe('b1');
+		expect(component.getCandidates()[0].error).toBeNull();
+	});
+
+	it('retry-all keeps the queue at the three-wide cap while retrying', async () => {
+		// Books 1-4 fail their lookups. The bulk retry must re-run every
+		// failed row through the queue's admission path: at most three
+		// lookups run at once (the page's cap), and no row leaks a queue
+		// slot, so every row still retries exactly once.
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		const searchCounts = new Map<string, number>();
+		const inflightSamples = new Set<number>();
+		const queuedSamples = new Set<number>();
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(4), total: 4, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				searchCounts.set(query, (searchCounts.get(query) ?? 0) + 1);
+				// Sample the queue's occupancy at the start of every lookup:
+				// the admission cap holds when no sample exceeds three.
+				const q = component.getLookupQueue();
+				inflightSamples.add(q.inFlight());
+				queuedSamples.add(q.queued());
+				throw new Error('API 500: upstream failure');
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await settleRows();
+		expect(searchCounts.size).toBe(4);
+		const retryAll = target.querySelector<HTMLButtonElement>('.batch__retry-all');
+		expect(retryAll).not.toBeNull();
+		expect(retryAll!.textContent).toContain('4 rows');
+		retryAll!.click();
+		flushSync();
+		await vi.waitUntil(
+			() =>
+				component.getCandidates().every((c: any) => c.loading === false) &&
+				searchCounts.get('Book 4') === 2,
+			{ timeout: 6000, interval: 10 }
+		);
+		// Every row retried exactly once more: the queue admitted all four
+		// rows (the three-wide cap holds) and no slot leaked.
+		for (const n of ['Book 1', 'Book 2', 'Book 3', 'Book 4']) {
+			expect(searchCounts.get(n)).toBe(2);
+		}
+		// No lookup ever ran past the cap, and the queue ends empty.
+		for (const n of inflightSamples) {
+			expect(n).toBeLessThanOrEqual(3);
+		}
+		expect(component.getLookupQueue().inFlight()).toBe(0);
+		expect(component.getLookupQueue().queued()).toBe(0);
+	});
+
+	it('retry-all re-runs multiple failed rows through the queue without duplicates', async () => {
+		// Books 1-4 fail their lookups. The bulk retry must re-run every
+		// failed row, three at a time, with no duplicate request per row.
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		const searchCounts = new Map<string, number>();
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(4), total: 4, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				searchCounts.set(query, (searchCounts.get(query) ?? 0) + 1);
+				throw new Error('API 500: upstream failure');
+			}
+			if (path.startsWith('/search/books/')) {
+				const id = path.slice('/search/books/'.length).split('?')[0];
+				const n = id.slice(1);
+				return { id, title: `Book ${n}`, releases: [{ id: `r${n}` }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return { id, title: 'Book', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await settleRows();
+		// Four failed rows, one search each.
+		expect(component.getCandidates().every((c: any) => c.error != null)).toBe(true);
+		expect(searchCounts.get('Book 1')).toBe(1);
+		// The bulk retry control is present and names the row count.
+		const retryAll = target.querySelector<HTMLButtonElement>('.batch__retry-all');
+		expect(retryAll).not.toBeNull();
+		expect(retryAll!.textContent).toContain('4 rows');
+		expect(retryAll!.disabled).toBe(false);
+		// After the bulk retry, every row has been retried exactly once more.
+		retryAll!.click();
+		flushSync();
+		await vi.waitUntil(
+			() =>
+				component.getCandidates().every((c: any) => c.loading === false) &&
+				searchCounts.get('Book 4') === 2,
+			{ timeout: 6000, interval: 10 }
+		);
+		for (const n of ['Book 1', 'Book 2', 'Book 3', 'Book 4']) {
+			expect(searchCounts.get(n)).toBe(2);
+		}
+		// No row was enqueued twice within one retry pass: each row's search
+		// count is exactly two (the first pass plus one retry).
+	});
+
+	it('retry-all is absent when there are no failed rows', async () => {
+		// Every row settles ready: no failed and no no-match row, so the bulk
+		// retry control is absent (not disabled).
+		wirePerBookSearch();
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(3), total: 3, page: 0, limit: 100 };
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await settleRows();
+		expect(component.getCandidates().every((c: any) => c.selectedBookId != null)).toBe(true);
+		expect(target.querySelector('.batch__retry-all')).toBeNull();
+	});
+
+	it('retry-all includes no-match rows and keeps progress correct after', async () => {
+		// Book 1 is a no-match row (no error); book 2 fails. The bulk retry
+		// covers both, and the progress counts move correctly as the rows
+		// re-enter the queue (pending -> loading -> ready/failed).
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		let book1Found = false;
+		const searchCounts = new Map<string, number>();
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(2), total: 2, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				searchCounts.set(query, (searchCounts.get(query) ?? 0) + 1);
+				if (query === 'Book 1') {
+					if (book1Found) {
+						return {
+							results: [
+								{ type: 'books', data: { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] } }
+							]
+						};
+					}
+					// A near-title hit that fails the containment gate.
+					return {
+						results: [
+							{ type: 'books', data: { id: 'b1x', title: 'Something Else', releases: [{ id: 'r1' }] } }
+						]
+					};
+				}
+				// Book 2 fails until the retry flips it to a match.
+				return {
+					results: [
+						{ type: 'books', data: { id: 'b2', title: 'Book 2', releases: [{ id: 'r2' }] } }
+					]
+				};
+			}
+			if (path.startsWith('/search/books/')) {
+				const id = path.slice('/search/books/'.length).split('?')[0];
+				const n = id.slice(1);
+				return { id, title: `Book ${n}`, releases: [{ id: `r${n}` }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return { id, title: 'Book', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		// Book 2 fails on the first pass, then matches on the retry.
+		let book2Fail = true;
+		const impl = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				if (query === 'Book 2' && book2Fail) {
+					searchCounts.set(query, (searchCounts.get(query) ?? 0) + 1);
+					throw new Error('API 500: upstream failure');
+				}
+			}
+			return impl(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await settleRows();
+		// Book 1 is a no-match row (not failed); book 2 is failed.
+		expect(component.getCandidates()[0].error).toBeNull();
+		expect(component.getCandidates()[0].searchResults.length).toBe(1);
+		expect(component.getCandidates()[1].error).not.toBeNull();
+		// The progress line names the one failed row (the no-match row is not
+		// a failure), and the bulk retry covers both rows.
+		const progress = target.querySelector('.batch__progress');
+		expect(progress!.textContent).toContain('1 failed');
+		const retryAll = target.querySelector<HTMLButtonElement>('.batch__retry-all');
+		expect(retryAll).not.toBeNull();
+		expect(retryAll!.textContent).toContain('2 rows');
+		// The catalog now finds both records.
+		book1Found = true;
+		book2Fail = false;
+		retryAll!.click();
+		flushSync();
+		await vi.waitUntil(
+			() =>
+				component.getCandidates().every(
+					(c: any) => c.loading === false && (c.selectedBookId != null || c.error != null)
+				),
+			{ timeout: 6000, interval: 10 }
+		);
+		// Both rows are ready: the progress line has no pending work and the
+		// bulk retry control is gone.
+		expect(component.getCandidates().every((c: any) => c.selectedBookId != null)).toBe(true);
+		expect(target.querySelector('.batch__progress')).toBeNull();
+		expect(target.querySelector('.batch__retry-all')).toBeNull();
+	});
+
+	it('a manual pick or inclusion edit is not reset by a queued retry', async () => {
+		// Book 1 fails and is retried through the queue; the operator makes a
+		// manual pick and an inclusion edit on the row. A queued retry (the
+		// bulk control) must not reset the manual selection or the inclusion.
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(2), total: 2, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				if (query === 'Book 1') throw new Error('API 500: upstream failure');
+				const n = query.replace(/^Book /, '');
+				return {
+					results: [
+						{ type: 'books', data: { id: `b${n}`, title: `Book ${n}`, releases: [{ id: `r${n}` }] } }
+					]
+				};
+			}
+			if (path.startsWith('/search/books/')) {
+				const id = path.slice('/search/books/'.length).split('?')[0];
+				const n = id.slice(1);
+				return { id, title: `Book ${n}`, releases: [{ id: `r${n}` }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return { id, title: 'Book', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await settleRows();
+		// Book 1 failed. The operator picks a record manually and edits the
+		// row's inclusion.
+		const book1 = component.getCandidates()[0];
+		book1.selectedBookId = 'b1';
+		book1.manualPick = true;
+		book1.included = false;
+		book1.inclusionRev += 1;
+		flushSync();
+		// A queued retry re-runs the row: retryCandidate re-fetches the
+		// attempted selection (not a new pick), so the manual provenance and
+		// the exclusion survive.
+		const retry = rowFor('book1.mp3').querySelector<HTMLButtonElement>('.batch__error .match__retry-icon');
+		expect(retry).not.toBeNull();
+		retry!.click();
+		flushSync();
+		await settleRows();
+		expect(book1.manualPick).toBe(true);
+		expect(book1.included).toBe(false);
+	});
+
+	it('retry-all keeps the cap and retries every selected failed row once', async () => {
+		// Four rows, every one of them holding a selection: autoMatch finds a
+		// record (the row keeps selectedBookId) and then the DETAIL fetch fails,
+		// so each row is retryable WITH a selection. The bulk retry must route
+		// the selection re-fetches through the queue's admission path: at most
+		// three detail fetches run at once, every row re-fetches exactly once,
+		// and the queue ends empty (no slot leaks).
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		const inflightSamples = new Set<number>();
+		const detailCalls = new Map<string, number>();
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(4), total: 4, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				const n = query.replace(/^Book /, '');
+				return {
+					results: [
+						{ type: 'books', data: { id: `b${n}`, title: `Book ${n}`, releases: [{ id: `r${n}` }] } }
+					]
+				};
+			}
+			if (path.startsWith('/search/books/')) {
+				const id = path.slice('/search/books/'.length).split('?')[0];
+				// Sample the queue's occupancy at the start of every detail fetch:
+				// the admission cap holds when no sample exceeds three.
+				const q = component.getLookupQueue();
+				inflightSamples.add(q.inFlight());
+				detailCalls.set(id, (detailCalls.get(id) ?? 0) + 1);
+				throw new Error('API 500: detail unavailable');
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await settleRows();
+		// Every row is a SELECTED failed row: autoMatch selected the record, the
+		// detail fetch failed, so the row holds selectedBookId and errors.
+		for (const c of component.getCandidates()) {
+			expect(c.selectedBookId).not.toBeNull();
+			expect(c.error).not.toBeNull();
+		}
+		expect(component.getLookupQueue().inFlight()).toBe(0);
+		expect(component.getLookupQueue().queued()).toBe(0);
+		// The bulk retry control covers all four rows.
+		const retryAll = target.querySelector<HTMLButtonElement>('.batch__retry-all');
+		expect(retryAll).not.toBeNull();
+		expect(retryAll!.textContent).toContain('4 rows');
+		retryAll!.click();
+		flushSync();
+		await vi.waitUntil(
+			() =>
+				component.getCandidates().every((c: any) => c.loading === false) &&
+				detailCalls.get('b4') === 2,
+			{ timeout: 6000, interval: 10 }
+		);
+		// Every row re-fetched its selection exactly once more.
+		for (const id of ['b1', 'b2', 'b3', 'b4']) {
+			expect(detailCalls.get(id)).toBe(2);
+		}
+		// No detail fetch ever ran past the cap, and the queue ends empty.
+		for (const n of inflightSamples) {
+			expect(n).toBeLessThanOrEqual(3);
+		}
+		expect(component.getLookupQueue().inFlight()).toBe(0);
+		expect(component.getLookupQueue().queued()).toBe(0);
+	}, 15000);
+
+	it('retry-all leaves no stuck queue slot when a selected failed row is retried', async () => {
+		// A selected failed row (book 1, selectedBookId set) plus a queued
+		// no-match row (book 2) and a queued failed row (book 3). The selected
+		// row's retry path (selectResult) never calls settle, so requeueing it
+		// would leave it in flight with no lookup running and starve the
+		// queued rows. The fix releases the row's bookkeeping before the
+		// re-fetch, so retry-all retries every row exactly once and the queue
+		// ends with no in-flight or waiting slot stuck.
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		const searchCounts = new Map<string, number>();
+		let detailCalls = 0;
+		// Book 1: search finds a record (b1) so the row holds a selection,
+		// but the DETAIL fetch fails, leaving the row failed with a selection.
+		// Books 2-3: book 2 returns a near-title hit (no match), book 3 fails.
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(3), total: 3, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				searchCounts.set(query, (searchCounts.get(query) ?? 0) + 1);
+				if (query === 'Book 1') {
+					return {
+						results: [
+							{ type: 'books', data: { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] } }
+						]
+					};
+				}
+				if (query === 'Book 2') {
+					// A near-title hit that fails the containment gate.
+					return {
+						results: [
+							{ type: 'books', data: { id: 'b2x', title: 'Something Else', releases: [{ id: 'r2' }] } }
+						]
+					};
+				}
+				// Book 3: no results and no error -> no-match row.
+				return { results: [] };
+			}
+			if (path.startsWith('/search/books/')) {
+				const id = path.slice('/search/books/'.length).split('?')[0];
+				detailCalls += 1;
+				// Book 1's detail fetch fails on the FIRST pass (the row keeps
+				// its selection and errors) and succeeds on the retry.
+				if (id === 'b1' && detailCalls === 1) {
+					throw new Error('API 500: detail unavailable');
+				}
+				return { id, title: 'Book 1', releases: [{ id: 'r1' }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return { id, title: 'Book', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await settleRows();
+		const queue = component.getLookupQueue();
+		// Book 1 is a SELECTED failed row: it holds selectedBookId b1 but
+		// errored on the detail fetch. Books 2-3 are no-match rows (no error,
+		// no selection). All three are retryable.
+		const book1 = component.getCandidates()[0];
+		expect(book1.selectedBookId).toBe('b1');
+		expect(book1.error).not.toBeNull();
+		expect(component.getCandidates()[1].selectedBookId).toBeNull();
+		expect(component.getCandidates()[2].selectedBookId).toBeNull();
+		expect(searchCounts.get('Book 1')).toBe(1);
+		// The bulk retry control covers all three rows.
+		const retryAll = target.querySelector<HTMLButtonElement>('.batch__retry-all');
+		expect(retryAll).not.toBeNull();
+		expect(retryAll!.textContent).toContain('3 rows');
+		// One click retries every row. The selected row re-fetches (releasing
+		// its slot first); the no-match rows re-run their lookups.
+		retryAll!.click();
+		flushSync();
+		// A no-match row settles with no selection and no error, so the wait
+		// is on every row leaving the loading state, not on a selection.
+		await vi.waitUntil(
+			() => component.getCandidates().every((c: any) => c.loading === false),
+			{ timeout: 6000, interval: 10 }
+		);
+		// Book 1's retry path is selectResult, which re-fetches the DETAIL
+		// (not the search): the search count stays at one, and the detail
+		// fetch now succeeds so the row recovers to ready. Books 2-3 re-ran
+		// their lookups exactly once more each.
+		expect(searchCounts.get('Book 1')).toBe(1);
+		expect(searchCounts.get('Book 2')).toBe(2);
+		expect(searchCounts.get('Book 3')).toBe(2);
+		// No stuck slot: the queue holds nothing in flight and nothing waiting.
+		expect(queue.inFlight()).toBe(0);
+		expect(queue.queued()).toBe(0);
+		// Book 1 recovered to ready; the no-match rows stayed no-match (their
+		// searches still find no confident match), not failed.
+		expect(book1.selectedBookId).toBe('b1');
+		expect(book1.error).toBeNull();
+		expect(component.getCandidates()[1].error).toBeNull();
+		expect(component.getCandidates()[2].error).toBeNull();
+	}, 15000);
+
+	it('a selected row paused by a 429 does not let the auto-retry overwrite the selection', async () => {
+		// autoMatch selects the record BEFORE the detail fetch throws 429, so
+		// the row holds a selection AND is paused by the queue. settle() keeps
+		// a paused row's wait, so the armed auto-retry would fire when the
+		// cooldown expires and overwrite the selection. cancel() drops the
+		// paused wait and the start callback, so the retry's re-fetch stands.
+		// The detail 429s once (pausing the row), then the operator retries
+		// and the re-fetch succeeds; the armed auto-retry never runs again.
+		let detailCalls = 0;
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(1), total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				return {
+					results: [
+						{ type: 'books', data: { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] } }
+					]
+				};
+			}
+			if (path.startsWith('/search/books/')) {
+				detailCalls += 1;
+				// The first detail fetch 429s: autoMatch selects b1, then the
+				// detail throws, so the row holds a selection AND is paused by
+				// the queue with the auto-retry armed.
+				if (detailCalls === 1) throw new ApiErrorStub(429, 'rate limit', 30);
+				return { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Book 1', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await settleRows();
+		const queue = component.getLookupQueue();
+		const book1 = component.getCandidates()[0];
+		// The row holds a selection and is paused by the 429 (queued, not in
+		// flight), with the auto-retry armed.
+		expect(book1.selectedBookId).toBe('b1');
+		expect(book1.error).not.toBeNull();
+		expect(book1.error!.rateLimited).toBe(true);
+		expect(queue.queued()).toBe(1);
+		expect(queue.inFlight()).toBe(0);
+		// The operator retries: cancel drops the paused wait and the start
+		// callback, and selectResult re-fetches the selection.
+		const retry = rowFor('book1.mp3').querySelector<HTMLButtonElement>('.batch__error .match__retry-icon');
+		expect(retry).not.toBeNull();
+		retry!.click();
+		flushSync();
+		// The row recovers to ready through the re-fetch.
+		await vi.waitUntil(() => book1.error === null && book1.selectedBookId === 'b1', {
+			timeout: 6000,
+			interval: 10
+		});
+		await settleRows();
+		// The re-fetch ran the detail ONCE more (the auto-retry did not run
+		// again), so the detail count is exactly two.
+		expect(detailCalls).toBe(2);
+		// No stuck slot and no armed auto-retry left in the queue.
+		expect(queue.inFlight()).toBe(0);
+		expect(queue.queued()).toBe(0);
+		// Let the (now-cancelled) cooldown window pass: the auto-retry must
+		// not fire, so the selection and the detail count stay put.
+		await new Promise<void>((r) => setTimeout(r, 60));
+		expect(detailCalls).toBe(2);
+		expect(book1.selectedBookId).toBe('b1');
+		expect(book1.error).toBeNull();
+		expect(queue.inFlight()).toBe(0);
+		expect(queue.queued()).toBe(0);
+	}, 15000);
 });

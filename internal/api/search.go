@@ -9,6 +9,23 @@ import (
 	"github.com/bragibooks/bragibooks/internal/audiobookdb"
 )
 
+// writeUpstreamRateLimit forwards an upstream 429 (and its Retry-After
+// hint) so the match page's lookup queue can honor the rate limit and
+// retry the affected row; every other upstream failure keeps the 502
+// mapping. It returns true when the 429 was written.
+func writeUpstreamRateLimit(w http.ResponseWriter, context string, err error) bool {
+	var se *audiobookdb.StatusError
+	if !errors.As(err, &se) || se.Code != http.StatusTooManyRequests {
+		return false
+	}
+	headers := map[string]string{}
+	if se.RetryAfter != "" {
+		headers["Retry-After"] = se.RetryAfter
+	}
+	writeErrorWithHeaders(w, http.StatusTooManyRequests, fmt.Sprintf("audiobookdb %s: %v", context, err), headers)
+	return true
+}
+
 // SearchAudiobookdb handles GET /api/search.
 // Proxies to audiobookdb POST /search with query parameters.
 // Query params: ?query=...&types=books&skip=0&take=20
@@ -33,6 +50,9 @@ func (h *Handler) SearchAudiobookdb(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := h.getAudiobookDB().Search(r.Context(), query, types, skip, take)
 	if err != nil {
+		if writeUpstreamRateLimit(w, "audiobookdb search", err) {
+			return
+		}
 		writeError(w, http.StatusBadGateway, fmt.Sprintf("audiobookdb search: %v", err))
 		return
 	}
@@ -56,6 +76,9 @@ func (h *Handler) GetBookFromDB(w http.ResponseWriter, r *http.Request) {
 
 	book, err := h.getAudiobookDB().GetBook(r.Context(), id, include)
 	if err != nil {
+		if writeUpstreamRateLimit(w, "get book", err) {
+			return
+		}
 		writeError(w, http.StatusBadGateway, fmt.Sprintf("audiobookdb get book: %v", err))
 		return
 	}
@@ -79,6 +102,9 @@ func (h *Handler) GetReleaseFromDB(w http.ResponseWriter, r *http.Request) {
 
 	release, err := h.getAudiobookDB().GetRelease(r.Context(), id, include)
 	if err != nil {
+		if writeUpstreamRateLimit(w, "get release", err) {
+			return
+		}
 		writeError(w, http.StatusBadGateway, fmt.Sprintf("audiobookdb get release: %v", err))
 		return
 	}
@@ -112,6 +138,9 @@ func (h *Handler) GetBookByASIN(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, audiobookdb.ErrNotFound):
 			writeError(w, http.StatusNotFound, "no catalog record for this ASIN")
 		default:
+			if writeUpstreamRateLimit(w, "ASIN lookup", err) {
+				return
+			}
 			writeError(w, http.StatusBadGateway, fmt.Sprintf("audiobookdb ASIN lookup: %v", err))
 		}
 		return
