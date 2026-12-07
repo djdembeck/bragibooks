@@ -30,6 +30,7 @@
 	const titleId = $props.id();
 
 	let dialog: HTMLDialogElement | undefined = $state();
+	let pressTarget: EventTarget | null = null;
 
 	$effect(() => {
 		if (!dialog) return;
@@ -47,12 +48,18 @@
 		open = false;
 	}
 
+	function onPointerDown(e: PointerEvent) {
+		pressTarget = e.target;
+	}
+
 	function onBackdropClick(e: MouseEvent) {
-		// The backdrop sits outside the dialog content; a click there (or on
-		// the dialog element itself, which receives the backdrop's click)
-		// closes unless the caller refuses. The gate matches the X and
-		// Escape, and a refused close keeps the dialog open.
+		// A press inside the dialog content followed by a release on the
+		// backdrop produces a click whose target is the <dialog> element
+		// (Pointer Events click-target rule). Only close when both the
+		// press and release targets are the dialog element itself (a true
+		// backdrop press-and-release).
 		if (e.target !== dialog) return;
+		if (e.target !== pressTarget) return;
 		requestClose();
 	}
 
@@ -85,6 +92,7 @@
 	onclose={onClose}
 	onkeydown={onKeydown}
 	oncancel={onCancel}
+	onpointerdown={onPointerDown}
 	onclick={onBackdropClick}
 >
 	<div class="flex flex-col max-h-[80vh]">

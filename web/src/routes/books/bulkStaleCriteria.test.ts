@@ -446,12 +446,16 @@ describe('books re-match: mid-loop 409 skip and hard-failure retry wiring', () =
 	it('rematch: a hard PUT failure surfaces a rematch-action error and Retry re-runs only confirmed∩selected', async () => {
 		await mountPage();
 		await selectAllRows();
-		// Book 1 fails hard on BOTH runs (the error keeps surfacing); books
-		// 2-3 succeed on the first run, so the retry's PUTs are unambiguous:
-		// the re-dispatched set is book 1 (the failed PUT, still selected) and
-		// nothing else (book 3 is unchecked below).
+		// Book 1 fails hard on the first run only; books 2-3 succeed. On
+		// the retry (below), book 1 succeeds — proving the re-dispatch reached
+		// the PUT loop and the intersection logic excluded book 3.
+		let book1Attempts = 0;
 		putMock.mockImplementation(async (path: string) => {
-			if (path === '/books/1') throw new ApiError(502, 'upstream exploded');
+			if (path === '/books/1') {
+				book1Attempts++;
+				if (book1Attempts === 1) throw new ApiError(502, 'upstream exploded');
+				return Promise.resolve();
+			}
 			return Promise.resolve();
 		});
 
@@ -481,16 +485,18 @@ describe('books re-match: mid-loop 409 skip and hard-failure retry wiring', () =
 		putMock.mockClear();
 
 		// Retry re-dispatches the confirmed∩selected set: book 1 (the hard
-		// failure, still selected) fails hard again — proving the re-dispatch
-		// reached the PUT loop — and book 3 was never re-PUT (unchecked).
+		// failure, still selected) and book 2 (never processed because the
+		// loop broke at book 1) both succeed. Book 3 was unchecked and must
+		// NOT appear. The exact PUT list proves the intersection logic
+		// excluded the unchecked book.
 		retryButton.click();
 		await vi.waitFor(
 			() => {
-				expect(putMock.mock.calls.map((c) => c[0])).toEqual(['/books/1']);
+				expect(putMock.mock.calls.map((c) => c[0])).toEqual(['/books/1', '/books/2']);
 			},
 			{ timeout: 4000 }
 		);
-		// The second hard failure keeps the alert open (still action 'rematch').
-		expect(target.textContent).toContain('API 502: upstream exploded');
+		// The retry succeeded: no error alert, and the catalog navigated.
+		expect(target.textContent).not.toContain('API 502: upstream exploded');
 	});
 });

@@ -388,7 +388,7 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if activeJobs > 0 {
-			writeError(w, http.StatusConflict, busyBookMessage(bookID, activeJobs))
+			writeError(w, http.StatusConflict, busyBookMessage(bookID, activeJobs, "changing this book's status"))
 			return
 		}
 	}
@@ -1786,7 +1786,7 @@ func (h *Handler) DeleteBook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if activeJobs > 0 {
-		writeError(w, http.StatusConflict, busyBookMessage(bookID, activeJobs))
+		writeError(w, http.StatusConflict, busyBookMessage(bookID, activeJobs, "deleting"))
 		return
 	}
 
@@ -1824,7 +1824,7 @@ func (h *Handler) DeleteBook(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if remaining > 0 {
-			writeError(w, http.StatusConflict, busyBookMessage(bookID, remaining))
+			writeError(w, http.StatusConflict, busyBookMessage(bookID, remaining, "deleting"))
 			return
 		}
 		// No active job blocks it, so a surviving row means the book still
@@ -1906,12 +1906,12 @@ func (h *Handler) activeJobCount(bookID int64) (int, error) {
 	return activeJobs, err
 }
 
-// busyBookMessage is the delete refusal's operator-facing text: it names
-// the remedy, since the client cannot cancel the job from the delete flow.
-func busyBookMessage(bookID int64, activeJobs int) string {
+// busyBookMessage is the refusal's operator-facing text: it names the
+// remedy, since the client cannot cancel the job from the current flow.
+func busyBookMessage(bookID int64, activeJobs int, operation string) string {
 	return fmt.Sprintf(
-		"book %d has %d queued or running processing job(s); cancel them before deleting",
-		bookID, activeJobs)
+		"book %d has %d queued or running processing job(s); cancel them before %s",
+		bookID, activeJobs, operation)
 }
 
 // getBook returns a single book by ID, or nil if not found.

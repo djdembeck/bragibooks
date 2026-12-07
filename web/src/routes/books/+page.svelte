@@ -598,6 +598,19 @@
 		rematchConfirmVersion++;
 	}
 
+	// Close the confirmation dialog when criteria change (filter/search).
+	// A criteria change clears the selection and invalidates the confirmation's
+	// list; the dialog must not stay open with a stale list that Confirm would
+	// still send to the loop.
+	let lastCriteriaGenForConfirm = $state(0);
+	$effect(() => {
+		if (confirmRematchOpen && criteriaGen !== lastCriteriaGenForConfirm) {
+			confirmRematchOpen = false;
+			rematchConfirmVersion++;
+		}
+		lastCriteriaGenForConfirm = criteriaGen;
+	});
+
 	// Send the selection back to Match: one PUT per book, sequential so a
 	// mid-way failure leaves a coherent "n of m" and the survivors selected.
 	// The confirmed list is snapshotted before the first await, so a slow
@@ -613,9 +626,11 @@
 			: rematchList;
 		if (confirmed.length === 0) {
 			// An empty intersection means the whole confirmation was unchecked:
-			// the dialog has nothing to send, so close it rather than park an
-			// empty bar. (A confirm click with a non-empty list never lands here.)
+			// the dialog has nothing to send, so close it and clear the error
+			// bar rather than park a Retry that re-runs nothing.
 			confirmRematchOpen = false;
+			bulkError = null;
+			bulkErrorAction = 'select';
 			return;
 		}
 		bulkActing = 'rematch';
@@ -667,7 +682,12 @@
 					await put(`/books/${book.id}`, { status: 'pending' });
 					done++;
 					bulkProgress = done;
-					selection.pruneSelectionId(book.id);
+					// Only prune when the criteria still match: a criteria
+					// change during the PUT may have cleared the old selection
+					// and the user may have re-selected the same book in the
+					// new view. Pruning without the check would remove that
+					// newer selection.
+					if (criteriaGen === requestedGen) selection.pruneSelectionId(book.id);
 				} catch (e) {
 					// A book that gained a job between the recheck above and
 					// this PUT is refused by the server's 409 guard (like the
@@ -687,10 +707,12 @@
 			}
 			confirmRematchOpen = false;
 			rematchList = failed ? survivors : [];
-			// The dialog-time skips (rematchSkipped) were reset above; count
-			// them for the navigation decision first.
+			// The dialog-time skips (rematchSkipped) count for the navigation
+			// decision. On a hard failure, keep them so the next run's
+			// dialogSkipped includes the previous run's skips; only clear on
+			// success (the confirmation is finished).
 			const dialogSkipped = rematchSkipped.length;
-			rematchSkipped = [];
+			if (!failed) rematchSkipped = [];
 			// A hard failure keeps the confirmed ids for the Alert Retry (the
 			// retry re-runs confirmed∩selected); a successful run's
 			// confirmation is finished, so its ids are dropped.
@@ -702,6 +724,7 @@
 				// and navigation below belong to the previous view.
 				if (criteriaGen !== requestedGen) {
 					stale = true;
+					return;
 				}
 				if (failed) {
 					bulkError = failed;
@@ -1019,7 +1042,12 @@
 	bind:open={confirmRematchOpen}
 	title="Re-match books"
 	closeDisabled={bulkActing === 'rematch'}
-	beforeClose={() => bulkActing !== 'rematch'}
+	beforeClose={() => {
+			if (bulkActing !== 'rematch') {
+				rematchConfirmVersion++;
+			}
+			return bulkActing !== 'rematch';
+		}}
 >
 	<p class="text-sm text-[var(--text-secondary)]">
 		{rematchList.length} book{rematchList.length === 1 ? '' : 's'} will be sent back to Match for metadata review.
