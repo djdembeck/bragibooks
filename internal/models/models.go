@@ -66,6 +66,12 @@ type BookWithPeople struct {
 	// fallback and its manual "Search catalog" seed; it never writes to
 	// the books table.
 	CatalogSearchQuery string `json:"catalog_search_query,omitempty"`
+	// SourceReleaseHints is a read-only projection of the source metadata's
+	// release-distinguishing attributes (narrators, runtime, date, publisher,
+	// language, volume). It is populated only in the pending list view and
+	// is used by the client scorer to pick the closest catalog release. It
+	// never writes to the books table.
+	SourceReleaseHints *SourceReleaseHints `json:"source_release_hints,omitempty"`
 	// MatchEvidence is the optional Match presentation report. The pending
 	// list carries a source-only report (read status, no selection); the
 	// per-selection report is served by GET /api/books/{id}/match-evidence.
@@ -89,6 +95,33 @@ type SourceASIN struct {
 	Count          int    `json:"count,omitempty"`
 	Source         string `json:"source,omitempty"` // "embedded" | "filename"
 	CountTruncated bool   `json:"count_truncated,omitempty"`
+}
+
+// SourceReleaseHints is the read-only projection of the source metadata's
+// release-distinguishing attributes, used by the client scorer to pick the
+// closest catalog release. It is a pure projection: never writes to the
+// books table; never feeds the save path.
+type SourceReleaseHints struct {
+	// Narrators are the source's narrator credits, split on credit
+	// separators and normalized like deriveSourceAuthors. Nil means no
+	// complete narrator evidence.
+	Narrators []string `json:"narrators,omitempty"`
+	// RuntimeMs is the source's total runtime in milliseconds. 0 means
+	// unknown (no duration data or incomplete pass).
+	RuntimeMs int64 `json:"runtime_ms,omitempty"`
+	// Date is the first value of the source's date field. Empty means
+	// unknown.
+	Date string `json:"date,omitempty"`
+	// Publisher is the first value of the source's publisher field. Empty
+	// means unknown.
+	Publisher string `json:"publisher,omitempty"`
+	// Language is the first value of the source's language field. Empty
+	// means unknown.
+	Language string `json:"language,omitempty"`
+	// Volume is the source's volume assertion, read from the title text
+	// or the raw `part` tag. 0 means no assertion. A conflicting assertion
+	// across files yields 0.
+	Volume int `json:"volume,omitempty"`
 }
 
 // ProcessingJob tracks an m4b-merge processing job.

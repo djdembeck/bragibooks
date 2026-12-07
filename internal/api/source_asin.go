@@ -2,6 +2,7 @@ package api
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/bragibooks/bragibooks/internal/audio"
@@ -183,6 +184,255 @@ func normalizeASINValues(raw []string) []string {
 		out = append(out, v)
 	}
 	return out
+}
+
+// positionWords maps spelled-out position words to their numeric value.
+// Only words used in book/volume/number markers are included.
+var positionWords = map[string]int{
+	"one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+	"six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+}
+
+// positionTokenPattern matches position tokens in title text: #N, book,
+// volume, number, or 1-3 digit numbers.
+var positionTokenPattern = regexp.MustCompile(`#[0-9]{1,3}|[a-z0-9]+`)
+
+// volumeMarkerPattern matches explicit volume markers: book, volume, number.
+var volumeMarkerPattern = regexp.MustCompile(`^(?:book|volume|number)$`)
+
+// volumeStylePartPattern matches volume-style part values: explicit marker
+// (Book/Volume/Number) + N or word form, or #N. A bare number is NEVER a
+// volume.
+var volumeStylePartPattern = regexp.MustCompile(`^(?:(?:book|volume|number)\s+(?:[0-9]{1,3}|[a-z]+)|#[0-9]{1,3})$`)
+
+// rangePattern matches a range like "Books 1-3" or "1-3" after a marker.
+var rangePattern = regexp.MustCompile(`^[0-9]+\s*[-–—]\s*[0-9]+$`)
+
+// inlineRangePattern matches a number-dash-number range anywhere in text
+// (unanchored), used to reject titles that assert a range of positions.
+var inlineRangePattern = regexp.MustCompile(`[0-9]+\s*[-–—]\s*[0-9]+`)
+
+// positionFromText reads ONE position from a title string, porting the
+// client's positionFromText rules:
+//   - The colon segment (": " split) is NOT scanned.
+//   - Scan right-to-left so the LAST assertion wins.
+//   - A WORD form (one..ten) needs its book/volume/number marker.
+//   - A 4-digit number is a year, not a position.
+//   - A range ("Books 1-3") reads none.
+//   - A bare number is a position on its own.
+//   - #N is read as one token.
+func positionFromText(text string) int {
+	if text == "" {
+		return 0
+	}
+	// Trim leading separators, then split on ": " and use only the first
+	// segment (the colon segment is not scanned).
+	trimmed := strings.TrimLeft(text, " \t-–—:")
+	segments := strings.SplitN(trimmed, ": ", 2)
+	segment := strings.TrimSpace(segments[0])
+	if segment == "" {
+		return 0
+	}
+
+	lower := strings.ToLower(segment)
+
+	// Check for ranges in the original text before tokenizing. A range
+	// like "Books 1-3" or "1-3" should not yield a position.
+	if inlineRangePattern.MatchString(lower) {
+		return 0
+	}
+
+	tokens := positionTokenPattern.FindAllString(lower, -1)
+	if len(tokens) == 0 {
+		return 0
+	}
+
+	// Scan right to left: the last assertion wins.
+	for i := len(tokens) - 1; i >= 0; i-- {
+		token := tokens[i]
+
+		// #N form
+		if strings.HasPrefix(token, "#") {
+			val, err := strconv.Atoi(token[1:])
+			if err != nil || val < 1 || val > 999 {
+				continue
+			}
+			return val
+		}
+
+		// Marker + next token (book/volume/number)
+		if volumeMarkerPattern.MatchString(token) {
+			if i+1 >= len(tokens) {
+				return 0
+			}
+			next := tokens[i+1]
+			// Numeric
+			if val, err := strconv.Atoi(next); err == nil && val >= 1 && val <= 999 {
+				return val
+			}
+			// Word form
+			if v, ok := positionWords[next]; ok {
+				return v
+			}
+			return 0
+		}
+
+		// Bare 1-3 digit number (not 4+ which is a year)
+		if len(token) >= 1 && len(token) <= 3 {
+			if val, err := strconv.Atoi(token); err == nil && val >= 1 && val <= 999 {
+				return val
+			}
+		}
+	}
+
+	return 0
+}
+
+// volumeFromRawPart reads the volume assertion from a file's `part` tag
+// value. The value must be volume-style (explicit marker + N or word form,
+// or #N). A bare number is NEVER a volume.
+func volumeFromRawPart(value string) int {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return 0
+	}
+	if !volumeStylePartPattern.MatchString(strings.ToLower(trimmed)) {
+		return 0
+	}
+	// Extract the numeric value from the volume-style pattern.
+	lower := strings.ToLower(trimmed)
+
+	// #N form
+	if strings.HasPrefix(lower, "#") {
+		val, err := strconv.Atoi(lower[1:])
+		if err != nil || val < 1 || val > 999 {
+			return 0
+		}
+		return val
+	}
+
+	// Marker + value: find the number or word after the marker.
+	for _, marker := range []string{"book", "volume", "number"} {
+		idx := strings.Index(lower, marker)
+		if idx < 0 {
+			continue
+		}
+		rest := strings.TrimSpace(lower[idx+len(marker):])
+		// Check for range
+		if rangePattern.MatchString(rest) {
+			return 0
+		}
+		if val, err := strconv.Atoi(rest); err == nil && val >= 1 && val <= 999 {
+			return val
+		}
+		if v, ok := positionWords[rest]; ok {
+			return v
+		}
+		return 0
+	}
+
+	return 0
+}
+
+// collectVolumeAssertions collects all volume assertions from a snapshot's
+// RawTags `part` values. Returns the single assertion if all files agree,
+// or 0 if there are conflicts or no assertions.
+func collectVolumeAssertions(snap *audio.SourceMetadata) int {
+	if snap == nil || len(snap.RawTags) == 0 {
+		return 0
+	}
+
+	first := -1 // -1 = unset
+	for _, rt := range snap.RawTags {
+		partVal, ok := rt.Tags["part"]
+		if !ok {
+			continue
+		}
+		v := volumeFromRawPart(partVal)
+		if v == 0 {
+			continue
+		}
+		if first < 0 {
+			first = v
+		} else if first != v {
+			// Conflict: different volume assertions across files.
+			return 0
+		}
+	}
+	return first
+}
+
+// deriveSourceReleaseHints projects one parsed source metadata snapshot onto
+// the release-hints view the client scorer uses to pick the closest catalog
+// release. It is a pure projection: never writes to the books table; never
+// feeds the save path. Nil means no complete evidence (no row, incomplete
+// pass, or missing fields).
+func deriveSourceReleaseHints(snap *audio.SourceMetadata, fallbackTitle string) *models.SourceReleaseHints {
+	if snap == nil {
+		return nil
+	}
+
+	complete := sourceMetadataComplete(snap)
+
+	// Narrators: split credits like deriveSourceAuthors.
+	var narrators []string
+	if complete {
+		field, ok := snap.Fields[audio.FieldNarrator]
+		if ok && field.Status == audio.StatusPresent && !field.Truncated {
+			narrators = splitCreditNames(distinctValues(field.Values))
+			if len(narrators) == 0 {
+				narrators = nil
+			}
+		}
+	}
+
+	// RuntimeMs: snap.DurationSeconds * 1000, 0 when unknown.
+	var runtimeMs int64
+	if complete && snap.DurationSeconds > 0 {
+		runtimeMs = int64(snap.DurationSeconds * 1000)
+	}
+
+	// Date, Publisher, Language: firstPartValue for each.
+	var date, publisher, language string
+	if complete {
+		date, _ = firstPartValue(snap, audio.FieldDate)
+		publisher, _ = firstPartValue(snap, audio.FieldPublisher)
+		language, _ = firstPartValue(snap, audio.FieldLanguage)
+	}
+
+	// Volume: read from title text first, then from raw part tags.
+	// If both yield assertions and they conflict, yield none.
+	titleForVolume := fallbackTitle
+	if snap != nil {
+		if t, ok := firstPartValue(snap, audio.FieldTitle); ok {
+			titleForVolume = t
+		}
+	}
+	titleVolume := positionFromText(titleForVolume)
+	rawVolume := collectVolumeAssertions(snap)
+
+	var volume int
+	if titleVolume > 0 && rawVolume > 0 {
+		if titleVolume != rawVolume {
+			// Conflict: yield none.
+			volume = 0
+		} else {
+			volume = titleVolume
+		}
+	} else if titleVolume > 0 {
+		volume = titleVolume
+	} else if rawVolume > 0 {
+		volume = rawVolume
+	}
+
+	return &models.SourceReleaseHints{
+		Narrators: narrators,
+		RuntimeMs: runtimeMs,
+		Date:      date,
+		Publisher: publisher,
+		Language:  language,
+		Volume:    volume,
+	}
 }
 
 func derivePresentSourceASIN(complete bool, field *audio.SourceField) *models.SourceASIN {

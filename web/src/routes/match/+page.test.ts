@@ -3794,7 +3794,7 @@ describe('match save blocker tooltip', () => {
 	});
 });
 
-describe('match catalog search seed', () => {
+describe('match catalog search', () => {
 	let target: HTMLElement;
 	let mountTarget: HTMLElement | null = null;
 	let component: Record<string, any>;
@@ -3853,6 +3853,251 @@ describe('match catalog search seed', () => {
 		expect(input).not.toBeNull();
 		return input!;
 	}
+
+	const hungerGames = {
+		...BOOK,
+		id: 'hunger-games',
+		title: 'The Hunger Games',
+		disambiguation: 'Novel',
+		people: [{ role: { name: 'Author' }, person: { id: 'collins', name: 'Suzanne Collins' } }],
+		releases: [
+			{ id: 'mccormick', title: 'The Hunger Games' },
+			{ id: 'maslany', title: 'The Hunger Games' },
+			{ id: 'cast', title: 'The Hunger Games: Dramatized Adaptation' }
+		]
+	};
+	const narratorNames: Record<string, string> = {
+		mccormick: 'Carolyn McCormick',
+		maslany: 'Tatiana Maslany',
+		cast: 'Full Cast'
+	};
+	const hungerHints = { narrators: ['Tatiana Maslany'], runtime_ms: 36_000_000, date: '2018' };
+
+	function wireHungerGames({
+		pending = {},
+		releases = hungerGames.releases,
+		findRelease = (id) => hungerRelease(id)
+	}: {
+		pending?: Record<string, unknown>;
+		releases?: typeof hungerGames.releases;
+		findRelease?: (id: string) => unknown;
+	} = {}) {
+		const book = { ...hungerGames, releases };
+		const other = {
+			...book,
+			id: 'other-author',
+			people: [{ role: { name: 'Author' }, person: { id: 'other', name: 'Another Author' } }]
+		};
+		wireApi(book, {}, {
+			title: book.title,
+			src_path: '/in/The Hunger Games.m4b',
+			source_authors: ['Suzanne Collins'],
+			source_release_hints: hungerHints,
+			...pending
+		}, () => ({ ...book, matchedReleaseId: 'mccormick' }));
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				return { results: [other, book].map((hit) => ({ type: 'books', data: { ...hit, releases: undefined } })) };
+			}
+			if (path.startsWith('/search/books/other-author?')) return { ...other, releases: [{ id: 'other-1' }, { id: 'other-2' }] };
+			if (path.startsWith('/search/releases/')) return findRelease(path.split('/')[3].split('?')[0]);
+			return base(path);
+		});
+	}
+
+	function hungerRelease(id: string, narrator = narratorNames[id]) {
+		return {
+			...RELEASE,
+			id,
+			title: hungerGames.releases.find((release) => release.id === id)?.title ?? hungerGames.title,
+			subtitle: '',
+			people: [{ role: { name: 'Narrator' }, person: { id, name: narrator } }],
+			runtimeLengthMs: id === 'maslany' ? 36_000_000 : 32_400_000,
+			releaseDate: id === 'maslany' ? '2018-10-30' : '2008-09-01',
+			publishers: [{ id: 'scholastic', name: 'Scholastic Audio' }]
+		};
+	}
+
+	function releaseCalls(): string[] {
+		return getMock.mock.calls.map(([path]) => path as string)
+			.filter((path) => path.startsWith('/search/releases/'))
+			.map((path) => path.split('/')[3].split('?')[0]);
+	}
+
+	function hungerHit() {
+		return [...target.querySelectorAll<HTMLButtonElement>('.match__hits > li > .match__hit')]
+			.find((button) => button.textContent?.includes('Suzanne Collins'));
+	}
+
+	it('auto-matches only the supported edition of the book that passes the title and author gates', async () => {
+		wireHungerGames();
+		await mountAndSettle();
+		await vi.waitFor(() => expect(component.getCandidates()[0].details.release?.id).toBe('maslany'));
+		expect(releaseCalls()).toEqual(['mccormick', 'maslany', 'cast']);
+		expect(getMock.mock.calls.some(([path]) => path.startsWith('/search/books/other-author?'))).toBe(false);
+		await vi.waitFor(() => expect(target.querySelector<HTMLButtonElement>('.match__save')?.disabled).toBe(false));
+	});
+
+	it.each([
+		{
+			condition: 'two editions share the source narrator',
+			findRelease: (id: string) => hungerRelease(id, 'Tatiana Maslany'),
+			expected: ['mccormick', 'maslany', 'cast']
+		},
+		{
+			condition: 'a sibling could not be checked',
+			findRelease: (id: string) => {
+				if (id === 'cast') throw new ApiError(500, 'release unavailable');
+				return hungerRelease(id);
+			},
+			expected: ['mccormick', 'maslany', 'cast']
+		},
+		{
+			condition: 'the sibling list exceeds the automatic lookup budget',
+			releases: [...hungerGames.releases, { id: 'german', title: hungerGames.title }, { id: 'french', title: hungerGames.title }],
+			expected: []
+		}
+	])('leaves the edition unsavable when $condition', async ({ releases, findRelease, expected }) => {
+		wireHungerGames({ releases, findRelease });
+		await mountAndSettle();
+		await vi.waitFor(() => expect(target.querySelector('.match__status')?.textContent).toBe('Choose edition'));
+		expect(component.getCandidates()[0].selectedBookId).toBe('hunger-games');
+		expect(releaseCalls()).toEqual(expected);
+		expect(target.querySelector<HTMLButtonElement>('.match__save')?.disabled).toBe(true);
+	});
+
+	it('shows all search editions and saves a specific sibling when the first was already loaded', async () => {
+		wireHungerGames({ pending: { source_asin: { status: 'present', value: 'B00B5HZGUG' } } });
+		putMock.mockResolvedValue({});
+		await mountAndSettle();
+		expect(component.getCandidates()[0].selectedReleaseId).toBe('mccormick');
+		await enterFocused();
+		const input = openSearchPanel();
+		input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+		input.closest('details')!.dispatchEvent(new Event('toggle'));
+		flushSync();
+		await vi.waitFor(() => expect(hungerHit()?.textContent).toContain('Closest edition: Tatiana Maslany'));
+		const row = hungerHit()!.parentElement!;
+		const toggle = row.querySelector<HTMLButtonElement>('.match__hit-edition-toggle')!;
+		expect(toggle.textContent).toContain('3 editions');
+		toggle.click();
+		flushSync();
+		const editions = [...row.querySelectorAll<HTMLButtonElement>('ul[aria-label="Editions of The Hunger Games"] button')];
+		expect(editions.map((button) => button.textContent)).toEqual([
+			expect.stringContaining('Carolyn McCormick'),
+			expect.stringContaining('Tatiana Maslany'),
+			expect.stringContaining('Full Cast')
+		]);
+		expect(editions[1].textContent).toContain('10h');
+		expect(editions[1].textContent).toContain('2018');
+		expect(editions[1].textContent).toContain('Scholastic Audio');
+		expect(hungerHit()?.textContent).toContain('Novel');
+		expect(component.getCandidates()[0].selectedReleaseId).toBe('mccormick');
+		hungerHit()!.click();
+		await vi.waitFor(() => expect(component.getCandidates()[0].selectedReleaseId).toBe('maslany'));
+		editions[2].click();
+		const save = target.querySelector<HTMLButtonElement>('.match__save')!;
+		await vi.waitFor(() => expect(save.disabled).toBe(false));
+		save.click();
+		await vi.waitFor(() => expect(putMock).toHaveBeenCalledWith('/books/7', expect.objectContaining({
+			audiobookdb_book_id: 'hunger-games',
+			audiobookdb_release_id: 'cast'
+		})));
+		expect(putMock.mock.calls[0][1]).not.toHaveProperty('source_release_hints');
+	});
+
+	async function mountUnmatched() {
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await vi.waitFor(() => expect(component.getCandidates()[0]?.loading).toBe(false));
+		await enterFocused();
+	}
+
+	it('loads only the expanded sibling list, at most three requests at once, and respects Retry-After', async () => {
+		const held = new Map(hungerGames.releases.map(({ id }) => [
+			id, Promise.withResolvers<ReturnType<typeof hungerRelease>>()
+		]));
+		const releases = [...hungerGames.releases, { id: 'german', title: hungerGames.title }, { id: 'french', title: hungerGames.title }];
+		wireHungerGames({
+			pending: { title: 'Unmatched source' },
+			releases,
+			findRelease: (id) => held.get(id)?.promise ?? hungerRelease(id, 'Another narrator')
+		});
+		await mountUnmatched();
+		openSearchPanel().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+		await vi.waitFor(() => expect(hungerHit()?.textContent).toContain('Choose edition'));
+		expect(releaseCalls()).toEqual([]);
+
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+		try {
+			hungerHit()!.click();
+			flushSync();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(releaseCalls()).toEqual(['mccormick', 'maslany', 'cast']);
+			held.get('mccormick')!.reject(new ApiError(429, 'rate limit', 500));
+			held.get('maslany')!.resolve(hungerRelease('maslany'));
+			held.get('cast')!.resolve(hungerRelease('cast'));
+			await vi.advanceTimersByTimeAsync(499);
+			expect(releaseCalls()).toEqual(['mccormick', 'maslany', 'cast']);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(releaseCalls()).toEqual(['mccormick', 'maslany', 'cast', 'german', 'french']);
+			const disclosed = target.querySelector('ul[aria-label="Editions of The Hunger Games"]')!;
+			expect(disclosed.textContent).toContain('details unavailable');
+			expect(disclosed.querySelectorAll('button')).toHaveLength(releases.length);
+			expect(hungerHit()?.textContent).toContain('Choose edition');
+			expect(component.getCandidates()[0].selectedBookId).toBeNull();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('does not let a delayed automatic retry overwrite an explicit edition', async () => {
+		wireHungerGames({
+			pending: { source_asin: { status: 'present', value: 'B00B5HZGUG' } },
+			findRelease: (id) => {
+				if (id === 'mccormick') throw new ApiError(429, 'rate limit', 500);
+				return hungerRelease(id);
+			}
+		});
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+		try {
+			component = mount(MatchPage, { target });
+			flushSync();
+			await vi.advanceTimersByTimeAsync(0);
+			const row = component.getCandidates()[0];
+			expect(row.error?.rateLimited).toBe(true);
+			const picking = component.selectResult(row, 'hunger-games', true, true, 'maslany');
+			await vi.advanceTimersByTimeAsync(500);
+			await picking;
+			expect(row.details.release?.id).toBe('maslany');
+			expect(releaseCalls()).toEqual(['mccormick', 'maslany']);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('keeps a book-only picker selection out of Save until an edition is chosen', async () => {
+		wireHungerGames({ pending: { title: 'Unmatched source', source_release_hints: {} } });
+		await mountUnmatched();
+		const trigger = target.querySelector<HTMLButtonElement>('.match-picker__trigger')!;
+		trigger.click();
+		await vi.waitFor(() => {
+			const option = [...target.querySelectorAll<HTMLButtonElement>('[role="option"]')].find(
+				(button) => button.textContent?.includes('Suzanne Collins')
+			);
+			expect(option?.textContent).toContain('Choose edition');
+		});
+		const option = [...target.querySelectorAll<HTMLButtonElement>('[role="option"]')].find(
+			(button) => button.textContent?.includes('Suzanne Collins')
+		)!;
+		option.click();
+		await vi.waitFor(() => expect(document.activeElement?.id).toBe('match-edition-7'));
+		expect(component.getCandidates()[0].selectedBookId).toBe('hunger-games');
+		expect(component.getCandidates()[0].selectedReleaseId).toBeNull();
+		expect(target.querySelector<HTMLButtonElement>('.match__save')?.disabled).toBe(true);
+	});
 
 	it('seeds the auto-match and manual search from the composed catalog query', async () => {
 		wireApi({}, {}, { catalog_search_query: "Winter's Lament Jane Doe" });
