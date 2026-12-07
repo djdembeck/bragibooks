@@ -150,6 +150,7 @@ func TestSetPathFormatTokensConcurrentExercises(t *testing.T) {
 	SetPathFormatTokens([]string{
 		"author", "authors", "narrator", "narrators", "title", "subtitle",
 		"series_name", "series_position", "year", "genre", "metadata_id", "book_id",
+		"asin", "release_id",
 	})
 }
 

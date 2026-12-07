@@ -431,16 +431,57 @@ ALTER TABLE settings ADD COLUMN file_mode TEXT NOT NULL DEFAULT 'copy';
 `,
 	},
 	{
-		// v24: the import-page completion lookup scans
+		// v24: upstream-metadata-only settings. metadata_upstream_only
+		// makes the matched AudiobookDB metadata authoritative (an
+		// embedded tag the upstream record does not carry is removed);
+		// '' = the documented default (on — an absent stored value reads
+		// as true at every consumer). metadata_extra_atoms selects the
+		// engine's non-core atom policy: '' or "preserve" (default) or
+		// "clear" (remove every unowned mp4ameta-named atom).
+		version: 24,
+		sql: `
+ALTER TABLE settings ADD COLUMN metadata_upstream_only TEXT NOT NULL DEFAULT '';
+ALTER TABLE settings ADD COLUMN metadata_extra_atoms TEXT NOT NULL DEFAULT '';
+`,
+	},
+	{
+		// v25: the authoritative snapshot gains the publisher, captured
+		// from the selected release's publisher credits at Match save (the
+		// same release.PublisherName() path the Match evidence uses). It
+		// feeds the engine's publisher write policy (©pub). Existing rows
+		// with a SELECTED RELEASE are backfilled from their book row so a
+		// historical capture keeps its publisher; a book row with no
+		// publisher leaves the snapshot '' (no publisher captured). A
+		// snapshot with no selected release stays '' — new captures
+		// deliberately leave those blank, so the backfill must not copy a
+		// stale book-row publisher into them.
+		version: 25,
+		sql: `
+ALTER TABLE book_snapshots ADD COLUMN publisher TEXT NOT NULL DEFAULT '';
+UPDATE book_snapshots SET publisher = COALESCE((SELECT publisher FROM books WHERE books.id = book_snapshots.book_id), '') WHERE publisher = '' AND audiobookdb_release_id <> '';
+`,
+	},
+	{
+		// v26: the per-book upstream override. NULL follows the global
+		// metadata_upstream_only setting; true/false overrides it for this
+		// book (written by the focused-review Match save). It freezes onto
+		// the job's write selection at queue time.
+		version: 26,
+		sql: `
+ALTER TABLE books ADD COLUMN upstream_override INTEGER;
+`,
+	},
+	{
+		// v27: the import-page completion lookup scans
 		// WHERE status = 'done' AND src_path IN (...). idx_books_status
 		// alone leaves every status='done' row to probe against the IN
 		// list; the composite (status, src_path) index serves that exact
 		// predicate in one seek per listed path. Single-column
 		// src_path would be wider without narrowing the status
 		// predicate, so the composite is the small, exact fit. Lands
-		// after develop's v23 (settings.file_mode) so the two branches'
+		// after develop's v26 (upstream override) so the two branches'
 		// migrations no longer collide.
-		version: 24,
+		version: 27,
 		sql: `
 CREATE INDEX IF NOT EXISTS idx_books_status_src_path ON books(status, src_path);
 `,

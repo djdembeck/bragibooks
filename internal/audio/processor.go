@@ -23,6 +23,7 @@ import (
 type Processor struct {
 	mu           sync.RWMutex
 	Binary       string
+	InputDir     string
 	OutputDir    string
 	CompletedDir string
 	NumCPUs      int
@@ -45,6 +46,13 @@ type Processor struct {
 	// metadataChapters is the saved chapter write policy ("write" default,
 	// "preserve").
 	metadataChapters string
+	// metadataUpstreamOnly is the saved upstream-metadata-only setting
+	// (nil = the documented default, ON). A pointer so an explicit false
+	// survives the queue freeze.
+	metadataUpstreamOnly *bool
+	// metadataExtraAtoms is the saved engine non-core atom policy
+	// ("" or "preserve" default, "clear").
+	metadataExtraAtoms string
 }
 
 // Capabilities returns the verified engine capabilities, or nil before the
@@ -113,6 +121,15 @@ type QueueSnapshot struct {
 	// Chapters is the chapter write policy ("" normalized to the
 	// documented "write" default).
 	Chapters string
+	// UpstreamOnly is the upstream-metadata-only setting at that instant
+	// (nil = the documented default, ON). A POINTER so an explicit false
+	// survives the JSON round trip; the queue freeze records it verbatim.
+	UpstreamOnly *bool
+	// ExtraAtoms is the engine's non-core atom policy at that instant
+	// ("" normalized to the documented "preserve" default, or "clear").
+	ExtraAtoms string
+	// InputRoot is the configured source tree at the same settings instant.
+	InputRoot string
 	// OutputDir/CompletedDir/PathFormat are the effective destination
 	// globals (a blank override resolves against these).
 	OutputDir    string
@@ -136,9 +153,21 @@ func (p *Processor) QueueSnapshot() QueueSnapshot {
 	if c == "" {
 		c = ChaptersPolicyValueWrite // blank is the documented default
 	}
+	u := p.metadataUpstreamOnly
+	if u != nil {
+		cp := *u
+		u = &cp
+	}
+	e := p.metadataExtraAtoms
+	if e == "" {
+		e = "preserve" // blank is the documented default
+	}
 	return QueueSnapshot{
 		Fields:       f,
 		Chapters:     c,
+		UpstreamOnly: u,
+		ExtraAtoms:   e,
+		InputRoot:    p.InputDir,
 		OutputDir:    p.OutputDir,
 		CompletedDir: p.CompletedDir,
 		PathFormat:   p.PathFormat,
@@ -153,6 +182,7 @@ func (p *Processor) ApplyConfig(cfg *config.Config) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.Binary = cfg.M4bMerge.Binary
+	p.InputDir = cfg.Directories.InputDir
 	p.OutputDir = cfg.Directories.OutputDir
 	p.CompletedDir = cfg.Directories.CompletedDir
 	p.NumCPUs = cfg.Processing.NumCPUs
@@ -162,8 +192,8 @@ func (p *Processor) ApplyConfig(cfg *config.Config) {
 }
 
 // NewProcessor creates a Processor with the given configuration.
-func NewProcessor(binary, outputDir, completedDir string, numCPUs int, pathFormat, logLevel, fileMode string) *Processor {
-	return &Processor{
+func NewProcessor(binary, outputDir, completedDir string, numCPUs int, pathFormat, logLevel, fileMode string, inputRoot ...string) *Processor {
+	p := &Processor{
 		Binary:       binary,
 		OutputDir:    outputDir,
 		CompletedDir: completedDir,
@@ -172,6 +202,10 @@ func NewProcessor(binary, outputDir, completedDir string, numCPUs int, pathForma
 		LogLevel:     logLevel,
 		FileMode:     fileMode,
 	}
+	if len(inputRoot) > 0 {
+		p.InputDir = inputRoot[0]
+	}
+	return p
 }
 
 // ApplyWriteSelection refreshes the saved per-field metadata write selection
@@ -179,11 +213,26 @@ func NewProcessor(binary, outputDir, completedDir string, numCPUs int, pathForma
 // loaded config. Like ApplyConfig it runs under the write lock; main calls it
 // after the database settings load, and the settings handler calls it after
 // each successful save.
-func (p *Processor) ApplyWriteSelection(fields *[]string, chapters string) {
+// UpstreamOnlySetting returns the processor's current upstream-metadata-only
+// setting (nil = the documented default, ON). Callers on the queue path use
+// it as the fallback when no per-book override or frozen setting exists.
+func (p *Processor) UpstreamOnlySetting() *bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.metadataUpstreamOnly == nil {
+		return nil
+	}
+	cp := *p.metadataUpstreamOnly
+	return &cp
+}
+
+func (p *Processor) ApplyWriteSelection(fields *[]string, chapters string, upstreamOnly *bool, extraAtoms string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.metadataFields = fields
 	p.metadataChapters = chapters
+	p.metadataUpstreamOnly = upstreamOnly
+	p.metadataExtraAtoms = extraAtoms
 }
 
 // ApplyConfigAndSelection refreshes the mutable settings AND the write
@@ -196,6 +245,7 @@ func (p *Processor) ApplyConfigAndSelection(cfg *config.Config) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.Binary = cfg.M4bMerge.Binary
+	p.InputDir = cfg.Directories.InputDir
 	p.OutputDir = cfg.Directories.OutputDir
 	p.CompletedDir = cfg.Directories.CompletedDir
 	p.NumCPUs = cfg.Processing.NumCPUs
@@ -203,6 +253,8 @@ func (p *Processor) ApplyConfigAndSelection(cfg *config.Config) {
 	p.LogLevel = cfg.Processing.LogLevel
 	p.metadataFields = cfg.Processing.MetadataFields
 	p.metadataChapters = cfg.Processing.MetadataChapters
+	p.metadataUpstreamOnly = cfg.Processing.MetadataUpstreamOnly
+	p.metadataExtraAtoms = cfg.Processing.MetadataExtraAtoms
 	p.FileMode = cfg.Processing.FileMode
 }
 
@@ -220,6 +272,7 @@ func (p *Processor) ApplyConfigAndSelectionWithCapabilities(cfg *config.Config, 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.Binary = cfg.M4bMerge.Binary
+	p.InputDir = cfg.Directories.InputDir
 	p.OutputDir = cfg.Directories.OutputDir
 	p.CompletedDir = cfg.Directories.CompletedDir
 	p.NumCPUs = cfg.Processing.NumCPUs
@@ -227,6 +280,8 @@ func (p *Processor) ApplyConfigAndSelectionWithCapabilities(cfg *config.Config, 
 	p.LogLevel = cfg.Processing.LogLevel
 	p.metadataFields = cfg.Processing.MetadataFields
 	p.metadataChapters = cfg.Processing.MetadataChapters
+	p.metadataUpstreamOnly = cfg.Processing.MetadataUpstreamOnly
+	p.metadataExtraAtoms = cfg.Processing.MetadataExtraAtoms
 	p.FileMode = cfg.Processing.FileMode
 	if caps != nil {
 		p.capabilities = caps

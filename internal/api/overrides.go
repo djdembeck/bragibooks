@@ -93,7 +93,7 @@ type MetadataOverride struct {
 var overrideFieldVocabulary = map[string]bool{
 	"title": true, "subtitle": true, "authors": true, "narrators": true,
 	"series": true, "description": true, "genres": true, "year": true,
-	"cover": true, "chapters": true,
+	"publisher": true, "cover": true, "chapters": true,
 }
 
 // validOverrideField reports whether name is a legal Cleared entry.
@@ -474,7 +474,7 @@ func applyMetadataOverride(snap *BookSnapshot, o *MetadataOverride) (BookSnapsho
 	anyScalarClear := false
 	if clearSet["title"] || clearSet["subtitle"] || clearSet["authors"] ||
 		clearSet["narrators"] || clearSet["series"] || clearSet["description"] ||
-		clearSet["genres"] || clearSet["year"] {
+		clearSet["genres"] || clearSet["year"] || clearSet["publisher"] {
 		anyScalarClear = true
 	}
 	if anyScalarClear {
@@ -516,6 +516,9 @@ func applyMetadataOverride(snap *BookSnapshot, o *MetadataOverride) (BookSnapsho
 		}
 		if clearSet["year"] {
 			p.Year = "clear"
+		}
+		if clearSet["publisher"] {
+			p.Publisher = "clear"
 		}
 		pinned.Scalars = &p
 	}

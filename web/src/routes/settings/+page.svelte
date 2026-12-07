@@ -224,6 +224,9 @@
 		if (settings.metadata_chapters && !['write', 'preserve'].includes(settings.metadata_chapters)) {
 			return `Unsupported chapter policy “${settings.metadata_chapters}”.`;
 		}
+		if (settings.metadata_extra_atoms != null && !['', 'preserve', 'clear'].includes(settings.metadata_extra_atoms)) {
+			return `Unsupported extra-atoms policy “${settings.metadata_extra_atoms}”.`;
+		}
 		return null;
 	}
 
@@ -242,11 +245,12 @@
 		description: 'Description',
 		genres: 'Genre',
 		year: 'Year',
+		publisher: 'Publisher',
 		cover: 'Cover art'
 	};
 	const FIELD_ORDER = [
 		'title', 'subtitle', 'authors', 'narrators', 'series',
-		'description', 'genres', 'year', 'cover'
+		'description', 'genres', 'year', 'publisher', 'cover'
 	];
 	const engineFields = $derived(getEngineCapabilities()?.field_policies?.scalar_fields ?? []);
 	const selectionFields = $derived(FIELD_ORDER.filter((f) => f === 'cover' || engineFields.includes(f)));
@@ -262,6 +266,10 @@
 	// saves of the pinned value, so render those controls read-only.
 	const fieldsPinned = $derived(!!settings?.metadata_fields_pinned);
 	const chaptersPinned = $derived(!!settings?.metadata_chapters_pinned);
+	const upstreamOnlyOn = $derived(settings?.metadata_upstream_only !== false);
+	const upstreamPinned = $derived(!!settings?.metadata_upstream_only_pinned);
+	const extraPinned = $derived(!!settings?.metadata_extra_atoms_pinned);
+	const fileModePinned = $derived(!!settings?.file_mode_pinned);
 	const chapterPolicy = $derived(settings?.metadata_chapters || 'write');
 	function fieldChecked(field: string): boolean {
 		return selectionDefault || selectedFields.includes(field);
@@ -357,6 +365,8 @@
 			if (updated) {
 				settings.bragibooks_version = updated.bragibooks_version;
 				settings.m4b_merge_version = updated.m4b_merge_version;
+				settings.file_mode = updated.file_mode ?? settings.file_mode;
+				settings.file_mode_pinned = updated.file_mode_pinned ?? settings.file_mode_pinned;
 				// An engine-binary swap in this save re-derives the
 				// invalid-profile list server-side; copy it so the repair
 				// list tracks the live engine (the PUT response carries it
@@ -896,11 +906,12 @@
 		<section class="settings-section" aria-labelledby="settings-index">
 			<h2 class="settings-section__title" id="settings-index">Source index</h2>
 			<div class="settings-grid">
-				<!-- Single-field section: span the 2-column grid (≥640px) so
-				     the row (label + status + Refresh) gets the full
-				     width. On the mobile single column, spanning the
-				     only track is a no-op. -->
-				<div class="settings-field col-span-2">
+				<!-- Single-field section: span every track so the row (label
+				     + status + Refresh) gets the full width. `col-span-full`
+				     (grid-column: 1 / -1) is required over a fixed span:
+				     the mobile grid has one explicit track, and `span 2`
+				     would create an implicit second track. -->
+				<div class="settings-field col-span-full">
 					<label class="settings-checkbox-row" for="indexing_enabled">
 						<input
 							id="indexing_enabled"
@@ -1089,9 +1100,9 @@
 					{/if}
 				</div>
 
-				<div class="settings-field col-span-2">
+				<div class="settings-field col-span-full">
 					<label for="file_mode" class="settings-label">Output file mode</label>
-					<select id="file_mode" bind:value={settings.file_mode}>
+					<select id="file_mode" bind:value={settings.file_mode} disabled={fileModePinned}>
 						<option value="copy">Copy — fresh file, source kept (default)</option>
 						<option value="move">Move — source consumed, no duplicate data</option>
 						<option value="hardlink">Hard link — output and source share one inode</option>
@@ -1105,6 +1116,11 @@
 						file no longer exists (for example, a completed directory moved it),
 						the run falls back to copy.
 					</p>
+					{#if fileModePinned}
+						<p class="settings-help">
+							The output file mode is set by the deployment (PROCESSING_FILE_MODE) and cannot be changed here.
+						</p>
+					{/if}
 				</div>
 			</div>
 		</section>
@@ -1113,7 +1129,7 @@
 		<section class="settings-section" aria-labelledby="settings-metadata-writes">
 			<h2 class="settings-section__title" id="settings-metadata-writes">Metadata writes</h2>
 			<div class="settings-grid">
-				<div class="settings-field col-span-2">
+				<div class="settings-field col-span-full">
 					<p class="settings-help">
 						Choose which embedded metadata fields processing is allowed to write
 						into the finished m4b. Checked fields are updated from the matched
@@ -1121,6 +1137,22 @@
 						embedded in the source audio. Output naming always uses the selected
 						metadata, selected fields or not.
 					</p>
+					<label class="settings-checkbox-row" for="metadata_upstream_only">
+						<input id="metadata_upstream_only" type="checkbox" checked={upstreamOnlyOn} disabled={upstreamPinned} onchange={(e) => settings && (settings.metadata_upstream_only = e.currentTarget.checked)} />
+						<span>Use upstream metadata only</span>
+					</label>
+					<p class="settings-help">Write the matched AudiobookDB metadata into the finished file and remove any embedded tag the upstream record does not carry. Turn it off to keep whatever is already embedded.</p>
+					{#if upstreamPinned}
+						<p class="settings-help">This setting is set by the deployment (PROCESSING_METADATA_UPSTREAM_ONLY) and cannot be changed here.</p>
+					{/if}
+					<label class="settings-checkbox-row" for="metadata_extra_atoms">
+						<input id="metadata_extra_atoms" type="checkbox" checked={settings.metadata_extra_atoms === 'clear'} disabled={extraPinned} onchange={(e) => settings && (settings.metadata_extra_atoms = e.currentTarget.checked ? 'clear' : 'preserve')} />
+						<span>Also clear extra tags</span>
+					</label>
+					<p class="settings-help">Remove the tags the engine does not own — encoder, lyrics, label, copyright, and the rest — so the file carries only the matched metadata.</p>
+					{#if extraPinned}
+						<p class="settings-help">This setting is set by the deployment (PROCESSING_METADATA_EXTRA_ATOMS) and cannot be changed here.</p>
+					{/if}
 					{#if engineFields.length === 0}
 						<p class="settings-field-error" role="alert">
 							The engine does not report per-field write support (m4b-merge ≥ 2.2.0
@@ -1134,13 +1166,16 @@
 										id="meta_field_{field}"
 										type="checkbox"
 										checked={fieldChecked(field)}
-										disabled={fieldsPinned}
+										disabled={fieldsPinned || upstreamOnlyOn}
 										onchange={(e) => setFieldChecked(field, e.currentTarget.checked)}
 									/>
 									<span>{FIELD_LABELS[field] ?? field}</span>
 								</label>
 							{/each}
 						</div>
+						{#if upstreamOnlyOn}
+							<p class="settings-help">Upstream metadata only is on, so the field selection below is not applied.</p>
+						{/if}
 						<fieldset class="metadata-chapter-policy">
 							<legend class="settings-label">Chapters</legend>
 							{#if fieldsPinned}
@@ -1177,6 +1212,15 @@
 								<p class="settings-help">
 									The chapter policy is set by the deployment
 									(PROCESSING_METADATA_CHAPTERS) and cannot be changed here.
+								</p>
+							{/if}
+							{#if upstreamOnlyOn && !chaptersPinned}
+								<p class="settings-help">
+									Upstream metadata only is on, so jobs write the matched
+									edition's chapters (or remove them when the record carries
+									none) regardless of this choice. The saved policy still
+									applies to books that opt out of the setting and to jobs
+									queued after you turn it off.
 								</p>
 							{/if}
 							<p class="settings-help">
@@ -1421,6 +1465,7 @@
 					<span class="settings-save__result settings-save__result--ok">Settings saved.</span>
 				{:else if saveError}
 					<span class="settings-save__result settings-save__result--bad">Settings not saved.</span>
+					<a class="settings-save__error-link" href="#settings-save-error">View error details</a>
 				{:else if validationBlocked}
 					<span class="settings-save__result settings-save__result--bad">
 						Settings not saved. Fix the highlighted fields above.
@@ -1430,7 +1475,7 @@
 		</div>
 
 		{#if saveError}
-			<div class="settings-save__error">
+			<div id="settings-save-error" class="settings-save__error" tabindex="-1">
 				<Alert variant="error">
 					{saveError.message}
 					<ErrorDetail raw={saveError.raw} />
@@ -1963,6 +2008,12 @@
 
 	.settings-save__result--bad {
 		color: var(--state-red);
+	}
+
+	.settings-save__error-link {
+		color: var(--text);
+		text-decoration: underline;
+		text-underline-offset: 0.15em;
 	}
 
 	/* Failure detail below the bar: the bar's own layout stays fixed, so a

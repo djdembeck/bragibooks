@@ -79,33 +79,44 @@ func newEngineCommand(ctx context.Context, binary, jobFile, logLevel string, num
 //  3. Verify the result's schema/resolver identity matches the job's captured
 //     identity. A mismatch means the engine changed under the job: refuse,
 //     preserve the staging tree, and surface a re-preview/requeue message.
-//  4. On "succeeded": validate every artifact (relative, no "..", no symlink
-//     escape out of OutputRoot, regular file, present) and remove the engine's
-//     leftover staging siblings, then report the final paths. Sanctioned
-//     exception: in symlink file mode the final PrimaryOutput is itself a
-//     symlink whose target (the source) lives outside OutputRoot. That swap
-//     happens AFTER this validation step, so the contained engine artifact is
-//     what was validated; the replacement is the documented file-mode
-//     outcome, not an engine escape. Re-validation of a stored dest_path must
-//     special-case symlink mode (the target is trusted by construction).
-//  5. On any non-success: PRESERVE the staging tree (the engine retained its
-//     recoverable staged entry) and surface the diagnosed group errors.
+//  4. On "succeeded": validate every artifact through an opened OutputRoot
+//     handle, then remove this run's staging siblings through that handle.
+//     Non-copy finalization uses the validated relative artifact path and
+//     checks the source identity captured before the engine started. A
+//     symlink is published only when its authorized target path cannot be
+//     changed by less-trusted writers.
+//  5. On a CONFIRMED failure (status "failed"/"partial_failure", a plain
+//     nonzero engine exit, a pid that provably belongs to this run, and no
+//     interruption), remove this run's staging siblings with the same
+//     pid/baseline scoping as success: the failed group published nothing and
+//     its sources stay in place, so the staged copy is dead bytes no retry
+//     reuses. On an unconfirmed outcome (unknown or missing status,
+//     contradictory or signal-translated exit, unverified engine pid, changed
+//     engine identity, cancellation or a drain-timeout kill) or a run killed
+//     before it reported a result, PRESERVE the staging tree and surface the
+//     diagnosed errors.
 //
-// Cancellation is the caller's job (the context kills the process tree); on a
-// cancelled run the engine dies mid-staging and the preserved siblings are
-// what recovery reads.
+// Cancellation is the caller's job (the context kills the process tree); a run
+// killed before it reports a machine document returns without touching the
+// staging the engine left mid-write.
 type JobRunResult struct {
 	// Status is the engine's top-level status: "succeeded",
 	// "partial_failure", or "failed".
 	Status string
-	// OutputFiles are the final, validated produced paths (audio + any
-	// sidecars), present only when every group succeeded. In symlink file
-	// mode the audio path is a symlink to the (trusted) source outside
-	// OutputRoot — see RunJob step 4's sanctioned exception.
+	// OutputFiles are the final validated artifact paths. Non-copy modes omit
+	// the release chapter sidecar when they replace the audio bytes.
 	OutputFiles []string
 	// PrimaryOutput is the audio artifact's final path ("" if none), for the
 	// book's output_file column.
 	PrimaryOutput string
+	// MovedSourcePath is set when move mode consumed its input.
+	MovedSourcePath string
+	// MovedSourceRoot and MovedSourceRelative identify the canonical output
+	// root and entry that were verified during move finalization.
+	MovedSourceRoot       string
+	MovedSourceRelative   string
+	MovedSourceIdentity   FileIdentity
+	MovedSourceIdentityOK bool
 	// GroupErrors carries the engine's diagnosed per-group error(s).
 	GroupErrors []string
 	// MachineJSON is the raw stdout document, persisted to the job log.
@@ -113,7 +124,9 @@ type JobRunResult struct {
 	// Stderr is the stripped progress stream (the job log body).
 	Stderr string
 	// StagingPreserved is the OutputRoot when a non-success left recoverable
-	// staging behind ("" on a clean success, where Bragi removed it).
+	// staging behind because cleanup could not run or the outcome could not be
+	// verified ("" on a clean success, or after a reported failure whose
+	// staging Bragi removed).
 	StagingPreserved string
 	// ExitCode is the engine's process exit code (0 success, nonzero failure).
 	ExitCode int
@@ -129,9 +142,18 @@ type JobRunResult struct {
 // schema/resolver pair the job was captured under; the result must report it.
 // OnOutput, when set, receives stripped engine stderr lines as they arrive.
 type JobRunOptions struct {
-	OutputRoot string
-	Identity   EngineIdentity
-	OnOutput   func(line string)
+	OutputRoot    string
+	Identity      EngineIdentity
+	SourceRoots   []string
+	OnOutput      func(line string)
+	fileModeHooks fileModeHooks
+}
+
+func completedDirectory(jf JobFile) string {
+	if jf.CompletedDir == nil {
+		return ""
+	}
+	return strings.TrimSpace(*jf.CompletedDir)
 }
 
 func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts JobRunOptions) (*JobRunResult, error) {
@@ -181,6 +203,26 @@ func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts J
 	if err := os.MkdirAll(absRoot, 0o755); err != nil {
 		return nil, fmt.Errorf("create output root %s: %w", absRoot, err)
 	}
+	canonicalRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return nil, fmt.Errorf("resolve output root: %w", err)
+	}
+	outputRoot, err := os.OpenRoot(canonicalRoot)
+	if err != nil {
+		return nil, fmt.Errorf("open output root: %w", err)
+	}
+	defer outputRoot.Close()
+	rootInfo, err := outputRoot.Stat(".")
+	if err != nil {
+		return nil, fmt.Errorf("stat output root: %w", err)
+	}
+	pathInfo, err := os.Stat(canonicalRoot)
+	if err != nil || !os.SameFile(rootInfo, pathInfo) {
+		if err != nil {
+			return nil, fmt.Errorf("output root changed while opening: %w", err)
+		}
+		return nil, errors.New("output root changed while opening")
+	}
 
 	data, err := JobFileJSON(jf)
 	if err != nil {
@@ -191,7 +233,23 @@ func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts J
 	// names its staging siblings with its own process pid, which the OS
 	// recycles, so cleanup must not treat a recycled pid's name as this
 	// run's residue (see removeStagingSiblings).
-	preExisting := existingStagingSiblings(absRoot)
+	preExisting, preExistingComplete := existingStagingSiblingsAt(outputRoot)
+
+	var source *fileModeSource
+	var sourceWarning string
+	if fileMode != "" && fileMode != "copy" {
+		switch {
+		case len(jf.Inputs) != 1:
+			sourceWarning = fmt.Sprintf("applies only to a single .m4a/.m4b input; this run has %d inputs", len(jf.Inputs))
+		case !NativeCopySingleInput(jf.Inputs):
+			sourceWarning = fmt.Sprintf("input %s is not a native .m4a/.m4b (it transcodes)", jf.Inputs[0])
+		default:
+			source, sourceWarning = captureFileModeSource(jf.Inputs, opts.SourceRoots, completedDirectory(jf))
+		}
+	}
+	if source != nil {
+		defer source.close()
+	}
 
 	// Job-owned manifest in a job-scoped 0700 directory under the
 	// system temp root, OUT of the shared writable claim root: a
@@ -427,9 +485,15 @@ func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts J
 	// parsed from the partial line.
 	drainDone := make(chan struct{})
 	go func() { drainWG.Wait(); close(drainDone) }()
+	// drainTimedOut records that Bragi force-terminated the tree AFTER the
+	// launched process exited. That end state was never observed, so a
+	// failure document it reported cannot confirm a normal engine failure
+	// (see finishJobRun's confirmation gate).
+	drainTimedOut := false
 	select {
 	case <-drainDone:
 	case <-time.After(drainTimeout):
+		drainTimedOut = true
 		// Kill the group first (the primary release: the inherited-fd
 		// holder dies with it). Then close the read ends: a holder that
 		// escaped the group (its own session, SIGKILL ignored) keeps the
@@ -481,39 +545,56 @@ func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts J
 	//
 	// The reported pid authorizes deletion, so it is ownership-verified:
 	// it must be this run's child or a verified descendant (the /proc ppid
-	// chain on unix); anything else falls back to the known child pid
-	// rather than deleting siblings it does not own. The verification
-	// happened in the reader goroutine at document-read time (earlyPID) —
-	// while the process tree is still alive — because a wrapped run's
-	// wrapper reaps the engine before it exits, so a post-Wait /proc read
-	// would find the engine gone and fall back to the wrapper's pid.
-	// earlyPID already carries the verified pid, or 0 when the document
-	// reported none / it was unverifiable (the child-pid fallback).
-	engPID := cmd.Process.Pid
-	if early := int(earlyPID.Load()); early > 0 {
-		engPID = early
+	// chain on unix), otherwise verifyEnginePID falls back to the child
+	// pid. The verification happened in the reader goroutine at
+	// document-read time (earlyPID) — while the process tree is still
+	// alive — because a wrapped run's wrapper reaps the engine before it
+	// exits, so a post-Wait /proc read would find the engine gone.
+	engPID := childPID
+	enginePIDOwned := true
+	if doc.Pid != nil && *doc.Pid > 0 && *doc.Pid != childPID {
+		// The document claims a pid for a WRAPPED engine. Cleanup may scan
+		// under it only when the read-time check proved it belongs to this
+		// run's tree; the fallback (the wrapper's pid) cannot reach the
+		// engine's staging, so a failure under it must report preservation
+		// instead of a clean scan of a prefix the engine never used.
+		if int(earlyPID.Load()) == *doc.Pid {
+			engPID = *doc.Pid
+		} else {
+			enginePIDOwned = false
+		}
 	}
-	return p.finishJobRun(result, doc, opts, absRoot, engPID, preExisting, fileMode, jf.Inputs)
+	// Cancellation is an ambiguous outcome regardless of what the launched
+	// process reports: cmd.Cancel kills the process tree, and a non-exec
+	// wrapper can translate that kill into a positive status (a shell exits
+	// 128+signal; the Windows tree kill uses TerminateProcess(..., 1)). The
+	// post-exit drain bound is the same case WITHOUT a cancelled context: it
+	// force-kills the tree when a descendant still holds the pipes, so the
+	// engine's own exit was never observed. Either way the exit status
+	// describes an interrupted tree, not a normal engine failure, so it
+	// cannot confirm one.
+	runInterrupted := ctx.Err() != nil || drainTimedOut
+	return p.finishJobRun(result, doc, opts, canonicalRoot, outputRoot, engPID, enginePIDOwned, preExisting, preExistingComplete, fileMode, source, sourceWarning, runInterrupted)
 }
 
 // finishJobRun validates a parsed machine document and reports the outcome.
-// It never deletes recoverable staging on a non-success.
-func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts JobRunOptions, root string, engPID int, preExisting map[string]bool, fileMode string, inputs []string) (*JobRunResult, error) {
+// A CONFIRMED failure removes this run's own staging (scoped by engine pid and
+// the pre-run baseline); it never deletes a previous or concurrent run's
+// staging, the staging of an outcome it cannot verify, or a published tree.
+func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts JobRunOptions, root string, outputRoot *os.Root, engPID int, enginePIDOwned bool, preExisting map[string]bool, preExistingComplete bool, fileMode string, source *fileModeSource, sourceWarning string, runInterrupted bool) (*JobRunResult, error) {
 	result.Status = doc.Status
 	for _, g := range doc.Groups {
 		if g.Error != nil && *g.Error != "" {
 			result.GroupErrors = append(result.GroupErrors, *g.Error)
 		}
+		// The group's non-fatal notices (e.g. a degraded preserved
+		// subtitle) ride into the job's warning list so the operator
+		// sees the diagnosis in the job detail.
+		result.Warnings = append(result.Warnings, g.Warnings...)
 	}
-	// A setup-level diagnosed error (the run failed before any group ran) is
-	// the most useful thing the operator can have; surface it first.
 	if doc.Error != nil && *doc.Error != "" {
 		result.GroupErrors = append([]string{*doc.Error}, result.GroupErrors...)
 	}
-
-	// Identity gate: the result must report the protocol the job was captured
-	// under. A mismatch means the engine changed under the job; a stale
-	// snapshot must never run under new naming semantics. Preserve staging.
 	if doc.SchemaVersion != opts.Identity.SchemaVersion || doc.ResolverVersion != opts.Identity.ResolverVersion {
 		result.StagingPreserved = root
 		return result, fmt.Errorf(
@@ -521,20 +602,48 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 			doc.SchemaVersion, doc.ResolverVersion, opts.Identity.SchemaVersion, opts.Identity.ResolverVersion,
 		)
 	}
-
 	if doc.Status != "succeeded" {
-		// partial_failure and failed both preserve recoverable staging and
-		// surface the diagnosed errors; the engine already retained them.
-		result.StagingPreserved = root
-		if len(result.GroupErrors) == 0 {
+		// The group failed before publication. The engine keeps its staged
+		// sibling as a "recoverable" entry, but nothing in Bragi reads it and
+		// every retry stages under a fresh <pid>-<nanos> name, so retaining
+		// it leaked one full-size file per failed attempt in the book's own
+		// directory (issue #611). This run published nothing for the failed
+		// group and the engine leaves the sources in place on failure, so
+		// removing THIS run's staging loses no recoverable output. The scan is
+		// scoped exactly like the success path: this run's engine pid and
+		// absent from the pre-run baseline, so a concurrent run or a previous
+		// failed attempt is never touched.
+		//
+		// Cleanup runs only for an outcome that CONFIRMS the run stopped
+		// before publishing: a recognized failure status, a plain nonzero
+		// exit from the launched process, an engine pid that provably belongs
+		// to this run, and no interruption. parseMachineResult only
+		// unmarshals JSON, so a missing or unknown status is not a failure
+		// report; a zero exit contradicts a failure document; an exit above
+		// 128 is the shell convention for a signalled child (a wrapper
+		// translating a killed engine) and -1 is Bragi's own kill; both are
+		// ambiguous termination, not an engine exit. A cancelled context and
+		// the post-exit drain bound both force-kill the tree, so an exit
+		// recorded there describes an interrupted tree rather than a normal
+		// engine failure. An unverified wrapped engine pid leaves the scan
+		// under the wrapper's pid, where a clean result would falsely claim
+		// the engine's staging was removed. Each of those preserves the tree,
+		// and the error names the preserved root.
+		confirmedFailure := (doc.Status == "failed" || doc.Status == "partial_failure") &&
+			result.ExitCode > 0 && result.ExitCode < 129 && enginePIDOwned && !runInterrupted
+		if !confirmedFailure {
+			result.StagingPreserved = root
+		} else if err := removeStagingSiblingsAt(outputRoot, engPID, preExisting, preExistingComplete); err != nil {
+			log.Printf("remove failed-run staging siblings under %s: %v", root, err)
+			result.StagingPreserved = root
+		}
+		diagnosis := result.GroupErrors
+		if len(diagnosis) == 0 {
 			result.GroupErrors = []string{result.Stderr}
 		}
-		return result, fmt.Errorf("engine run %s (exit %d)", doc.Status, result.ExitCode)
+		return result, failedRunError(doc.Status, result.ExitCode, diagnosis, result.StagingPreserved)
 	}
 	if result.ExitCode != 0 {
-		// The machine document says succeeded but the process exited
-		// nonzero: a contradiction the document alone cannot settle. Treat
-		// it as a failure (the artifact stays recoverable in staging).
 		result.StagingPreserved = root
 		if len(result.GroupErrors) == 0 {
 			result.GroupErrors = []string{result.Stderr}
@@ -542,50 +651,222 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 		return result, fmt.Errorf("engine exited %d with a succeeded document", result.ExitCode)
 	}
 
-	// Success: validate every artifact, then remove leftover staging siblings.
-	var audioPath string
+	var audioPath, audioRelative string
+	var audioParentInfo os.FileInfo
+	var audioIdentity fileID
+	var audioIdentityOK bool
+	var chapterSidecars []string
 	for _, g := range doc.Groups {
 		for _, a := range g.Artifacts {
-			final, verr := validatePublishedArtifact(a, root)
+			var entryInfo os.FileInfo
+			final, parentInfo, verr := validatePublishedArtifactAtEntry(a, outputRoot, root, &entryInfo)
 			if verr != nil {
+				result.StagingPreserved = root
 				return result, fmt.Errorf("validate artifact %q: %w", a.RelativePath, verr)
 			}
 			result.OutputFiles = append(result.OutputFiles, final)
+			relative := filepath.FromSlash(a.RelativePath)
 			if a.Kind == "audio" && audioPath == "" {
 				audioPath = final
+				audioRelative = relative
+				audioParentInfo = parentInfo
+				audioIdentity, audioIdentityOK = fileIdentity(final, entryInfo)
+				if !audioIdentityOK && fileIdentitySupported() {
+					result.StagingPreserved = root
+					return result, errors.New("validated audio entry identity could not be established")
+				}
+			}
+			if strings.HasSuffix(strings.ToLower(a.RelativePath), ".chapters.txt") {
+				chapterSidecars = append(chapterSidecars, relative)
 			}
 		}
 	}
 	if audioPath == "" {
-		return result, fmt.Errorf("engine succeeded but enumerated no audio artifact")
+		result.StagingPreserved = root
+		return result, errors.New("engine succeeded but enumerated no audio artifact")
 	}
 	result.PrimaryOutput = audioPath
+	if hooks := opts.fileModeHooks; hooks.afterArtifactValidation != nil {
+		hooks.afterArtifactValidation()
+	}
 
-	// File mode (#523): non-copy modes replace the engine's published
-	// output with the source file (move/hardlink/symlink), keeping the
-	// source's bytes. The engine's fetched metadata (cover, chapters,
-	// corrected tags) is NOT applied — the output carries the source's
-	// own tags (upstream: m4b-merge#487). Non-copy modes apply only to
-	// single native-copy runs; any other case falls back to copy (the
-	// engine's output stays) with a visible warning.
+	var finalMode fileModeOutcome
 	if fileMode != "copy" && fileMode != "" {
-		if w := applyFileMode(result, inputs, fileMode); w != "" {
-			result.Warnings = append(result.Warnings, w)
+		outcome, err := applyFileMode(outputRoot, root, audioRelative, audioIdentity, audioIdentityOK, audioParentInfo, source, sourceWarning, fileMode, chapterSidecars, opts.fileModeHooks)
+		if err != nil {
+			result.PrimaryOutput = ""
+			result.OutputFiles = nil
+			result.StagingPreserved = root
+			return result, err
+		}
+		if outcome.warning != "" {
+			result.Warnings = append(result.Warnings, outcome.warning)
+		}
+		finalMode = outcome
+		if outcome.applied {
+			result.MovedSourcePath = outcome.movedSourcePath
+			if len(outcome.removedSidecars) > 0 {
+				removed := make(map[string]struct{}, len(outcome.removedSidecars))
+				for _, rel := range outcome.removedSidecars {
+					removed[filepath.Join(root, rel)] = struct{}{}
+				}
+				kept := result.OutputFiles[:0]
+				for _, path := range result.OutputFiles {
+					if _, drop := removed[path]; !drop {
+						kept = append(kept, path)
+					}
+				}
+				result.OutputFiles = kept
+			}
 		}
 	}
 
-	// On a clean success the engine's staging siblings are pure residue (the
-	// final files are already claimed); remove them so the output tree stays
-	// clean. Cleanup is scoped to THIS engine process's staging prefix: the
-	// pid in the name is what separates this run's residue from a
-	// concurrently running job's in-flight staging in the same root.
-	// Best-effort, Bragi's own claim root only.
-	if err := removeStagingSiblings(root, engPID, preExisting); err != nil {
-		// Cleanup failure after a validated success is logged, not fatal:
-		// the output is already published and correct.
+	if hooks := opts.fileModeHooks; hooks.afterFileModeApply != nil {
+		hooks.afterFileModeApply(audioPath)
+	}
+
+	failFinal := func(err error) (*JobRunResult, error) {
+		if finalMode.transaction != nil {
+			rollbackWarning, rollbackErr := finalMode.transaction.rollback()
+			if rollbackErr != nil {
+				err = fmt.Errorf("%w; %v", err, rollbackErr)
+			}
+			if rollbackWarning != "" {
+				result.Warnings = append(result.Warnings, rollbackWarning)
+				err = fmt.Errorf("%w; %s", err, rollbackWarning)
+			}
+		}
+		result.PrimaryOutput = ""
+		result.OutputFiles = nil
+		result.MovedSourcePath = ""
+		result.MovedSourceRoot = ""
+		result.MovedSourceRelative = ""
+		result.MovedSourceIdentity = FileIdentity{}
+		result.MovedSourceIdentityOK = false
+		result.StagingPreserved = root
+		return result, err
+	}
+
+	entryInfo, err := outputRoot.Lstat(audioRelative)
+	if err != nil {
+		return failFinal(fmt.Errorf("final audio entry changed after validation: %w", err))
+	}
+	symlinkMode := finalMode.applied && fileMode == "symlink"
+	regularInfo := entryInfo
+	if entryInfo.Mode()&os.ModeSymlink != 0 && !symlinkMode {
+		regularInfo, err = outputRoot.Stat(audioRelative)
+	}
+	if !symlinkMode && (err != nil || !regularInfo.Mode().IsRegular()) {
+		if err != nil {
+			return failFinal(fmt.Errorf("final audio target is not contained in OutputRoot: %w", err))
+		}
+		return failFinal(errors.New("final audio target is not a regular file"))
+	}
+	if symlinkMode && entryInfo.Mode()&os.ModeSymlink == 0 {
+		return failFinal(errors.New("published symlink changed after verification"))
+	}
+	if finalMode.applied && !symlinkMode && entryInfo.Mode()&os.ModeSymlink != 0 {
+		return failFinal(errors.New("final audio entry changed to a symlink after validation"))
+	}
+	actualID, actualIDOK, identityErr := fileIdentityFromRoot(outputRoot, root, audioRelative, audioParentInfo)
+	if identityErr != nil {
+		return failFinal(fmt.Errorf("final audio directory changed after validation: %w", identityErr))
+	}
+	expectedID, expectedIDOK := audioIdentity, audioIdentityOK
+	if finalMode.applied {
+		expectedID, expectedIDOK = finalMode.outputIdentity, finalMode.outputIDOK
+	}
+	if fileIdentitySupported() && (!expectedIDOK || !actualIDOK || !actualID.equal(expectedID)) {
+		return failFinal(errors.New("final audio entry changed after file-mode verification"))
+	}
+	if symlinkMode {
+		if source == nil {
+			return failFinal(errors.New("published symlink has no validated source"))
+		}
+		// The published link targets the source location applyFileMode
+		// verified at finalization time (stagingSource), which may be the
+		// engine's CompletedDir entry when the engine moved the input.
+		// The trust and containment checks must cover THAT location, not
+		// only the original input path the engine may no longer occupy.
+		staged := finalMode.stagingSource
+		if staged.absolute == "" {
+			staged = source.input
+		}
+		trustSource := opts.fileModeHooks.symlinkTargetTrusted
+		if trustSource == nil {
+			trustSource = trustedSymlinkTarget
+		}
+		if !trustSource(staged.absolute, source.identity) {
+			return failFinal(errors.New("published symlink source is no longer trusted"))
+		}
+		canonicalRoot, rootErr := filepath.EvalSymlinks(staged.rootPath)
+		canonicalSource, sourceErr := filepath.EvalSymlinks(staged.absolute)
+		publishedTarget, targetErr := filepath.EvalSymlinks(audioPath)
+		if rootErr != nil || sourceErr != nil || targetErr != nil ||
+			!filepath.IsAbs(canonicalRoot) || !withinRoot(canonicalRoot, canonicalSource) ||
+			!filepath.IsAbs(publishedTarget) || !withinRoot(canonicalRoot, publishedTarget) {
+			return failFinal(errors.New("published symlink no longer resolves to its authorized source"))
+		}
+		targetID, targetIDOK := targetIdentity(audioPath)
+		if !targetIDOK || !targetID.equal(source.identity) {
+			return failFinal(errors.New("published symlink target changed after verification"))
+		}
+	}
+
+	if !rootPathMatchesHandle(root, outputRoot) {
+		return failFinal(errors.New("output root changed after artifact validation; the job was not marked complete"))
+	}
+	if finalMode.transaction != nil {
+		if warning := finalMode.transaction.commit(); warning != "" {
+			result.Warnings = append(result.Warnings, warning)
+		}
+	}
+	if finalMode.applied && fileMode == "move" {
+		result.MovedSourceRoot = root
+		result.MovedSourceRelative = audioRelative
+		result.MovedSourceIdentity = persistedFileIdentity(actualID)
+		result.MovedSourceIdentityOK = actualIDOK
+	}
+	if err := removeStagingSiblingsAt(outputRoot, engPID, preExisting, preExistingComplete); err != nil {
 		log.Printf("remove staging siblings under %s: %v", root, err)
 	}
 	return result, nil
+}
+
+// failedRunError reports a failed engine run with the cause the engine already
+// diagnosed, so books.status_message and jobs.error name it instead of only
+// the coarse exit status. The stderr fallback stays out of the message: it is
+// the job log body (already persisted to jobs.output) and would bury the
+// diagnosis. stagingRoot is set only when this run's staging could not be
+// removed and was therefore preserved.
+func failedRunError(status string, exitCode int, diagnosed []string, stagingRoot string) error {
+	label := status
+	if label == "" {
+		label = "unknown"
+	}
+	msg := fmt.Sprintf("engine run %s (exit %d)", label, exitCode)
+	var parts []string
+	for _, e := range diagnosed {
+		if trimmed := strings.TrimSpace(e); trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
+	if len(parts) > 0 {
+		msg += ": " + strings.Join(parts, "; ")
+	}
+	if stagingRoot != "" {
+		msg += fmt.Sprintf("; recoverable staging preserved under %s", stagingRoot)
+	}
+	return errors.New(msg)
+}
+
+func rootPathMatchesHandle(path string, root *os.Root) bool {
+	want, err := root.Stat(".")
+	if err != nil {
+		return false
+	}
+	got, err := os.Stat(path)
+	return err == nil && os.SameFile(want, got)
 }
 
 // NativeCopySingleInput reports whether the engine handles these inputs as a
@@ -607,246 +888,10 @@ func NativeCopySingleInput(inputs []string) bool {
 	return false
 }
 
-// applyFileMode replaces the engine's published output at
-// result.PrimaryOutput with the source file (move/hardlink/symlink).
-// Returns a warning string when a fallback to copy occurred (the
-// engine's output stays), or "" when the mode applied cleanly.
-//
-// No data loss on any failure path: the engine's output is already at
-// `out` before this runs, and every failure branch leaves `out` in
-// place (the processed copy) and returns a warning. move uses
-// os.Rename (atomic, same-filesystem; EXDEV fails before touching
-// `out`). hardlink/symlink create the link in a unique temp dir under
-// `out`'s directory, then os.Rename it over `out` — `out` is never
-// removed first, so a link-creation failure (e.g. EXDEV on the
-// hardlink) leaves the processed output untouched.
-func applyFileMode(result *JobRunResult, inputs []string, mode string) string {
-	out := result.PrimaryOutput
-	if out == "" {
-		return ""
-	}
-
-	// Single native-copy input only: a single .m4a/.m4b is copied
-	// byte-for-byte by the engine (no transcode), so the source is a
-	// 1:1 stand-in for the output. A single .mp3 (or any multi-input
-	// run) transcodes/merges — new bytes — so the source is not a
-	// stand-in and the mode falls back to copy.
-	if !NativeCopySingleInput(inputs) {
-		if len(inputs) != 1 {
-			return fmt.Sprintf("file mode %q: applies only to a single .m4a/.m4b input; this run has %d inputs — kept the processed copy", mode, len(inputs))
-		}
-		return fmt.Sprintf("file mode %q: input %s is not a native .m4a/.m4b (it transcodes) — kept the processed copy", mode, inputs[0])
-	}
-	// Resolve to an absolute path: the symlink target is computed
-	// relative to `out`'s directory, and filepath.Rel needs both ends
-	// absolute (queued inputs may be relative).
-	src, err := filepath.Abs(inputs[0])
-	if err != nil {
-		return fmt.Sprintf("file mode %q: cannot resolve source path: %v — kept the processed copy", mode, err)
-	}
-
-	// The source must still exist. With completed_dir set, the engine
-	// moves the source in Stage 5, so by replacement time the original
-	// path is gone — fall back to copy.
-	if _, err := os.Stat(src); err != nil {
-		return fmt.Sprintf("file mode %q: source %s no longer exists (moved by completed directory?) — kept the processed copy", mode, src)
-	}
-	// A symlinked source must not be moved or linked: os.Rename moves
-	// the link itself and os.Link hard-links the link (not its target),
-	// so a relative file symlink can install a broken link over the
-	// processed output. Lstat rejects anything but a regular file. The
-	// inode identity is captured here so the symlink mode can later
-	// confirm the installed target is THIS file, not a same-named
-	// replacement (EvalSymlinks compares pathnames, not inodes).
-	var srcID fileID
-	srcIdentified := false
-	if fi, err := os.Lstat(src); err != nil || !fi.Mode().IsRegular() {
-		return fmt.Sprintf("file mode %q: source %s is not a regular file (symlink?) — kept the processed copy", mode, src)
-	} else if id, ok := fileIdentity(src, fi); ok {
-		// Identity captured from the SAME Lstat that validated the
-		// regular file — no second lookup a concurrent same-path
-		// replacement could slip between.
-		srcID, srcIdentified = id, true
-	}
-
-	switch mode {
-	case "move":
-		// os.Rename overwrites `out` atomically on the same
-		// filesystem; the engine's output at `out` is consumed by the
-		// rename. On EXDEV (different filesystems) the rename fails
-		// before touching `out` — keep the processed copy and warn.
-		if err := os.Rename(src, out); err != nil {
-			if os.IsNotExist(err) {
-				// Source vanished between Stat and Rename (concurrent
-				// completed-dir move): the engine's output is already
-				// at `out`, so the copy fallback is a no-op.
-				return "file mode move: source vanished before rename — kept the processed copy"
-			}
-			return fmt.Sprintf("file mode move: %v — kept the processed copy", err)
-		}
-	case "hardlink":
-		// Create the hardlink in a unique temp dir under `out`'s
-		// directory (same filesystem as `out`), then atomically
-		// rename it over `out`. `out` is never removed first: a
-		// link failure (e.g. EXDEV — `src` on a different filesystem
-		// than `out`) leaves the processed output untouched.
-		tmp, err := os.MkdirTemp(filepath.Dir(out), ".bragi-filemode-*")
-		if err != nil {
-			return fmt.Sprintf("file mode hardlink: %v — kept the processed copy", err)
-		}
-		defer os.RemoveAll(tmp)
-		linkPath := filepath.Join(tmp, "link")
-		if err := os.Link(src, linkPath); err != nil {
-			return fmt.Sprintf("file mode hardlink: %v — kept the processed copy", err)
-		}
-		if err := os.Rename(linkPath, out); err != nil {
-			return fmt.Sprintf("file mode hardlink: %v — kept the processed copy", err)
-		}
-	case "symlink":
-		// If the source identity could not be captured (e.g. a Windows
-		// sharing violation on the identity lookup), the installed link
-		// cannot be verified against the original source — keep the
-		// processed copy rather than publish an unverified link. (On
-		// Unix the identity is always available, so this is a no-op
-		// there.)
-		if !srcIdentified {
-			return "file mode symlink: source identity unavailable — kept the processed copy"
-		}
-		// Relative target so the library survives a mount rename.
-		// Compute the target relative to `out`'s RESOLVED final
-		// directory: an intermediate directory symlink at a different
-		// depth would make the kernel resolve the lexical target to the
-		// wrong file.
-		finalDir, err := filepath.EvalSymlinks(filepath.Dir(out))
-		if err != nil {
-			return fmt.Sprintf("file mode symlink: cannot resolve the output directory: %v — kept the processed copy", err)
-		}
-		rel, err := filepath.Rel(finalDir, src)
-		if err != nil {
-			return fmt.Sprintf("file mode symlink: cannot compute relative target: %v — kept the processed copy", err)
-		}
-		tmp, merr := os.MkdirTemp(filepath.Dir(out), ".bragi-filemode-*")
-		if merr != nil {
-			return fmt.Sprintf("file mode symlink: %v — kept the processed copy", merr)
-		}
-		// The backup is the recovery copy once the link replaces
-		// `out`; a failed rollback must not let the deferred cleanup
-		// delete it.
-		keepTmp := false
-		defer func() {
-			if !keepTmp {
-				os.RemoveAll(tmp)
-			}
-		}()
-		// Keep the processed output's inode alive under the temp dir
-		// (a hardlink, not a second full copy — same filesystem, no
-		// extra space, permissions intact) so a failed install or
-		// verification can restore it.
-		backupPath := filepath.Join(tmp, "backup")
-		if err := os.Link(out, backupPath); err != nil {
-			return fmt.Sprintf("file mode symlink: %v — kept the processed copy", err)
-		}
-		linkPath := filepath.Join(tmp, "link")
-		if err := os.Symlink(rel, linkPath); err != nil {
-			return fmt.Sprintf("file mode symlink: %v — kept the processed copy", err)
-		}
-		// Pre-check: resolve the target from finalDir — the directory
-		// the link will land in — not from the temp dir where linkPath
-		// sits (the target is relative to finalDir, so the kernel
-		// resolves it from there after the rename). This keeps a
-		// lexically-wrong target from ever being published.
-		want, werr := filepath.EvalSymlinks(src)
-		if werr != nil {
-			return "file mode symlink: source vanished before install — kept the processed copy"
-		}
-		if got, gerr := filepath.EvalSymlinks(filepath.Join(finalDir, rel)); gerr != nil || got != want {
-			return "file mode symlink: target does not resolve to the source — kept the processed copy"
-		}
-		if err := os.Rename(linkPath, out); err != nil {
-			return fmt.Sprintf("file mode symlink: %v — kept the processed copy", err)
-		}
-		// Post-install check: the source can still move between the
-		// pre-check above and the rename (the rename itself cannot
-		// fail, since it only replaces a regular file with a link in
-		// the same directory). Verify the INSTALLED link resolves to
-		// the source AND is the same inode that passed the initial
-		// regular-file check — EvalSymlinks compares pathnames, so a
-		// source replaced in place by a different file would pass the
-		// path check alone. On mismatch restore the processed copy
-		// from the backup hardlink, which is why the backup is kept
-		// until this point.
-		got, gerr := filepath.EvalSymlinks(out)
-		var tgtID fileID
-		tgtIdentified := false
-		if gerr == nil {
-			// Read the identity through the INSTALLED link (out), not
-			// through the EvalSymlinks snapshot (got): got is a point-in-
-			// time resolution, and a path change after the snapshot could
-			// let the check pass against the original file even though
-			// out now resolves elsewhere.
-			tgtID, tgtIdentified = targetIdentity(out)
-		}
-		// Restore the processed copy when the link's target is not the
-		// validated source: the path check failed, the identity differs,
-		// OR the target identity could not be determined at all (an
-		// unverified link should not discard the backup).
-		if gerr != nil || got != want || (srcIdentified && !tgtIdentified) ||
-			(srcIdentified && tgtIdentified && !srcID.equal(tgtID)) {
-			if rerr := os.Rename(backupPath, out); rerr != nil {
-				// The backup is the only recovery copy left; retain
-				// it (skip the temp cleanup) and report its path so
-				// the processed output stays recoverable.
-				keepTmp = true
-				return fmt.Sprintf("file mode symlink: installed link does not resolve to the source, and the processed copy could not be restored (%v) — the processed output is retained at %s", rerr, backupPath)
-			}
-			return "file mode symlink: installed link does not resolve to the source — restored the processed copy"
-		}
-		// The installed link is verified; drop the recovery backup.
-		// The backup is a hardlink, so RemoveAll(tmp) would have kept
-		// the output alive anyway — an explicit remove keeps `out`'s
-		// inode count at one.
-		_ = os.Remove(backupPath)
-	default:
-		// Defensive: startup validation (main.go) refuses unknown
-		// values, so this is reachable only for a value that changed
-		// under a live process without a restart. Leave the engine's
-		// output intact and warn.
-		return fmt.Sprintf("file mode %q: unknown mode — kept the processed copy", mode)
-	}
-	// The mode applied: the output now carries the source's bytes. The
-	// engine's fetched metadata (cover, chapters, corrected tags) was
-	// written into the processed copy, which was replaced — so the
-	// operator should see that tradeoff in the job log (the fallback
-	// paths above warn the same way; a silent success would hide it).
-	return fmt.Sprintf("file mode %q applied — the output carries the source's own bytes; fetched metadata (cover, chapters, corrected tags) was not applied", mode)
-}
-
-// validatePublishedArtifact enforces the containment contract for one
-// machine-result artifact that the engine published under root: relative, no
-// absolute path, no ".." segment, and a regular file on disk. The engine
-// already validated its own paths, so this is a defense against a tampered or
-// misreported document.
-//
-// Containment is checked COMPONENT BY COMPONENT: each directory segment
-// between root and the file is lstat'd, and a symlinked component that
-// resolves outside the canonical root is rejected. Checking only the final
-// path is not sufficient — a symlinked intermediate directory makes the
-// final path a regular file from Lstat's point of view while its bytes live
-// outside the root.
-func validatePublishedArtifact(a mArtifact, root string) (string, error) {
-	if a.RelativePath == "" {
-		return "", errors.New("empty relative path")
-	}
-	if filepath.IsAbs(a.RelativePath) {
-		return "", errors.New("absolute path from engine")
-	}
-	segs := strings.Split(filepath.ToSlash(a.RelativePath), "/")
-	for _, seg := range segs {
-		if seg == ".." {
-			return "", errors.New("path contains a '..' segment")
-		}
-	}
-	absRoot, err := filepath.Abs(root)
+// validatePublishedArtifact is the path-based test helper. Production
+// finalization keeps the root handle open and calls validatePublishedArtifactAt.
+func validatePublishedArtifact(a mArtifact, rootPath string) (string, error) {
+	absRoot, err := filepath.Abs(rootPath)
 	if err != nil {
 		return "", err
 	}
@@ -854,51 +899,75 @@ func validatePublishedArtifact(a mArtifact, root string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("output root does not resolve: %w", err)
 	}
+	root, err := os.OpenRoot(canonicalRoot)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	final, _, err := validatePublishedArtifactAt(a, root, canonicalRoot)
+	return final, err
+}
 
-	// Walk every intermediate directory, rejecting any component that is a
-	// symlink escaping the root.
-	prefix := canonicalRoot
-	for _, seg := range segs[:len(segs)-1] {
-		prefix = filepath.Join(prefix, seg)
-		info, err := os.Lstat(prefix)
+func validatePublishedArtifactAt(a mArtifact, root *os.Root, canonicalRoot string) (string, os.FileInfo, error) {
+	return validatePublishedArtifactAtEntry(a, root, canonicalRoot, nil)
+}
+
+func validatePublishedArtifactAtEntry(a mArtifact, root *os.Root, canonicalRoot string, entryInfoOut *os.FileInfo) (string, os.FileInfo, error) {
+	if a.RelativePath == "" {
+		return "", nil, errors.New("empty relative path")
+	}
+	if filepath.IsAbs(a.RelativePath) {
+		return "", nil, errors.New("absolute path from engine")
+	}
+	segments := strings.Split(filepath.ToSlash(a.RelativePath), "/")
+	for _, segment := range segments {
+		if segment == ".." {
+			return "", nil, errors.New("path contains a '..' segment")
+		}
+	}
+	relative := filepath.Clean(filepath.FromSlash(a.RelativePath))
+	for i := range segments[:len(segments)-1] {
+		prefix := filepath.Join(segments[:i+1]...)
+		info, err := root.Lstat(prefix)
 		if err != nil {
-			return "", fmt.Errorf("published path missing: %w", err)
+			return "", nil, fmt.Errorf("published path missing or escaped output root: %w", err)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			resolved, err := filepath.EvalSymlinks(prefix)
+			info, err = root.Stat(prefix)
 			if err != nil {
-				return "", fmt.Errorf("symlink does not resolve: %w", err)
+				return "", nil, fmt.Errorf("path component %q escapes output root: %w", segments[i], err)
 			}
-			if !withinRoot(canonicalRoot, resolved) {
-				return "", fmt.Errorf("path component %q escapes output root", seg)
-			}
-		} else if !info.IsDir() {
-			return "", fmt.Errorf("path component %q is not a directory", seg)
+		}
+		if !info.IsDir() {
+			return "", nil, fmt.Errorf("path component %q is not a directory", segments[i])
 		}
 	}
-
-	// Final component.
-	final := filepath.Join(prefix, segs[len(segs)-1])
-	info, err := os.Lstat(final)
+	info, err := root.Lstat(relative)
 	if err != nil {
-		return "", fmt.Errorf("published path missing: %w", err)
+		return "", nil, fmt.Errorf("published path missing or escaped output root: %w", err)
 	}
+	entryInfo := info
 	if info.Mode()&os.ModeSymlink != 0 {
-		resolved, err := filepath.EvalSymlinks(final)
+		info, err = root.Stat(relative)
 		if err != nil {
-			return "", fmt.Errorf("symlink does not resolve: %w", err)
-		}
-		if !withinRoot(canonicalRoot, resolved) {
-			return "", fmt.Errorf("symlink escapes output root: %s", resolved)
-		}
-		if info, err = os.Stat(resolved); err != nil {
-			return "", err
+			return "", nil, fmt.Errorf("symlink escapes output root or does not resolve: %w", err)
 		}
 	}
 	if !info.Mode().IsRegular() {
-		return "", errors.New("not a regular file")
+		return "", nil, errors.New("not a regular file")
 	}
-	return final, nil
+	parentName := filepath.Dir(relative)
+	parentInfo, err := root.Stat(parentName)
+	if err != nil || !parentInfo.IsDir() {
+		if err != nil {
+			return "", nil, fmt.Errorf("published output directory missing or escaped output root: %w", err)
+		}
+		return "", nil, errors.New("published output parent is not a directory")
+	}
+	if entryInfoOut != nil {
+		*entryInfoOut = entryInfo
+	}
+	return filepath.Join(canonicalRoot, relative), parentInfo, nil
 }
 
 // withinRoot reports whether resolved lies inside canonicalRoot (both
@@ -964,5 +1033,61 @@ func removeStagingSiblings(root string, engPID int, preExisting map[string]bool)
 			return os.Remove(path)
 		}
 		return nil
+	})
+}
+
+func walkRootFiles(root *os.Root, dir string, visit func(string, os.FileInfo) error) error {
+	f, err := root.Open(dir)
+	if err != nil {
+		return fmt.Errorf("open directory: %w", err)
+	}
+	entries, readErr := f.Readdir(-1)
+	closeErr := f.Close()
+	var failures []error
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		failures = append(failures, fmt.Errorf("read directory: %w", readErr))
+	}
+	if closeErr != nil {
+		failures = append(failures, fmt.Errorf("close directory: %w", closeErr))
+	}
+	for _, entry := range entries {
+		name := filepath.Join(dir, entry.Name())
+		if err := visit(name, entry); err != nil {
+			failures = append(failures, fmt.Errorf("visit %q: %w", name, err))
+		}
+		if entry.IsDir() {
+			if err := walkRootFiles(root, name, visit); err != nil {
+				failures = append(failures, fmt.Errorf("walk %q: %w", name, err))
+			}
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func existingStagingSiblingsAt(root *os.Root) (map[string]bool, bool) {
+	existing := make(map[string]bool)
+	err := walkRootFiles(root, ".", func(path string, info os.FileInfo) error {
+		if !info.IsDir() && strings.HasPrefix(info.Name(), stagingSiblingPrefix) {
+			existing[path] = true
+		}
+		return nil
+	})
+	if err != nil {
+		log.Printf("audio: staging baseline walk under %s: %v", root.Name(), err)
+		return existing, false
+	}
+	return existing, true
+}
+
+func removeStagingSiblingsAt(root *os.Root, engPID int, preExisting map[string]bool, baselineComplete bool) error {
+	if !baselineComplete {
+		return errors.New("staging baseline was incomplete; cleanup skipped")
+	}
+	prefix := stagingSiblingPrefix + strconv.Itoa(engPID) + "-"
+	return walkRootFiles(root, ".", func(path string, info os.FileInfo) error {
+		if info.IsDir() || !strings.HasPrefix(info.Name(), prefix) || preExisting[path] {
+			return nil
+		}
+		return root.Remove(path)
 	})
 }

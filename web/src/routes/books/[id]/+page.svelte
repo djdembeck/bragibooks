@@ -24,6 +24,7 @@
 	import { formatRuntime, peopleByRole, normStr, decodeHtmlEntities, AUDIO_FILE_EXTS } from '#lib/types.js';
 	import { cleanAdbError, toCleanedError, type CleanedAdbError } from '#lib/adbError.js';
 	import { publisherName } from '#lib/publisher.js';
+	import { languageLabel } from '#lib/language.js';
 	import { catalogReleaseId, isCatalogId } from '#lib/catalogRelease.js';
 	import { formatJobTime, formatElapsed, elapsedLabel } from '#lib/datetime.js';
 	import { liveNow } from '#lib/liveNow.svelte.js';
@@ -390,6 +391,9 @@
 
 	function foundBreakdown(inputs: NonNullable<ReprocessPreview['inputs']>): string {
 		const parts: string[] = [];
+		if (inputs.found_in_moved_output > 0) {
+			parts.push(`${inputs.found_in_moved_output} at the moved output`);
+		}
 		if (inputs.found_in_completed > 0) {
 			parts.push(`${inputs.found_in_completed} in the completed directory`);
 		}
@@ -690,7 +694,7 @@
 				{#if book.language}
 					<div class="detail__meta-row">
 						<dt class="detail__meta-label">Language</dt>
-						<dd class="detail__meta-value">{book.language}</dd>
+						<dd class="detail__meta-value">{languageLabel(book.language)}</dd>
 					</div>
 				{/if}
 				{#if book.runtime_length_minutes}
