@@ -200,6 +200,66 @@ func TestListDirectoriesCompletedFlag(t *testing.T) {
 		}
 	})
 
+	t.Run("multiple interior dot insertions", func(t *testing.T) {
+		// A stored src_path with "/./" at SEVERAL interior positions at
+		// once (multiRoot/./a/./b) was never emitted by the single-position
+		// canonicalForms, so the scoped IN filter dropped the row and the
+		// already-imported book reappeared as new. The bounded combination
+		// enumeration now reaches it.
+		multiRoot := filepath.Join(root, "multi")
+		if err := os.MkdirAll(filepath.Join(multiRoot, "a", "b"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		aged := time.Now().Add(-time.Hour)
+		for _, p := range []string{filepath.Join(multiRoot, "a"), filepath.Join(multiRoot, "a", "b")} {
+			if err := os.Chtimes(p, aged, aged); err != nil {
+				t.Fatal(err)
+			}
+		}
+		stored := multiRoot + "/./a/./b"
+		if _, err := db.Exec("INSERT INTO books (title, src_path, status) VALUES (?, ?, ?)",
+			"MultiDot", stored, "done"); err != nil {
+			t.Fatal(err)
+		}
+		got := list(filepath.Join(multiRoot, "a"))
+		if got["b"] != true {
+			t.Fatalf("b dir (multi-dot src_path %q) completed = %v, want true", stored, got["b"])
+		}
+	})
+
+	t.Run("symlinked parent intake form", func(t *testing.T) {
+		// CreateBooks stores intakeSrcPath = resolveSymlinkedDir(Clean(srcPath)):
+		// a book imported through a symlinked parent directory is stored
+		// under the RESOLVED directory form, which the listing's lexical
+		// canonicalRoot never matches. The intake-normalized lookup key
+		// reaches the row and maps it back to the lexical entry.
+		realSrc := filepath.Join(root, "real", "src")
+		if err := os.MkdirAll(realSrc, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(root, "real"), filepath.Join(root, "link")); err != nil {
+			t.Fatal(err)
+		}
+		// Age the resolved source past the book's created_at (default
+		// datetime('now')): a same-second mtime could read as a replacement.
+		aged := time.Now().Add(-time.Hour)
+		if err := os.Chtimes(realSrc, aged, aged); err != nil {
+			t.Fatal(err)
+		}
+		// The done book is stored under the intake-normalized (resolved)
+		// form, mirroring how CreateBooks stores it.
+		lexicalSrc := filepath.Join(root, "link", "src")
+		stored := resolveSymlinkedDir(filepath.Clean(lexicalSrc))
+		if _, err := db.Exec("INSERT INTO books (title, src_path, status) VALUES (?, ?, ?)",
+			"Symlinked", stored, "done"); err != nil {
+			t.Fatal(err)
+		}
+		got := list(filepath.Join(root, "link"))
+		if got["src"] != true {
+			t.Fatalf("src (stored under intake form %q) completed = %v, want true", stored, got["src"])
+		}
+	})
+
 	t.Run("stale path: moved, replaced, original restored", func(t *testing.T) {
 		// Deterministic import record: the ORIGINAL source (mtime two
 		// hours old) was present when the book was imported (one hour
@@ -423,6 +483,46 @@ func TestDoneSourcePathsLexicalForms(t *testing.T) {
 		}
 		if !found {
 			t.Fatalf("GET %s: no entry named done: %s", dir, rec.Body.String())
+		}
+	}
+}
+
+// TestCanonicalFormsWindowsForwardSlashAliases pins finding 2: on Windows
+// (filepath.Separator != '/'), canonicalForms must ALSO emit the
+// forward-slash spelling of each inserted variant, so a done row stored as
+// "C:/input/./book" for the canonical "C:\input\book" is reached by the
+// scoped IN query. The windows branch is dead code on Linux (where
+// filepath.Separator is '/'), so the test drives canonicalFormsFor with a
+// Windows separator directly and runs on every platform.
+func TestCanonicalFormsWindowsForwardSlashAliases(t *testing.T) {
+	hasForm := func(forms []string, want string) bool {
+		for _, f := range forms {
+			if f == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Windows: the inserted variant is emitted in three spellings — the
+	// mixed form, the all-backslash alt, and the all-forward-slash alias.
+	c := `C:\input\book`
+	forms := canonicalFormsFor(c, '\\')
+	for _, want := range []string{
+		`C:/input/./book`, // forward-slash alias (the fix)
+		`C:\input/./book`, // mixed form (pre-existing)
+		`C:\input\.\book`, // all-backslash alt (pre-existing)
+	} {
+		if !hasForm(forms, want) {
+			t.Errorf("canonicalFormsFor(%q, '\\') missing %q; got %v", c, want, forms)
+		}
+	}
+
+	// Linux invariance: with sep '/', the windows branch is not taken, so
+	// no form contains the platform separator (backslash).
+	for _, f := range canonicalFormsFor(`C:/input/book`, '/') {
+		if strings.ContainsRune(f, '\\') {
+			t.Errorf("linux form %q contains backslash; windows branch leaked", f)
 		}
 	}
 }
