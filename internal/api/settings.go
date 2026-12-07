@@ -877,11 +877,16 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		"metadata_extra_atoms":            live.Processing.MetadataExtraAtoms,
 		"file_mode":                       normalizedFileMode(live.Processing.FileMode),
 		"cover_resolution":                normalizedCoverResolution(live.Processing.CoverResolution),
-		"file_mode_pinned":                fileModePinned,
-		"metadata_fields_pinned":          fieldsPinned,
-		"metadata_chapters_pinned":        chaptersPinned,
-		"metadata_upstream_only_pinned":   upstreamPinned,
-		"metadata_extra_atoms_pinned":     extraPinned,
+		// The pin indicator the Settings page reconciles after a save: a
+		// page left open across a restart with PROCESSING_COVER_RESOLUTION
+		// set would otherwise keep showing the value it submitted in an
+		// enabled selector. GET reports it, so the PUT must too.
+		"cover_resolution_pinned":       h.svc.Config.CoverResolutionEnvManaged(),
+		"file_mode_pinned":              fileModePinned,
+		"metadata_fields_pinned":        fieldsPinned,
+		"metadata_chapters_pinned":      chaptersPinned,
+		"metadata_upstream_only_pinned": upstreamPinned,
+		"metadata_extra_atoms_pinned":   extraPinned,
 		// The invalid-profile list must reach the client from the PUT too:
 		// an engine-binary swap in this very save re-derives the list
 		// (refreshInvalidProfiles above), and the page copies it from the

@@ -507,6 +507,13 @@
 				settings.m4b_merge_version = updated.m4b_merge_version;
 				settings.file_mode = updated.file_mode ?? settings.file_mode;
 				settings.file_mode_pinned = updated.file_mode_pinned ?? settings.file_mode_pinned;
+				// A page left open across a restart with
+				// PROCESSING_COVER_RESOLUTION set would otherwise keep
+				// showing the value it submitted in an enabled selector:
+				// copy both cover fields from the server's saved truth,
+				// like the file-mode pair above.
+				settings.cover_resolution = updated.cover_resolution ?? settings.cover_resolution;
+				settings.cover_resolution_pinned = updated.cover_resolution_pinned ?? settings.cover_resolution_pinned;
 				settings.audiobookdb_api_key_set = updated.audiobookdb_api_key_set;
 				settings.audiobookdb_api_key_env_managed = updated.audiobookdb_api_key_env_managed;
 				settings.audiobookdb_api_key_status = updated.audiobookdb_api_key_status ?? null;

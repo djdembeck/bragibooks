@@ -165,7 +165,9 @@ func CoverPreviewHandler(h *Handler) http.Handler {
 		tmpPath := tmp.Name()
 		tmp.Close()
 		defer os.Remove(tmpPath)
-		if err := downloadCoverFile(ctx, raw, tmpPath); err != nil {
+		// A per-request preview of the operator's draft cover URL: an
+		// explicit fetch, so it carries no catalog trust gate.
+		if err := downloadCoverFile(ctx, raw, tmpPath, nil); err != nil {
 			writeError(w, http.StatusBadGateway, fmt.Sprintf("cover preview unavailable: %s", redactCoverURL(raw)))
 			return
 		}

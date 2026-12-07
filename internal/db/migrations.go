@@ -495,9 +495,19 @@ CREATE INDEX IF NOT EXISTS idx_books_status_src_path ON books(status, src_path);
 		// file, not a queue-time freeze. Lands after develop's v27
 		// (import-page completion index) so the two branches' migrations
 		// no longer collide.
+		//
+		// The completion index is created here TOO: a database that ran
+		// the previous PR revision's v27 (the cover_resolution column
+		// only) has v27 in migration_log but no idx_books_status_src_path,
+		// and RunMigrations skips v27 by name, so the index would never be
+		// created on that upgrade path (finding: the import completion
+		// lookup stayed on the slower status-only path). The statement is
+		// IF NOT EXISTS, so the v27-history path that already ran the
+		// index is unaffected and both v27 histories converge.
 		version: 28,
 		sql: `
 ALTER TABLE settings ADD COLUMN cover_resolution TEXT NOT NULL DEFAULT 'original';
+CREATE INDEX IF NOT EXISTS idx_books_status_src_path ON books(status, src_path);
 `,
 	},
 }
