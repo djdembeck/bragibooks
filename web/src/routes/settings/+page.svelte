@@ -1,17 +1,56 @@
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import { get, post, put, del, ApiError } from '#lib/api.js';
 	import { Pencil, Trash2 } from '@lucide/svelte';
 	import { PageHeader, Button, Alert, ErrorDetail, Skeleton, Spinner, DirPicker, Modal, PathFormatBuilder } from '#lib/components/index.js';
 	import { parseParts, validateScheme, trimSegment } from '#lib/scheme.js';
 	import { getEngineCapabilities, refreshEngineCapabilities } from '#lib/engineCapabilities.svelte.js';
-	import type { Settings, OutputProfile, IndexStatus, IndexState } from '#lib/types.js';
+	import type { AudiobookDBAPIKeyStatus, AudiobookDBQuotaResult, Settings, OutputProfile, IndexStatus, IndexState } from '#lib/types.js';
 	import { delayedLoad, type DelayedLoadState } from '#lib/delayedLoad.svelte.js';
 	import { toCleanedError, type CleanedAdbError } from '#lib/adbError.js';
 	import { Save, FolderOpen, Check, Copy, Plus } from '@lucide/svelte';
 
 	type PathField = 'input_dir' | 'output_dir' | 'completed_dir';
 
+	const credentialOutcomes: Record<AudiobookDBAPIKeyStatus['outcome'], { label: string; hint?: string; historyLabel?: string }> = {
+		accepted: { label: 'Key valid', historyLabel: 'Last lookup succeeded' },
+		rejected: { label: 'Key rejected', hint: 'Check the key and make sure your AudiobookDB account email is verified.' },
+		rate_limited: { label: 'Rate limited', hint: 'Try again later. Rate limits can apply even when you have daily units left.' },
+		connection_error: { label: 'Connection failed', hint: "Check your server's connection to AudiobookDB and try again." },
+		service_error: { label: 'AudiobookDB service error', hint: 'Try the lookup again later.' },
+		unexpected_response: { label: 'Unreadable response', hint: 'Try again later.' },
+		request_rejected: { label: 'Lookup rejected', hint: 'Try a different lookup.' },
+		missing_scope: { label: 'Missing catalog permissions', hint: 'Use a key with the Catalog read and search preset.' }
+	};
+
+	const audiobookDBAPIAccess = 'https://audiobookdb.org/settings/api-key';
+	const catalogRead = 'catalog:read';
+	const catalogSearch = 'catalog:search';
+	const scopeLabels = new Map([
+		[catalogRead, 'Catalog read'],
+		[catalogSearch, 'Catalog search'],
+		['catalog:write', 'Catalog contributions and editing'],
+		['catalog:repair', 'Catalog repair'],
+		['shelves:read', 'Read own shelves'],
+		['shelves:write', 'Write own shelves']
+	]);
+	const quotaMessages: Record<Exclude<AudiobookDBQuotaResult['state'], 'available'>, string> = {
+		unsupported: 'This AudiobookDB endpoint does not offer a quota check yet. Catalog lookups are unchanged.',
+		rejected: 'AudiobookDB did not accept this quota check. Catalog lookups may still work. Check the key and verify your account email.',
+		rate_limited: 'AudiobookDB limited quota checks. Try again later. This does not tell you how many daily units are left.',
+		unavailable: 'Could not check the key and quota. Try again later.',
+		no_key: 'No active key. Reload Settings to see the current key status.'
+	};
+
 	let settings = $state<Settings | null>(null);
+	let quotaResult = $state<AudiobookDBQuotaResult | null>(null);
+	let quotaCheckedAt = $state<Date | null>(null);
+	let quotaRequest = $state<AbortController | null>(null);
+	const customAudiobookDBURL = $derived.by(() => {
+		const url = settings?.audiobookdb_base_url?.trim();
+		const base = url?.replace(/\/+$/, '');
+		return base === 'https://api.audiobookdb.org/api' || base === 'https://audiobookdb.org/api' ? undefined : url;
+	});
 	let pickerOpen = $state(false);
 	let pickerField = $state<PathField>('input_dir');
 	// Source index status (GET /api/index). `indexStatus` mirrors the last
@@ -59,6 +98,76 @@
 	// so comparing the response against it can never detect a swap.
 	let serverConfirmedBinary = $state('');
 
+	function resetQuotaCheck() {
+		quotaRequest?.abort();
+		quotaRequest = null;
+		quotaResult = null;
+		quotaCheckedAt = null;
+	}
+
+	// Set when the component is destroyed: a settings load that resolves
+	// after teardown must not start the background quota check for a page
+	// that is already gone (the operator left while GET /settings was pending).
+	let destroyed = false;
+
+	onDestroy(() => {
+		destroyed = true;
+		resetQuotaCheck();
+	});
+
+	async function checkAudiobookDBQuota() {
+		if (!settings?.audiobookdb_api_key_set || saving || quotaRequest) return;
+		const request = new AbortController();
+		quotaRequest = request;
+		quotaResult = null;
+		quotaCheckedAt = null;
+		try {
+			const result = await post<AudiobookDBQuotaResult>('/settings/audiobookdb/quota', null, { signal: request.signal });
+			if (request.signal.aborted) return;
+			quotaResult = result;
+			if (result.state === 'available') quotaCheckedAt = new Date();
+		} catch {
+			if (!request.signal.aborted) quotaResult = { state: 'unavailable' };
+		} finally {
+			if (quotaRequest === request) quotaRequest = null;
+		}
+		// A quota result that falls back to the passive lookup snapshot
+		// (unsupported, rejected, rate_limited, unavailable, or no_key)
+		// leaves the panel showing the last catalog observation. Refresh
+		// it from GET /settings so a newer observation recorded in another
+		// tab is shown; the quota endpoint itself is never re-requested.
+		if (settings && quotaResult && quotaResult.state !== 'available') {
+			// Re-register the controller for the refresh so resetQuotaCheck
+			// can abort it: a key-changing save during the refresh must not
+			// let this GET restore the previous credential's verdict.
+			quotaRequest = request;
+			try {
+				const fresh = await get<Settings>('/settings', { signal: request.signal });
+				if (request.signal.aborted || !settings) return;
+				settings.audiobookdb_api_key_set = fresh.audiobookdb_api_key_set;
+				settings.audiobookdb_api_key_env_managed = fresh.audiobookdb_api_key_env_managed;
+				settings.audiobookdb_api_key_status = fresh.audiobookdb_api_key_status ?? null;
+				// The same identity rule as the other GET consumers: a
+				// credential change clears the fallback verdict and the
+				// check results, so the old key's verdict is never shown
+				// beside the new key's snapshot. Compare the raw identity
+				// token against the last known one: the one-shot
+				// _changed flag was already consumed by another tab's PUT,
+				// so it reports false here even though the credential
+				// moved (a no-op save would report the same token).
+				if (settings.audiobookdb_api_key_id !== undefined && fresh.audiobookdb_api_key_id !== settings.audiobookdb_api_key_id) {
+					resetQuotaCheck();
+				}
+				settings.audiobookdb_api_key_id = fresh.audiobookdb_api_key_id;
+			} catch {
+				// A failed or aborted refresh leaves the previous snapshot
+				// shown.
+			} finally {
+				if (quotaRequest === request) quotaRequest = null;
+			}
+		}
+	}
+
 	async function load() {
 		await dl.run(async () => {
 			settings = await get<Settings>('/settings', {});
@@ -67,6 +176,12 @@
 			// value (see serverConfirmedBinary below).
 			serverConfirmedBinary = settings.m4b_merge_binary;
 		});
+		// The background check runs once per page load so the operator never
+		// has to click for the key's quota and permissions. A key-changing
+		// save resets the results and the manual button re-checks; the
+		// background check does not re-run on its own. A load that resolves
+		// after teardown skips the check: the page is gone.
+		if (!destroyed && settings?.audiobookdb_api_key_set) void checkAudiobookDBQuota();
 	}
 
 	$effect(() => {
@@ -359,14 +474,39 @@
 			return;
 		}
 
+		const wroteKey = !settings.audiobookdb_api_key_env_managed && settings.audiobookdb_api_key !== undefined;
+		// A key-changing save may fail after the server stores it (a lost
+		// response or a rollback failure), so clear the quota and permission
+		// results before the PUT: they belong to a key the server may no
+		// longer use. The lookup snapshot goes too — its daily balance and
+		// "Key valid" label describe the old key, and a successful PUT
+		// supplies the current snapshot. A 400 is a confirmed pre-write
+		// rejection, but the response does not say which key the server
+		// holds, so the verdict stays cleared until a check runs; the manual
+		// re-check recovers the live status.
+		if (wroteKey) {
+			resetQuotaCheck();
+			settings.audiobookdb_api_key_status = null;
+		}
 		saving = true;
 		try {
 			const updated = await put<Settings>('/settings', settings);
 			if (updated) {
+				if (updated.audiobookdb_api_key_set !== settings.audiobookdb_api_key_set ||
+					updated.audiobookdb_api_key_env_managed !== settings.audiobookdb_api_key_env_managed ||
+					updated.audiobookdb_base_url !== settings.audiobookdb_base_url ||
+					updated.audiobookdb_api_key_id_changed) {
+					resetQuotaCheck();
+				}
+				settings.audiobookdb_base_url = updated.audiobookdb_base_url;
 				settings.bragibooks_version = updated.bragibooks_version;
 				settings.m4b_merge_version = updated.m4b_merge_version;
 				settings.file_mode = updated.file_mode ?? settings.file_mode;
 				settings.file_mode_pinned = updated.file_mode_pinned ?? settings.file_mode_pinned;
+				settings.audiobookdb_api_key_set = updated.audiobookdb_api_key_set;
+				settings.audiobookdb_api_key_env_managed = updated.audiobookdb_api_key_env_managed;
+				settings.audiobookdb_api_key_status = updated.audiobookdb_api_key_status ?? null;
+				settings.audiobookdb_api_key_id = updated.audiobookdb_api_key_id;
 				// An engine-binary swap in this save re-derives the
 				// invalid-profile list server-side; copy it so the repair
 				// list tracks the live engine (the PUT response carries it
@@ -397,6 +537,33 @@
 			}, 3000);
 		} catch (e) {
 			saveError = toCleanedError(e);
+			// A 400 is a confirmed pre-write rejection, but the response does
+			// not say which key the server holds. Re-read the server's
+			// credential indicators so the panel recovers the live snapshot
+			// (the manual re-check cannot on legacy endpoints without quota
+			// support). The draft settings stay; only the credential fields
+			// are updated, and a failed read leaves them cleared.
+			if (wroteKey && e instanceof ApiError && e.status === 400) {
+				// Best-effort read with a deadline: a stalled refresh must not
+				// keep "Saving…" up and both actions disabled after the write
+				// already failed. A timeout or failure leaves the verdict cleared.
+				const deadline = new AbortController();
+				const timer = setTimeout(() => deadline.abort(), 5000);
+				try {
+					const fresh = await get<Settings>('/settings', { signal: deadline.signal });
+					settings.audiobookdb_api_key_set = fresh.audiobookdb_api_key_set;
+					settings.audiobookdb_api_key_env_managed = fresh.audiobookdb_api_key_env_managed;
+					settings.audiobookdb_api_key_status = fresh.audiobookdb_api_key_status ?? null;
+					settings.audiobookdb_base_url = fresh.audiobookdb_base_url;
+					if (fresh.audiobookdb_api_key_id_changed) {
+						resetQuotaCheck();
+					}
+				} catch {
+					// The read failed or timed out: the verdict stays cleared.
+				} finally {
+					clearTimeout(timer);
+				}
+			}
 		} finally {
 			saving = false;
 		}
@@ -1251,9 +1418,122 @@
 		<section class="settings-section" aria-labelledby="settings-audiobookdb">
 			<h2 class="settings-section__title" id="settings-audiobookdb">AudiobookDB</h2>
 			<div class="settings-field">
-				<label for="audiobookdb_api_key" class="settings-label">API key</label>
-				<input id="audiobookdb_api_key" type="password" bind:value={settings.audiobookdb_api_key} placeholder="Optional" />
-				<p class="settings-help">Optional key for better rate limits on audiobookdb.org.</p>
+				<div class="credential-heading">
+					<label for="audiobookdb_api_key" class="settings-label">API key</label>
+					{#if settings.audiobookdb_api_key_env_managed || settings.audiobookdb_api_key_set}
+						<span class="badge status-done" id="audiobookdb-key-presence">
+							{settings.audiobookdb_api_key_env_managed ? 'Environment key' : 'Key saved'}
+						</span>
+					{/if}
+				</div>
+				<input
+					id="audiobookdb_api_key"
+					type="password"
+					bind:value={settings.audiobookdb_api_key}
+					placeholder={settings.audiobookdb_api_key_env_managed ? undefined : settings.audiobookdb_api_key_set ? 'Enter a replacement key' : 'Optional'}
+					disabled={settings.audiobookdb_api_key_env_managed === true}
+					aria-describedby={settings.audiobookdb_api_key_env_managed ? 'audiobookdb-key-presence audiobookdb-key-help' : settings.audiobookdb_api_key_set ? 'audiobookdb-key-presence' : 'audiobookdb-key-help'}
+				/>
+				{#if settings.audiobookdb_api_key_env_managed}
+					<p class="settings-help" id="audiobookdb-key-help">
+						<code>AUDIOBOOKDB_API_KEY</code> or its legacy fallback, <code>API_KEY_API_KEY</code>, overrides any saved key.
+					</p>
+				{:else if !settings.audiobookdb_api_key_set}
+					<p class="settings-help" id="audiobookdb-key-help">No key saved. Requests use anonymous rate limits.</p>
+				{/if}
+				{#if settings.audiobookdb_api_key_set}
+					{@const status = settings.audiobookdb_api_key_status}
+					<div class="credential-panel" role="status" aria-live="polite" data-testid="audiobookdb-key-health">
+						{#if quotaRequest}
+							<p class="credential-panel__state">
+								<Spinner size="0.875rem" />
+								<span>Checking the active key…</span>
+							</p>
+						{:else if quotaResult?.state === 'available'}
+							{@const scopes = quotaResult.granted_scopes}
+							<div class="credential-panel__lead">
+								<span class="credential-outcome" data-outcome="accepted"><Check size={16} aria-hidden="true" /> Key valid</span>
+								{#if quotaCheckedAt}<span class="credential-panel__stamp">Checked <time datetime={quotaCheckedAt.toISOString()}>{new Date(quotaCheckedAt.toISOString()).toLocaleString()}</time></span>{/if}
+							</div>
+							<p class="credential-panel__quota">
+								<strong>{quotaResult.remaining.toLocaleString()}</strong> of {quotaResult.limit.toLocaleString()} cost units left
+								· resets at <time datetime={quotaResult.reset_at}>{new Date(quotaResult.reset_at).toLocaleString(undefined, { timeZoneName: 'short' })}</time>
+							</p>
+							{#if scopes}
+								<p class="credential-panel__scopes"><strong>Permissions:</strong> {scopes.length ? scopes.map((scope) => scopeLabels.get(scope) ?? scope).join(', ') : 'None'}</p>
+								{#if scopes.some((scope) => scope !== catalogRead && scope !== catalogSearch)}
+									<p class="credential-panel__note credential-warning">
+										<strong>Extra permissions.</strong> Bragibooks only needs catalog read and search.
+										<a href={audiobookDBAPIAccess} target="_blank" rel="noopener noreferrer">Create a more limited key in AudiobookDB</a>.
+									</p>
+								{/if}
+								{#if !scopes.includes(catalogRead) || !scopes.includes(catalogSearch)}
+									<p class="credential-panel__note credential-warning"><strong>Missing catalog permissions.</strong> Use the Catalog read and search preset.</p>
+								{/if}
+							{:else}
+								<p class="credential-panel__note">AudiobookDB did not report this key's permissions.</p>
+								{#if status?.outcome === 'missing_scope'}
+									<p class="credential-panel__note credential-warning"><strong>Missing catalog permissions.</strong> Use the Catalog read and search preset.</p>
+								{/if}
+							{/if}
+							{#if status && status.outcome !== 'accepted'}
+								{@const prior = credentialOutcomes[status.outcome]}
+								<p class="credential-panel__note">
+									<strong>Last catalog lookup:</strong> {prior.label}
+									<time datetime={status.timestamp}>{new Date(status.timestamp).toLocaleString()}</time>
+									{#if prior.hint}— {prior.hint}{/if}
+								</p>
+							{/if}
+						{:else if quotaResult?.state === 'rejected' || quotaResult?.state === 'no_key'}
+							{@const current = quotaResult.state === 'rejected' ? 'Quota check rejected' : 'No active key'}
+							<div class="credential-panel__lead">
+								<span class="credential-outcome" data-outcome={quotaResult.state === 'rejected' ? 'rejected' : 'unknown'}>{current}</span>
+							</div>
+							<p class="credential-panel__note">{quotaMessages[quotaResult.state]}</p>
+							{#if status}
+								{@const prior = credentialOutcomes[status.outcome]}
+								<p class="credential-panel__note">
+									<strong>Last catalog lookup:</strong> {prior.historyLabel ?? prior.label}
+									<time datetime={status.timestamp}>{new Date(status.timestamp).toLocaleString()}</time>
+									{#if status.daily_units_remaining != null}
+										· <strong>{status.daily_units_remaining.toLocaleString()}</strong> cost units left
+									{/if}
+								</p>
+							{/if}
+						{:else if status}
+							{@const outcome = credentialOutcomes[status.outcome]}
+							<div class="credential-panel__lead">
+								<span class="credential-outcome" data-outcome={status.outcome}>
+									{#if status.outcome === 'accepted'}<Check size={16} aria-hidden="true" />{/if}
+									{outcome.label}
+								</span>
+								<span class="credential-panel__stamp">Last lookup <time datetime={status.timestamp}>{new Date(status.timestamp).toLocaleString()}</time></span>
+							</div>
+							{#if outcome.hint}
+								<p class="credential-panel__note">{outcome.hint}</p>
+							{/if}
+							{#if status.daily_units_remaining != null}
+								<p class="credential-panel__quota">
+									<strong>{status.daily_units_remaining.toLocaleString()}</strong> cost units left at last lookup
+									{#if !customAudiobookDBURL}· resets at midnight UTC{/if}
+								</p>
+							{/if}
+							{#if quotaResult}
+								<p class="credential-panel__note">{quotaMessages[quotaResult.state]}</p>
+							{/if}
+						{:else}
+							<span class="credential-outcome" data-outcome="unknown">Not checked yet</span>
+							{#if quotaResult}
+								<p class="credential-panel__note">{quotaMessages[quotaResult.state]}</p>
+							{/if}
+						{/if}
+					</div>
+					<div class="credential-quota">
+						<Button variant="secondary" loading={quotaRequest !== null} disabled={saving} onclick={checkAudiobookDBQuota}>
+							{#if quotaRequest}Checking…{:else}Re-check key and quota{/if}
+						</Button>
+					</div>
+				{/if}
 				<details class="apikey-help">
 					<summary class="apikey-help__summary">How to get an API key</summary>
 					<ol class="apikey-help__steps">
@@ -1262,37 +1542,28 @@
 							<a href="https://audiobookdb.org/users/signup" target="_blank" rel="noopener noreferrer">audiobookdb.org</a>
 							(Sign In → Register).
 						</li>
-						<li>Open your account settings once signed in.</li>
-						<li>Generate an API key — it is shown once, so copy it immediately.</li>
-						<li>Paste it into the field above and save.</li>
+						<li>Verify your email, then open <a href={audiobookDBAPIAccess} target="_blank" rel="noopener noreferrer">API Access</a> in AudiobookDB.</li>
+						<li>Create a key for Bragibooks. If you see an access preset, choose <strong>Catalog read and search</strong> and leave other permissions off. If asked for a key role ceiling, choose <strong>User</strong>.</li>
+						<li>Copy the key when AudiobookDB shows it. Paste it into the field above and save, or set <code>AUDIOBOOKDB_API_KEY</code> and restart.</li>
 					</ol>
 					<p class="apikey-help__note">
-						Anonymous access (no key) is limited to about 5 requests/second and 500/day;
-						a free key raises this 20×. If matching suddenly fails with “rate limit
-						exceeded”, this is why.
+						AudiobookDB has separate short-term request limits and a daily cost-unit budget.
+						Searches use more units than detail lookups.
+						See <a href="https://audiobookdb.org/docs#rate-limit-headers" target="_blank" rel="noopener noreferrer">AudiobookDB's rate limit guide</a>.
 					</p>
 				</details>
 			</div>
-			<div class="settings-field">
-				<dl class="version-pair">
-					<dt class="settings-label">API base URL</dt>
-					<dd class="settings-value font-mono">
-						{settings.audiobookdb_base_url || 'https://audiobookdb.org/api'}
-					</dd>
-				</dl>
-				<p class="settings-help">
-					Read-only here: set it with <code>API_KEY_BASE_URL</code> or
-					<code>api_key.base_url</code> in the config file.
-				</p>
-				<p class="settings-help">
-					Every catalog lookup uses this URL, but Match's “Add to AudiobookDB”
-					handoff always opens the canonical
-					<a href="https://audiobookdb.org/add" target="_blank" rel="noopener noreferrer">audiobookdb.org/add</a>
-					page. That is deliberate: the public site, not this app, stays the
-					authority for new catalog entries, so a custom base URL never invents an
-					add endpoint it cannot verify.
-				</p>
-			</div>
+			{#if customAudiobookDBURL}
+				<div class="settings-field">
+					<dl class="version-pair">
+						<dt class="settings-label">Custom API base URL</dt>
+						<dd class="settings-value font-mono">{customAudiobookDBURL}</dd>
+					</dl>
+					<p class="settings-help">
+						Set outside Settings through <code>API_KEY_BASE_URL</code> or <code>api_key.base_url</code>.
+					</p>
+				</div>
+			{/if}
 		</section>
 
 		<!-- External API -->
@@ -1827,6 +2098,113 @@
 		font-size: 0.8rem;
 		font-weight: 600;
 		color: var(--text-secondary);
+	}
+
+	.credential-heading {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.25rem 0.625rem;
+		margin-bottom: 0.375rem;
+	}
+
+	.credential-heading .settings-label {
+		margin-bottom: 0;
+	}
+
+	.credential-quota {
+		margin-top: 0.75rem;
+	}
+
+	/* Key health — one framed surface that reads as the answer, not a list of
+	   loose lines. It carries the whole verdict: state, quota, permissions, and
+	   the re-check action sits beside it below. */
+	.credential-panel {
+		margin-top: 0.75rem;
+		padding: 0.75rem 1rem;
+		background: var(--bg-panel);
+		border: 1px solid var(--border);
+		border-radius: var(--radius-sm);
+		display: grid;
+		gap: 0.375rem;
+	}
+
+	.credential-panel__state {
+		display: flex;
+		align-items: center;
+		gap: 0.5rem;
+		margin: 0;
+		font-size: 0.8125rem;
+		color: var(--text-secondary);
+	}
+
+	.credential-panel__lead {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		gap: 0.25rem 0.75rem;
+	}
+
+	.credential-panel__stamp {
+		font-size: 0.75rem;
+		color: var(--text-muted);
+	}
+
+	.credential-panel__quota {
+		margin: 0;
+		font-size: 0.875rem;
+		color: var(--text);
+		line-height: 1.45;
+	}
+
+	.credential-panel__quota strong {
+		font-variant-numeric: tabular-nums;
+		font-weight: 700;
+	}
+
+	.credential-panel__scopes {
+		margin: 0;
+		font-size: 0.8125rem;
+		color: var(--text-secondary);
+		overflow-wrap: anywhere;
+	}
+
+	.credential-panel__note {
+		margin: 0;
+		font-size: 0.8125rem;
+		color: var(--text-secondary);
+		line-height: 1.45;
+		text-wrap: pretty;
+	}
+
+	.credential-outcome {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.375rem;
+		font-size: 0.9375rem;
+		font-weight: 600;
+		color: var(--state-red);
+	}
+
+	.credential-outcome[data-outcome='accepted'] {
+		color: var(--state-green);
+	}
+
+	.credential-outcome[data-outcome='rate_limited'] {
+		color: var(--state-amber);
+	}
+
+	.credential-outcome[data-outcome='unknown'] {
+		color: var(--text-secondary);
+	}
+
+	.credential-warning strong {
+		color: var(--state-amber);
+	}
+
+	.credential-warning a {
+		color: var(--action);
+		text-decoration: underline;
 	}
 
 	/* Checkbox row: the toggle reads as a setting, not a form field. */

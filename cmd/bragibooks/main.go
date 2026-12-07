@@ -745,7 +745,7 @@ func loadSettingsFromDB(database *sql.DB, cfgMgr *config.ConfigManager) {
 	if !yamlKeys["m4b_merge.binary"] && os.Getenv("M4B_MERGE_BINARY") == "" {
 		cfg.M4bMerge.Binary = m4bBinary
 	}
-	if !yamlKeys["api_key.api_key"] && os.Getenv("API_KEY_API_KEY") == "" {
+	if !yamlKeys["api_key.api_key"] && !cfgMgr.APIKeyEnvManaged() {
 		cfg.APIKey.APIKey = apiKey
 	}
 	if !yamlKeys["api_key.base_url"] && os.Getenv("API_KEY_BASE_URL") == "" {

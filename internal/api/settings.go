@@ -24,26 +24,61 @@ import (
 // test can fault it for the generateAPIKey error path.
 var cryptoRand = rand.Reader
 
+func audiobookdbKeySnapshot(client *audiobookdb.Client) (bool, *audiobookdb.APIKeyStatus) {
+	if client == nil {
+		return false, nil
+	}
+	return client.APIKeySet(), client.APIKeyStatus()
+}
+
+// audiobookdbKeyIdentityChanged reports the non-secret key-identity signal
+// for the live client (an opaque per-client token — distinct whenever a
+// save built a new client with a different key or target, identical only
+// when a save reused the previous client's observation) and whether the
+// identity changed since the last read. The token is never derived from
+// the key, so the key itself is never exposed through it.
+func (h *Handler) audiobookdbKeyIdentityChanged(client *audiobookdb.Client) (string, bool) {
+	id := client.KeyIdentity()
+	h.keyIdentityMu.Lock()
+	defer h.keyIdentityMu.Unlock()
+	changed := h.keyIdentitySeen != id
+	h.keyIdentitySeen = id
+	return id, changed
+}
+
 // GetSettings handles GET /api/settings.
 // Returns the current settings without the API key.
 func (h *Handler) GetSettings(w http.ResponseWriter, r *http.Request) {
 	cfg := h.svc.Config.Config()
+	client, _ := h.svc.AudiobookDB.Load().(*audiobookdb.Client)
+	apiKeySet, apiKeyStatus := audiobookdbKeySnapshot(client)
+	keyID, keyChanged := h.audiobookdbKeyIdentityChanged(client)
 
-	// The API key digest is never exposed by any read path.
+	// The API key itself is never exposed by any read path: the identity
+	// signal is an opaque token, not a digest of the key.
 	settings := map[string]any{
-		"m4b_merge_binary":         cfg.M4bMerge.Binary,
-		"input_dir":                cfg.Directories.InputDir,
-		"output_dir":               cfg.Directories.OutputDir,
-		"completed_dir":            cfg.Directories.CompletedDir,
-		"num_cpus":                 cfg.Processing.NumCPUs,
-		"output_scheme":            cfg.Processing.PathFormat,
-		"region":                   cfg.Processing.Region,
-		"audiobookdb_base_url":     cfg.APIKey.BaseURL,
-		"api_endpoint_enabled":     cfg.Server.APIEndpoint.Enabled,
-		"indexing_enabled":         cfg.Directories.IndexingEnabled,
-		"api_endpoint_env_managed": h.svc.Config.APIEndpointEnvManaged(),
-		"bragibooks_version":       version.Version,
-		"m4b_merge_version":        h.svc.Processor.ReadVersion(),
+		"m4b_merge_binary":                cfg.M4bMerge.Binary,
+		"input_dir":                       cfg.Directories.InputDir,
+		"output_dir":                      cfg.Directories.OutputDir,
+		"completed_dir":                   cfg.Directories.CompletedDir,
+		"num_cpus":                        cfg.Processing.NumCPUs,
+		"output_scheme":                   cfg.Processing.PathFormat,
+		"region":                          cfg.Processing.Region,
+		"audiobookdb_base_url":            cfg.APIKey.BaseURL,
+		"audiobookdb_api_key_set":         apiKeySet,
+		"audiobookdb_api_key_env_managed": h.svc.Config.APIKeyEnvManaged(),
+		"audiobookdb_api_key_status":      apiKeyStatus,
+		// The cross-tab credential-identity signal: true only when this
+		// read first reports the live client's identity (a save replaced
+		// the key or endpoint since the last read). The Settings page
+		// clears a stale quota verdict on a true signal it has not seen.
+		"audiobookdb_api_key_id":         keyID,
+		"audiobookdb_api_key_id_changed": keyChanged,
+		"api_endpoint_enabled":           cfg.Server.APIEndpoint.Enabled,
+		"indexing_enabled":               cfg.Directories.IndexingEnabled,
+		"api_endpoint_env_managed":       h.svc.Config.APIEndpointEnvManaged(),
+		"bragibooks_version":             version.Version,
+		"m4b_merge_version":              h.svc.Processor.ReadVersion(),
 		// The nil (default all) vs explicit-list distinction must reach the
 		// UI: null renders every checkbox checked (the default), [] renders
 		// none checked (write nothing).
@@ -364,6 +399,24 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// A stale client cannot re-key a deployment-pinned key: the submitted
+	// key is dropped from this save BEFORE validation (a malformed key
+	// cannot 400 unrelated settings in the same PUT), and the saved
+	// DB/YAML keys are preserved on the full-row write. GET reports the
+	// pin so the UI renders the field read-only. The pin itself
+	// (AUDIOBOOKDB_API_KEY, with the legacy API_KEY_API_KEY fallback) is
+	// re-asserted by applyEnvPriority — the same env-managed contract as
+	// the API endpoint.
+	if h.svc.Config.APIKeyEnvManaged() {
+		req.AudiobookdbAPIKey = nil
+	}
+	// A deployment pin outranks the Settings form. Ignore a stale full-form
+	// value before validation, then preserve the saved DB preference on every
+	// full-row write. SaveKeys leaves an existing YAML preference untouched.
+	fileModePinned := h.svc.Config.FileModeEnvManaged()
+	if fileModePinned {
+		req.FileMode = nil
+	}
 	// A deployment pin (PROCESSING_METADATA_FIELDS /
 	// PROCESSING_METADATA_CHAPTERS) outranks the settings stores: it stays
 	// authoritative for jobs while present (applyEnvPriority re-asserts it),
@@ -373,13 +426,6 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	// pinned key cannot 400 unrelated settings in the same PUT; GET
 	// reports the pin so the UI renders those controls read-only. Same
 	// env-managed contract as the API endpoint.
-	// A deployment pin outranks the Settings form. Ignore a stale full-form
-	// value before validation, then preserve the saved DB preference on every
-	// full-row write. SaveKeys leaves an existing YAML preference untouched.
-	fileModePinned := h.svc.Config.FileModeEnvManaged()
-	if fileModePinned {
-		req.FileMode = nil
-	}
 	fieldsPinned, chaptersPinned, upstreamPinned, extraPinned := h.svc.Config.MetadataEnvManaged()
 	if fieldsPinned {
 		req.MetadataFields = nil
@@ -739,7 +785,10 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		// frozen policy; new jobs pick up the complete saved state.
 		h.svc.Processor.ApplyConfigAndSelection(h.svc.Config.Config())
 	}
-	h.svc.AudiobookDB.Store(audiobookdb.NewClient(live.APIKey.APIKey, live.APIKey.BaseURL))
+	newAdbClient := audiobookdb.NewClient(live.APIKey.APIKey, live.APIKey.BaseURL)
+	previousAdbClient, _ := h.svc.AudiobookDB.Load().(*audiobookdb.Client)
+	newAdbClient.ShareStatusFrom(previousAdbClient)
+	h.svc.AudiobookDB.Store(newAdbClient)
 
 	// Scan trigger: turning the index on, or re-pointing the input root
 	// while it is on, schedules a (re)scan so the index tracks the new
@@ -761,31 +810,41 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	// stored by an overlapping update.
 	m4bMergeVersion := h.svc.Processor.UpdateVersion()
 
+	apiKeySet, apiKeyStatus := audiobookdbKeySnapshot(newAdbClient)
+	// A save always builds a new client, so this read reports whether the
+	// credential identity changed (a key or endpoint change) against the
+	// last GET: the Settings page clears a stale verdict on the signal.
+	keyID, keyChanged := h.audiobookdbKeyIdentityChanged(newAdbClient)
 	settings := map[string]any{
 		"m4b_merge_binary": live.M4bMerge.Binary,
 		// Included so the client's draft-vs-saved tracking (the index
 		// status row appears only once the preference is saved) reads the
 		// saved truth from this response, matching GET's shape.
-		"indexing_enabled":              live.Directories.IndexingEnabled,
-		"input_dir":                     live.Directories.InputDir,
-		"output_dir":                    live.Directories.OutputDir,
-		"completed_dir":                 live.Directories.CompletedDir,
-		"num_cpus":                      live.Processing.NumCPUs,
-		"output_scheme":                 live.Processing.PathFormat,
-		"region":                        live.Processing.Region,
-		"audiobookdb_base_url":          live.APIKey.BaseURL,
-		"bragibooks_version":            version.Version,
-		"m4b_merge_version":             m4bMergeVersion,
-		"metadata_fields":               live.Processing.MetadataFields,
-		"metadata_chapters":             live.Processing.MetadataChapters,
-		"metadata_upstream_only":        effectiveUpstreamOnly(live.Processing.MetadataUpstreamOnly),
-		"metadata_extra_atoms":          live.Processing.MetadataExtraAtoms,
-		"file_mode":                     normalizedFileMode(live.Processing.FileMode),
-		"file_mode_pinned":              fileModePinned,
-		"metadata_fields_pinned":        fieldsPinned,
-		"metadata_chapters_pinned":      chaptersPinned,
-		"metadata_upstream_only_pinned": upstreamPinned,
-		"metadata_extra_atoms_pinned":   extraPinned,
+		"indexing_enabled":                live.Directories.IndexingEnabled,
+		"input_dir":                       live.Directories.InputDir,
+		"output_dir":                      live.Directories.OutputDir,
+		"completed_dir":                   live.Directories.CompletedDir,
+		"num_cpus":                        live.Processing.NumCPUs,
+		"output_scheme":                   live.Processing.PathFormat,
+		"region":                          live.Processing.Region,
+		"audiobookdb_base_url":            live.APIKey.BaseURL,
+		"audiobookdb_api_key_set":         apiKeySet,
+		"audiobookdb_api_key_env_managed": h.svc.Config.APIKeyEnvManaged(),
+		"audiobookdb_api_key_status":      apiKeyStatus,
+		"audiobookdb_api_key_id":          keyID,
+		"audiobookdb_api_key_id_changed":  keyChanged,
+		"bragibooks_version":              version.Version,
+		"m4b_merge_version":               m4bMergeVersion,
+		"metadata_fields":                 live.Processing.MetadataFields,
+		"metadata_chapters":               live.Processing.MetadataChapters,
+		"metadata_upstream_only":          effectiveUpstreamOnly(live.Processing.MetadataUpstreamOnly),
+		"metadata_extra_atoms":            live.Processing.MetadataExtraAtoms,
+		"file_mode":                       normalizedFileMode(live.Processing.FileMode),
+		"file_mode_pinned":                fileModePinned,
+		"metadata_fields_pinned":          fieldsPinned,
+		"metadata_chapters_pinned":        chaptersPinned,
+		"metadata_upstream_only_pinned":   upstreamPinned,
+		"metadata_extra_atoms_pinned":     extraPinned,
 		// The invalid-profile list must reach the client from the PUT too:
 		// an engine-binary swap in this very save re-derives the list
 		// (refreshInvalidProfiles above), and the page copies it from the
@@ -1181,11 +1240,22 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 	).Scan(&legacyMigrated); err != nil && err != sql.ErrNoRows {
 		return err
 	}
+	var storedAPIKey string
+	if h.svc.Config.APIKeyEnvManaged() {
+		err := h.svc.DB.QueryRow(`SELECT COALESCE(audiobookdb_api_key, '') FROM settings WHERE id = 1`).Scan(&storedAPIKey)
+		if err != nil && err != sql.ErrNoRows {
+			return fmt.Errorf("read saved AudiobookDB API key: %w", err)
+		}
+	}
+	apiKey := cfg.APIKey.APIKey
+	if h.svc.Config.APIKeyEnvManaged() {
+		apiKey = storedAPIKey
+	}
 	_, err := h.svc.DB.Exec(`
 		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, metadata_fields, metadata_chapters, metadata_upstream_only, metadata_extra_atoms, file_mode, updated_at)
 		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
 	`,
-		cfg.APIKey.APIKey,
+		apiKey,
 		cfg.APIKey.BaseURL,
 		cfg.M4bMerge.Binary,
 		expandTilde(cfg.Directories.InputDir),

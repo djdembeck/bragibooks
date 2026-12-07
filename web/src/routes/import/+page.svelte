@@ -52,6 +52,10 @@
 	// completed, or a stale completed cleared) re-runs the derived
 	// selection count and the dispatch button state.
 	let completedPaths = new SvelteSet<string>();
+	// Filter to entries the index proved an ASIN for: present (one valid
+	// ASIN) or ambiguous (multiple detected). missing/unknown/absent are
+	// "without an ASIN detected" and drop out when this is on.
+	let asinOnly = $state(false);
 	let sortBy = $state<'name' | 'date' | 'size'>('name');
 	let sortDir = $state<'asc' | 'desc'>('asc');
 	onDestroy(() => {
@@ -179,6 +183,10 @@
 				return;
 			}
 			settings = cfg;
+			// A retry/reload with indexing off must not keep a stale ASIN
+			// filter: the checkbox hides (it is gated on the setting), but
+			// a carried asinOnly would still drop every evidence-less row.
+			if (cfg?.indexing_enabled !== true) asinOnly = false;
 			await fetchListing(cfg.input_dir);
 			// Append-while-you-browse: if the index is on but stale for this
 			// visit (never run, old, or pointing at a different root), kick a
@@ -335,14 +343,62 @@
 		return evidence?.title || '—';
 	}
 
+	// An entry counts as "ASIN detected" when the index evidence holds
+	// either an ASIN or multiple ASINs; missing/unknown/absent evidence
+	// does not.
+	function hasAsin(evidence: IndexEvidence | undefined): boolean {
+		const a = evidence?.asin;
+		if (!a) return false;
+		return a.status === 'present' || a.status === 'ambiguous';
+	}
+
+	// The current listing carries index evidence when at least one row has
+	// an `evidence` projection. Index-mode rows always carry one (even a
+	// `missing`/absent ASIN), so a projection's presence proves the listing
+	// was served from the index; a filesystem-fallback listing (a parent
+	// navigation outside the indexed root, a guarded/truncated table, an
+	// index read error) serves plain rows with no projection. The server's
+	// same-root fallback ALSO carries the index state (status without rows),
+	// so indexState presence alone does not prove the rows are evidence-
+	// backed — the projection does.
+	function hasEvidenceProjection(): boolean {
+		return entries.some((e) => e.evidence !== undefined);
+	}
+
+	// A directory-wide "no ASINs" claim needs every row to hold a definite
+	// ASIN answer ('missing' proves a complete extraction pass found none;
+	// 'present'/'ambiguous' are definite too, they just match the filter).
+	// A row without an evidence projection, an asin projection, or with an
+	// 'unknown' status was never checked, so a listing that contains one
+	// cannot support a definitive absence claim.
+	function fullyProbed(): boolean {
+		return entries.every((e) => {
+			const s = e.evidence?.asin?.status;
+			return s === 'present' || s === 'ambiguous' || s === 'missing';
+		});
+	}
+
 	function filterAndSort() {
 		const q = search.trim().toLowerCase();
 		let result: DirectoryEntry[];
 
-		if (!q) {
+		// A listing without an index evidence projection cannot answer the
+		// ASIN filter, so a stale asinOnly must not drop its rows. The
+		// checkbox and the empty-state claim are gated on the same signal
+		// (canFilterByAsin), so the filter only runs when it is meaningful.
+		const applyAsinOnly = asinOnly && hasEvidenceProjection();
+
+		if (applyAsinOnly) {
+			result = entries.filter((e) => hasAsin(e.evidence));
+		} else if (!q) {
 			result = entries;
 		} else {
 			result = entries.filter((e) => e.name.toLowerCase().includes(q));
+		}
+
+		// The ASIN filter and the name search combine: both must match.
+		if (applyAsinOnly && q) {
+			result = result.filter((e) => e.name.toLowerCase().includes(q));
 		}
 
 		if (!showCompleted) {
@@ -463,6 +519,17 @@
 	);
 	const selectedCount = $derived(selectedSourcePaths().length);
 	const canSelect = $derived(selectableCount > 0);
+	// The ASIN filter is offered only when indexing is on AND the current
+	// listing actually carries an index evidence projection. A filesystem-
+	// fallback listing serves plain rows whose evidence cannot be known, so
+	// offering the filter there would silently drop every row.
+	// The settings read is wrapped in a function: a bare `$derived` reading
+	// `settings?.indexing_enabled` narrows `settings` to `never` in the
+	// Svelte 5 compiler, so the derived must go through a closure.
+	function canFilter(): boolean {
+		return settings?.indexing_enabled === true && hasEvidenceProjection();
+	}
+	const canFilterByAsin = $derived(canFilter());
 </script>
 
 <svelte:head>
@@ -571,7 +638,18 @@
 					</button>
 				{/each}
 			</div>
-			<div class="flex items-center gap-3">
+			<div class="flex w-full flex-col gap-2 md:flex-row md:items-center md:w-auto">
+				{#if canFilterByAsin}
+					<label class="inline-flex min-h-[44px] cursor-pointer items-center gap-2 whitespace-nowrap text-sm text-[var(--text)]">
+						<input
+							type="checkbox"
+							class="h-4 w-4 flex-shrink-0"
+							bind:checked={asinOnly}
+							aria-label={asinOnly ? 'Show all entries' : 'ASIN only: filter to entries with a detected ASIN'}
+						/>
+						{asinOnly ? 'Show all' : 'ASIN only'}
+					</label>
+				{/if}
 				<label class="inline-flex min-h-[44px] cursor-pointer select-none items-center gap-2 text-sm text-[var(--text-secondary)]">
 					<input type="checkbox" class="h-4 w-4" bind:checked={showCompleted} aria-label="Show completed" />
 					Show completed
@@ -580,7 +658,7 @@
 					bind:value={search}
 					type="search"
 					placeholder="Filter entries…"
-					class="w-full sm:w-52 min-h-[44px]"
+					class="w-full min-h-[44px]"
 					aria-label="Filter entries"
 				/>
 			</div>
@@ -719,14 +797,22 @@
 					</div>
 				{/if}
 			{:else}
-				{#if search.trim() !== ''}
+				{@const anyFilterActive = search.trim() !== '' || asinOnly}
+				{#if anyFilterActive}
 					<!-- No entries match filter -->
 					<div class="px-4 py-6 text-center text-sm text-[var(--text-muted)]">
-						No entries match your filter.
+						{#if asinOnly && canFilterByAsin && fullyProbed()}
+							No entries with an ASIN{search.trim() ? ' match your filter' : ' in this directory'}.
+						{:else}
+							No entries match your filter.
+						{/if}
 						<button
 							type="button"
 							class="ml-1 text-[var(--text-secondary)] hover:text-[var(--text)] hover:underline"
-							onclick={() => (search = '')}
+							onclick={() => {
+								search = '';
+								asinOnly = false;
+							}}
 						>
 							Clear filter
 						</button>
