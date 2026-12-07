@@ -175,9 +175,9 @@ func TestListDirectoriesCompletedFlag(t *testing.T) {
 		// A stored src_path with an interior "." segment between two
 		// real components (root/a/./b) is the single-slash form that a
 		// client builds when it inserts "./" after an existing "/".
-		// Before the fix, lexicalDotForms emitted only the double-slash
-		// form (root/a/.//b), so the SQL IN pre-filter dropped the row
-		// before the Go-side canonicalRoot check could see it.
+		// canonicalForms emits the single-position dot-inserted form
+		// (root/a/./b) for this separator position, so the SQL IN
+		// pre-filter reaches the row for the Go-side canonicalRoot check.
 		intRoot := filepath.Join(root, "int")
 		if err := os.MkdirAll(filepath.Join(intRoot, "a", "b"), 0o755); err != nil {
 			t.Fatal(err)

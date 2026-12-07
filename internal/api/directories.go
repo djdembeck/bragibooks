@@ -295,30 +295,30 @@ func (h *Handler) ListDirectories(w http.ResponseWriter, r *http.Request) {
 // books.src_path stores the client string verbatim, so a resolved form
 // would miss its book — and the IN list carries EVERY lexical form a
 // stored alias could take: srcPathForms (tilde, relative, trailing
-// separator) plus lexicalDotForms (the "./"-inserted variants), so a
-// book imported via a relative or tilde path of the same location, or
-// stored with lexical redundancy ("/input/./book", which matches none
-// of the Clean'd forms), is found. A done book keeps its original
-// src_path after processing (the source move to the completed
-// directory is done by the engine, with no Go-side src_path write), so a
-// NEW source later arriving at that same path must not be marked completed
-// by the stale book: isImportedSource keeps completion bound to a source
-// that is there NOW and not newer than the import record. A DB read failure
-// degrades to an empty set — the listing must never fail because the flag
-// is unavailable.
+// separator) plus canonicalForms (bounded dot-inserted and
+// double-separator variants), so a book imported via a relative or tilde
+// path of the same location, or stored with lexical redundancy
+// ("/input/./book", which matches none of the Clean'd forms), is found.
+// A done book keeps its original src_path after processing (the source
+// move to the completed directory is done by the engine, with no Go-side
+// src_path write), so a NEW source later arriving at that same path must
+// not be marked completed by the stale book: isImportedSource keeps
+// completion bound to a source that is there NOW and not newer than the
+// import record. A DB read failure degrades to an empty set — the
+// listing must never fail because the flag is unavailable.
 //
 // completionQueryMaxArgs caps one lookup's bind arguments at SQLite's
 // host-parameter limit (999): a directory large enough to exceed the
 // limit is looked up in several chunked queries whose results merge,
 // instead of one oversized query failing and degrading the whole listing
 // to no completion flags. The forms per canonical path are the lexical
-// forms (srcPathForms, ≤6) plus the "./"-inserted variants
-// (lexicalDotForms). lexicalDotForms emits the dot-inserted form with
-// every combination of insertions at each interior separator (a 2^(n-1)
-// mask over the n-1 interior positions), so a path string of n
-// components contributes 2^(n-1)-1 dot-inserted forms plus 3 trailing
-// and leading forms (c+"/.", c+"/./", and "./"+c) — exponential in the
-// component count, absorbed by the 999-arg chunking budget.
+// forms (srcPathForms, ≤6) plus the bounded lexical-redundant variants
+// (canonicalForms). canonicalForms emits single-position dot-inserted
+// forms (one interior separator at a time) and single-position
+// double-separator forms, plus the trailing and leading forms (c+"/.",
+// c+"/./", and "./"+c) — LINEAR in the component count, not exponential.
+// The Go-side canonicalRoot membership check makes the match exact, so
+// the bounded superset is safe.
 const completionQueryMaxArgs = 999
 
 func (h *Handler) doneSourcePaths(paths []string) map[string]bool {
@@ -338,12 +338,13 @@ func (h *Handler) doneSourcePaths(paths []string) map[string]bool {
 	// a clean canonical path C carries C in any lexical form that
 	// canonicalRoot maps to C (srcPathForms), and MAY carry lexical
 	// redundancy (a client-built "/input/./book" or a trailing "/.") that
-	// matches none of the Clean'd forms. lexicalDotForms emits the
-	// "./"-inserted variants of C that canonicalRoot also maps to C, so
-	// the IN list is a superset that reaches such aliases, O(entries);
-	// the Go-side canonicalRoot membership check below makes the match
-	// EXACT, so the superset can never mark a path that is not being
-	// listed.
+	// matches none of the Clean'd forms. canonicalForms emits the
+	// bounded lexical-redundant variants of C (single-position dot
+	// insertions and double-separator forms, linear in the component
+	// count), so the IN list is a superset that reaches such aliases,
+	// O(entries); the Go-side canonicalRoot membership check below makes
+	// the match EXACT, so the superset can never mark a path that is not
+	// being listed.
 	var args []any
 	seenForm := make(map[string]struct{})
 	addForm := func(f string) {
@@ -356,7 +357,7 @@ func (h *Handler) doneSourcePaths(paths []string) map[string]bool {
 		for _, f := range srcPathForms(c) {
 			addForm(f)
 		}
-		for _, f := range lexicalDotForms(c) {
+		for _, f := range canonicalForms(c) {
 			addForm(f)
 		}
 	}
@@ -459,25 +460,19 @@ func srcPathForms(c string) []string {
 	return forms
 }
 
-// lexicalDotForms returns the lexical-redundant variants of the clean
-// canonical path c that a VERBATIM-stored books.src_path could take and
-// that canonicalRoot (Clean) maps back to c: at each interior separator,
-// the dot-inserted form (e.g. /input/./book or C:\input\.\book) and the
-// double-separator form (e.g. /input//book or C:\input\\book), in BOTH
-// the '/' spelling and the '\\' spelling on Windows (a verbatim-stored
-// src_path may spell interior separators with either); on Linux the two
-// spellings coincide, so each position yields a single spelling and the
-// emitted forms are byte-for-byte unchanged; the trailing forms c+"/."
-// and c+"/./"; and the leading "./" form ("./"+c, which Clean maps back
-// to c because "./" is a no-op prefix before an absolute path). Each
-// interior position carries a dot-inserted form with every combination
-// of insertions at the other positions, so a stored value with dot
-// segments at SEVERAL interior positions at once (a client that inserts
-// "./" at each "/") is reachable too. The count is bounded by the
-// path's component count, not the directory's — a stored value with
-// lexical redundancy of its OWN location is reachable, while a book
-// stored under a DIFFERENT location is not fetched.
-func lexicalDotForms(c string) []string {
+// canonicalForms returns the bounded lexical-redundant variants of the
+// clean canonical path c that a VERBATIM-stored books.src_path could
+// take and that canonicalRoot (Clean) maps back to c: at each interior
+// separator, the single-position dot-inserted form (e.g. /input/./book)
+// and the single-position double-separator form (e.g. /input//book),
+// plus the trailing forms c+"/." and c+"/./" and the leading "./" form
+// ("./"+c). Each variant carries ONE insertion relative to the clean
+// path — not all 2^(n-1) combinations — so the count is LINEAR in the
+// component count, not exponential. A stored value with lexical
+// redundancy at SEVERAL interior positions at once is not enumerated
+// here; the Go-side canonicalRoot membership check in doneSourcePaths
+// makes the match exact for whatever the bounded set does reach.
+func canonicalForms(c string) []string {
 	forms := []string{}
 	if c == "" || c == "/" {
 		return forms
@@ -490,34 +485,31 @@ func lexicalDotForms(c string) []string {
 			seps = append(seps, i)
 		}
 	}
-	// dotInserted tracks, for each interior separator position, whether
-	// a "./" was inserted AT that position (the other positions keep the
-	// plain separator), so a stored value with dot segments at several
-	// interior positions at once is emitted too — not only the
-	// one-position forms.
-	dotInserted := make([]bool, len(seps))
-	for mask := 0; mask < 1<<len(seps); mask++ {
-		for j := range seps {
-			dotInserted[j] = mask&(1<<j) != 0
-		}
+	// Single-position dot-inserted forms: insert "/./" at each interior
+	// separator one at a time, not all combinations.
+	for _, pos := range seps {
 		var sb strings.Builder
-		prev := 0
-		for j, i := range seps {
-			if dotInserted[j] {
-				sb.WriteString(rest[prev:i])
-				sb.WriteString("/./")
-			} else {
-				sb.WriteString(rest[prev:i])
-				sb.WriteByte('/')
-			}
-			prev = i + 1
-		}
-		sb.WriteString(rest[prev:])
+		sb.WriteString(rest[:pos])
+		sb.WriteString("/./")
+		sb.WriteString(rest[pos+1:])
 		form := sb.String()
 		if windows && strings.ContainsRune(rest, filepath.Separator) {
-			// A verbatim-stored src_path may spell interior separators
-			// with either separator kind on Windows: emit the '\\'
-			// spelling of the form too.
+			alt := strings.ReplaceAll(form, "/", string(filepath.Separator))
+			if alt != form {
+				forms = append(forms, alt)
+			}
+		}
+		forms = append(forms, form)
+	}
+	// Single-position double-separator forms: replace one interior
+	// separator with two.
+	for _, pos := range seps {
+		var sb strings.Builder
+		sb.WriteString(rest[:pos])
+		sb.WriteString("//")
+		sb.WriteString(rest[pos+1:])
+		form := sb.String()
+		if windows && strings.ContainsRune(rest, filepath.Separator) {
 			alt := strings.ReplaceAll(form, "/", string(filepath.Separator))
 			if alt != form {
 				forms = append(forms, alt)
