@@ -894,8 +894,10 @@ func indexExists(t *testing.T, db *sql.DB, name string) bool {
 // and v28's column add is skipped because the column already exists, so the
 // completion index was never created). Both v27 histories must converge on
 // the index: the old-path DB (v27 logged, column present, index absent)
-// converges through v28, and the current-path DB (v27 ran the index) is
-// unaffected because the v28 index statement is IF NOT EXISTS.
+// converges through v28, the both-logged DB (v27 AND v28 logged, index
+// absent) converges through v29 (RunMigrations skips v27 and v28 by name),
+// and the current-path DB (v27 ran the index) is unaffected because the
+// index statements are IF NOT EXISTS.
 func TestRunMigrationsV27V28Converge(t *testing.T) {
 	// The package's migrations var is shared and earlier tests truncate it
 	// (the [:20]-[:24] fixtures); capture and restore so this test always
@@ -934,6 +936,36 @@ func TestRunMigrationsV27V28Converge(t *testing.T) {
 		}
 		if !hasColumn(t, db, "settings", "cover_resolution") {
 			t.Error("settings.cover_resolution missing after convergence")
+		}
+	})
+
+	t.Run("both-logged path converges through v29", func(t *testing.T) {
+		db := openTestDB(t)
+		// Simulate the both-logged history: every migration through v28
+		// has run (v27 AND v28 logged), but the completion index is
+		// absent — the previous PR revision's v27 was the cover_resolution
+		// column only and its v28 was the column add only. RunMigrations
+		// skips v27 and v28 by name, so only v29 can create the index.
+		if err := RunMigrations(db); err != nil {
+			t.Fatalf("RunMigrations: %v", err)
+		}
+		if _, err := db.Exec("DROP INDEX IF EXISTS idx_books_status_src_path"); err != nil {
+			t.Fatalf("drop index: %v", err)
+		}
+		// v27 and v28 stay logged (both-logged history); v29 is un-logged
+		// so the upgrade path re-runs exactly what that DB sees.
+		if _, err := db.Exec("DELETE FROM migration_log WHERE name = 'v29'"); err != nil {
+			t.Fatalf("delete v29 log row: %v", err)
+		}
+		if indexExists(t, db, "idx_books_status_src_path") {
+			t.Fatal("index still present after the drop: the fixture is not the both-logged shape")
+		}
+
+		if err := RunMigrations(db); err != nil {
+			t.Fatalf("RunMigrations convergence: %v", err)
+		}
+		if !indexExists(t, db, "idx_books_status_src_path") {
+			t.Error("idx_books_status_src_path missing after convergence: v29 must create it for the both-logged history")
 		}
 	})
 

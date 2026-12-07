@@ -1276,11 +1276,30 @@ func coverDerivativeURL(baseKey, size, baseURL string) string {
 		if !coverTrustedOrigin(baseKey, baseURL) || !isCatalogCoverPath(u.Path) {
 			return baseKey
 		}
-	} else if !adbBaseKey.MatchString(baseKey) && !adbDerivativeSuffix.MatchString(baseKey) {
+		// The eligibility check reads u.Path, so the rewrite must touch ONLY
+		// the path and keep the query string: applying the suffix regex to
+		// the raw URL would leave a query-terminated derivative like
+		// .../medium.jpg?rev=2 unmatched (the $ anchors at the query), and
+		// appending would corrupt the URL into .../medium.jpg?rev=2/detail.jpg
+		// — the server then serves the Medium path with a changed query value.
+		u.Path = adbDerivativeSuffix.ReplaceAllString(u.Path, "") + "/" + size + ".jpg"
+		return u.String()
+	} else {
+		// A relative path: classify by its PATH, not the whole string. The
+		// suffix and base-key regexes are end-anchored, so a query-terminated
+		// relative key like /KEY/medium.jpg?rev=2 would fail a whole-string
+		// match and pass through unchanged (the configured size never applied).
+		u, err := url.Parse(baseKey)
+		if err == nil && u.Path != "" && (adbBaseKey.MatchString(u.Path) || adbDerivativeSuffix.MatchString(u.Path)) {
+			// A relative catalog key: the suffix is stripped from the path
+			// portion only (the query string is kept), then the requested size
+			// is appended.
+			u.Path = adbDerivativeSuffix.ReplaceAllString(u.Path, "") + "/" + size + ".jpg"
+			return u.String()
+		}
 		// A local asset or relative path that is not a catalog key: as-is.
 		return baseKey
 	}
-	return adbDerivativeSuffix.ReplaceAllString(baseKey, "") + "/" + size + ".jpg"
 }
 
 // isCatalogCoverPath reports whether a URL path carries a catalog key shape:
@@ -1407,21 +1426,24 @@ func resolveSelectedImage(book *audiobookdb.Book, release *audiobookdb.Release, 
 }
 
 // catalogCoverTrustGate returns the automatic-fetch trust policy for one
-// cover URL: the catalog trust restriction when the URL is trusted (its host
-// is one of the audiobookdb.org hosts the base-URL validator accepts) or
-// empty, and nil when the URL is foreign or local. A trusted URL carries the
-// gate THROUGH downloadCoverFile's redirect loop, so every hop — including a
-// redirect destination — must stay on the catalog's own trusted origin
-// (finding: a trusted original cover could redirect to an unrelated public
-// host). A foreign or local URL gets no gate: it is the operator's own
-// selection, and its supported behavior (public-HTTPS-only fetch, no
-// catalog restriction) is unchanged. An empty base URL (no catalog
-// configured) trusts nothing, so an automatic URL is foreign there.
+// cover URL. The gate is catalog-origin-only: it refuses every hop whose host
+// is not the catalog's own trusted origin (audiobookdb.org and its
+// subdomains), regardless of the URL's initial host. The initial host does
+// NOT decide whether the gate applies: a foreign catalog-derived URL (an
+// operator-selected foreign cover, a catalog image whose img.URL is foreign)
+// is still gated, so the automatic path never fetches a foreign host — only
+// the catalog's own origin is trusted (finding: a foreign catalog image was
+// fetched automatically under only the public-HTTPS policy). Every hop —
+// including a redirect destination — must stay on the catalog's own trusted
+// origin (finding: a trusted original cover could redirect to an unrelated
+// public host).
+//
+// An EXPLICIT fetch — the cover preview, the engine run-time write cover, an
+// operator's uploaded cover (covers.go) — passes nil and stays ungated: the
+// operator's own selection is the operator's own risk. An empty URL carries
+// no gate (there is nothing to fetch).
 func (h *Handler) catalogCoverTrustGate(coverURL string) func(*url.URL) error {
 	if coverURL == "" {
-		return nil
-	}
-	if !coverTrustedOrigin(coverURL, h.getAudiobookDBNilSafe().BaseURL()) {
 		return nil
 	}
 	return func(u *url.URL) error {
@@ -1454,9 +1476,11 @@ func redactCoverHost(u *url.URL) string {
 //
 // Every fetch on this path is an AUTOMATIC one (a Match save or a
 // metadata re-save triggers it without an operator watching the result), so
-// each download carries the catalog trust gate for its URL: a foreign or
-// local URL is fetched as-is (the operator's own selection), while a trusted
-// catalog URL must stay on the catalog's own origin across redirects.
+// each download carries the catalog trust gate for its URL: every hop,
+// including a redirect destination, must stay on the catalog's own trusted
+// origin — a foreign catalog-derived URL is refused, not fetched as-is (the
+// automatic path never contacts a foreign host; only an explicit operator
+// fetch passes nil).
 func (h *Handler) storeCoverForBook(ctx context.Context, bookID int64, s *BookSnapshot, coverURL string) (string, bool) {
 	if coverURL == "" {
 		return "", false
@@ -1481,14 +1505,16 @@ func (h *Handler) storeCoverForBook(ctx context.Context, bookID int64, s *BookSn
 // cover at the current resolution.
 //
 // Every automatic fetch on this path carries the catalog trust gate
-// (catalogCoverTrustGate): a sourceUrl from a catalog record that points at
-// an arbitrary host is never fetched, so a normal Match save cannot make the
-// server contact an unrelated public service (finding: egress-identity
-// disclosure), and a trusted URL must stay on the catalog's own origin across
-// redirects (the gate propagates through downloadCoverFile's redirect loop).
+// (catalogCoverTrustGate): every hop, including each redirect destination
+// and a catalog-derived foreign URL, must stay on the catalog's own trusted
+// origin, so a normal Match save cannot make the server contact an unrelated
+// public service (finding: egress-identity disclosure; finding: a foreign
+// catalog image was fetched automatically under only the public-HTTPS policy).
 // The gate travels with the URL actually handed to the downloader, so the
 // detail fallback, the no-image backfill branch, and the original fetch are
-// all covered regardless of which branch produced the URL.
+// all covered regardless of which branch produced the URL. An explicit
+// operator fetch (the cover preview, the engine run-time write cover, an
+// uploaded cover) never reaches this path; it passes nil and stays ungated.
 func (h *Handler) storeCoverForBookResolved(ctx context.Context, bookID int64, s *BookSnapshot, book *audiobookdb.Book, release *audiobookdb.Release, persistedURL string) (string, bool) {
 	resolution := audio.CoverResolutionOriginal
 	if h.svc.Processor != nil {
@@ -1857,18 +1883,21 @@ func downloadCoverFile(ctx context.Context, coverURL string, dest string, trustG
 }
 
 // assertCoverDestination validates one cover destination against the
-// automatic-fetch trust policy: the public-address guard runs first (a
-// destination must be public HTTPS before any trust verdict), then the gate
-// (nil = an explicit fetch, no trust restriction).
+// automatic-fetch trust policy. The trust gate runs FIRST: it only needs the
+// hostname (u.Hostname()), not a resolved address, so an out-of-policy
+// destination is refused before any network activity (finding: a redirect
+// destination that the policy already rejects still got a DNS lookup before
+// the gate refused it). The public-address guard then runs for destinations
+// the gate allows: a destination must be public HTTPS before it is dialed.
 func assertCoverDestination(ctx context.Context, u *url.URL, trustGate func(*url.URL) error) (coverHop, error) {
-	hop, err := assertPublicCoverURL(ctx, u)
-	if err != nil {
-		return coverHop{}, err
-	}
 	if trustGate != nil {
 		if err := trustGate(u); err != nil {
 			return coverHop{}, err
 		}
+	}
+	hop, err := assertPublicCoverURL(ctx, u)
+	if err != nil {
+		return coverHop{}, err
 	}
 	return hop, nil
 }

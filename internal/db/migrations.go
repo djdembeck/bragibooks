@@ -510,6 +510,22 @@ ALTER TABLE settings ADD COLUMN cover_resolution TEXT NOT NULL DEFAULT 'original
 CREATE INDEX IF NOT EXISTS idx_books_status_src_path ON books(status, src_path);
 `,
 	},
+	{
+		// v29: the completion index, re-asserted for the both-logged
+		// history. A database that ran BOTH of the previous PR revision's
+		// migrations — the column-only v27 (cover_resolution) and the
+		// column-add v28 — has v27 and v28 in migration_log but no
+		// idx_books_status_src_path, and RunMigrations skips both by name,
+		// so the index would never be created on that upgrade path. This
+		// migration carries the same idempotent CREATE INDEX IF NOT EXISTS
+		// statement, so it runs even when both v27 and v28 are logged;
+		// the histories that already have the index are unaffected
+		// (IF NOT EXISTS makes the statement a no-op there).
+		version: 29,
+		sql: `
+CREATE INDEX IF NOT EXISTS idx_books_status_src_path ON books(status, src_path);
+`,
+	},
 }
 
 // RunMigrations applies all pending schema migrations in order.
