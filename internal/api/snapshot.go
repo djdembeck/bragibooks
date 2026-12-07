@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -414,32 +415,14 @@ func (h *Handler) captureSnapshotUnlocked(ctx context.Context, bookID int64, cha
 	if (changed || existing == nil) && snap.ADBBookID != "" {
 		if book, err := h.getAudiobookDB().GetBook(ctx, snap.ADBBookID, "genres,images"); err == nil && book != nil {
 			snap.Genres = genreTitles(book.Genres)
-			if h.svc.CoversDir != "" {
-				// The artwork the capture stores is the one Match selected
-				// (the book's persisted cover_image_url, which Match fills
-				// from the chosen release's artwork), NOT the first
-				// book-level image: release artwork wins, and falling back
-				// to book.Images[0] would capture a different cover than
-				// the operator saw at Match.
-				selectedURL := coverURL
-				if selectedURL == "" && len(book.Images) > 0 {
-					selectedURL = book.Images[0].URL
-				}
-				if file, ok := h.storeCoverForBook(ctx, bookID, snap, selectedURL); ok {
-					snap.CoverFile = file
-				}
-			}
-			// Subtitle precedence mirrors the engine's documented
-			// resolution: the selected release's own subtitle when present,
-			// then the book's, then the book's disambiguation. The PREVIOUS
-			// release subtitle (retained above for an unchanged selection)
-			// yields only to the RELEASE's OWN subtitle: a GetRelease
-			// failure — or a successful release that carries none — keeps
-			// the retained release-specific subtitle. Only a release without
-			// its own subtitle AND nothing retained falls through to the
-			// book-level fallbacks.
+			// Fetch the selected release's details (chapters + images) so
+			// the cover can resolve to the SAME image Match selected: the
+			// release's artwork wins over the book's, and the cover must be
+			// produced AFTER this fetch so release artwork is available.
+			var release *audiobookdb.Release
 			if snap.ADBReleaseID != "" {
-				if rel, err := h.getAudiobookDB().GetRelease(ctx, snap.ADBReleaseID, "chapterDetail"); err == nil && rel != nil {
+				if rel, rerr := h.getAudiobookDB().GetRelease(ctx, snap.ADBReleaseID, "chapterDetail,images"); rerr == nil && rel != nil {
+					release = rel
 					if rel.ChapterDetail != nil {
 						if chs, ok := chaptersFromADB(rel.ChapterDetail.Chapters); ok {
 							snap.Chapters = chs
@@ -456,8 +439,13 @@ func (h *Handler) captureSnapshotUnlocked(ctx context.Context, bookID int64, cha
 					if own := strings.TrimSpace(rel.Subtitle); own != "" {
 						snap.Subtitle = own
 					}
-				} else if err != nil {
-					log.Printf("snapshot %d: release details unavailable: %v", bookID, err)
+				} else if rerr != nil {
+					log.Printf("snapshot %d: release details unavailable: %v", bookID, rerr)
+				}
+			}
+			if h.svc.CoversDir != "" {
+				if file, ok := h.storeCoverForBookResolved(ctx, bookID, snap, book, release, coverURL); ok {
+					snap.CoverFile = file
 				}
 			}
 			if snap.Subtitle == "" {
@@ -479,11 +467,11 @@ func (h *Handler) captureSnapshotUnlocked(ctx context.Context, bookID int64, cha
 		// the row coverless.
 		if book, err := h.getAudiobookDB().GetBook(ctx, snap.ADBBookID, "genres,images"); err == nil && book != nil {
 			if h.svc.CoversDir != "" {
-				selectedURL := coverURL
-				if selectedURL == "" && len(book.Images) > 0 {
-					selectedURL = book.Images[0].URL
-				}
-				if file, ok := h.storeCoverForBook(ctx, bookID, snap, selectedURL); ok {
+				// No release fetch on this path: the local-only backfill
+				// touches no release-derived field, and the persisted
+				// cover_image_url (what Match selected) resolves the cover
+				// without release artwork.
+				if file, ok := h.storeCoverForBookResolved(ctx, bookID, snap, book, nil, coverURL); ok {
 					snap.CoverFile = file
 				}
 			}
@@ -1206,11 +1194,99 @@ func chaptersFromADB(chs []audiobookdb.Chapter) ([]SnapshotChapter, bool) {
 	return out, len(out) > 0 || len(chs) == 0
 }
 
-// storeCoverForBook downloads the selected book's primary cover (already
-// fetched by the caller, reusing one GetBook) into the covers directory
-// under a CAPTURE-SPECIFIC immutable filename and returns it. It returns
-// false (and logs) when there is no cover or the download fails; a capture
-// must never hard-fail on artwork.
+// adbDerivativeSuffix matches an existing AudiobookDB derivative suffix on
+// a cover URL (`/small.jpg`, `/medium.webp`, ...). It mirrors the frontend's
+// ADB_COVER_RE so a stored derivative key can be reduced to its base key
+// before a different derivative is appended.
+var adbDerivativeSuffix = regexp.MustCompile(`/(small|medium|large|detail)\.(jpg|jpeg|png|webp)$`)
+
+// adbBaseKeyMatches a content-addressed base key (a long hex run) so a bare
+// key is recognized as derivative-ready before a suffix is appended.
+var adbBaseKey = regexp.MustCompile(`/[a-f0-9]{16,}$`)
+
+// coverDerivativeURL returns the AudiobookDB derivative URL for the requested
+// size. An empty size (or "original") returns the base key unchanged. A
+// derivative-ready key (a bare base key or an already-sized derivative) gets
+// the suffix swapped in; a foreign absolute URL passes through untouched (it
+// is not an AudiobookDB key, so appending a suffix would produce a dead path).
+func coverDerivativeURL(baseKey, size string) string {
+	if baseKey == "" || size == "" || size == audio.CoverResolutionOriginal {
+		return baseKey
+	}
+	if !adbBaseKey.MatchString(baseKey) && !adbDerivativeSuffix.MatchString(baseKey) {
+		// A local asset or foreign absolute URL: render as-is.
+		return baseKey
+	}
+	return adbDerivativeSuffix.ReplaceAllString(baseKey, "") + "/" + size + ".jpg"
+}
+
+// resolveSelectedImage resolves the image Match selected. The persisted
+// derivative URL (what Match stored) is PRIMARY: when it can be reduced to
+// a base key, the exact catalog image it names is used, so the displayed
+// selection and the fetch source are the same image. Only when the persisted
+// URL is empty or matches no catalog image do the release's and the book's
+// images fall in (release artwork winning over book artwork). When no
+// catalog image matches at all, the persisted URL is returned as-is (a
+// direct or foreign URL passes through).
+func resolveSelectedImage(book *audiobookdb.Book, release *audiobookdb.Release, persistedURL string) *audiobookdb.Image {
+	pick := func(images []audiobookdb.Image) *audiobookdb.Image {
+		if len(images) == 0 {
+			return nil
+		}
+		// Largest image that isn't absurdly huge (<=1200px), else the first.
+		sorted := make([]audiobookdb.Image, len(images))
+		copy(sorted, images)
+		slices.SortStableFunc(sorted, func(a, b audiobookdb.Image) int { return b.Width - a.Width })
+		for _, img := range sorted {
+			if img.Width <= 1200 {
+				return &img
+			}
+		}
+		return &sorted[0]
+	}
+	// The persisted URL is the operator's selection: match it back to a
+	// catalog image first (release artwork, then book artwork), so the exact
+	// image Match stored is used. When it matches NOTHING, the persisted URL
+	// itself is the fetch source (a direct or foreign URL passes through) —
+	// falling back to book-level images here would capture a different cover
+	// than the operator saw at Match.
+	if persistedURL != "" {
+		base := adbDerivativeSuffix.ReplaceAllString(persistedURL, "")
+		if release != nil {
+			for _, img := range release.Images {
+				if img.URL == persistedURL || img.URL == base {
+					return &img
+				}
+			}
+		}
+		if book != nil {
+			for _, img := range book.Images {
+				if img.URL == persistedURL || img.URL == base {
+					return &img
+				}
+			}
+		}
+		return nil
+	}
+	// No persisted URL: the selection falls back to the release's images,
+	// then the book's.
+	if release != nil {
+		if img := pick(release.Images); img != nil {
+			return img
+		}
+	}
+	if book != nil {
+		if img := pick(book.Images); img != nil {
+			return img
+		}
+	}
+	return nil
+}
+
+// storeCoverForBook downloads the selected book's cover at the configured
+// resolution into the covers directory under a CAPTURE-SPECIFIC immutable
+// filename and returns it. It returns false (and logs) when there is no
+// cover or the download fails; a capture must never hard-fail on artwork.
 //
 // The name is unique per capture (<bookID>-<unixnano>.jpg): a later capture
 // — success or failure — can never overwrite or delete the file the book's
@@ -1218,7 +1294,7 @@ func chaptersFromADB(chs []audiobookdb.Chapter) ([]SnapshotChapter, bool) {
 // "<bookID>-snapshot.jpg" name did (finding: a failed later download
 // removed the file an earlier queued job's snapshot named). Failed
 // captures only ever remove their own new, not-yet-referenced file.
-// Covers superseded by a new capture are pruned opportunistically in
+// Covers superseded by a new capture are pruned opportunistively in
 // upsertSnapshot (only files no queued/running job references).
 func (h *Handler) storeCoverForBook(ctx context.Context, bookID int64, s *BookSnapshot, coverURL string) (string, bool) {
 	if coverURL == "" {
@@ -1234,6 +1310,64 @@ func (h *Handler) storeCoverForBook(ctx context.Context, bookID int64, s *BookSn
 		return "", false
 	}
 	return name, true
+}
+
+// storeCoverForBookResolved resolves the SAME image Match selected (the
+// persisted derivative key matched back to a catalog image, release artwork
+// winning over book artwork) and downloads it at the configured cover
+// resolution. It is the capture path's cover producer: the resolution comes
+// from the live setting, so a re-Match or a metadata re-save re-produces the
+// cover at the current resolution.
+func (h *Handler) storeCoverForBookResolved(ctx context.Context, bookID int64, s *BookSnapshot, book *audiobookdb.Book, release *audiobookdb.Release, persistedURL string) (string, bool) {
+	resolution := audio.CoverResolutionOriginal
+	if h.svc.Processor != nil {
+		if r, rerr := audio.NormalizeCoverResolution(h.svc.Processor.CoverResolutionSetting()); rerr == nil {
+			resolution = r
+		}
+	}
+	img := resolveSelectedImage(book, release, persistedURL)
+	if img == nil {
+		// No catalog image to resolve: the persisted URL itself (a direct
+		// or foreign URL) is the fetch source. A derivative request only
+		// applies to a catalog key, so a non-original resolution on a
+		// foreign URL falls back to the original.
+		if resolution != audio.CoverResolutionOriginal {
+			log.Printf("snapshot %d: cover resolution %q applies to catalog keys only; fetching the persisted URL as-is", bookID, resolution)
+		}
+		return h.storeCoverForBook(ctx, bookID, s, persistedURL)
+	}
+	sourceURL := persistedURL
+	if resolution == audio.CoverResolutionOriginal {
+		// The full-resolution original: prefer the image's sourceUrl, falling
+		// back to its base key (which the catalog serves as the original when
+		// no derivative is requested) or the persisted URL.
+		if img.SourceURL != "" {
+			sourceURL = img.SourceURL
+		} else if img.URL != "" {
+			sourceURL = img.URL
+		}
+	} else {
+		sourceURL = coverDerivativeURL(img.URL, resolution)
+	}
+	if sourceURL == "" {
+		return "", false
+	}
+	if file, ok := h.storeCoverForBook(ctx, bookID, s, sourceURL); ok {
+		return file, true
+	}
+	// The original fetch failed (a full-resolution original can exceed the
+	// engine's 5 MiB limit, or the sourceUrl can be unavailable). Degrade to
+	// the largest derivative so a book never goes coverless from an
+	// oversized original; log the fallback.
+	if resolution == audio.CoverResolutionOriginal {
+		if detail := coverDerivativeURL(img.URL, audio.CoverResolutionDetail); detail != "" && detail != sourceURL {
+			log.Printf("snapshot %d: original cover unavailable, degrading to the detail derivative", bookID)
+			if file, ok := h.storeCoverForBook(ctx, bookID, s, detail); ok {
+				return file, true
+			}
+		}
+	}
+	return "", false
 }
 
 // coverDownloadTimeout bounds a snapshot cover fetch so a slow catalog does

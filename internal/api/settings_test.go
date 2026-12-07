@@ -59,6 +59,7 @@ func newSettingsTestDB(t *testing.T) *sql.DB {
 			metadata_upstream_only TEXT NOT NULL DEFAULT '',
 			metadata_extra_atoms TEXT NOT NULL DEFAULT '',
 			file_mode TEXT NOT NULL DEFAULT 'copy',
+			cover_resolution TEXT NOT NULL DEFAULT 'original',
 			created_at TEXT DEFAULT (datetime('now')),
 			updated_at TEXT DEFAULT (datetime('now'))
 		)`); err != nil {

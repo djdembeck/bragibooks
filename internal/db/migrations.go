@@ -471,6 +471,18 @@ UPDATE book_snapshots SET publisher = COALESCE((SELECT publisher FROM books WHER
 ALTER TABLE books ADD COLUMN upstream_override INTEGER;
 `,
 	},
+	{
+		// v27: the catalog cover resolution. cover_resolution selects the
+		// resolution of the catalog cover embedded into the output:
+		// "original" (default) embeds the full-resolution AudiobookDB
+		// original; "detail"/"large"/"medium"/"small" embed the matching
+		// derivative. It is a capture-time property of the stored cover
+		// file, not a queue-time freeze.
+		version: 27,
+		sql: `
+ALTER TABLE settings ADD COLUMN cover_resolution TEXT NOT NULL DEFAULT 'original';
+`,
+	},
 }
 
 // RunMigrations applies all pending schema migrations in order.
