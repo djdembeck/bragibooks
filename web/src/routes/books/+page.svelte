@@ -3,7 +3,7 @@
 	import { goto } from '$app/navigation';
 	import { page as pageStore } from '$app/state';
 	import type { BooksListResponse, BookWithPeople, JobsListResponse, OutputProfile, OutputProfilesResponse, ProcessingResponse } from '#lib/types.js';
-	import { PageHeader, StatusBadge, Skeleton, EmptyState, Alert, ErrorDetail, Button, CoverArt, OutputProfileSelector, Modal } from '#lib/components/index.js';
+	import { PageHeader, StatusBadge, Skeleton, EmptyState, Alert, ErrorDetail, Button, CoverArt, OutputProfileSelector, RemoveBooksDialog } from '#lib/components/index.js';
 	import { formatRuntime } from '#lib/types.js';
 	import { delayedLoad, type DelayedLoadState } from '#lib/delayedLoad.svelte.js';
 	import { toCleanedError, type CleanedAdbError } from '#lib/adbError.js';
@@ -71,6 +71,11 @@
 	// them. The server refuses such a delete anyway (409); excluding them here
 	// keeps the confirmation list honest instead of failing mid-loop.
 	let removeSkipped = $state<BookWithPeople[]>([]);
+	// Monotonic identity of the CURRENT openRemoveConfirm() invocation: every
+	// async continuation checks it before touching the dialog, its list, or
+	// the loading flag, so a superseded request is a no-op instead of closing
+	// or clearing the dialog a newer invocation just opened.
+	let removeRequestSeq = 0;
 	let profiles = $state<OutputProfile[]>([]);
 	let profilesError = $state<string | null>(null);
 	// null = "Global settings"; set only when the user picks a saved profile.
@@ -219,6 +224,15 @@
 		selection.clear();
 		bulkError = null;
 		selectedProfileId = null; // The batch it applied to no longer exists.
+		// The criteria changed: close any removal confirmation and discard
+		// its list, even one that is still resolving (removeListLoading) or
+		// one that survived a partial failure while loadBooks() was pending.
+		// A list whose criteria no longer holds must never be confirmable.
+		if (confirmRemoveOpen || removeListLoading) {
+			confirmRemoveOpen = false;
+			removeList = [];
+			removeSkipped = [];
+		}
 	}
 
 	// Count of selected books across the WHOLE matching set (not just the
@@ -403,6 +417,18 @@
 	async function openRemoveConfirm() {
 		const ids = effectiveSelectedIds();
 		if (ids.length === 0) return;
+		// The criteria generation the confirmation list is captured under:
+		// a criteria change mid-fetch bumps criteriaGen and clears the
+		// selection, so the resolved list belongs to the old criteria and
+		// must be discarded instead of being confirmable against the NEW
+		// generation.
+		const requestedGen = criteriaGen;
+		// This invocation's identity: a second Remove click (or an alert
+		// Retry while a confirmation list is still resolving) supersedes it —
+		// every continuation below checks removeRequestSeq before mutating
+		// the dialog, the list, the error, or the loading flag, so only the
+		// LATEST invocation may write them and an older request is a no-op.
+		const requestSeq = ++removeRequestSeq;
 		confirmRemoveOpen = true;
 		removeListLoading = true;
 		removeList = [];
@@ -431,6 +457,21 @@
 			// Full batch rows are fetched on demand, not here.
 			const activeJobs = await get<JobsListResponse>('/jobs?limit=1');
 			const { resolved, skipped } = partitionForRemoval(ids.map((id) => known.get(id)!), activeJobs.jobs);
+			// A stale request (a newer confirmation superseded this one) must
+			// not touch the dialog, its list, or the loading state a newer
+			// invocation owns.
+			if (requestSeq !== removeRequestSeq) return;
+			// A criteria change landed while the list was resolving (the
+			// fetches above awaited): the list belongs to the old criteria,
+			// so discard it — clearSelection() already closed the dialog and
+			// dropped the selection. Never confirm a list whose criteria no
+			// longer holds.
+			if (criteriaGen !== requestedGen) {
+				confirmRemoveOpen = false;
+				removeList = [];
+				removeSkipped = [];
+				return;
+			}
 			removeSkipped = skipped;
 			removeList = resolved;
 			if (removeList.length === 0 && skipped.length > 0) {
@@ -446,13 +487,24 @@
 				bulkErrorAction = 'confirm';
 			}
 		} catch (e) {
+			// A superseded request must not close the dialog or set the error
+			// a newer invocation owns.
+			if (requestSeq !== removeRequestSeq) return;
+			// Same criteria-mismatch guard as the success path: a stale
+			// rejection (the dialog was already cancelled/dismissed and the
+			// criteria changed) must not close anything or overwrite the
+			// current error/action — the user's in-flight operation on the
+			// new selection owns the surface.
+			if (criteriaGen !== requestedGen) return;
 			confirmRemoveOpen = false;
 			bulkError = toCleanedError(e);
 			// Nothing was deleted — Retry rebuilds the confirmation list
 			// (openRemoveConfirm), not the deletion loop.
 			bulkErrorAction = 'confirm';
 		} finally {
-			removeListLoading = false;
+			// Only the CURRENT invocation may clear the loading flag: an
+			// older request's finally must not drop the newer one's spinner.
+			if (requestSeq === removeRequestSeq) removeListLoading = false;
 		}
 	}
 
@@ -493,8 +545,19 @@
 				bulkProgress = done;
 				selection.pruneSelectionId(book.id);
 			}
-			confirmRemoveOpen = false;
-			removeList = failed ? survivors : [];
+			// A partial failure keeps the dialog open with the survivors
+			// listed and the failure shown inside it (the shared-dialog
+			// contract both callers use); a full success closes it. A stale
+			// criteria generation closes it and discards the stale survivor
+			// list — the criteria change already reloaded the catalog, so the
+			// dialog must not offer the previous list for confirmation.
+			if (stale || criteriaGen !== requestedGen) {
+				confirmRemoveOpen = false;
+				removeList = [];
+			} else {
+				confirmRemoveOpen = failed !== null;
+				removeList = failed ? survivors : [];
+			}
 			removeSkipped = [];
 			if (!stale && criteriaGen === requestedGen) {
 				// The list response still shows the deleted rows: pull the
@@ -519,11 +582,22 @@
 	// Alert Retry dispatch: re-run the operation that produced the error. The
 	// routing decision (clear vs. which handler) is pure — see
 	// bulkErrorRetryDispatch — so the regression (a failed select-all must take
-	// over a prior requeue's error) is testable without the page.
+	// over a prior requeue's error) is testable without the page. Removal is
+	// confirm-gated: a failed remove leaves the survivors listed for a Retry,
+	// so its Retry reopens the confirmation dialog instead of deleting
+	// without confirming again.
 	function onBulkErrorRetry() {
 		const dispatch = bulkErrorRetryDispatch(bulkErrorAction, effectiveSelectedIds().length);
 		if (dispatch === 'clear') {
 			bulkError = null;
+			return;
+		}
+		if (dispatch === 'remove') {
+			if (removeList.length === 0) {
+				bulkError = null;
+				return;
+			}
+			confirmRemoveOpen = true;
 			return;
 		}
 		const handlers: Record<BulkErrorAction, () => void> = {
@@ -750,46 +824,15 @@
 </div>
 
 <!-- ── Removal confirmation ──────────────────────────────────── -->
-<Modal
+<RemoveBooksDialog
 	bind:open={confirmRemoveOpen}
-	title="Remove books"
-	closeDisabled={bulkActing === 'remove'}
-	beforeClose={() => bulkActing !== 'remove'}
->
-	<p class="text-sm text-[var(--text-secondary)]">
-		{removeList.length} book{removeList.length === 1 ? '' : 's'} will be removed from the library.
-		Files on disk are not touched.
-	</p>
-	{#if removeSkipped.length > 0}
-		<p class="mt-2 text-sm text-[var(--text-muted)]">
-			{removeSkipped.length} selected book{removeSkipped.length === 1 ? ' is' : 's are'} skipped — a queued or running
-			processing job owns {removeSkipped.length === 1 ? 'it' : 'them'}. Cancel the job first to remove the book.
-		</p>
-	{/if}
-	{#if removeListLoading}
-		<p class="mt-3 text-sm text-[var(--text-muted)]">Loading the list…</p>
-	{:else if removeList.length > 0}
-		<ul class="mt-3 max-h-72 overflow-y-auto rounded-sm border border-[var(--border-subtle)]" aria-label="Books to remove">
-			{#each removeList as book (book.id)}
-				<li class="border-b border-[var(--border-subtle)] px-3 py-2 last:border-b-0">
-					<p class="truncate text-sm" title={book.title}>{book.title}</p>
-					<p class="truncate text-xs text-[var(--text-muted)]">
-						{book.authors.map((a) => a.name).join(', ') || 'Unknown author'}
-						{#if book.series} · {book.series}{/if}
-					</p>
-				</li>
-			{/each}
-		</ul>
-	{/if}
-	{#snippet footer()}
-		<div class="flex items-center gap-2">
-			<Button variant="ghost" disabled={bulkActing === 'remove'} onclick={() => (confirmRemoveOpen = false)}>Cancel</Button>
-			<Button variant="danger" loading={bulkActing === 'remove'} disabled={removeListLoading || removeList.length === 0} onclick={bulkRemove}>
-				Remove {removeList.length || selectedCount} {removeList.length === 1 ? 'book' : 'books'}
-			</Button>
-		</div>
-	{/snippet}
-</Modal>
+	books={removeList}
+	skipped={removeSkipped}
+	loading={removeListLoading}
+	busy={bulkActing === 'remove'}
+	error={confirmRemoveOpen && bulkErrorAction === 'remove' ? bulkError?.message : null}
+	onconfirm={bulkRemove}
+/>
 
 <!-- ── Catalog list ──────────────────────────────────────────── -->
 {#if response && !dl.showSkeleton}
