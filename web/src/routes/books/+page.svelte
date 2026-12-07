@@ -71,6 +71,11 @@
 	// them. The server refuses such a delete anyway (409); excluding them here
 	// keeps the confirmation list honest instead of failing mid-loop.
 	let removeSkipped = $state<BookWithPeople[]>([]);
+	// Monotonic identity of the CURRENT openRemoveConfirm() invocation: every
+	// async continuation checks it before touching the dialog, its list, or
+	// the loading flag, so a superseded request is a no-op instead of closing
+	// or clearing the dialog a newer invocation just opened.
+	let removeRequestSeq = 0;
 	let profiles = $state<OutputProfile[]>([]);
 	let profilesError = $state<string | null>(null);
 	// null = "Global settings"; set only when the user picks a saved profile.
@@ -418,6 +423,12 @@
 		// must be discarded instead of being confirmable against the NEW
 		// generation.
 		const requestedGen = criteriaGen;
+		// This invocation's identity: a second Remove click (or an alert
+		// Retry while a confirmation list is still resolving) supersedes it —
+		// every continuation below checks removeRequestSeq before mutating
+		// the dialog, the list, the error, or the loading flag, so only the
+		// LATEST invocation may write them and an older request is a no-op.
+		const requestSeq = ++removeRequestSeq;
 		confirmRemoveOpen = true;
 		removeListLoading = true;
 		removeList = [];
@@ -446,6 +457,10 @@
 			// Full batch rows are fetched on demand, not here.
 			const activeJobs = await get<JobsListResponse>('/jobs?limit=1');
 			const { resolved, skipped } = partitionForRemoval(ids.map((id) => known.get(id)!), activeJobs.jobs);
+			// A stale request (a newer confirmation superseded this one) must
+			// not touch the dialog, its list, or the loading state a newer
+			// invocation owns.
+			if (requestSeq !== removeRequestSeq) return;
 			// A criteria change landed while the list was resolving (the
 			// fetches above awaited): the list belongs to the old criteria,
 			// so discard it — clearSelection() already closed the dialog and
@@ -472,13 +487,18 @@
 				bulkErrorAction = 'confirm';
 			}
 		} catch (e) {
+			// A superseded request must not close the dialog or set the error
+			// a newer invocation owns.
+			if (requestSeq !== removeRequestSeq) return;
 			confirmRemoveOpen = false;
 			bulkError = toCleanedError(e);
 			// Nothing was deleted — Retry rebuilds the confirmation list
 			// (openRemoveConfirm), not the deletion loop.
 			bulkErrorAction = 'confirm';
 		} finally {
-			removeListLoading = false;
+			// Only the CURRENT invocation may clear the loading flag: an
+			// older request's finally must not drop the newer one's spinner.
+			if (requestSeq === removeRequestSeq) removeListLoading = false;
 		}
 	}
 

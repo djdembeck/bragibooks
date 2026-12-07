@@ -494,4 +494,56 @@ describe('books bulk operations under a mid-batch criteria change', () => {
 		// for the /process target (the stale post-fetch guard).
 		expect(gotoMock.mock.calls.map((c) => c[0])).not.toContain('/process');
 	});
+
+	it('remove: a superseded confirmation is a no-op when it resolves', async () => {
+		// Regression for the stale-confirmation hazard: the Remove button
+		// stays enabled while a confirmation list is resolving, so a second
+		// click opens a NEW confirmation. When the FIRST (now stale) request
+		// resolves — its criteria-mismatch close is gated on the request
+		// identity — it must NOT touch the dialog, its list, its error, or
+		// the loading state the NEW request owns. The first request is a
+		// no-op on all three paths.
+		await mountPage();
+		await selectAllRows();
+		// Each confirmation's active-jobs fetch is held on its own gate, so
+		// resolving the FIRST gate never resumes the second request.
+		const gate1 = Promise.withResolvers<{ jobs: [] }>();
+		const gate2 = Promise.withResolvers<{ jobs: [] }>();
+		let jobsCall = 0;
+		getMock.mockImplementation((path: string) => {
+			if (path === '/jobs?limit=1') return ++jobsCall === 1 ? gate1.promise : gate2.promise;
+			if (path.startsWith('/books?')) return listResponse();
+			if (path === '/output-profiles') return { profiles: [] };
+			return {};
+		});
+
+		bulkButton('Remove').click(); // request 1 opens the dialog
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(target.querySelector('[role="dialog"]')).not.toBeNull();
+
+		await changeFilter(); // criteria change: closes the dialog, bumps criteriaGen
+		await selectAllRows();
+		// The criteria change's own reload re-runs the catalog GET, so the
+		// second confirmation sees the new list response (books 1–3).
+		bulkButton('Remove').click(); // request 2 opens the dialog again
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(target.querySelector('[role="dialog"]')).not.toBeNull();
+		expect(target.textContent).toContain('Loading the list…');
+
+		// Request 1 resolves — its criteria mismatch must be a no-op: the
+		// dialog stays open with the loading state intact (request 2 is
+		// still pending on its own gate, so its loading state must survive).
+		gate1.resolve({ jobs: [] });
+		await Promise.resolve();
+		await Promise.resolve();
+		await Promise.resolve();
+		await Promise.resolve();
+
+		const dialog = target.querySelector('[role="dialog"]');
+		expect(dialog).not.toBeNull();
+		expect(dialog!.textContent).toContain('Loading the list…');
+		expect(dialog!.querySelector('[role="alert"]')).toBeNull();
+	});
 });
