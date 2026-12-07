@@ -6,11 +6,13 @@
 	let {
 		children,
 		actions,
-		onretry
+		onretry,
+		retryDisabled = false
 	}: {
 		children: Snippet;
 		actions?: Snippet;
 		onretry?: () => void;
+		retryDisabled?: boolean;
 	} = $props();
 </script>
 
@@ -20,6 +22,6 @@
 		{@render actions()}
 	{/if}
 	{#if onretry}
-		<button class="alert-retry" onclick={onretry}>Retry</button>
+		<button class="alert-retry" disabled={retryDisabled} onclick={onretry}>Retry</button>
 	{/if}
 </div>

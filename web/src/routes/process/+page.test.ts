@@ -1475,6 +1475,73 @@ describe('queue page ready-row actions', () => {
 		);
 		expect(delMock.mock.calls.map((c) => c[0])).toEqual(['/books/1', '/books/1']);
 	});
+
+	it('blocks the row-action Retry while a queue mutation is in flight', async () => {
+		// The queueBusy guard serializes every queue mutation. After a
+		// failed Unqueue the error alert's Retry is the one entry point that
+		// could fire a PUT /books/{id} while a POST /process is in flight —
+		// the exact overlap the guard forbids. This test drives that overlap:
+		// fail an Unqueue (the alert appears), select the book, start a batch
+		// (POST /process in flight), and assert the Retry is blocked while
+		// the mutation runs.
+		const readyBooks = [{ ...bookFixture(1), status: 'matched' }];
+		const { promise: postGate, resolve: resolvePost } = Promise.withResolvers<{
+			jobs: ProcessingJob[];
+			batch_id: string;
+		}>();
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				if (path.includes('status=matched')) return { books: readyBooks, total: 1, page: 0, limit: 100 };
+				return { books: [], total: 0, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/output-profiles')) return { profiles: [] };
+			if (path.startsWith('/jobs')) return { jobs: [], batch: null };
+			if (path.startsWith('/books/')) return bookFixture(Number(path.split('/').pop()));
+			return {};
+		});
+		postMock.mockImplementation((_path: string, _body: unknown) => postGate);
+		component = mount(ProcessPage, { target });
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		// Fail the row Unqueue so the error alert (with its Retry) appears.
+		putMock.mockRejectedValueOnce(new Error('server refused'));
+		findButton('Unqueue').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.alert-retry')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+		// The alert is live while the queue is idle.
+		expect((target.querySelector('.alert-retry') as HTMLButtonElement).disabled).toBe(false);
+
+		// Select the book and start a batch: POST /process is now in flight.
+		const checkbox = target.querySelector('.queue-check input') as HTMLInputElement;
+		checkbox.click();
+		flushSync();
+		findButton('Start processing').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(postMock).toHaveBeenCalled();
+			},
+			{ timeout: 4000 }
+		);
+
+		// While the POST is in flight the Retry is blocked, so a click can
+		// never issue the PUT /books/{id} that would race the batch.
+		expect((target.querySelector('.alert-retry') as HTMLButtonElement).disabled).toBe(true);
+		// Let the POST settle so the test tears down cleanly.
+		resolvePost({ jobs: [], batch_id: 'req-guard' });
+		await postGate;
+	});
 });
 
 describe('queue page bulk bar', () => {

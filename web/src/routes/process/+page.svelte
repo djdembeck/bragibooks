@@ -731,6 +731,12 @@
 	 *  Books' onBulkErrorRetry does). A stale error with no targets left is
 	 *  cleared. */
 	function retryRowAction() {
+		// The retry re-runs a queue mutation, so it must respect the same
+		// serialization the other entry points do: a retry must never fire a
+		// PUT /books/{id} while a POST /process (or another mutation) is in
+		// flight. Guard before clearing the targets so they survive a busy
+		// click and the operator can retry once the queue settles.
+		if (queueBusy) return;
 		const action = rowErrorAction;
 		const targets = rowErrorTargets;
 		rowActionError = null;
@@ -1274,7 +1280,7 @@
 	</header>
 
 	{#if rowActionError}
-		<Alert variant="error" onretry={retryRowAction}>{rowActionError.message}<ErrorDetail raw={rowActionError.raw} needsSettings={rowActionError.needsSettings} /></Alert>
+		<Alert variant="error" onretry={retryRowAction} retryDisabled={queueBusy}>{rowActionError.message}<ErrorDetail raw={rowActionError.raw} needsSettings={rowActionError.needsSettings} /></Alert>
 	{/if}
 	{#if dl.error}
 		<Alert variant="error" onretry={load}>{dl.error.message}<ErrorDetail raw={dl.error.raw} needsSettings={dl.error.needsSettings} /></Alert>
