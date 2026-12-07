@@ -110,11 +110,18 @@ type PersonRef struct {
 }
 
 // Image represents a cover image or other media asset.
+//
+// URL is the content-addressed base key: fetching it alone returns 404. A
+// derivative is fetched by appending a size suffix (`/small.jpg` 192px,
+// `/medium.jpg` 384px, `/large.jpg` 768px, `/detail.jpg` 1200px, each also
+// `.webp`). SourceUrl is the full-resolution original when the catalog
+// carries one; it is empty when the record has no original.
 type Image struct {
-	ID     string `json:"id"`
-	URL    string `json:"url"`
-	Width  int    `json:"width"`
-	Height int    `json:"height"`
+	ID        string `json:"id"`
+	URL       string `json:"url"`
+	Width     int    `json:"width"`
+	Height    int    `json:"height"`
+	SourceURL string `json:"sourceUrl,omitempty"`
 }
 
 // IdTitle is a lightweight reference with an ID and title.

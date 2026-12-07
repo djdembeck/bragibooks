@@ -60,6 +60,7 @@ func newSettingsTestDB(t *testing.T) *sql.DB {
 			metadata_upstream_only TEXT NOT NULL DEFAULT '',
 			metadata_extra_atoms TEXT NOT NULL DEFAULT '',
 			file_mode TEXT NOT NULL DEFAULT 'copy',
+			cover_resolution TEXT NOT NULL DEFAULT 'original',
 			created_at TEXT DEFAULT (datetime('now')),
 			updated_at TEXT DEFAULT (datetime('now'))
 		)`); err != nil {
@@ -321,6 +322,62 @@ func TestSettingsAPIEndpointStateAbortsOnUnreadableRow(t *testing.T) {
 	code, got := settingsRoundTrip(t, h, http.MethodPost, "/api/settings/api-endpoint/regenerate")
 	if code != http.StatusInternalServerError {
 		t.Fatalf("regenerate with an unreadable row = %d, want 500 (%v)", code, got)
+	}
+}
+
+// TestSettingsAPIEndpointStateRollbackKeepsPinnedCoverResolution guards the
+// ROLLBACK branch of the pin freeze (settings.go: the cover-resolution pin
+// frozen on the rollback snapshot): the endpoint-state flow writes the whole
+// row, then rewrites it from the pre-write snapshot when the YAML flag write
+// fails. That rollback snapshot is the LIVE config, which carries the
+// re-asserted PROCESSING_COVER_RESOLUTION pin — so without freezing the pin
+// on the rollback copy too, the failed flow would persist the deployment
+// pin's value into the durable row and overwrite the operator's stored cover
+// preference (the same leak the forward write's freeze exists to prevent).
+//
+// The live config must still report the pin afterwards: the rollback keeps
+// the process on the previous state and must not swap, and the pin governs
+// the live value regardless of what the row holds.
+func TestSettingsAPIEndpointStateRollbackKeepsPinnedCoverResolution(t *testing.T) {
+	t.Setenv("PROCESSING_COVER_RESOLUTION", "detail")
+	db := newSettingsTestDB(t)
+	h := newSettingsTestService(t, db)
+
+	const stored = "large"
+	seededKey := "bk_" + strings.Repeat("cd", 32)
+	if _, err := db.Exec(
+		"INSERT INTO settings (id, api_enabled, api_key_digest, cover_resolution) VALUES (1, 1, ?, ?)",
+		keyDigestOf(seededKey), stored,
+	); err != nil {
+		t.Fatal(err)
+	}
+	// The live config carries the pin's value: the contaminated copy the
+	// rollback snapshot is taken from.
+	cfg := *h.svc.Config.Config()
+	cfg.Processing.CoverResolution = "detail"
+	h.svc.Config.Store(&cfg)
+	h.svc.Config.SetAPIEndpointState(true, keyDigestOf(seededKey))
+
+	// Point the save target at a directory so the YAML write fails and the
+	// DB rollback runs (the same fault the saved-key rollback tests use).
+	h.svc.Config.SetConfigPath(t.TempDir())
+
+	code, got := settingsRoundTrip(t, h, http.MethodPost, "/api/settings/api-endpoint/regenerate")
+	if code != http.StatusInternalServerError {
+		t.Fatalf("regenerate with a failed YAML write = %d, want 500 (%v)", code, got)
+	}
+
+	var coverRes string
+	if err := db.QueryRow("SELECT cover_resolution FROM settings WHERE id = 1").Scan(&coverRes); err != nil {
+		t.Fatal(err)
+	}
+	if coverRes != stored {
+		t.Errorf("cover_resolution after the rollback = %q, want the stored %q (the pin must not ride into the row through the rollback snapshot)", coverRes, stored)
+	}
+	// The live process keeps the pinned value: a failed flow swaps nothing,
+	// and the pin outranks the store.
+	if got := h.svc.Config.Config().Processing.CoverResolution; got != "detail" {
+		t.Errorf("live cover_resolution = %q, want the environment override %q", got, "detail")
 	}
 }
 
@@ -829,6 +886,41 @@ func TestUpdateSettingsDoesNotPersistFileModeEnvironmentOverride(t *testing.T) {
 		t.Fatalf("read saved config: %v", err)
 	} else if strings.Contains(string(data), "file_mode") {
 		t.Errorf("saved YAML contains an environment-managed file_mode: %s", data)
+	}
+}
+
+func TestUpdateSettingsDoesNotPersistCoverResolutionEnvironmentOverride(t *testing.T) {
+	t.Setenv("PROCESSING_COVER_RESOLUTION", "detail")
+	h := newTestSettingsHandler(t)
+	if _, err := h.svc.DB.Exec("INSERT INTO settings (id, cover_resolution) VALUES (1, 'original')"); err != nil {
+		t.Fatalf("seed settings row: %v", err)
+	}
+	cfg := *h.svc.Config.Config()
+	cfg.Processing.CoverResolution = "detail"
+	h.svc.Config.Store(&cfg)
+
+	status, settings := settingsRoundTrip(t, h, http.MethodGet, "/api/settings")
+	if status != http.StatusOK || settings["cover_resolution"] != "detail" || settings["cover_resolution_pinned"] != true {
+		t.Fatalf("GET cover pin = %v, status %d; want detail pinned", settings, status)
+	}
+	rec := doPutSettings(t, h, `{"region":"ca","cover_resolution":"detail"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT unrelated setting: status = %d, want 200 (body %s)", rec.Code, rec.Body.String())
+	}
+	var stored string
+	if err := h.svc.DB.QueryRow("SELECT cover_resolution FROM settings WHERE id = 1").Scan(&stored); err != nil {
+		t.Fatalf("read settings cover_resolution: %v", err)
+	}
+	if stored != "original" {
+		t.Errorf("stored cover_resolution = %q, want the saved original preference", stored)
+	}
+	if got := h.svc.Config.Config().Processing.CoverResolution; got != "detail" {
+		t.Errorf("live cover_resolution = %q, want the environment override", got)
+	}
+	if data, err := os.ReadFile(h.svc.Config.ConfigPath()); err != nil {
+		t.Fatalf("read saved config: %v", err)
+	} else if strings.Contains(string(data), "cover_resolution") {
+		t.Errorf("saved YAML contains an environment-managed cover_resolution: %s", data)
 	}
 }
 

@@ -1084,7 +1084,7 @@ func TestCoverFetchErrorRedactsPathQueryAndCredentials(t *testing.T) {
 	t.Cleanup(func() { coverDialContext = oldDial })
 
 	credURL := "https://user:pass@example.com/path?token=abc"
-	err := downloadCoverFile(context.Background(), credURL, filepath.Join(t.TempDir(), "cover.jpg"))
+	err := downloadCoverFile(context.Background(), credURL, filepath.Join(t.TempDir(), "cover.jpg"), nil)
 	if err == nil {
 		t.Fatal("downloadCoverFile = nil; want a fetch failure (the dial is stubbed to refuse)")
 	}

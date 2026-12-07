@@ -280,6 +280,10 @@ export interface Settings {
 	file_mode?: string;
 	/** True while PROCESSING_FILE_MODE sets the deployment mode. */
 	file_mode_pinned?: boolean;
+	/** Catalog cover resolution: original | detail | large | medium | small. */
+	cover_resolution?: string;
+	/** True while PROCESSING_COVER_RESOLUTION sets the deployment resolution. */
+	cover_resolution_pinned?: boolean;
 	/** Stored profiles the current engine rejects (empty when clean). The
 	 *  Settings page renders this as a fixable list. */
 	invalid_output_profiles?: InvalidOutputProfile[];
