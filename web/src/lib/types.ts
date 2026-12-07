@@ -233,9 +233,10 @@ export interface Settings {
 	audiobookdb_api_key_set?: boolean;
 	audiobookdb_api_key_env_managed?: boolean;
 	audiobookdb_api_key_status?: AudiobookDBAPIKeyStatus | null;
-	/** Non-secret key-identity signal (a hash of the key and endpoint).
-	 *  Distinct whenever a save built a new client with a different key or
-	 *  target; paired with _changed so a stale tab can clear its verdict. */
+	/** Non-secret key-identity signal (an opaque per-client token, never
+	 *  derived from the key). Distinct whenever a save built a new client
+	 *  with a different key or target; paired with _changed so a stale tab
+	 *  can clear its verdict. */
 	audiobookdb_api_key_id?: string;
 	/** True when this response first reports the live client's identity:
 	 *  the credential changed since the last read. */

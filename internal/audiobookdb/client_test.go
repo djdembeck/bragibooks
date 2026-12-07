@@ -2,6 +2,8 @@ package audiobookdb
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -820,5 +822,78 @@ func TestStatusErrorCarriesRetryAfter(t *testing.T) {
 	}
 	if se.RetryAfter != "42" {
 		t.Errorf("RetryAfter = %q; want %q", se.RetryAfter, "42")
+	}
+}
+
+// TestKeyIdentityIsOpaqueAndChangesWithCredential pins the identity signal
+// contract (finding: guess-verifiable key digest): the signal is an opaque
+// random token, never derived from the key or the endpoint, so a leak of
+// the signal cannot be checked against a guessed key or URL. Two clients
+// with the same key and endpoint get different tokens; a different key or
+// endpoint gets a different token.
+func TestKeyIdentityIsOpaqueAndChangesWithCredential(t *testing.T) {
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+	const key = "secret-key-1"
+	const base = "http://127.0.0.1:9/api"
+
+	a := NewClient(key, base)
+	b := NewClient(key, base)
+	if a.KeyIdentity() == "" {
+		t.Fatal("KeyIdentity is empty")
+	}
+	if a.KeyIdentity() == b.KeyIdentity() {
+		t.Errorf("two clients with the same key and endpoint share an identity: %q", a.KeyIdentity())
+	}
+	if c := NewClient("secret-key-2", base); c.KeyIdentity() == a.KeyIdentity() {
+		t.Errorf("identity did not change with the key: %q", c.KeyIdentity())
+	}
+	if c := NewClient(key, "http://127.0.0.1:10/api"); c.KeyIdentity() == a.KeyIdentity() {
+		t.Errorf("identity did not change with the endpoint: %q", c.KeyIdentity())
+	}
+
+	// The token must not contain, or be a digest of, the key material:
+	// an attacker who guesses the key cannot verify the identity signal.
+	id := a.KeyIdentity()
+	if strings.Contains(id, key) {
+		t.Errorf("identity %q contains the key", id)
+	}
+	sum := sha256.Sum256([]byte(key))
+	if strings.Contains(id, hex.EncodeToString(sum[:16])) {
+		t.Errorf("identity %q is a digest of the key", id)
+	}
+	// A nil client has no identity.
+	var nilClient *Client
+	if nilClient.KeyIdentity() != "" {
+		t.Errorf("nil client identity = %q, want empty", nilClient.KeyIdentity())
+	}
+}
+
+// TestShareStatusFromKeepsIdentity pins the shared-observation contract:
+// when a save reuses the previous client's tracker (same key and endpoint),
+// the identity signal stays the previous client's, so the handler's change
+// signal does not fire on a no-op save.
+func TestShareStatusFromKeepsIdentity(t *testing.T) {
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+	const key = "secret-key-1"
+	const base = "http://127.0.0.1:9/api"
+
+	previous := NewClient(key, base)
+	current := NewClient(key, base)
+	current.ShareStatusFrom(previous)
+	if current.KeyIdentity() != previous.KeyIdentity() {
+		t.Errorf("shared-tracker identity changed: %q -> %q", previous.KeyIdentity(), current.KeyIdentity())
+	}
+
+	// A key or endpoint change must NOT reuse the identity: the new
+	// client keeps its own token.
+	changedKey := NewClient("other-key", base)
+	changedKey.ShareStatusFrom(previous)
+	if changedKey.KeyIdentity() == previous.KeyIdentity() {
+		t.Errorf("key change reused the identity: %q", changedKey.KeyIdentity())
+	}
+	changedBase := NewClient(key, "http://127.0.0.1:10/api")
+	changedBase.ShareStatusFrom(previous)
+	if changedBase.KeyIdentity() == previous.KeyIdentity() {
+		t.Errorf("endpoint change reused the identity: %q", changedBase.KeyIdentity())
 	}
 }

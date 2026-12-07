@@ -3,7 +3,7 @@ package audiobookdb
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
+	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -24,6 +24,11 @@ type Client struct {
 	APIKey  string
 	baseURL string
 	http    *http.Client
+
+	// keyID is the opaque per-client identity signal (see KeyIdentity).
+	// Minted once at construction; never derived from the key or the
+	// endpoint, so it exposes no guess-verifiable digest of either.
+	keyID string
 
 	csrfMu  sync.Mutex
 	csrfTok string
@@ -188,28 +193,21 @@ func (s *keyStatusTracker) snapshot() *APIKeyStatus {
 // APIKeySet reports whether this client sends an API key.
 func (c *Client) APIKeySet() bool { return c != nil && c.APIKey != "" }
 
-// KeyIdentity is the non-secret key-identity signal for the Settings UI: a
-// short hash of the key and the client's EFFECTIVE endpoint (the base URL
-// it actually sends requests to, blanked when it fails the trusted-origin
-// policy), distinct whenever a save built a new client with a different key
-// or target, and identical only when a save reused the previous client's
-// observation. The key itself is never exposed; the digest is.
+// KeyIdentity is the non-secret key-identity signal for the Settings UI: an
+// opaque random token minted when the client is built (and when its saved
+// status is reused by a later client). Every save builds a new client, so
+// the token changes whenever the key or the target endpoint changes, and a
+// save that reuses the previous client's tracker keeps the previous token.
+// One qualification: a base URL that fails the trusted-origin policy is
+// blanked, so two such untrusted targets share one identity.
+// The token is never derived from the key or the endpoint, so it cannot be
+// used to guess-verify either; only the handler's change-detection signal
+// consumes it.
 func (c *Client) KeyIdentity() string {
 	if c == nil {
 		return ""
 	}
-	effective := c.baseURL
-	if effective == "" {
-		// The saved base URL failed the trusted-origin policy and was
-		// blanked: every request fails the same client-side error, so the
-		// effective target is the empty endpoint for any such save.
-		effective = "<untrusted>"
-	}
-	h := sha256.New()
-	_, _ = h.Write([]byte(c.APIKey))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(effective))
-	return hex.EncodeToString(h.Sum(nil))[:16]
+	return c.keyID
 }
 
 // APIKeyStatus returns a copy of the latest tracked keyed-request outcome.
@@ -228,6 +226,11 @@ func (c *Client) APIKeyStatus() *APIKeyStatus {
 func (c *Client) ShareStatusFrom(previous *Client) {
 	if c != nil && previous != nil && c.APIKey == previous.APIKey && c.baseURL == previous.baseURL {
 		c.status = previous.status
+		// The observation is shared, so the identity signal must stay
+		// the previous client's too: a save that reuses the tracker is
+		// the same credential, and the handler's change signal must not
+		// fire on it.
+		c.keyID = previous.keyID
 	}
 }
 
@@ -269,9 +272,20 @@ func IsValidASIN(asin string) bool { return asinPattern.MatchString(asin) }
 // untrusted and fails client-side.
 func NewClient(apiKey string, baseURL string) *Client {
 	jar, _ := cookiejar.New(nil)
+	// The identity token is opaque and random, not derived from the key or
+	// the endpoint: a leak of the signal cannot be checked against a
+	// guessed key or URL. crypto/rand.Read never returns an error and
+	// crashes the program if the system source fails, so the fallback
+	// branch below is unreachable; it only keeps the token non-empty in
+	// case a future Go changes that contract.
+	token := make([]byte, 16)
+	if _, err := rand.Read(token); err != nil {
+		token[0] = 1
+	}
 	c := &Client{
 		APIKey:  apiKey,
 		baseURL: baseURL,
+		keyID:   hex.EncodeToString(token),
 		status:  &keyStatusTracker{},
 	}
 	c.http = &http.Client{

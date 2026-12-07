@@ -131,6 +131,41 @@
 		} finally {
 			if (quotaRequest === request) quotaRequest = null;
 		}
+		// A quota result that falls back to the passive lookup snapshot
+		// (unsupported, rejected, rate_limited, unavailable, or no_key)
+		// leaves the panel showing the last catalog observation. Refresh
+		// it from GET /settings so a newer observation recorded in another
+		// tab is shown; the quota endpoint itself is never re-requested.
+		if (settings && quotaResult && quotaResult.state !== 'available') {
+			// Re-register the controller for the refresh so resetQuotaCheck
+			// can abort it: a key-changing save during the refresh must not
+			// let this GET restore the previous credential's verdict.
+			quotaRequest = request;
+			try {
+				const fresh = await get<Settings>('/settings', { signal: request.signal });
+				if (request.signal.aborted || !settings) return;
+				settings.audiobookdb_api_key_set = fresh.audiobookdb_api_key_set;
+				settings.audiobookdb_api_key_env_managed = fresh.audiobookdb_api_key_env_managed;
+				settings.audiobookdb_api_key_status = fresh.audiobookdb_api_key_status ?? null;
+				// The same identity rule as the other GET consumers: a
+				// credential change clears the fallback verdict and the
+				// check results, so the old key's verdict is never shown
+				// beside the new key's snapshot. Compare the raw identity
+				// token against the last known one: the one-shot
+				// _changed flag was already consumed by another tab's PUT,
+				// so it reports false here even though the credential
+				// moved (a no-op save would report the same token).
+				if (settings.audiobookdb_api_key_id !== undefined && fresh.audiobookdb_api_key_id !== settings.audiobookdb_api_key_id) {
+					resetQuotaCheck();
+				}
+				settings.audiobookdb_api_key_id = fresh.audiobookdb_api_key_id;
+			} catch {
+				// A failed or aborted refresh leaves the previous snapshot
+				// shown.
+			} finally {
+				if (quotaRequest === request) quotaRequest = null;
+			}
+		}
 	}
 
 	async function load() {
@@ -471,6 +506,7 @@
 				settings.audiobookdb_api_key_set = updated.audiobookdb_api_key_set;
 				settings.audiobookdb_api_key_env_managed = updated.audiobookdb_api_key_env_managed;
 				settings.audiobookdb_api_key_status = updated.audiobookdb_api_key_status ?? null;
+				settings.audiobookdb_api_key_id = updated.audiobookdb_api_key_id;
 				// An engine-binary swap in this save re-derives the
 				// invalid-profile list server-side; copy it so the repair
 				// list tracks the live engine (the PUT response carries it

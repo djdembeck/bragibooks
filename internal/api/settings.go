@@ -32,10 +32,11 @@ func audiobookdbKeySnapshot(client *audiobookdb.Client) (bool, *audiobookdb.APIK
 }
 
 // audiobookdbKeyIdentityChanged reports the non-secret key-identity signal
-// for the live client (a hash of the key and endpoint — distinct whenever a
+// for the live client (an opaque per-client token — distinct whenever a
 // save built a new client with a different key or target, identical only
 // when a save reused the previous client's observation) and whether the
-// identity changed since the last read. The key itself is never exposed.
+// identity changed since the last read. The token is never derived from
+// the key, so the key itself is never exposed through it.
 func (h *Handler) audiobookdbKeyIdentityChanged(client *audiobookdb.Client) (string, bool) {
 	id := client.KeyIdentity()
 	h.keyIdentityMu.Lock()
@@ -53,7 +54,8 @@ func (h *Handler) GetSettings(w http.ResponseWriter, r *http.Request) {
 	apiKeySet, apiKeyStatus := audiobookdbKeySnapshot(client)
 	keyID, keyChanged := h.audiobookdbKeyIdentityChanged(client)
 
-	// The API key digest is never exposed by any read path.
+	// The API key itself is never exposed by any read path: the identity
+	// signal is an opaque token, not a digest of the key.
 	settings := map[string]any{
 		"m4b_merge_binary":                cfg.M4bMerge.Binary,
 		"input_dir":                       cfg.Directories.InputDir,

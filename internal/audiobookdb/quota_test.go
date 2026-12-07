@@ -2,6 +2,7 @@ package audiobookdb
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -314,5 +315,101 @@ func TestGetQuotaTrimsTrailingSlashBaseURL(t *testing.T) {
 	}
 	if got := seenPath.Load().(string); got != "/auth/quota" {
 		t.Fatalf("quota request path = %q, want /auth/quota", got)
+	}
+}
+
+// TestGetQuotaAppendsRouteToParsedPath pins the URL contract (finding:
+// raw-string append): the route is appended to the parsed path, so a base
+// URL carrying a query string, a fragment, or a trailing slash still
+// produces a request whose path ends in /auth/quota and whose query
+// survives intact. A fragment is never sent on the wire; the test pins
+// that it is kept out of the path.
+func TestGetQuotaAppendsRouteToParsedPath(t *testing.T) {
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+	for _, tc := range []struct {
+		name      string
+		base      string
+		wantPath  string
+		wantQuery string
+	}{
+		{"normal base", "http://127.0.0.1:1/api", "/api/auth/quota", ""},
+		{"trailing slash", "http://127.0.0.1:1/api/", "/api/auth/quota", ""},
+		{"query string", "http://127.0.0.1:1/api?x=1", "/api/auth/quota", "x=1"},
+		{"fragment", "http://127.0.0.1:1/api#frag", "/api/auth/quota", ""},
+		{"query and fragment", "http://127.0.0.1:1/api?x=1#frag", "/api/auth/quota", "x=1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var seenPath, seenQuery, seenFragment atomic.Value
+			seenPath.Store("")
+			seenQuery.Store("")
+			seenFragment.Store("")
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				seenPath.Store(r.URL.Path)
+				seenQuery.Store(r.URL.RawQuery)
+				seenFragment.Store(r.URL.Fragment)
+				_, _ = w.Write([]byte(`{"scope":"api_key","used":1,"limit":10,"remaining":9,"resetAt":"2026-12-03T00:00:00Z"}`))
+			}))
+			defer server.Close()
+
+			// The test server's address replaces the placeholder host so
+			// the request reaches it while the base keeps the tested
+			// path, query, and fragment shape.
+			base := strings.Replace(tc.base, "http://127.0.0.1:1", server.URL, 1)
+			client := NewClient("secret-key", base)
+			if q := client.GetQuota(context.Background()); q.State != QuotaAvailable {
+				t.Fatalf("quota = %#v, want available", q)
+			}
+			if got := seenPath.Load().(string); got != tc.wantPath {
+				t.Errorf("quota request path = %q, want %q", got, tc.wantPath)
+			}
+			if got := seenQuery.Load().(string); got != tc.wantQuery {
+				t.Errorf("quota request query = %q, want %q", got, tc.wantQuery)
+			}
+			// A fragment is never sent on the wire; it must not have been
+			// absorbed into the path either.
+			if tc.name == "fragment" || tc.name == "query and fragment" {
+				if got := seenFragment.Load().(string); got != "" {
+					t.Errorf("quota request fragment = %q, want empty", got)
+				}
+			}
+		})
+	}
+}
+
+// TestGetQuotaRejectsOversizedBody pins the size contract (finding:
+// parsed-prefix acceptance): a body longer than the cap is rejected whole
+// instead of having its truncated prefix parsed, while a complete body at
+// the cap still parses.
+func TestGetQuotaRejectsOversizedBody(t *testing.T) {
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+	client := NewClient("secret-key", "")
+
+	// A complete document padded to exactly the cap parses; one byte past
+	// the cap is rejected even though its prefix is a valid document.
+	doc := `{"scope":"api_key","used":1,"limit":10,"remaining":9,"resetAt":"2026-12-03T00:00:00Z"}`
+	exact := doc + strings.Repeat(" ", maxQuotaBody-len(doc))
+	if len(exact) != maxQuotaBody {
+		t.Fatalf("test padding miscomputed: %d bytes, want %d", len(exact), maxQuotaBody)
+	}
+	oversized := doc + strings.Repeat(" ", maxQuotaBody+1-len(doc))
+	if len(oversized) != maxQuotaBody+1 {
+		t.Fatalf("test padding miscomputed: %d bytes, want %d", len(oversized), maxQuotaBody+1)
+	}
+
+	for _, tc := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{"complete body at the cap", exact, QuotaAvailable},
+		{"one byte past the cap", oversized, QuotaUnavailable},
+	} {
+		client.http.Transport = responseTransport{&http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(tc.body)),
+		}}
+		if q := client.GetQuota(t.Context()); q.State != tc.want {
+			t.Errorf("%s: quota = %s, want %s", tc.name, q.State, tc.want)
+		}
 	}
 }

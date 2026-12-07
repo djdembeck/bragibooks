@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -32,6 +33,12 @@ const (
 // catalog client's 30s timeout: the settings UI must not pin the request
 // behind a hung upstream control-plane call.
 const quotaDeadline = 10 * time.Second
+
+// maxQuotaBody caps the quota response read. A body longer than this is
+// rejected whole (State=unavailable) rather than parsed: io.LimitReader
+// returns EOF at the limit without flagging truncation, so a prefix of an
+// oversized document would parse as complete.
+const maxQuotaBody = 1 << 20
 
 // Quota is the daily quota for the client's API key. In State=available the
 // numbers and ResetAt are always present (zero remaining is a real value,
@@ -67,11 +74,16 @@ func (c *Client) GetQuota(ctx context.Context) *Quota {
 
 	// The base URL is blanked at construction when it fails the
 	// trusted-origin policy, so an untrusted target fails here as a
-	// refused URL rather than a network call. Trailing slashes are
-	// trimmed: a configured base URL ending in "/" would otherwise
-	// produce "/api//auth/quota", a doubled-slash path the quota
-	// client deliberately does not follow.
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(c.baseURL, "/")+"/auth/quota", nil)
+	// refused URL rather than a network call. The route is appended to
+	// the PARSED path, never to the raw string: a configured base URL
+	// that carries a query or fragment (or a trailing slash) must not
+	// receive "/auth/quota" inside the query or fragment.
+	base, err := url.Parse(c.baseURL)
+	if err != nil {
+		return &Quota{State: QuotaUnavailable}
+	}
+	base.Path = strings.TrimRight(base.Path, "/") + "/auth/quota"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base.String(), nil)
 	if err != nil {
 		return &Quota{State: QuotaUnavailable}
 	}
@@ -93,8 +105,14 @@ func (c *Client) GetQuota(ctx context.Context) *Quota {
 
 	switch resp.StatusCode {
 	case http.StatusOK:
-		body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		// Read one byte past the cap: a complete document at the cap
+		// parses, anything longer is rejected instead of having its
+		// truncated prefix parsed.
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxQuotaBody+1))
 		if err != nil {
+			return &Quota{State: QuotaUnavailable}
+		}
+		if len(body) > maxQuotaBody {
 			return &Quota{State: QuotaUnavailable}
 		}
 		return quotaFromPayload(body)
