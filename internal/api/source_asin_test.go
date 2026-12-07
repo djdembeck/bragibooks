@@ -1416,6 +1416,84 @@ func TestDeriveSourceReleaseHintsConflictingTitleValues(t *testing.T) {
 	}
 }
 
+// TestDeriveSourceReleaseHintsTitleConflictSuppressesRawVolume pins that a
+// title CONFLICT suppresses the raw-part fallback: titles "Book 4" + "Book 3"
+// with part tags that both read Volume 3 publish NO volume. The titles
+// contradict each other, so the raw tags are not one-volume evidence either —
+// the pre-change code published 3 here.
+func TestDeriveSourceReleaseHintsTitleConflictSuppressesRawVolume(t *testing.T) {
+	snap := &audio.SourceMetadata{
+		Schema: audio.SourceMetadataSchema,
+		Fields: map[string]audio.SourceField{
+			audio.FieldTitle: {
+				Values: []string{"Warlock Book 4", "Warlock Book 3"},
+				Source: audio.SourceEmbedded,
+				Status: audio.StatusPresent,
+			},
+		},
+		RawTags: []audio.SourceFileTags{
+			{
+				File: "01.m4b",
+				Tags: map[string]string{"part": "Volume 3"},
+			},
+			{
+				File: "02.m4b",
+				Tags: map[string]string{"part": "Volume 3"},
+			},
+		},
+		FilesTotal:  2,
+		FilesProbed: 2,
+	}
+
+	got := deriveSourceReleaseHints(snap, "")
+	if got == nil {
+		t.Fatal("deriveSourceReleaseHints returned nil")
+	}
+	if got.Volume != 0 {
+		t.Errorf("volume = %d; want 0 (conflicting titles suppress the raw-part fallback)", got.Volume)
+	}
+}
+
+// TestDeriveSourceReleaseHintsTruncatedTitleCarriesNoClaim pins the
+// truncation rule: a TRUNCATED title field yields no title-derived claim,
+// even when the fallback title asserts one — the retained values may
+// contradict discarded ones, and the fallback describes the book, not the
+// cut-short field. The sibling helpers (deriveSourceAuthors, narrators)
+// suppress truncated values the same way. A raw-part assertion still
+// applies.
+func TestDeriveSourceReleaseHintsTruncatedTitleCarriesNoClaim(t *testing.T) {
+	snap := &audio.SourceMetadata{
+		Schema: audio.SourceMetadataSchema,
+		Fields: map[string]audio.SourceField{
+			audio.FieldTitle: {
+				Values:    []string{"Warlock Book 3"},
+				Source:    audio.SourceEmbedded,
+				Status:    audio.StatusPresent,
+				Truncated: true,
+			},
+		},
+		FilesTotal:  1,
+		FilesProbed: 1,
+	}
+
+	// The fallback title asserts Book 3, but the truncated field carries no
+	// claim: the fallback must not stand in for a cut-short field.
+	if got := deriveSourceReleaseHints(snap, "Warlock Book 3"); got == nil || got.Volume != 0 {
+		t.Errorf("volume = %d; want 0 (truncated title field carries no claim)", got.Volume)
+	}
+
+	// A raw-part assertion still applies on the same snapshot.
+	snap.RawTags = []audio.SourceFileTags{
+		{
+			File: "01.m4b",
+			Tags: map[string]string{"part": "Volume 3"},
+		},
+	}
+	if got := deriveSourceReleaseHints(snap, ""); got == nil || got.Volume != 3 {
+		t.Errorf("volume = %d; want 3 (raw part tag still applies)", got.Volume)
+	}
+}
+
 // TestDeriveSourceReleaseHintsRawConflictSuppressesTitleFallback pins that a
 // raw-part CONFLICT suppresses the title fallback: title "Book 3" with part
 // tags "Volume 3" + "Volume 4" publishes no volume.

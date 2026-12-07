@@ -375,27 +375,48 @@ func collectVolumeAssertions(snap *audio.SourceMetadata) (volume int, conflict b
 // fallback title when the field carries no value. It returns the shared
 // assertion when every value agrees, or 0 when the values conflict or assert
 // no position. A value with no position assertion (0) carries no claim and
-// never conflicts: only positive assertions are compared.
-func titleVolumeAssertions(snap *audio.SourceMetadata, fallbackTitle string) int {
+// never conflicts: only positive assertions are compared. Conflict reports
+// whether the retained title values DISAGREE: it distinguishes a conflict
+// from missing evidence (no value asserts a position), so the caller can
+// suppress the raw-tag fallback on a conflict while still falling back when
+// the titles carry no claim. A TRUNCATED title field yields no claim and no
+// conflict: its value list was cut short, so discarded values may
+// contradict, and the fallback title — which describes the book, not a
+// truncated field — must not stand in for it (the sibling helpers suppress
+// truncated values the same way). Raw part-tag assertions still apply.
+func titleVolumeAssertions(snap *audio.SourceMetadata, fallbackTitle string) (volume int, conflict bool) {
 	if snap == nil {
-		return positionFromText(fallbackTitle)
+		return positionFromText(fallbackTitle), false
 	}
-	if _, ok := firstPartValue(snap, audio.FieldTitle); !ok {
-		return positionFromText(fallbackTitle)
+	titleField, ok := snap.Fields[audio.FieldTitle]
+	if !ok || titleField.Status != audio.StatusPresent {
+		// No title field (or a non-present status): no value, so the fallback
+		// title stands in.
+		return positionFromText(fallbackTitle), false
+	}
+	if titleField.Truncated {
+		// A truncated title field still carries values, but the retained list
+		// was cut short: discarded values may contradict, so the titles carry
+		// no claim — not even the fallback title's.
+		return 0, false
+	}
+	if len(titleField.Values) == 0 {
+		// The field carries no value: the fallback title stands in.
+		return positionFromText(fallbackTitle), false
 	}
 	first := 0
-	for _, value := range distinctValues(snap.Fields[audio.FieldTitle].Values) {
+	for _, value := range distinctValues(titleField.Values) {
 		v := positionFromText(value)
 		if v <= 0 {
 			continue
 		}
 		if first != 0 && first != v {
 			// Conflict: the retained title values disagree.
-			return 0
+			return 0, true
 		}
 		first = v
 	}
-	return first
+	return first, false
 }
 
 // deriveSourceReleaseHints projects one parsed source metadata snapshot onto
@@ -439,18 +460,18 @@ func deriveSourceReleaseHints(snap *audio.SourceMetadata, fallbackTitle string) 
 	// Volume: read from the title values first, then from raw part tags.
 	// An incomplete snapshot carries no volume claim at all (the same gate
 	// the other fields use): a partial pass may have missed a file whose
-	// title or part tag disagrees. A raw-part CONFLICT suppresses the title
-	// fallback — the tags say the source is not one volume — while raw
-	// tags with no assertion still let the title stand. If title and raw
-	// assertions disagree, yield none.
+	// title or part tag disagrees. A CONFLICT in either source suppresses
+	// the other fallback — the source says the source is not one volume —
+	// while a source with no assertion still lets the other stand. If title
+	// and raw assertions disagree, yield none.
 	var volume int
 	if complete {
-		titleVolume := titleVolumeAssertions(snap, fallbackTitle)
+		titleVolume, titleConflict := titleVolumeAssertions(snap, fallbackTitle)
 		rawVolume, rawConflict := collectVolumeAssertions(snap)
 
-		if rawConflict {
-			// The raw part values contradict each other: no volume claim,
-			// and the title fallback is suppressed with it.
+		if titleConflict || rawConflict {
+			// One source's values contradict each other: no volume claim,
+			// and the other source's fallback is suppressed with it.
 			volume = 0
 		} else if titleVolume > 0 && rawVolume > 0 {
 			if titleVolume != rawVolume {

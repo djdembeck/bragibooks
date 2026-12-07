@@ -2905,7 +2905,12 @@
 		const editionCount = book.releases?.length ?? 0;
 		const source = editionCount > 1 ? releaseScoreSource(candidate, book) : null;
 		const scored = editionCount > 1 ? (source ? closestRelease(book, source) : null) : null;
-		const release = scored ? scored.best : entry?.release ?? null;
+		// The scorer's `best` is the only edition suggestion a multi-release
+		// book may carry: the hydration cache is shared across sources, so an
+		// unscored multi-release book must not suggest a release another
+		// source selected (it would ride along on a book-level pick without
+		// edition evidence). A single-release book keeps the entry's release.
+		const release = scored ? scored.best : editionCount > 1 ? null : entry?.release ?? null;
 		const authors = roleNames(book, release, 'author');
 		const narrators = editionCount > 1 ? '' : roleNames(book, release, 'narrator');
 		const runtime = editionCount > 1 ? '' : runtimeLabel(releaseRuntimeMs(release));
@@ -3030,16 +3035,20 @@
 	}
 
 	/** The edition a BOOK-level pick passes: the operator's current edition
-	 *  when this book is already selected (a re-pick of the loaded record
-	 *  keeps their chosen edition — the scorer's closest suggestion is not an
-	 *  edition choice the operator made, and passing it would silently reset
-	 *  their selection), otherwise the scorer's closest edition. Explicit
-	 *  edition actions pass their own release and never go through this. */
+	 *  when this book is already selected AND holds one (a re-pick of the
+	 *  loaded record keeps their chosen edition — the scorer's closest
+	 *  suggestion is not an edition choice the operator made, and passing it
+	 *  would silently reset their selection). A selected book with NO edition
+	 *  applies the suggestion instead: keeping none (passing null) would take
+	 *  the sameLoaded fast path and leave Save blocked on a book the operator
+	 *  picked without an edition. Otherwise the scorer's closest edition.
+	 *  Explicit edition actions pass their own release and never go through
+	 *  this. */
 	function bookPickReleaseId(candidate: MatchCandidate, bookId: string, suggestedReleaseId: string | null): string | null {
 		// A book is "already selected" when it holds the row's selection. The
 		// details.book check is NOT part of it: a by-ASIN pick caches the hit
 		// with details.book null, and the row still holds its edition.
-		if (candidate.selectedBookId === bookId) {
+		if (candidate.selectedBookId === bookId && candidate.selectedReleaseId) {
 			return candidate.selectedReleaseId;
 		}
 		return suggestedReleaseId;

@@ -4318,6 +4318,204 @@ describe('match catalog search', () => {
 		const detailCalls = getMock.mock.calls.map((c) => c[0] as string).filter((path) => path.startsWith('/search/books/'));
 		expect(detailCalls).toContain('/search/books/wl1?include=releases,people,series,images,external,genres');
 	});
+
+	it('leaves an unscored multi-release book without a suggestion', async () => {
+		// The hydration cache is shared across sources: a multi-release book
+		// the scorer could not rank must not suggest a release another
+		// source's selection left in the cache. Two pending books match the
+		// SAME catalog book: source A selects edition r2 (its selection
+		// writes the shared hydration entry for b1 with r2), then source B
+		// (unscored) reads the hit: it must NOT suggest r2 — the release it
+		// never ranked.
+		const multiRelease = {
+			...BOOK,
+			releases: [
+				{ id: 'r1', title: 'Winter’s Lament (2021)' },
+				{ id: 'r2', title: 'Winter’s Lament (2022)' }
+			]
+		};
+		const secondPending = {
+			id: 8,
+			title: 'Winter’s Lament',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			src_path: '/in/second.mp3',
+			dest_path: '',
+			status: 'pending',
+			status_message: '',
+			cover_image_url: '',
+			created_at: '',
+			updated_at: '',
+			source_asin: { status: 'present', value: 'B00B5HZGUG' }
+		};
+		// The canonical detail carries the same two releases: the edition
+		// rule must hold for the SAVED book, not only the by-ASIN hit.
+		wireApi(
+			{ releases: multiRelease.releases },
+			{ id: 'r2', title: 'Winter’s Lament (2022)' },
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } },
+			() => multiRelease
+		);
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return {
+					books: [
+						{
+							id: 7,
+							title: 'Winter’s Lament',
+							asin: '',
+							audiobookdb_book_id: '',
+							audiobookdb_release_id: '',
+							description: '',
+							release_date: '',
+							series: '',
+							publisher: '',
+							language: '',
+							runtime_length_minutes: 60,
+							format_type: '',
+							src_path: '/in/Winter’s Lament.mp3',
+							dest_path: '',
+							status: 'pending',
+							status_message: '',
+							cover_image_url: '',
+							created_at: '',
+							updated_at: '',
+							source_asin: { status: 'present', value: 'B00B5HZGUG' }
+						},
+						secondPending
+					],
+					total: 2,
+					page: 0,
+					limit: 100
+				};
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		const first = component.getCandidates()[0];
+		expect(first.selectedBookId).toBe('b1');
+		expect(first.selectedReleaseId).toBeNull();
+		// Source A selects edition r2 (the operator's edition choice): its
+		// selection writes the shared hydration entry for b1 with r2.
+		const proxy = component as unknown as {
+			getCandidates: () => Array<Record<string, any>>;
+			selectResult: (c: unknown, bookId: string, manual: boolean, include: boolean, releaseId: string | null) => Promise<void>;
+		};
+		await proxy.selectResult(first, 'b1', true, true, 'r2');
+		expect(first.selectedReleaseId).toBe('r2');
+		// Source B (the second pending book) matches the SAME catalog book
+		// with no hints: the scorer cannot rank it, so the hit carries no
+		// suggestion — not even the release source A's selection left in
+		// the shared cache.
+		const second = component.getCandidates()[1];
+		expect(second).toBeTruthy();
+		expect(second.selectedBookId).toBe('b1');
+		expect(second.selectedReleaseId).toBeNull();
+		await enterFocused();
+		const input = openSearchPanel();
+		input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+		input.closest('details')!.dispatchEvent(new Event('toggle'));
+		flushSync();
+		await vi.waitFor(() => expect(target.querySelector('.match__hits')).toBeTruthy(), { timeout: 4000, interval: 5 });
+		const hit = [...target.querySelectorAll<HTMLButtonElement>('.match__hits > li > .match__hit')].find((b) =>
+			b.textContent?.includes('Winter’s Lament')
+		);
+		expect(hit).toBeTruthy();
+		// No suggestion: the row waits for the operator ("Choose edition").
+		expect(hit!.textContent).toContain('Choose edition');
+		// The "Closest edition" label must not appear for a release the
+		// scorer never ranked — not for the cache's leftover release.
+		expect(hit!.textContent).not.toContain('Closest edition');
+	});
+
+	it('selects the scorer’s edition when a loaded book with no edition is re-picked', async () => {
+		// A loaded multi-release book with NO edition (the row was selected
+		// without one): a book-level re-pick must apply the scorer's closest
+		// edition, not keep the null. Keeping null took the sameLoaded fast
+		// path and left Save blocked on a book the operator picked without
+		// an edition. The scorer ranks maslany (narrator match, closer
+		// runtime) above mccormick (the catalog-matched edition).
+		const releases = [
+			{ id: 'mccormick', title: 'The Hunger Games' },
+			{ id: 'cast', title: 'The Hunger Games: Dramatized Adaptation' },
+			{ id: 'maslany', title: 'The Hunger Games' }
+		];
+		// The book has no matchedReleaseId (the ASIN path selected the book
+		// but not an edition), so the row starts with selectedReleaseId null.
+		wireHungerGames({
+			releases,
+			pending: { source_asin: { status: 'present', value: 'B00B5HZGUG' } }
+		});
+		// Override the by-asin response to omit matchedReleaseId: the ASIN
+		// path selects the book but no edition.
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search/by-asin/')) {
+				const book = { ...hungerGames, releases };
+				return book; // no matchedReleaseId
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		const candidate = component.getCandidates()[0];
+		expect(candidate.selectedBookId).toBe('hunger-games');
+		expect(candidate.selectedReleaseId).toBeNull();
+		await enterFocused();
+		const input = openSearchPanel();
+		input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+		input.closest('details')!.dispatchEvent(new Event('toggle'));
+		flushSync();
+		await vi.waitFor(() => expect(hungerHit()?.textContent).toContain('Closest edition: Tatiana Maslany'));
+		// The book-level re-pick (the row's Select action): the fast path
+		// serves the scorer's edition; no detail fetch runs.
+		const detailCallsBefore = getMock.mock.calls.filter(([path]) =>
+			(path as string).startsWith('/search/books/hunger-games')
+		).length;
+		hungerHit()!.click();
+		await vi.waitFor(() => expect(component.getCandidates()[0].selectedReleaseId).toBe('maslany'));
+		expect(getMock.mock.calls.filter(([path]) => (path as string).startsWith('/search/books/hunger-games'))).toHaveLength(detailCallsBefore);
+	});
+
+	it('keeps the chosen edition when a loaded book with an edition is re-picked', async () => {
+		// The re-pick reconfirmation: a loaded book that HOLDS an edition
+		// keeps it — the scorer's closest suggestion is not an edition choice
+		// the operator made. Here the ASIN path selected mccormick while the
+		// scorer's closest is maslany: the re-pick must keep mccormick.
+		const releases = [
+			{ id: 'mccormick', title: 'The Hunger Games' },
+			{ id: 'cast', title: 'The Hunger Games: Dramatized Adaptation' },
+			{ id: 'maslany', title: 'The Hunger Games' }
+		];
+		wireHungerGames({
+			releases,
+			pending: { source_asin: { status: 'present', value: 'B00B5HZGUG' } }
+		});
+		await mountAndSettle();
+		expect(component.getCandidates()[0].selectedReleaseId).toBe('mccormick');
+		await enterFocused();
+		const input = openSearchPanel();
+		input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+		input.closest('details')!.dispatchEvent(new Event('toggle'));
+		flushSync();
+		await vi.waitFor(() => expect(hungerHit()?.textContent).toContain('Closest edition: Tatiana Maslany'));
+		// The book-level re-pick: the fast path keeps the operator's edition;
+		// no detail fetch runs.
+		const detailCallsBefore = getMock.mock.calls.filter(([path]) =>
+			(path as string).startsWith('/search/books/hunger-games')
+		).length;
+		hungerHit()!.click();
+		await vi.waitFor(() => expect(component.getCandidates()[0].selectedReleaseId).toBe('mccormick'));
+		expect(getMock.mock.calls.filter(([path]) => (path as string).startsWith('/search/books/hunger-games'))).toHaveLength(detailCallsBefore);
+	});
 });
 
 // ── Lookup queue (issue #597) ───────────────────────────────
