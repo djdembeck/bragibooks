@@ -63,6 +63,9 @@ func TestOutputIndexScanMarksSkippedSymlinksIncomplete(t *testing.T) {
 	if err := os.Symlink(target, filepath.Join(root, "linked.m4b")); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
+	if err := os.Symlink(target, filepath.Join(root, "second-link.m4b")); err != nil {
+		t.Fatalf("write second symlink: %v", err)
+	}
 	probe := filepath.Join(t.TempDir(), "probe.json")
 	writeOutputIndexProbe(t, probe, "Title", "B0TEST0000")
 	svc := newOutputIndexTestService(t, root, outputIndexProbeStub(t, probe))
@@ -73,6 +76,9 @@ func TestOutputIndexScanMarksSkippedSymlinksIncomplete(t *testing.T) {
 	}
 	if len(status.Roots) != 1 || !strings.Contains(status.Roots[0].Detail, "symlinks") {
 		t.Fatalf("root status = %+v; want the symlink detail", status.Roots)
+	}
+	if got := strings.Count(status.Roots[0].Detail, "symlinks are not indexed"); got != 1 {
+		t.Fatalf("symlink detail count = %d in %q; want one aggregate note", got, status.Roots[0].Detail)
 	}
 	if status.Roots[0].Entries != 0 {
 		t.Fatalf("indexed entries = %d; want no symlinked file", status.Roots[0].Entries)
@@ -86,11 +92,19 @@ func TestRecoverUpgradeJobMediaReportsKeptDestination(t *testing.T) {
 	}
 	args := &jobArgs{Upgrade: &upgradeJobAction{DestinationPath: destination}}
 
-	note, err := recoverUpgradeJobMedia("job-keep", args)
+	note, err := recoverUpgradeJobMedia("job-keep", args, true)
 	if err != nil {
 		t.Fatalf("recoverUpgradeJobMedia: %v", err)
 	}
 	if note != "produced output retained at "+destination {
 		t.Fatalf("recovery note = %q; want the kept destination", note)
+	}
+
+	note, err = recoverUpgradeJobMedia("job-queued", args, false)
+	if err != nil {
+		t.Fatalf("recoverUpgradeJobMedia queued: %v", err)
+	}
+	if note != "" {
+		t.Fatalf("queued recovery note = %q; want no inferred output", note)
 	}
 }

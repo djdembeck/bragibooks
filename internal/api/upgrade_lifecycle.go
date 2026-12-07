@@ -390,7 +390,7 @@ func recoverUpgradeCandidate(jobID string, candidate candidateIdentity, index in
 	return "", nil
 }
 
-func recoverUpgradeJobMedia(jobID string, args *jobArgs) (string, error) {
+func recoverUpgradeJobMedia(jobID string, args *jobArgs, ran bool) (string, error) {
 	if args == nil || args.Upgrade == nil {
 		return "", nil
 	}
@@ -427,7 +427,7 @@ func recoverUpgradeJobMedia(jobID string, args *jobArgs) (string, error) {
 	// exact prior file to restore. If the process stopped before the success
 	// transaction, the new output is still there, and no other recovery path
 	// names it. Report it so the orphan sweep leaves its location visible.
-	if action.Replace == nil && action.DestinationPath != "" {
+	if ran && action.Replace == nil && action.DestinationPath != "" {
 		recoveryExists := false
 		if action.OutputRecoveryPath != "" {
 			if _, err := os.Lstat(action.OutputRecoveryPath); err == nil {

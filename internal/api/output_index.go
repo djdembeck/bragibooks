@@ -1213,7 +1213,9 @@ func walkOutputRoot(ctx context.Context, root string) ([]outputIndexFile, bool, 
 				}
 				if info.Mode()&os.ModeSymlink != 0 {
 					complete = false
-					detail = appendOutputDetail(detail, "symlinks are not indexed")
+					if !strings.Contains(detail, "symlinks are not indexed") {
+						detail = appendOutputDetail(detail, "symlinks are not indexed")
+					}
 					continue
 				}
 				fullPath := filepath.Join(path, entry.Name())

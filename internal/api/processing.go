@@ -243,7 +243,7 @@ func (s *ProcessingService) recoverPersistedUpgradeJobs() {
 			}
 			continue
 		}
-		note, recoverErr := recoverUpgradeJobMedia(job.id, &args)
+		note, recoverErr := recoverUpgradeJobMedia(job.id, &args, job.status == jobStatusRunning)
 		if job.status != jobStatusQueued && job.status != jobStatusRunning {
 			if recoverErr != nil {
 				log.Printf("orphan media recovery: retry job %s: %v", job.id, recoverErr)
