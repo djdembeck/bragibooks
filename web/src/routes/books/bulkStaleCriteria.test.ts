@@ -616,12 +616,20 @@ describe('books re-match: mid-loop 409 skip and hard-failure retry wiring', () =
 		await selectAllRows();
 		// Book 2 is refused with 409 mid-loop (a current-run skip, stays
 		// selected); books 1 and 3 succeed and are pruned. Gate the post-run
-		// catalog refresh so the deselection lands while it is pending.
+		// catalog refresh: the mocked catalog GET signals when it starts and
+		// blocks on `gate`, so the deselection lands WHILE the refresh is
+		// genuinely pending (bulkRematch awaits the active-jobs GET and the
+		// PUT loop before this GET — arming the gate without waiting for it
+		// could resolve before the refresh ever begins).
 		const gate = Promise.withResolvers<BooksListResponse>();
+		const refreshStarted = Promise.withResolvers<void>();
 		let refreshArmed = false;
 		getMock.mockImplementation(async (path: string) => {
 			if (path.startsWith('/books?')) {
-				if (refreshArmed) return gate.promise;
+				if (refreshArmed) {
+					refreshStarted.resolve();
+					return gate.promise;
+				}
 				return listResponse();
 			}
 			if (path === '/output-profiles') return { profiles: [] };
@@ -635,12 +643,17 @@ describe('books re-match: mid-loop 409 skip and hard-failure retry wiring', () =
 		});
 
 		await confirmRematch('Re-match 3 books');
-		// The loop has run; arm the refresh gate on the NEXT catalog read so
-		// the post-run loadBooks() blocks here.
+		// Arm the refresh gate, then wait until the post-run catalog GET has
+		// ACTUALLY started and is blocked on the gate.
 		refreshArmed = true;
+		await refreshStarted.promise;
 		// The only remaining selected book is the 409 skip (books 1 and 3
-		// were pruned). Deselect it while the refresh is pending: the
-		// selection becomes empty.
+		// were pruned). Verify that before deselecting it.
+		expect(rowCheckbox(2).checked).toBe(true);
+		expect(rowCheckbox(1).checked).toBe(false);
+		expect(rowCheckbox(3).checked).toBe(false);
+		// Deselect the skip while the refresh is pending: the selection
+		// becomes empty.
 		rowCheckbox(2).checked = false;
 		rowCheckbox(2).dispatchEvent(new Event('change', { bubbles: true }));
 		flushSync();
