@@ -146,21 +146,105 @@ function isAdbRateLimited(text: string): boolean {
 	return body ? walk(JSON.stringify(body)) : false;
 }
 
+/** Recognized AudiobookDB frames, anchored as a leading prefix: the proxy's
+ *  context wrapper, the client's request wrapper, and the status frames the
+ *  client embeds. Anchoring matters: a LOCAL error that merely QUOTES one of
+ *  these frames in its detail (a 500 whose body echoes `invalid status
+ *  filter: audiobookdb 503:`) must not be classified from the quoted text. */
+const ADB_FRAME_RE = /^(?:audiobookdb\s+)+(?:\d{3}|search|get book|get release|ASIN lookup|request failed):/i;
+
+/** The status frame the client embeds inside its request wrappers
+ *  (`audiobookdb search: audiobookdb 502: …`), recognized at the leading
+ *  edge of a segment only. The leading \s* tolerates the space that
+ *  follows the wrapper frame's colon (the slice starts there). The
+ *  repeated `audiobookdb` prefix tolerates the doubled frame the wire
+ *  carries (`audiobookdb audiobookdb 429: …`): writeUpstreamRateLimit
+ *  formats `audiobookdb %s: %v` with context `audiobookdb search`, and
+ *  the client's StatusError adds its own frame, so the doubled prefix
+ *  would otherwise defeat the anchored match. */
+const ADB_STATUS_FRAME_RE = /^\s*(?:audiobookdb\s+)+(\d{3})\b/i;
+
 export function cleanAdbError(message: string): CleanedAdbError {
 	const raw = message;
 	let working = message;
 
-	// Capture the recognized proxy frame and the upstream status BEFORE the
-	// unwrap loop and prefix stripping below can remove them. The detail text
-	// is for display only; never let it decide where the error originated.
-	const proxyFrame = /audiobookdb\s+(?:\d{3}|search|get book|get release|ASIN lookup|request failed):/i.exec(
-		raw
-	);
-	let innerStatus: number | null = null;
-	if (proxyFrame) {
-		const statusMatch = /audiobookdb\s+(\d{3})\b/i.exec(raw.slice(proxyFrame.index));
-		if (statusMatch) innerStatus = Number(statusMatch[1]);
+	// Decode the outer API envelope FIRST (the `API <code>: <body>` wrapper
+	// and its JSON `error` field), then recognize the AudiobookDB frames
+	// ONLY as leading prefixes of the resulting text. A frame that sits
+	// anywhere else — inside a local error's detail text — is a quotation,
+	// not the origin: the frame scan stays anchored, so a local 500 that
+	// quotes `audiobookdb 503:` keeps its own classification. The envelope
+	// decode applies ONLY when the text starts with the `API <code>:`
+	// wrapper: a bare JSON body (the proxy's `{"errors":[…]}` detail) must
+	// not be unwrapped here, or the frame behind it is lost.
+	if (/^API \d{3}:\s*/.test(working)) {
+		// The envelope body is the text IMMEDIATELY after the prefix: a
+		// JSON match anywhere in the text would grab a nested JSON:API body
+		// that sits behind an AudiobookDB frame, and the frame would be
+		// lost before it is recognized.
+		const afterPrefix = working.replace(/^API \d{3}:\s*/, '');
+		// The end-anchored test must tolerate the trailing newline every Go
+		// error body carries: the API layer writes each body with
+		// json.Encoder.Encode and passes res.text() untrimmed, so a real
+		// envelope is `{"error":"…"}\n`. A `$` that demands the text end at
+		// `}` would defeat the decode on every such body (the wrapped 404/410
+		// would fall to the outage copy, the 429/401/403 would lose their
+		// classification). Trim trailing whitespace before the anchored test.
+		const envelope = /^[\s\S]*?\{[\s\S]*\}\s*$/.test(afterPrefix)
+			? extractJson(afterPrefix)
+			: null;
+		if (envelope && /^\s*\{/.test(afterPrefix)) {
+			const inner = envelope.error ?? envelope.detail ?? envelope.message;
+			if (typeof inner === 'string' && inner.trim()) {
+				working = inner.trim();
+			} else if (jsonApiMessage(envelope)) {
+				working = jsonApiMessage(envelope)!;
+			}
+		}
 	}
+	// Strip the API prefix so the frame is at the leading edge. The
+	// `audiobookdb …:` frame strip happens AFTER the frame recognition
+	// below: stripping it first would expose an inner status frame as a
+	// wrapper frame and lose the wrapper's context.
+	working = working.replace(/^API \d{3}:\s*/, '');
+
+	// Recognize the AudiobookDB frame at the leading edge. The frame is
+	// EITHER a wrapper (`audiobookdb search:`, `audiobookdb get book:`)
+	// OR a status frame (`audiobookdb 404:`). A status frame carries the
+	// status directly; a wrapper frame's status is the next nested status
+	// frame. Anchored: a quoted frame inside a detail never matches.
+	const frame = ADB_FRAME_RE.exec(working);
+	let innerStatus: number | null = null;
+	if (frame) {
+		// A status frame IS the status: `audiobookdb 404: …`. The repeated
+		// prefix tolerates the doubled form the wire carries
+		// (`audiobookdb audiobookdb 429: …`): the leading frame was already
+		// matched by ADB_FRAME_RE, so the status read here must accept the
+		// same doubled prefix or the doubled 429 frame reads as a wrapper.
+		const directStatus = /^(?:audiobookdb\s+)+(\d{3})\b/i.exec(frame[0]);
+		if (directStatus) {
+			innerStatus = Number(directStatus[1]);
+		} else if (!/^audiobookdb request failed:/i.test(frame[0])) {
+			// A wrapper frame: read the status from the nested status frame
+			// right after it, at the detail boundary. The `request failed`
+			// wrapper is a TRANSPORT failure: it carries no upstream status,
+			// so a status frame quoted inside its detail is a quotation, not
+			// the origin's status.
+			const rest = working.slice(frame[0].length);
+			const statusMatch = ADB_STATUS_FRAME_RE.exec(rest);
+			if (statusMatch) innerStatus = Number(statusMatch[1]);
+		}
+	}
+	// A recognized leading frame, or null. Downstream gates compare this
+	// against null (a boolean would make every `!== null` check true).
+	const proxyFrame: RegExpExecArray | null = frame;
+
+	// Strip the leading frame prefix (wrapper or status) for the display
+	// text: the operator sees the detail, not the frame. The repeated
+	// prefix tolerates the doubled form the wire carries
+	// (`audiobookdb audiobookdb search: …`), so the doubled prefix does not
+	// leak into the operator's message.
+	working = working.replace(/^(?:audiobookdb\s+)+[^:]+:\s*/, '');
 
 	// Nested bodies: the proxy wraps upstream text in {"error": "<text>"},
 	// and that text may itself carry a JSON:API body.
@@ -180,10 +264,6 @@ export function cleanAdbError(message: string): CleanedAdbError {
 		break;
 	}
 
-	// Strip frontend/proxy prefixes: `API 502: `, `audiobookdb ...: `
-	working = working.replace(/^API \d{3}:\s*/, '');
-	working = working.replace(/^audiobookdb [^:]+:\s*/, '');
-
 	// The queue pre-pass rejection (StartProcessing) is already an operator
 	// sentence, and the directory inside it is data. Match the fixed frame
 	// before the heuristics below: a path may contain punctuation or words
@@ -196,8 +276,13 @@ export function cleanAdbError(message: string): CleanedAdbError {
 
 	// Backend-native Go errors (os/exec) from the API's {"error": "..."} envelope.
 	// Checked before the rate limit: an ENOENT/permission path that merely
-	// contains "429" is a missing directory, not an upstream limit.
-	const backend = backendMessage(working);
+	// contains "429" is a missing directory, not an upstream limit. Gated on
+	// NO recognized leading AudiobookDB frame: once a frame is present, the
+	// upstream status owns the classification — a framed 404/429 whose detail
+	// happens to carry filesystem wording ("file not found", "permission
+	// denied") is an upstream outcome, not a local filesystem error, and must
+	// not receive local-FS Settings advice.
+	const backend = proxyFrame === null ? backendMessage(working) : null;
 	if (backend) {
 		return { message: backend, rateLimited: false, needsSettings: true, raw };
 	}
@@ -209,7 +294,11 @@ export function cleanAdbError(message: string): CleanedAdbError {
 	// frame buried in the detail) is still a rate limit. The detail text only
 	// reaches this fallback when there is NO recognized ADB frame to decide
 	// from; it never overrides a frame's own status below.
-	if (innerStatus === 429 || (proxyFrame === null && isAdbRateLimited(raw))) {
+	// The frameless fallback only fires when NO AudiobookDB frame appears
+	// anywhere in the text: a local error that QUOTES a frame in its detail
+	// (a 500 echoing `invalid status filter: audiobookdb 503: rate limit
+	// reached`) is not a rate limit.
+	if (innerStatus === 429 || (proxyFrame === null && !/(?:audiobookdb\s+)+(?:\d{3}|search|get book|get release|ASIN lookup|request failed):/i.test(raw) && isAdbRateLimited(raw))) {
 		return {
 			message:
 				'AudiobookDB rate limit reached — wait a minute and retry, or add an API key in Settings for higher limits (free account).',
@@ -221,19 +310,46 @@ export function cleanAdbError(message: string): CleanedAdbError {
 
 	// An ADB frame carries a recognized upstream status. A 404 or 410 (Gone)
 	// is a MISSING RECORD, not an unreachable service: it reads as a plain
-	// message with no outage copy and no Settings link. Any OTHER 4xx (a 401
-	// or 403 invalid/expired API key, a 400 malformed request) is NOT a
-	// missing record: the proxy wraps every upstream StatusError the same
+	// message with no outage copy and no Settings link. Any OTHER 4xx (a 400
+	// malformed request, and 401/403 whose wrapped handling is below) is NOT
+	// a missing record: the proxy wraps every upstream StatusError the same
 	// way, so labeling them "record not found" would be false copy for an
-	// auth failure and would drop the Settings recovery target. They fall
-	// through to the outage copy below, which carries the Settings link. A
-	// 5xx (or a transport failure, which carries no status) inside the frame
-	// IS an outage. The detail text is display-only; it never decides where
-	// the error originated.
+	// auth failure and would drop the Settings recovery target. A 5xx (or a
+	// transport failure, which carries no status) inside the frame IS an
+	// outage. The detail text is display-only; it never decides where the
+	// error originated.
 	if (proxyFrame !== null && (innerStatus === 404 || innerStatus === 410)) {
+		// Keep the detail the unwrap loop already extracted: a wrapped
+		// 410's JSON:API body ("This edition was removed…") is replaced by
+		// its plain detail sentence above, so re-parsing `working` as JSON
+		// would find nothing and drop the detail the loop kept. Return it
+		// whenever it is a usable sentence; only fall back to the generic
+		// message when no detail survived. The non-JSON arm strips the
+		// nested status frame first: the wrapper frame was already stripped
+		// above, but the wrapped 404/410 detail still begins with its own
+		// `audiobookdb 404:` frame (e.g. `audiobookdb 410: this edition was
+		// removed`), and that raw frame must never reach the operator.
 		const body = extractJson(working);
-		const detail = body ? jsonApiMessage(body) : null;
-		return { message: detail ?? 'AudiobookDB record not found.', rateLimited: false, raw };
+		const detail = body
+			? jsonApiMessage(body)
+			: working.replace(/^audiobookdb\s+\d{3}:\s*/i, '').trim();
+		return { message: detail || 'AudiobookDB record not found.', rateLimited: false, raw };
+	}
+
+	// The API key was rejected. The proxy wraps every upstream StatusError
+	// (including 401/403) as an HTTP 502, so the captured inner status
+	// decides: a wrapped 401/403 is an API-key rejection, NOT an outage —
+	// the service RESPONDED. Reserve "could not be reached" for transport
+	// failures and upstream 5xx.
+	if (proxyFrame !== null && (innerStatus === 401 || innerStatus === 403)) {
+		return {
+			message:
+				'AudiobookDB rejected the API key or the account’s access — check the key in Settings.',
+			rateLimited: false,
+			needsSettings: true,
+			settingsUrl: '/settings',
+			raw
+		};
 	}
 
 	// The upstream itself failed (a 5xx from AudiobookDB, or a proxy that
@@ -251,7 +367,7 @@ export function cleanAdbError(message: string): CleanedAdbError {
 	// arrives INSIDE that frame, so the proxy context may already be stripped
 	// when the message is cleaned: recognize the inner frame too, or the raw
 	// transport text reaches the operator instead of the recovery copy.
-	const adbProxyFrame =
+	const adbProxyFrame = 
 		/^audiobookdb (?:\d{3}|search|get book|get release|ASIN lookup|request failed):/i.test(working);
 	if (proxyFrame !== null || adbProxyFrame) {
 		return {

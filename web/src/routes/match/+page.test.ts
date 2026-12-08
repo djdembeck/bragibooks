@@ -1,5 +1,6 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanAdbError } from '#lib/adbError.js';
 
 // T16: the engine-preview payload must carry the subtitle with the SAME
 // precedence the server capture uses (subtitleFromCatalog): the selected
@@ -3726,6 +3727,183 @@ describe('match ASIN fast path', () => {
 		await vi.waitUntil(() => putMock.mock.calls.length > 0, { timeout: 4000, interval: 5 });
 		expect((putMock.mock.calls[0][1] as Record<string, unknown>).upstream_override).toBe(true);
 	});
+
+	it('a 429 cooldown in focused review names the wait, not the settled no-match copy', async () => {
+		// TG3: the focused-view `{:else if c.cooldown}` branch. A 429 arms the
+		// automatic retry: the row is NOT terminally failed and has not settled,
+		// so the settled no-match copy and its add-record offer must not render.
+		// The body names the wait ("Waiting for the automatic retry.") instead.
+		let searchCalls = 0;
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		// Inline pending book: the ASIN describe has no pendingBooks helper, and
+		// a title-path row (no source ASIN) so the 429 lands on the search.
+		const pending = [{
+			id: 1,
+			title: 'Book 1',
+			src_path: '/in/book1.mp3',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: ''
+		}];
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pending, total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				searchCalls += 1;
+				// The first search 429s and arms the automatic retry. The
+				// retryAfterMs is long enough that the cooldown is still armed
+				// when the focused view renders (the auto-retry has not fired).
+				if (searchCalls === 1) throw new ApiErrorStub(429, 'rate limit', 5000);
+				return { results: [{ type: 'books', data: { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] } }] };
+			}
+			if (path.startsWith('/search/books/')) {
+				return { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Book 1', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		// Mount directly: the first search 429s, so mountAndSettle (which waits
+		// for a detail/release fetch) would never resolve. Wait for the error
+		// and the armed cooldown instead, mirroring the 429 retry test's mount.
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await vi.waitUntil(
+			() => component.getCandidates()[0]?.error != null && component.getCandidates()[0]?.cooldown !== null,
+			{ timeout: 4000, interval: 5 }
+		);
+		const row = component.getCandidates()[0];
+		expect(row.error!.rateLimited).toBe(true);
+		// Enter focused review while the cooldown is armed.
+		await enterFocused();
+		// The focused body names the wait: the cooldown branch renders
+		// "Waiting for the automatic retry." and NOT the settled no-match copy
+		// or its add-record offer.
+		const inspector = mountTarget!.querySelector('.match__inspector')!;
+		expect(inspector.textContent).toContain('Waiting for the automatic retry.');
+		expect(inspector.textContent).not.toContain('No records found by auto match');
+		expect(inspector.textContent).not.toContain('add it to AudiobookDB');
+		// The settled no-match body (and its add-record offer) is absent.
+		expect(inspector.querySelector('.match__nomatch-msg')?.textContent).toBe(
+			'Waiting for the automatic retry.'
+		);
+	}, 15000);
+
+	it('a retry that loads a multi-release book announces the edition choice', async () => {
+		// TG4: retryOutcomeText's "loaded N editions. Choose an edition." branch.
+		// A row whose book is loaded with several releases and NO book selected
+		// is not a no-match: the operator must choose an edition. When a retry
+		// settles in that state, the live region announces the edition choice
+		// instead of "has no close match".
+		//
+		// The standard ASIN/title flows always set selectedBookId when they load
+		// a book, so this test constructs the loaded-but-unselected state
+		// directly (the state the branch exists for) and drives a real retry
+		// through the queue, then asserts the live-region announcement.
+		let searchCalls = 0;
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		// Inline pending book: the ASIN describe has no pendingBooks helper, and
+		// a title-path row (no source ASIN) so no run auto-selects a book.
+		const pending = [{
+			id: 1,
+			title: 'Multi',
+			src_path: '/in/book1.mp3',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: ''
+		}];
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				// No source ASIN: the row takes the title path.
+				return { books: pending, total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				searchCalls += 1;
+				// Every search returns no results, so no run auto-selects a book
+				// and the constructed loaded-but-unselected state survives.
+				return { results: [] };
+			}
+			return base(path);
+		});
+		// Mount directly: every search returns no results, so mountAndSettle
+		// (which waits for a detail/release fetch) would never resolve. Wait
+		// for the candidate and its no-match settle instead.
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await vi.waitUntil(() => component.getCandidates().length > 0, { timeout: 4000, interval: 5 });
+		const row = component.getCandidates()[0];
+		// The row settles as a no-match (no results, no selection).
+		await vi.waitUntil(() => row.searchResults.length === 0 && !row.loading, { timeout: 4000, interval: 5 });
+		// Construct the loaded-but-unselected state the branch exists for: a
+		// multi-release book loaded, no book selected, and an error so the row
+		// is retryable and shows the Retry control.
+		row.details.book = {
+			id: 'b1',
+			title: 'Multi',
+			description: null,
+			subtitle: null,
+			disambiguation: null,
+			originallyPublishedAt: null,
+			images: [],
+			people: [],
+			releases: [{ id: 'r1', title: 'Multi (2021)' }, { id: 'r2', title: 'Multi (2022)' }],
+			series: [],
+			external: [],
+			genres: [],
+			tags: []
+		};
+		row.selectedBookId = null;
+		row.selectedReleaseId = null;
+		row.error = { message: 'lookup failed', rateLimited: false, raw: 'lookup failed' };
+		row.errorSeq = 0;
+		flushSync();
+		// The retry re-runs the row through the queue. The retry's search finds
+		// no match, so the loaded-but-unselected state survives into the
+		// settlement, and retryOutcomeText announces the edition choice.
+		const retry = [...mountTarget!.querySelectorAll('.batch__row')]
+			.find((el) => el.querySelector('.batch__source-name')?.textContent?.trim() === 'book1.mp3')!
+			.querySelector<HTMLButtonElement>('.batch__error .batch__retry')!;
+		expect(retry).not.toBeNull();
+		retry.click();
+		flushSync();
+		// The live region announces the edition choice, not "has no close match".
+		const live = mountTarget!.querySelector('p.sr-only[aria-live="polite"]')!;
+		await vi.waitUntil(() => live.textContent?.includes('loaded 2 editions'), { timeout: 4000, interval: 5 });
+		expect(live.textContent).toContain('Multi loaded 2 editions. Choose an edition.');
+		expect(live.textContent).not.toContain('has no close match');
+	}, 15000);
 });
 
 describe('match save blocker tooltip', () => {
@@ -5062,6 +5240,97 @@ describe('match lookup queue', () => {
 		expect(component.getCandidates()[0].selectedReleaseId).toBe('r2');
 	}, 15000);
 
+	it('a 429 on the stripped-title search arms the bounded retry, not a no-match settle', async () => {
+		// The fallback-search 429 path: the source carries a LEADING
+		// ordinal ("01 …"), so the first pass returns a hit that fails the
+		// containment gate and the stripped-ordinal retry runs. The retry
+		// search 429s. The 429 must NOT be swallowed as an empty hit list
+		// (which would settle the row as a no-match and never arm the
+		// queue's bounded retry): it propagates so the row is paused by the
+		// 429 and retried after the cooldown. The retry re-runs the lookup;
+		// the second pass then finds the exact record and the row settles
+		// ready.
+		const ordinalSource = '01 Apex Shifter Omnibus';
+		const firstHit = { id: 'x1', title: 'Nomad Omnibus 01: A Kurtherian Gambit Series', people: [], series: [] };
+		const exactHit = { id: 'wUre6z8XQYqm', title: 'Apex Shifter Omnibus', people: [], series: [{ seriesId: 'apex', position: 1 }] };
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		let searchCalls = 0;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return {
+					books: [
+						{
+							id: 1,
+							title: ordinalSource,
+							src_path: '/in/01 Apex Shifter Omnibus.mp3',
+							status: 'pending',
+							cover_image_url: '',
+							asin: '',
+							audiobookdb_book_id: '',
+							audiobookdb_release_id: '',
+							description: '',
+							release_date: '',
+							series: '',
+							publisher: '',
+							language: '',
+							runtime_length_minutes: 60,
+							format_type: '',
+							dest_path: '',
+							status_message: '',
+							created_at: '',
+							updated_at: ''
+						}
+					],
+					total: 1,
+					page: 0,
+					limit: 100
+				};
+			}
+			if (path.startsWith('/search?')) {
+				searchCalls += 1;
+				const query = decodeURIComponent((path.split('query=')[1] ?? '').split('&')[0]);
+				if (query === ordinalSource) {
+					// The first pass returns a hit below the gate: the retry
+					// runs. The second pass (after the 429 retry) finds the
+					// exact record.
+					if (searchCalls === 1) {
+						return { results: [{ type: 'books', data: firstHit }] };
+					}
+					return { results: [{ type: 'books', data: exactHit }] };
+				}
+				// The stripped-ordinal retry 429s on the FIRST attempt.
+				if (searchCalls === 2) {
+					throw new ApiErrorStub(429, 'rate limit', 100);
+				}
+				return { results: [{ type: 'books', data: exactHit }] };
+			}
+			if (path.startsWith('/search/books/')) {
+				return exactHit;
+			}
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Apex Shifter Omnibus', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		// The row is paused by the 429 (the rate-limit error, not a settled
+		// no-match) while the shared cooldown runs.
+		await vi.waitUntil(
+			() => component.getCandidates()[0]?.error != null,
+			{ timeout: 4000, interval: 5 }
+		);
+		expect(component.getCandidates()[0].error!.rateLimited).toBe(true);
+		// The bounded retry runs after the cooldown: the search count grows
+		// past the first pass + the 429'd retry, and the row settles ready.
+		await vi.waitUntil(() => searchCalls >= 3, { timeout: 6000, interval: 5 });
+		await settleRows();
+		expect(component.getCandidates()[0].error).toBeNull();
+		expect(component.getCandidates()[0].selectedBookId).toBe('wUre6z8XQYqm');
+	}, 15000);
+
 	it('a retry run of its OWN generation keeps its rate-limit error', async () => {
 		// The `errorSeq === seq` arm of staleKeptError: the first search 429s
 		// (the queue arms an automatic retry and keeps the rate-limit error),
@@ -5128,6 +5397,76 @@ describe('match lookup queue', () => {
 		const retry = rowEl.querySelector<HTMLButtonElement>('.batch__error .batch__retry');
 		expect(retry).not.toBeNull();
 		expect(retry!.disabled).toBe(false);
+	}, 15000);
+
+	it('a stale non-rate-limited error clears when its retry settles', async () => {
+		// TG2: staleKeptError was broadened to drop the rateLimited requirement.
+		// The untested arm: a 429 whose CLEANED error is rateLimited:false (its
+		// detail trips an earlier classifier branch — "permission denied" maps
+		// to the Settings/permission sentence, not the rate-limit copy). The
+		// queue still arms the automatic retry (the outcome is a 429), and when
+		// the retry settles successfully the stale error must clear even though
+		// it is NOT rate-limited. The old rateLimited-gated condition would have
+		// left that old failure on the row forever.
+		//
+		// The stub hardcodes cleaned.rateLimited = (status === 429), so this
+		// test overrides the 429's cleaned with the REAL cleaner's result for a
+		// permission-denied detail (rateLimited:false), matching production:
+		// api.ts builds cleaned via cleanAdbError, which maps the detail to the
+		// permission sentence before the rate-limit branch.
+		let searchCalls = 0;
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(1), total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				searchCalls += 1;
+				if (searchCalls === 1) {
+					// A 429 whose detail trips the permission branch: the real
+					// cleaner marks it rateLimited:false, but the queue still
+					// arms the automatic retry (the outcome is a 429).
+					const err = new ApiErrorStub(429, 'permission denied', 250);
+					Object.defineProperty(err, 'cleaned', {
+						value: cleanAdbError('API 429: permission denied'),
+						configurable: true
+					});
+					throw err;
+				}
+				return { results: [{ type: 'books', data: { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] } }] };
+			}
+			if (path.startsWith('/search/books/')) {
+				return { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Book 1', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		// The first search 429s: the row carries a NON-rate-limited cleaned
+		// error while the queue arms the automatic retry.
+		await vi.waitUntil(
+			() => component.getCandidates()[0]?.error != null,
+			{ timeout: 4000, interval: 5 }
+		);
+		const row = component.getCandidates()[0];
+		expect(row.error).not.toBeNull();
+		expect(row.error.rateLimited).toBe(false);
+		expect(row.cooldown).not.toBeNull();
+		// The automatic retry runs after the cooldown and settles successfully.
+		await vi.waitUntil(() => searchCalls === 2, { timeout: 4000, interval: 5 });
+		await settleRows();
+		expect(searchCalls).toBe(2);
+		expect(row.selectedBookId).toBe('b1');
+		// The stale non-rate-limited error cleared: staleKeptError's broadened
+		// condition (cooldown armed + errorSeq < seq) no longer requires the
+		// error to be rate-limited.
+		expect(row.error).toBeNull();
+		expect(row.cooldown).toBeNull();
 	}, 15000);
 });
 
@@ -6004,8 +6343,11 @@ describe('match retry controls', () => {
 		flushSync();
 		expect(book1.selectedReleaseId).toBe('r2');
 		expect(book1.error).toBeNull();
-		// The exception is resolved: the attention set is empty, but the checked
-		// filter is still enabled (never stranded on).
+		// The exception is resolved WHILE the filter is checked: the row is
+		// ready, so the attention set is empty and the row list is EMPTY —
+		// the page must honor exceptionsOnly here, not keep showing the row.
+		expect(target.querySelectorAll('.batch__row')).toHaveLength(0);
+		// The checked filter is still enabled (never stranded on).
 		expect(checkbox!.disabled).toBe(false);
 		// Clearing the checked filter returns the ready row to the batch list.
 		checkbox!.click();
@@ -6432,6 +6774,13 @@ describe('match retry controls', () => {
 		// queue-owned state — the cooldown marker and any queued wait — so the
 		// row does not keep reading "retrying automatically" with nothing
 		// armed to fire, and the progress count does not stay stuck.
+		//
+		// The stub's 60 s window is what the comment below describes, but a
+		// 60 s window also arms the page's catalog cooldown, which blocks the
+		// manual pick's re-fetch. Fake timers let the test advance past that
+		// catalog cooldown while the queue's own cooldown stays armed for the
+		// row (the pick cancels the row's queue entry, so the armed auto-retry
+		// never fires).
 		let detailCalls = 0;
 		wireApi({}, {}, {});
 		const base = getMock.getMockImplementation()!;
@@ -6450,8 +6799,12 @@ describe('match retry controls', () => {
 				detailCalls += 1;
 				// The first detail fetch 429s: the row holds a selection and
 				// is paused by the queue with the auto-retry armed. The
-				// manual pick's re-fetch succeeds from here on.
-				if (detailCalls === 1) throw new ApiErrorStub(429, 'rate limit', 30);
+				// manual pick's re-fetch succeeds from here on. The window
+				// is long (60 s) so the cooldown CANNOT expire before the
+				// paused-state assertions and the manual pick below run —
+				// the queue's deadline is the queue's clock, and a 30 ms
+				// window would let the auto-retry fire mid-test.
+				if (detailCalls === 1) throw new ApiErrorStub(429, 'rate limit', 60000);
 				return { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] };
 			}
 			if (path.startsWith('/search/releases/')) {
@@ -6459,46 +6812,60 @@ describe('match retry controls', () => {
 			}
 			return base(path);
 		});
-		component = mount(MatchPage, { target });
-		flushSync();
-		await settleRows();
-		const queue = component.getLookupQueue();
-		const book1 = component.getCandidates()[0];
-		// The row is paused with the auto-retry armed.
-		expect(book1.error).not.toBeNull();
-		expect(book1.error!.rateLimited).toBe(true);
-		expect(book1.cooldown).not.toBeNull();
-		expect(queue.queued()).toBe(1);
-		expect(queue.inFlight()).toBe(0);
-		// The operator picks the record manually WHILE the cooldown runs.
-		await component.selectResult(book1, 'b1', true, true);
-		flushSync();
-		// The pick supersedes the run: the cooldown marker and any queued wait
-		// are cleared, so the row does not read "retrying automatically" with
-		// nothing armed to fire, and the progress count does not stay stuck.
-		expect(book1.cooldown).toBeNull();
-		expect(book1.retryPending).toBe(false);
-		// The row recovers through the pick's own re-fetch (detail 2) and is
-		// ready — not waiting, not failed, not loading.
-		await vi.waitUntil(() => book1.error === null && book1.selectedBookId === 'b1', {
-			timeout: 6000,
-			interval: 10
-		});
-		expect(detailCalls).toBe(2);
-		expect(book1.selectedBookId).toBe('b1');
-		expect(book1.error).toBeNull();
-		expect(book1.cooldown).toBeNull();
-		expect(book1.loading).toBe(false);
-		// The superseded run's armed callback never fires: the queue holds no
-		// bookkeeping for the row, and the cooldown window passing changes
-		// nothing (no extra detail fetch, no stuck slot).
-		expect(queue.inFlight()).toBe(0);
-		expect(queue.queued()).toBe(0);
-		await new Promise<void>((r) => setTimeout(r, 60));
-		expect(detailCalls).toBe(2);
-		expect(book1.selectedBookId).toBe('b1');
-		expect(book1.error).toBeNull();
-		expect(book1.cooldown).toBeNull();
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+		try {
+			component = mount(MatchPage, { target });
+			flushSync();
+			// Flush the first pass's microtasks: the search resolves, the
+			// detail 429s, and the queue pauses the row with the auto-retry
+			// armed. The 60 s cooldown sleep stays pending (never advanced
+			// here), so the auto-retry does not fire.
+			await vi.advanceTimersByTimeAsync(0);
+			const queue = component.getLookupQueue();
+			const book1 = component.getCandidates()[0];
+			// The row is paused with the auto-retry armed.
+			expect(book1.error).not.toBeNull();
+			expect(book1.error!.rateLimited).toBe(true);
+			expect(book1.cooldown).not.toBeNull();
+			expect(queue.queued()).toBe(1);
+			expect(queue.inFlight()).toBe(0);
+			// The operator picks the record manually WHILE the cooldown runs.
+			// Start the pick without awaiting: its re-fetch blocks on the
+			// 60 s catalog cooldown, so the test advances the clock past it.
+			const picking = component.selectResult(book1, 'b1', true, true);
+			// The pick supersedes the run synchronously: the cooldown marker
+			// and any queued wait are cleared before the re-fetch starts.
+			flushSync();
+			expect(book1.cooldown).toBeNull();
+			expect(book1.retryPending).toBe(false);
+			// Advance past the 60 s catalog cooldown so the pick's re-fetch
+			// proceeds. The row's queue entry was cancelled by the pick, so
+			// the queue cooldown's expiry admits nothing (no armed auto-retry).
+			await vi.advanceTimersByTimeAsync(60000);
+			await picking;
+			flushSync();
+			// The row recovers through the pick's own re-fetch (detail 2) and
+			// is ready — not waiting, not failed, not loading.
+			expect(detailCalls).toBe(2);
+			expect(book1.selectedBookId).toBe('b1');
+			expect(book1.error).toBeNull();
+			expect(book1.cooldown).toBeNull();
+			expect(book1.loading).toBe(false);
+			// The superseded run's armed callback never fires: the queue holds
+			// no bookkeeping for the row, and the cooldown window passing
+			// changes nothing (no extra detail fetch, no stuck slot).
+			expect(queue.inFlight()).toBe(0);
+			expect(queue.queued()).toBe(0);
+			// Let the (now-expired) cooldown window pass: the auto-retry must
+			// not fire, so the selection and the detail count stay put.
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(detailCalls).toBe(2);
+			expect(book1.selectedBookId).toBe('b1');
+			expect(book1.error).toBeNull();
+			expect(book1.cooldown).toBeNull();
+		} finally {
+			vi.useRealTimers();
+		}
 	}, 15000);
 
 	it('a superseded run settles as a no-op and leaves the row untouched', async () => {
@@ -6925,5 +7292,91 @@ describe('match retry controls', () => {
 		const note = row.querySelector<HTMLElement>('.batch__nomatch-note');
 		expect(note).not.toBeNull();
 		expect(note!.textContent).toContain('failed');
+	}, 15000);
+
+	it('a queued retry row is not counted failed while it waits for a slot', async () => {
+		// TG1: the retryPending → 'pending' branch in rowState. Four selected
+		// failed rows (each holds a selection and errors on the detail fetch)
+		// are retried through the three-wide cap. The detail fetches are gated
+		// so three are admitted (loading) and the fourth QUEUES with its old
+		// error still set (retryPending true). While the fourth waits, the
+		// progress line must show no `failed`: the queued row is a wait, not a
+		// terminal failure. Without the retryPending branch the queued row's
+		// error would read as failed and the double-count regression would pass.
+		const gates: Array<() => void> = [];
+		const gatePromises = Array.from({ length: 4 }, () => {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			gates.push(resolve);
+			return promise;
+		});
+		let detailStarted = 0;
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(4), total: 4, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				const n = query.replace(/^Book /, '');
+				return {
+					results: [
+						{ type: 'books', data: { id: `b${n}`, title: `Book ${n}`, releases: [{ id: `r${n}` }] } }
+					]
+				};
+			}
+			if (path.startsWith('/search/books/')) {
+				// The first pass's detail fetch fails immediately (no gate):
+				// each row keeps its selection and errors. The RETRY's detail
+				// fetches are gated so three are admitted (loading) and the
+				// fourth queues with its error still set.
+				detailStarted += 1;
+				if (detailStarted <= 4) {
+					throw new Error('API 500: detail unavailable');
+				}
+				await gatePromises[detailStarted - 5];
+				const id = path.slice('/search/books/'.length).split('?')[0];
+				const n = id.slice(1);
+				return { id, title: `Book ${n}`, releases: [{ id: `r${n}` }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return { id, title: 'Book', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await settleRows();
+		// Every row is a selected failed row: selection kept, detail errored.
+		for (const c of component.getCandidates()) {
+			expect(c.selectedBookId).not.toBeNull();
+			expect(c.error).not.toBeNull();
+		}
+		// The bulk retry re-runs all four through the queue. The detail
+		// fetches are now gated: three are admitted (loading), the fourth
+		// queues with retryPending true and its old error still set.
+		const retryAll = target.querySelector<HTMLButtonElement>('.batch__retry-all');
+		expect(retryAll).not.toBeNull();
+		retryAll!.click();
+		flushSync();
+		// Wait until three detail fetches are in flight (the gated ones) and
+		// the fourth row is queued (retryPending), not yet admitted.
+		await vi.waitUntil(
+			() => detailStarted === 7 && component.getCandidates().filter((c: any) => c.retryPending).length === 1,
+			{ timeout: 6000, interval: 10 }
+		);
+		// The queued row carries its old error but is NOT counted failed: the
+		// progress line shows the in-flight work and no `failed` tail.
+		const queued = component.getCandidates().find((c: any) => c.retryPending);
+		expect(queued).toBeDefined();
+		expect(queued!.error).not.toBeNull();
+		const progress = target.querySelector('.batch__progress');
+		expect(progress).not.toBeNull();
+		expect(progress!.textContent).not.toContain('failed');
+		expect(progress!.textContent).toContain('in progress');
+		// Free the gates so the test does not leave pending work.
+		for (const gate of gates) gate();
+		await settleRows();
 	}, 15000);
 });

@@ -216,5 +216,184 @@ describe('cleanAdbError outage scope', () => {
 		expect(cleaned.message).not.toContain('could not be reached');
 		expect(cleaned.settingsUrl).toBeUndefined();
 		expect(cleaned.rateLimited).toBe(false);
+		// G3: the nested status frame must not leak into the message.
+		expect(cleaned.message).not.toContain('audiobookdb 404:');
+	});
+});
+
+describe('cleanAdbError frame anchoring', () => {
+	it('a local 500 quoting a frame is NOT an outage', () => {
+		// The API echoes user input (`invalid status filter: %s`), so a local
+		// 500 whose body QUOTES `audiobookdb 503:` must keep its own
+		// classification — the frame scan is anchored at the leading edge
+		// of the decoded envelope, never run through the detail.
+		const cleaned = cleanAdbError(
+			'API 500: {"error":"invalid status filter: audiobookdb 503: rate limit reached"}'
+		);
+		expect(cleaned.message).not.toContain('could not be reached');
+		expect(cleaned.rateLimited).toBe(false);
+		expect(cleaned.settingsUrl).toBeUndefined();
+	});
+
+	it('a transport frame quoting a 404 stays a transport failure', () => {
+		// The transport wrapper's detail quotes `audiobookdb 404: record not
+		// found`; the frame scan is anchored at the leading edge, so the
+		// quote never reads as a 404 status. The transport wrapper carries
+		// no status of its own, so this stays an outage, NOT a missing
+		// record.
+		const cleaned = cleanAdbError(
+			'API 502: {"error":"audiobookdb request failed: audiobookdb 404: record not found"}'
+		);
+		expect(cleaned.message).toContain('could not be reached');
+		expect(cleaned.settingsUrl).toBe('/settings');
+		expect(cleaned.rateLimited).toBe(false);
+		expect(cleaned.message).not.toContain('record not found');
+	});
+});
+
+describe('cleanAdbError upstream frame precedence', () => {
+	it('a framed 404 with filesystem detail is a missing record, not local-FS advice', () => {
+		const cleaned = cleanAdbError(
+			'API 502: {"error":"audiobookdb get book: audiobookdb 404: file not found"}'
+		);
+		expect(cleaned.message).not.toContain('Settings');
+		expect(cleaned.needsSettings).toBeUndefined();
+		expect(cleaned.rateLimited).toBe(false);
+		expect(cleaned.message).toContain('file not found');
+	});
+
+	it('a framed 429 with filesystem detail is the rate limit, not local-FS advice', () => {
+		const cleaned = cleanAdbError(
+			'API 502: {"error":"audiobookdb search: audiobookdb 429: permission denied"}'
+		);
+		expect(cleaned.rateLimited).toBe(true);
+		expect(cleaned.settingsUrl).toBe('/settings');
+	});
+
+	it('keeps local filesystem mappings when no frame is present', () => {
+		const cleaned = cleanAdbError(
+			'API 500: {"error":"cannot read src_dir /input/x: open /input/x: permission denied"}'
+		);
+		expect(cleaned.needsSettings).toBe(true);
+		expect(cleaned.message).toContain('permission denied');
+	});
+});
+
+describe('cleanAdbError missing-record detail', () => {
+	it('keeps the detail a wrapped 410 already extracted', () => {
+		// The unwrap loop replaced the JSON:API body with its plain detail
+		// sentence, so the 410 branch must return that sentence, not the
+		// generic "record not found" copy.
+		const cleaned = cleanAdbError(
+			'API 502: {"error":"audiobookdb get book: audiobookdb 410: {\\"errors\\":[{\\"detail\\":\\"This edition was removed from AudiobookDB.\\"}]}"}'
+		);
+		expect(cleaned.message).toContain('This edition was removed from AudiobookDB.');
+		expect(cleaned.rateLimited).toBe(false);
+		// G3: the nested status frame must not leak into the message.
+		expect(cleaned.message).not.toContain('audiobookdb 410:');
+	});
+
+	it('falls back to the generic message when no detail survived', () => {
+		const cleaned = cleanAdbError(
+			'API 502: {"error":"audiobookdb get book: audiobookdb 404: record not found"}'
+		);
+		expect(cleaned.message).toContain('record not found');
+		// G3: the nested status frame must not leak into the message.
+		expect(cleaned.message).not.toContain('audiobookdb 404:');
+	});
+});
+
+describe('cleanAdbError API key rejection', () => {
+	it('a wrapped 401 is an API-key rejection, not an outage', () => {
+		const cleaned = cleanAdbError(
+			'API 502: {"error":"audiobookdb get book: audiobookdb 401: unauthorized"}'
+		);
+		expect(cleaned.message).not.toContain('could not be reached');
+		expect(cleaned.message).toContain('API key');
+		expect(cleaned.settingsUrl).toBe('/settings');
+		expect(cleaned.needsSettings).toBe(true);
+		expect(cleaned.rateLimited).toBe(false);
+	});
+
+	it('a wrapped 403 is an API-key rejection, not an outage', () => {
+		const cleaned = cleanAdbError(
+			'API 502: {"error":"audiobookdb search: audiobookdb 403: forbidden"}'
+		);
+		expect(cleaned.message).not.toContain('could not be reached');
+		expect(cleaned.message).toContain('API key');
+		expect(cleaned.settingsUrl).toBe('/settings');
+		expect(cleaned.needsSettings).toBe(true);
+		expect(cleaned.rateLimited).toBe(false);
+	});
+});
+
+describe('cleanAdbError production wire shapes', () => {
+	// The API layer writes every error body with json.Encoder.Encode and
+	// passes res.text() untrimmed, so a real envelope carries a trailing
+	// newline: `{"error":"…"}\n`. These fixtures pin the production shape
+	// (trailing newline) so the envelope decode cannot regress.
+	it('decodes a wrapped 404 whose body ends with a newline', () => {
+		const cleaned = cleanAdbError(
+			'API 502: {"error":"audiobookdb get book: audiobookdb 404: file not found"}\n'
+		);
+		expect(cleaned.message).not.toContain('could not be reached');
+		expect(cleaned.settingsUrl).toBeUndefined();
+		expect(cleaned.rateLimited).toBe(false);
+		// G3: the nested status frame must not leak into the message.
+		expect(cleaned.message).not.toContain('audiobookdb 404:');
+		expect(cleaned.message).toContain('file not found');
+	});
+
+	it('decodes a wrapped 410 whose body ends with a newline', () => {
+		const cleaned = cleanAdbError(
+			'API 502: {"error":"audiobookdb get book: audiobookdb 410: this edition was removed"}\n'
+		);
+		expect(cleaned.message).not.toContain('could not be reached');
+		expect(cleaned.rateLimited).toBe(false);
+		expect(cleaned.message).not.toContain('audiobookdb 410:');
+		expect(cleaned.message).toContain('this edition was removed');
+	});
+
+	it('classifies a wrapped 429 whose body ends with a newline', () => {
+		const cleaned = cleanAdbError(
+			'API 429: {"error":"audiobookdb search: audiobookdb 429: rate limit reached"}\n'
+		);
+		expect(cleaned.rateLimited).toBe(true);
+		expect(cleaned.settingsUrl).toBe('/settings');
+	});
+
+	it('classifies a wrapped 401 whose body ends with a newline', () => {
+		const cleaned = cleanAdbError(
+			'API 502: {"error":"audiobookdb get book: audiobookdb 401: unauthorized"}\n'
+		);
+		expect(cleaned.message).not.toContain('could not be reached');
+		expect(cleaned.message).toContain('API key');
+		expect(cleaned.settingsUrl).toBe('/settings');
+		expect(cleaned.rateLimited).toBe(false);
+	});
+
+	it('classifies a wrapped 403 whose body ends with a newline', () => {
+		const cleaned = cleanAdbError(
+			'API 502: {"error":"audiobookdb search: audiobookdb 403: forbidden"}\n'
+		);
+		expect(cleaned.message).not.toContain('could not be reached');
+		expect(cleaned.message).toContain('API key');
+		expect(cleaned.settingsUrl).toBe('/settings');
+		expect(cleaned.rateLimited).toBe(false);
+	});
+
+	it('classifies a doubled-prefix search 429 as the rate limit', () => {
+		// writeUpstreamRateLimit formats `audiobookdb %s: %v` with context
+		// `audiobookdb search`, and the client's StatusError adds its own
+		// frame, so the wire text carries the doubled prefix
+		// `audiobookdb audiobookdb search: audiobookdb 429: …`. The anchored
+		// frame match must tolerate the repeated prefix, or the frameless
+		// fallback (suppressed by the frame-shaped substring) leaves the
+		// 429 unclassified.
+		const cleaned = cleanAdbError(
+			'audiobookdb audiobookdb search: audiobookdb 429: too many requests'
+		);
+		expect(cleaned.rateLimited).toBe(true);
+		expect(cleaned.settingsUrl).toBe('/settings');
 	});
 });

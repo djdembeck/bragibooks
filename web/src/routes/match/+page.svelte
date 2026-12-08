@@ -47,7 +47,7 @@
 	import { delayedLoad, type DelayedLoadState } from '#lib/delayedLoad.svelte.js';
 	import { trimSegment } from '#lib/scheme.js';
 	import { newPreviewBatchState, plan, settle, cancelDispatch } from '#lib/previewBatch.js';
-	import { createLookupQueue, defaultBackoffMs, type LookupQueue } from '#lib/lookupQueue.js';
+	import { createLookupQueue, defaultBackoffMs, type LookupAdmission, type LookupQueue } from '#lib/lookupQueue.js';
 
 	type ReviewMode = 'batch' | 'focused';
 
@@ -236,6 +236,12 @@
 		if (isReady(c)) return 'ready';
 		if (c.loading) return 'loading';
 		if (cooldownArmed(c) && c.error) return 'loading';
+		// A queued retry is a wait, not a terminal failure: the row carries
+		// its old error while its retry waits for a queue slot, and the
+		// chip says "retrying automatically" / "waiting". Counting it failed
+		// would make the toolbar report a failure the row itself denies.
+		// Once the retry settles (retryPending false) the error counts again.
+		if (c.retryPending) return 'pending';
 		if (c.error || c.releaseError) return 'failed';
 		return 'pending';
 	}
@@ -331,13 +337,15 @@
 	 *  shared cooldown; past the attempt limit the row stays failed. */
 	function enqueueLookup(candidate: MatchCandidate): boolean {
 		const id = candidate.bookId;
-		const admitted = lookupQueue.track(id);
-		if (admitted) {
+		const admission = lookupQueue.track(id);
+		if (admission !== null) {
 			// Admitted now: the lookup is actually running, so the row is
-			// loading (not merely queued).
+			// loading (not merely queued). The run releases the admission
+			// it holds (startLookup carries the token), never a newer
+			// admission's slot.
 			candidate.loading = true;
 			candidate.retryPending = false;
-			void startLookup(candidate);
+			void startLookup(candidate, admission);
 			return true;
 		}
 		// Queued: the row waits for a slot. It is NOT loading yet — the
@@ -352,27 +360,30 @@
 		// lookup when a slot frees (onAdmit) or the row is already
 		// running, so no second fetch starts. The callback is bound to
 		// this row and selection generation: a pick supersedes it and a
-		// removal or reload can replace the row. A removed
-		// row's callback releases the admitted slot before returning
-		// (settle is a no-op for an already-forgotten id), so a removal
-		// during the 429 cooldown cannot strand the slot.
+		// removal or reload can replace the row. The callback releases ONLY
+		// the admission it was handed, so a stale callback can never touch
+		// a newer admission's slot.
 		const seq = candidate.seq;
-		lookupQueue.onAdmit(id, () => {
+		lookupQueue.onAdmit(id, (admission) => {
 			if (candidate.seq !== seq || candidates.find((c) => c.bookId === id) !== candidate) {
-				lookupQueue.settle(id);
+				lookupQueue.settle(admission);
 				return;
 			}
 			// The slot freed: the lookup starts now, so the row is loading.
 			candidate.retryPending = false;
 			candidate.loading = true;
-			void startLookup(candidate);
+			void startLookup(candidate, admission);
 		});
 		return false;
 	}
 
-	/** Starts one admitted lookup: fetch, then the 429 retry path. */
-	async function startLookup(candidate: MatchCandidate) {
-		const run = autoMatch(candidate);
+	/** Starts one admitted lookup: fetch, then the 429 retry path. The
+	 *  admission token is the run's queue identity: every release this run
+	 *  makes (its settle, its superseded settle, its 429 pause) releases
+	 *  ONLY the admission the token holds, so a superseded run can never
+	 *  release the newer admission a retry admitted under. */
+	async function startLookup(candidate: MatchCandidate, admission: LookupAdmission) {
+		const run = autoMatch(candidate, admission);
 		const outcome = await run;
 		// The run's OWN generation, which autoMatch returns: the seq the run
 		// recorded any error under. A superseded run returns {rateLimited:
@@ -380,13 +391,16 @@
 		// error a newer generation recorded.
 		const seq = outcome.runSeq;
 		// A SUPERSEDED run (a newer pick or retry owns the row) must not
-		// touch the row's state or the live region: its settle settles the
-		// slot it already released (supersededRun) and nothing else. Without
-		// this, a stale run's non-429 outcome would clear the cooldown a
-		// newer generation armed and announce its own outcome ("has no close
-		// match") while the newer pick is still loading.
+		// touch the row's state or the live region: its settle releases
+		// ONLY the admission it was admitted under (supersededRun), so the
+		// newer admission's slot survives. Without the token, the stale run
+		// would release the retry's admission while the retry is still
+		// running — more lookups than the concurrency cap can run. Without
+		// this guard at all, a stale run's non-429 outcome would clear the
+		// cooldown a newer generation armed and announce its own outcome
+		// ("has no close match") while the newer pick is still loading.
 		if (candidate.seq !== seq) {
-			lookupQueue.settle(candidate.bookId);
+			lookupQueue.settle(admission);
 			return;
 		}
 		if (!outcome.rateLimited) {
@@ -396,12 +410,12 @@
 			// automatic retry for this row (cooldown !== null) AND the error
 			// belongs to a generation STRICTLY EARLIER than the settling
 			// run's (candidate.errorSeq < the settling run's runSeq): the
-			// cooldown proves the error is a stale rate-limit one, and the
-			// strict compare keeps a retry run's OWN failure (recorded under
-			// its own runSeq, e.g. a 502 whose body says "rate limit") from
-			// being cleared the moment it lands. The ordinary retry cycle
-			// still clears: the retry run's runSeq is strictly newer than
-			// the error's generation, so errorSeq < runSeq holds. A newer
+			// cooldown proves the error is stale, and the strict compare
+			// keeps a retry run's OWN failure (recorded under its own
+			// runSeq, e.g. a 502 whose body says "rate limit") from being
+			// cleared the moment it lands. The ordinary retry cycle still
+			// clears: the retry run's runSeq is strictly newer than the
+			// error's generation, so errorSeq < runSeq holds. A newer
 			// generation's error (a 429 recorded under a later generation)
 			// is NOT cleared — it owns the row.
 			// A terminal failure the queue decided to keep (attempt limit:
@@ -409,10 +423,13 @@
 			// says "rate limit" — a 502 whose body trips the rate-limit
 			// classifier is still a terminal failure the operator must see and
 			// retry by hand.
-			const staleKeptError =
-				candidate.cooldown !== null &&
-				candidate.error?.rateLimited === true &&
-				candidate.errorSeq < seq;
+			// The cooldown marker alone identifies staleness: it is armed
+			// only by the run that recorded the error, so a cleaned error
+			// that does NOT match the rate-limited classifier (a 429 whose
+			// detail trips an earlier branch, e.g. "permission denied") is
+			// still stale once the retry settles — the rateLimited condition
+			// would leave that old failure on the row forever.
+			const staleKeptError = candidate.cooldown !== null && candidate.errorSeq < seq;
 			candidate.cooldown = null;
 			if (staleKeptError) {
 				candidate.error = null;
@@ -428,7 +445,7 @@
 			announceRetry(retryOutcomeText(candidate), candidate.bookId);
 			return;
 		}
-		const paused = lookupQueue.pauseFor(candidate.bookId, outcome.retryAfterMs);
+		const paused = lookupQueue.pauseFor(candidate.bookId, admission, outcome.retryAfterMs);
 		extendCatalogCooldown(lookupQueue.lastDelayMs() ?? 0);
 		if (!paused) {
 			// The attempt limit is reached: the row stays failed with the
@@ -470,20 +487,20 @@
 		// callback NOW, before that timer fires: the queue admits the
 		// paused row when the cooldown expires, and an unregistered
 		// callback would leave the row in flight with no lookup running.
-		lookupQueue.onAdmit(candidate.bookId, () => {
+		lookupQueue.onAdmit(candidate.bookId, (admission) => {
 			// The row may have been removed (or its callback superseded by
 			// a fresh pick) while the cooldown ran: release the admitted
-			// slot and run nothing instead of stranding it. settle is a
-			// no-op for an already-forgotten id, so a removal that already
-			// called forget leaves the queue clean.
+			// slot and run nothing instead of stranding it. The release is
+			// token-scoped, so a removal that already called forget leaves
+			// the queue clean.
 			if (candidate.seq !== seq || candidates.find((c) => c.bookId === candidate.bookId) !== candidate) {
-				lookupQueue.settle(candidate.bookId);
+				lookupQueue.settle(admission);
 				return;
 			}
 			// Keep the cooldown state and the error through the retry fetch
 			// (see above); the fetch's own outcome clears or re-arms them.
 			candidate.loading = true;
-			void startLookup(candidate);
+			void startLookup(candidate, admission);
 		});
 	}
 	// The cooldown sentence ("Rate limited — retrying automatically in Ns")
@@ -790,10 +807,20 @@
 	}
 
 	/** The row's settled outcome, as one sentence for the live region: did
-	 *  the retry recover the row, or did it settle with no match / fail? */
+	 *  the retry recover the row, or did it settle with no match / fail? A
+	 *  loaded record with several releases and no edition chosen is NOT a
+	 *  no-match: the operator must choose an edition, so the announcement
+	 *  says that instead of "has no close match". */
 	function retryOutcomeText(candidate: MatchCandidate): string {
 		if (candidate.details.book && isReady(candidate)) return `${candidate.title} matched.`;
 		if (candidate.error || candidate.releaseError) return `${candidate.title} could not be matched.`;
+		if (
+			candidate.details.book &&
+			!candidate.selectedBookId &&
+			(candidate.details.book.releases?.length ?? 0) > 1
+		) {
+			return `${candidate.title} loaded ${candidate.details.book.releases!.length} editions. Choose an edition.`;
+		}
 		return `${candidate.title} has no close match.`;
 	}
 
@@ -996,11 +1023,12 @@
 
 	/** True when a newer generation (a manual pick or a retry) superseded
 	 *  this run. The superseded run still owns the queue slot it was
-	 *  admitted under, so release it; otherwise the slot leaks and the
-	 *  remaining rows wait forever. */
-	function supersededRun(candidate: MatchCandidate, seq: number): boolean {
+	 *  admitted under, so release it — the admission's OWN token, so a
+	 *  retry that re-admitted the row keeps its new slot; otherwise the
+	 *  slot leaks and the remaining rows wait forever. */
+	function supersededRun(candidate: MatchCandidate, seq: number, admission: LookupAdmission): boolean {
 		if (seq === candidate.seq) return false;
-		lookupQueue.settle(candidate.bookId);
+		lookupQueue.settle(admission);
 		return true;
 	}
 
@@ -1011,7 +1039,7 @@
 		(candidate.attempts ??= []).push(attempt);
 	}
 
-	async function autoMatch(candidate: MatchCandidate): Promise<AutoMatchOutcome> {
+	async function autoMatch(candidate: MatchCandidate, admission: LookupAdmission): Promise<AutoMatchOutcome> {
 		const seq = ++candidate.seq;
 		// A new run rebuilds the trail: the previous run's stages are dead
 		// state once the operator retries or re-picks.
@@ -1033,7 +1061,7 @@
 			if (asin) {
 				stageQuery = asin;
 				const hit = await searchByASIN(asin);
-				if (supersededRun(candidate, seq)) return { rateLimited: false, runSeq: seq };
+				if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
 				recordAttempt(candidate, {
 					kind: 'asin',
 					query: asin,
@@ -1064,7 +1092,7 @@
 					} catch {
 						book = hit;
 					}
-					if (supersededRun(candidate, seq)) return { rateLimited: false, runSeq: seq };
+					if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
 					candidate.searchResults = [book];
 					// Read the edition the CATALOG resolved for this ASIN
 					// (matchedReleaseId), captured BEFORE the detail swap: the
@@ -1077,14 +1105,14 @@
 					// saved the wrong edition's title and runtime.
 					const releaseId = selectReleaseId(book, hit.matchedReleaseId);
 					const release = releaseId ? await getReleaseDetail(releaseId) : null;
-					if (supersededRun(candidate, seq)) return { rateLimited: false, runSeq: seq };
+					if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
 					candidate.details = { book, release, detailLoaded };
 					candidate.selectedReleaseId = release?.id ?? null;
 					candidate.manualPick = false;
 					candidate.asinPick = true;
 					recordAttempt(candidate, { kind: 'fetch', outcome: 'matched' });
 					void loadEvidence(candidate);
-					lookupQueue.settle(candidate.bookId);
+					lookupQueue.settle(admission);
 					return { rateLimited: false, runSeq: seq };
 				}
 			}
@@ -1105,7 +1133,7 @@
 			stage = 'title-search';
 			stageQuery = fullQuery;
 			let hits = await searchBooks(fullQuery);
-			if (supersededRun(candidate, seq)) return { rateLimited: false, runSeq: seq };
+			if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
 			recordAttempt(candidate, {
 				kind: 'title-search',
 				query: fullQuery,
@@ -1135,15 +1163,20 @@
 					// The fallback search itself failed: record it as a failed
 					// attempt, not a zero-result search. A failure must not
 					// discard the first-pass hits: they stay as the picker's
-					// manual options.
+					// manual options. An HTTP 429 is NOT a failed search: it
+					// rethrows to the run's catch so the queue's bounded
+					// automatic retry (startLookup → pauseFor) owns the row —
+					// settling here as a no-match would swallow the rate limit
+					// and never arm the retry.
 					let fallbackFailed = false;
 					try {
 						retryHits = await searchBooks(coreQuery);
-					} catch {
+					} catch (e) {
+						if (e instanceof ApiError && e.status === 429) throw e;
 						fallbackFailed = true;
 						retryHits = [];
 					}
-					if (supersededRun(candidate, seq)) return { rateLimited: false, runSeq: seq };
+					if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
 					recordAttempt(candidate, {
 						kind: 'title-search',
 						query: coreQuery,
@@ -1176,9 +1209,9 @@
 				stage = 'fetch';
 				stageQuery = undefined;
 				const book = await getBookDetail(best.id);
-				if (supersededRun(candidate, seq)) return { rateLimited: false, runSeq: seq };
+				if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
 				const release = await autoMatchRelease(candidate, book, seq);
-				if (supersededRun(candidate, seq)) return { rateLimited: false, runSeq: seq };
+				if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
 				// The title path's book is ALWAYS the canonical detail (a
 				// fetch failure throws out of autoMatch, so it is not
 				// savable): detailLoaded is true.
@@ -1190,13 +1223,13 @@
 			}
 			// A terminal result (matched, or no confident match): the slot
 			// is free and the next queued lookup may run.
-			lookupQueue.settle(candidate.bookId);
+			lookupQueue.settle(admission);
 			return { rateLimited: false, runSeq: seq };
 		} catch (e) {
 			// A superseded run must not pause the queue for a 429 that
-			// belongs to an older generation. Release its slot and let
+			// belongs to an older generation. Release its own slot and let
 			// the current run own the row.
-			if (supersededRun(candidate, seq)) return { rateLimited: false, runSeq: seq };
+			if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
 			const rateLimited = e instanceof ApiError && e.status === 429;
 			candidate.error = toCleanedError(e);
 			candidate.errorSeq = seq;
@@ -1210,7 +1243,7 @@
 			// Settling here would reset the count to zero before pauseFor
 			// increments it, so the row would retry forever instead of
 			// stopping at the attempt limit.
-			if (!rateLimited) lookupQueue.settle(candidate.bookId);
+			if (!rateLimited) lookupQueue.settle(admission);
 			return { rateLimited, retryAfterMs: rateLimited ? e.retryAfterMs ?? undefined : undefined, runSeq: seq };
 		} finally {
 			if (seq === candidate.seq) candidate.loading = false;
@@ -2044,10 +2077,16 @@
 			// shared cooldown cannot turn the cleared error into a false
 			// settled no-match.
 			candidate.retryPending = true;
-			lookupQueue.onAdmit(bookId, () => {
+			// The re-fetch settles the admission's OWN token, so a superseded
+			// run (an older pick or the cancelled auto-retry) can never
+			// release the retry's slot while the re-fetch runs. The callback
+			// is the SINGLE entry point for the admitted run: requeue's
+			// drain runs it when it admits, so retryCandidate must not also
+			// run the work itself (a duplicate re-fetch would fire twice).
+			lookupQueue.onAdmit(bookId, (admission) => {
 				candidate.retryPending = false;
 				void selectResult(candidate, selectedBookId, manualPick, false).finally(() =>
-					lookupQueue.settle(bookId)
+					lookupQueue.settle(admission)
 				);
 			});
 			lookupQueue.requeue(bookId);
@@ -2066,11 +2105,14 @@
 		candidate.retryPending = true;
 		// Register the callback BEFORE requeue: requeue may admit the row
 		// immediately under spare capacity, and the queue only runs a
-		// registered callback at admission.
-		lookupQueue.onAdmit(candidate.bookId, () => {
+		// registered callback at admission. The callback is the SINGLE
+		// entry point for the admitted run: requeue's drain runs it when
+		// it admits, so retryCandidate must not also run the work itself
+		// (a second startLookup would fire a duplicate search).
+		lookupQueue.onAdmit(candidate.bookId, (admission) => {
 			candidate.retryPending = false;
 			candidate.loading = true;
-			void startLookup(candidate);
+			void startLookup(candidate, admission);
 		});
 		lookupQueue.requeue(candidate.bookId);
 		announceRetry(`Retrying ${candidate.title}.`, candidate.bookId);
@@ -4597,6 +4639,16 @@
 									{#if errorStage(c)}<p class="batch__error-stage">{errorStage(c)}</p>{/if}
 								</div>
 								<ErrorDetail raw={cleaned.raw} needsSettings={cleaned.needsSettings} class="mt-3" />
+							</div>
+						{:else if c.cooldown}
+							<!-- A 429 cooldown with an armed automatic retry:
+							     the row is NOT terminally failed and has not
+							     settled, so the settled no-match copy and its
+							     add-record offer must not render. The header
+							     (proposalStatus) already names the wait; the
+							     body stays quiet. -->
+							<div class="match__nomatch">
+								<p class="match__nomatch-msg">Waiting for the automatic retry.</p>
 							</div>
 						{:else if c.details.book}
 							<!-- Selected record, in full -->
