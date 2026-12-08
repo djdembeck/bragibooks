@@ -2074,7 +2074,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		}
 	}
 	if state != nil && state.jobCtx != nil && state.jobCtx.Err() != nil {
-		if err := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade)); err != nil {
+		if err := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade), publishedIdentity(args.Upgrade)); err != nil {
 			log.Printf("restore confirmed media for cancelled job %s: %v", job.ID, err)
 		}
 		requestUpgradeScan()
@@ -2096,6 +2096,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		Identity:    args.Snapshot.Engine,
 		SourceRoots: sourceRoots,
 		OnOutput:    appendOutputFn(state),
+		Upgrade:     args.Upgrade != nil,
 	})
 	if err != nil {
 		// A cancellation during the run kills m4b-merge via its context;
@@ -2105,14 +2106,14 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 			if result != nil {
 				stdout = result.Stderr
 			}
-			if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade)); rollbackErr != nil {
+			if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade), publishedIdentity(args.Upgrade)); rollbackErr != nil {
 				stdout = strings.TrimRight(stdout, "\n") + "\n\nMedia recovery: " + rollbackErr.Error()
 			}
 			requestUpgradeScan()
 			s.finalizeCancelled(job, stdout)
 			return
 		}
-		if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade)); rollbackErr != nil {
+		if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade), publishedIdentity(args.Upgrade)); rollbackErr != nil {
 			err = fmt.Errorf("%w; media recovery: %v", err, rollbackErr)
 		}
 		requestUpgradeScan()
@@ -2141,7 +2142,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 	}
 	if state != nil && state.jobCtx != nil && state.jobCtx.Err() != nil && exactBackup != nil {
 		stdout := result.Stderr
-		if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade)); rollbackErr != nil {
+		if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade), publishedIdentity(args.Upgrade)); rollbackErr != nil {
 			stdout = strings.TrimRight(stdout, "\n") + "\n\nMedia recovery: " + rollbackErr.Error()
 		}
 		requestUpgradeScan()
@@ -2165,16 +2166,41 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 	// identify the destination occupant as this job's output (C03, C31).
 	// The identity binding (N06) is captured here, while the published file
 	// is still in place, so a restart recovery can distinguish this job's
-	// output from a later occupant.
+	// output from a later occupant. The evidence is persisted on the running
+	// job row as part of publication (D18): a crash after publication would
+	// otherwise leave the row without identity, and the restart recovery
+	// could not distinguish this job's output from a later occupant.
+	//
+	// A failed evidence persistence aborts the job (failWorkerJob) before
+	// retirement or terminal writes. Continuing is not safe: the restart
+	// recovery refuses to relocate the published occupant without the
+	// identity evidence on this row, so a crash before the terminal write
+	// would leave the prior audiobook stranded in its recovery copy. The
+	// published output is retained and reported instead.
 	if args.Upgrade != nil && outputFile != "" {
 		args.Upgrade.PublishedOutput = outputFile
 		if info, statErr := os.Lstat(outputFile); statErr == nil && info.Mode().IsRegular() {
 			identity := outputFileIdentity(info)
 			args.Upgrade.PublishedIdentity = &identity
 		}
+		argsJSON, marshalErr := json.Marshal(args)
+		if marshalErr != nil {
+			requestUpgradeScan()
+			s.failWorkerJob(job, state, fmt.Errorf("serialize publication evidence for %s: %w", args.Upgrade.PublishedOutput, marshalErr), result.Stderr)
+			return
+		}
+		if err := persistPublicationEvidence(s.db, job.ID, argsJSON); err != nil {
+			requestUpgradeScan()
+			s.failWorkerJob(job, state, fmt.Errorf("%w; the job aborted before completion and the published output remains at %s; restart recovery cannot relocate it without the recorded evidence", err, outputFile), result.Stderr)
+			return
+		}
 	}
 	if args.Upgrade != nil && !sameUpgradePath(outputFile, args.Upgrade.DestinationPath) {
-		recovery, recoveryErr := preserveProducedOutput(outputFile, args.Upgrade.OutputRecoveryPath)
+		recoveryRoot := strings.TrimSpace(args.Upgrade.OutputRootOverride)
+		if recoveryRoot == "" {
+			recoveryRoot = effRoot
+		}
+		recovery, recoveryErr := preserveProducedOutput(outputFile, args.Upgrade.OutputRecoveryPath, recoveryRoot)
 		pathErr := fmt.Errorf("engine published %s instead of the confirmed destination %s", outputFile, args.Upgrade.DestinationPath)
 		if recoveryErr != nil {
 			pathErr = fmt.Errorf("%w; output recovery: %v", pathErr, recoveryErr)
@@ -2185,7 +2211,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		// own output: pass the verified publication evidence into the
 		// rollback so the post-success path restores the prior audiobook
 		// instead of treating the job's output as an unverified occupant (N01).
-		if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, args.Upgrade.DestinationPath, publishedEvidence(args.Upgrade)); rollbackErr != nil {
+		if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, args.Upgrade.DestinationPath, publishedEvidence(args.Upgrade), publishedIdentity(args.Upgrade)); rollbackErr != nil {
 			pathErr = fmt.Errorf("%w; media recovery: %v", pathErr, rollbackErr)
 		}
 		requestUpgradeScan()
@@ -2206,7 +2232,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 			// verified publication evidence into the rollback so the
 			// retire-failure branch restores the prior audiobook instead of
 			// refusing on an "unverified" occupant (N01).
-			rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, retiredBackups, args.Upgrade.DestinationPath, publishedEvidence(args.Upgrade))
+			rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, retiredBackups, args.Upgrade.DestinationPath, publishedEvidence(args.Upgrade), publishedIdentity(args.Upgrade))
 			if rollbackErr != nil {
 				err = fmt.Errorf("%w; media recovery: %v", err, rollbackErr)
 			}
@@ -2229,7 +2255,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 	}
 	if state != nil && state.jobCtx != nil && state.jobCtx.Err() != nil && (exactBackup != nil || len(retiredBackups) > 0) {
 		stdout := result.Stderr
-		if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, retiredBackups, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade)); rollbackErr != nil {
+		if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, retiredBackups, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade), publishedIdentity(args.Upgrade)); rollbackErr != nil {
 			stdout = strings.TrimRight(stdout, "\n") + "\n\nMedia recovery: " + rollbackErr.Error()
 		}
 		// A retire-only job publishes at its destination with no exact
@@ -2332,7 +2358,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 			_ = tx.Rollback()
 		}
 		persistErr := fmt.Errorf("persist completed job: %v", txErr)
-		rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, retiredBackups, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade))
+		rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, retiredBackups, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade), publishedIdentity(args.Upgrade))
 		if rollbackErr != nil {
 			persistErr = fmt.Errorf("%w; media recovery: %v", persistErr, rollbackErr)
 		}
@@ -2664,7 +2690,15 @@ func (h *Handler) StartProcessing(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if review != nil {
-			token := h.storeUpgradeReview(reviewState)
+			token, err := h.storeUpgradeReview(reviewState)
+			if errors.Is(err, errUpgradeReviewFull) {
+				writeError(w, http.StatusServiceUnavailable, err.Error())
+				return
+			}
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "store upgrade review: "+err.Error())
+				return
+			}
 			review.Token = token
 			writeJSON(w, http.StatusOK, StartProcessingResponse{
 				Jobs: []ProcessingJobCreated{}, UpgradeReview: review,
@@ -3351,7 +3385,15 @@ func (h *Handler) StartReprocess(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if review != nil {
-			token := h.storeUpgradeReview(reviewState)
+			token, err := h.storeUpgradeReview(reviewState)
+			if errors.Is(err, errUpgradeReviewFull) {
+				writeError(w, http.StatusServiceUnavailable, err.Error())
+				return
+			}
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "store upgrade review: "+err.Error())
+				return
+			}
 			review.Token = token
 			writeJSON(w, http.StatusOK, StartProcessingResponse{
 				Jobs:          []ProcessingJobCreated{},

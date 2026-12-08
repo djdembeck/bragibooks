@@ -76,6 +76,14 @@
 	// outputIndexRefreshing true and leave Refresh disabled. Plain (not
 	// $state): reading it must not re-run the $effects that use it.
 	let outputIndexRequestGen = 0;
+	// Refresh ownership (D17) is tracked separately from the status-read
+	// generation: the generation guard orders STATUS READS, but a refresh's
+	// state must survive a status read that supersedes its dispatch and
+	// then fails. outputIndexRefreshOwned marks that a refresh POST owns the
+	// current refreshing state; the owner clears it when its POST resolves
+	// (success or failure), and a failed superseding status read recovers the
+	// refresh state instead of stranding it true. Plain (not $state).
+	let outputIndexRefreshOwned = false;
 
 	const pickerTitles: Record<PathField, string> = {
 		input_dir: 'Choose input directory',
@@ -276,7 +284,10 @@
 	// resolves AFTER a newer Refresh or save read started is older than the
 	// in-flight request, and applying it would overwrite the queued/running
 	// state with a pre-refresh terminal — stranding outputIndexRefreshing
-	// true and leaving Refresh disabled.
+	// true and leaving Refresh disabled. A read that FAILS while it owns the
+	// generation recovers the refresh state (D17): the generation guard must
+	// not discard a refresh's successful POST response and leave the flag
+	// stuck true with no poller.
 	$effect(() => {
 		if (!settings?.output_indexing_enabled || outputIndexSaved !== true) return;
 		let cancelled = false;
@@ -286,7 +297,15 @@
 				if (cancelled || gen !== outputIndexRequestGen) return;
 				if (!outputIndexRefreshing) outputIndexStatus = status;
 			})
-			.catch(() => {});
+			.catch(() => {
+				// A failed read must not strand a refresh it superseded
+				// (D17): when this read owned the generation and a refresh
+				// POST is still in flight, recover the refresh state so the
+				// owner's response applies when it lands.
+				if (!cancelled && gen === outputIndexRequestGen && outputIndexRefreshOwned) {
+					outputIndexRefreshing = true;
+				}
+			});
 		return () => {
 			cancelled = true;
 		};
@@ -341,7 +360,8 @@
 	// read uses this: an older response (resolving after a newer Refresh or
 	// effect read) must not clobber the queued/running state the newer
 	// request owns, which would strand outputIndexRefreshing true and leave
-	// Refresh disabled (C25).
+	// Refresh disabled (C25). A failed read while a refresh POST owns the
+	// state recovers the refresh flag (D17) instead of stranding it.
 	async function requestOutputIndexStatus() {
 		const gen = ++outputIndexRequestGen;
 		try {
@@ -350,8 +370,12 @@
 			outputIndexStatus = status;
 			if (!['queued', 'running'].includes(status.status)) outputIndexRefreshing = false;
 		} catch {
-			// A failed read leaves the last known state and the refresh
-			// flag untouched.
+			// A failed read leaves the last known state; when a refresh POST
+			// owns the refreshing state, recover it so the owner's response
+			// applies when it lands (D17).
+			if (gen === outputIndexRequestGen && outputIndexRefreshOwned) {
+				outputIndexRefreshing = true;
+			}
 		}
 	}
 
@@ -361,11 +385,15 @@
 		outputIndexRefreshing = true;
 		// Tag the refresh FIRST: the POST bumps the server generation, so
 		// the guard must reject any status response dispatched before this
-		// click from applying over it.
+		// click from applying over it. The refresh owns the refreshing state
+		// (D17) independently of the status-read generation: a status read
+		// that supersedes this dispatch and then fails must not strand the
+		// flag, and this owner's response always applies when it lands.
 		const gen = ++outputIndexRequestGen;
+		outputIndexRefreshOwned = true;
 		try {
 			const status = await post<OutputIndexStatus>('/output-index/refresh', {});
-			if (gen !== outputIndexRequestGen) return;
+			outputIndexRefreshOwned = false;
 			if (status) {
 				outputIndexStatus = status;
 				if (!['queued', 'running'].includes(status.status)) outputIndexRefreshing = false;
@@ -373,6 +401,7 @@
 				outputIndexRefreshing = false;
 			}
 		} catch (error) {
+			outputIndexRefreshOwned = false;
 			outputIndexRefreshError = toCleanedError(error).message;
 			outputIndexRefreshing = false;
 		}

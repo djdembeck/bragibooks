@@ -175,7 +175,16 @@ if os.environ.get("BRAGI_UPGRADE_REVIEW_WRONG_PATH"):
     rel = "Author/Unexpected.m4b"
 os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
 with open(os.path.join(root, rel), "w") as f: f.write("new processed media")
-print(json.dumps({"schema_version":1,"resolver_version":"3","status":"succeeded","groups":[{"group":"main","outcome":"succeeded","artifacts":[{"relative_path":rel,"kind":"audio","exists":True}],"files_moved":True}]}))
+doc = json.dumps({"schema_version":1,"resolver_version":"3","status":"succeeded","groups":[{"group":"main","outcome":"succeeded","artifacts":[{"relative_path":rel,"kind":"audio","exists":True}],"files_moved":True}]})
+if os.environ.get("BRAGI_UPGRADE_REVIEW_CRASH_AFTER_PUBLISH"):
+    # Simulate a crash after publication but BEFORE the done transaction:
+    # the engine publishes and emits its success document, then dies before
+    # the worker's done transaction lands. The worker persists its
+    # publication evidence on the running row as part of publication.
+    print(doc)
+    sys.stdout.flush()
+    os._exit(70)
+print(doc)
 `
 	if err := os.WriteFile(binary, []byte(script), 0o755); err != nil {
 		t.Fatalf("write upgrade review engine: %v", err)
@@ -886,8 +895,14 @@ func TestUpgradeReviewRefreshesChangedCandidateWithoutCreatingJobs(t *testing.T)
 	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
 		t.Fatalf("decode refreshed review: %v", err)
 	}
-	if len(response.Jobs) != 0 || response.UpgradeReview == nil || response.UpgradeReview.Token == review.Token {
+	if len(response.Jobs) != 0 || response.UpgradeReview == nil {
 		t.Fatalf("stale response = %+v; want fresh review and no jobs", response)
+	}
+	// The refresh replaces the session's state under the same token (D13):
+	// the client keeps using the token it holds, so the refreshed review
+	// carries the token it confirmed against.
+	if response.UpgradeReview.Token != review.Token {
+		t.Fatalf("refreshed review token = %q; want the confirmed token %q", response.UpgradeReview.Token, review.Token)
 	}
 	if response.UpgradeReview.Coverage.Complete {
 		t.Fatal("candidate point refresh left output coverage marked complete")
@@ -1311,7 +1326,7 @@ func TestOutputOnlyUpgradeRecoveryIsRecordedOnRestart(t *testing.T) {
 	if err := os.WriteFile(unexpected, []byte("unexpected processed output"), 0o644); err != nil {
 		t.Fatalf("write unexpected output: %v", err)
 	}
-	recovery, err := preserveProducedOutput(unexpected, args.Upgrade.OutputRecoveryPath)
+	recovery, err := preserveProducedOutput(unexpected, args.Upgrade.OutputRecoveryPath, fx.index.outputRootForPath(fx.exact))
 	if err != nil || recovery != args.Upgrade.OutputRecoveryPath {
 		t.Fatalf("move unexpected output to recovery = %q, %v", recovery, err)
 	}
@@ -1715,5 +1730,56 @@ func TestUpgradeReviewConfirmationBindsOriginalRequest(t *testing.T) {
 	}
 	if countProcessingJobs(t, fx.h.svc.DB) != 0 {
 		t.Fatal("mismatched confirmation created processing jobs")
+	}
+}
+
+// TestUpgradeWorkerCrashRestartRefusesUnpublishedOccupant is the D33
+// refusal counterpart: the worker crashes after publication but the job row
+// carries NO publication evidence (the persistence window never landed), so
+// the restart recovery must leave the occupant and the backup in place
+// instead of relocating on a guess.
+func TestUpgradeWorkerCrashRestartRefusesUnpublishedOccupant(t *testing.T) {
+	fx := newUpgradeReviewFixture(t, false, false)
+	review := fx.review(t)
+	candidate := review.Books[0].Candidates[0]
+	w := fx.confirm(review, []UpgradeDecision{{BookID: 1, Queue: new(true), ReplaceCandidateID: candidate.ID}})
+	if w.Code != 200 {
+		t.Fatalf("confirmation status = %d: %s", w.Code, w.Body.String())
+	}
+	var response StartProcessingResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || len(response.Jobs) != 1 {
+		t.Fatalf("confirmation response = %+v (decode %v)", response, err)
+	}
+	var stored string
+	if err := fx.h.svc.DB.QueryRow("SELECT m4b_merge_args FROM processing_jobs WHERE id = ?", response.Jobs[0].ID).Scan(&stored); err != nil {
+		t.Fatalf("read persisted job arguments: %v", err)
+	}
+	var args jobArgs
+	if err := json.Unmarshal([]byte(stored), &args); err != nil || args.Upgrade == nil || args.Upgrade.Replace == nil || args.Upgrade.Replace.RecoveryPath == "" {
+		t.Fatalf("job recovery mapping = %+v (decode %v)", args.Upgrade, err)
+	}
+	// Simulate the crash window: the exact backup ran, the published file is
+	// at the destination, but the row carries NO publication evidence.
+	if _, err := backupUpgradeCandidate(fx.index.outputRootForPath(args.Upgrade.Replace.Path), *args.Upgrade.Replace); err != nil {
+		t.Fatalf("simulate crash after exact backup: %v", err)
+	}
+	if err := os.WriteFile(fx.exact, []byte("published before crash"), 0o644); err != nil {
+		t.Fatalf("simulate published output: %v", err)
+	}
+	args.Upgrade.PublishedOutput = ""
+	args.Upgrade.PublishedIdentity = nil
+	if reSerialized, marshalErr := json.Marshal(args); marshalErr != nil {
+		t.Fatalf("re-marshal job arguments: %v", marshalErr)
+	} else if _, updateErr := fx.h.svc.DB.Exec("UPDATE processing_jobs SET m4b_merge_args = ? WHERE id = ?", string(reSerialized), response.Jobs[0].ID); updateErr != nil {
+		t.Fatalf("persist un-evidenced row: %v", updateErr)
+	}
+	NewProcessingService(fx.h.svc.DB, fx.jobs.proc, 1)
+	// The occupant is left in place and the recovery copy stays put: without
+	// affirmative evidence the restart refuses to relocate (D22).
+	if got, err := os.ReadFile(fx.exact); err != nil || string(got) != "published before crash" {
+		t.Fatalf("occupant after restart = %q, %v; want it left in place", got, err)
+	}
+	if _, err := os.Stat(args.Upgrade.Replace.RecoveryPath); err != nil {
+		t.Fatalf("recovery copy was moved (stat error %v)", err)
 	}
 }

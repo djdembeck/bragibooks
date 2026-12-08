@@ -562,6 +562,10 @@ func (s *OutputIndexService) FindCandidates(ctx context.Context, query OutputInd
 // or re-compacts the payload.
 type outputIndexSnapshot struct {
 	rows []outputIndexSnapshotRow
+	// unreadableRoots lists the roots whose indexed payloads could not be
+	// read (D29): their identity evidence is missing, so the batch coverage
+	// must not treat those roots as complete.
+	unreadableRoots []string
 }
 
 type outputIndexSnapshotRow struct {
@@ -601,6 +605,13 @@ func (s *OutputIndexService) loadIndexSnapshot(ctx context.Context) (*outputInde
 	}
 	defer rows.Close()
 	snapshot := &outputIndexSnapshot{}
+	// Identity evidence lost on an unreadable payload must not silently
+	// leave the root's coverage complete (D29): the row stays available for
+	// path matching, but the root is carried into the batch coverage result
+	// as incomplete so the review cannot bypass it or authorize separate-copy
+	// retirement on that coverage — the same downgrade FindCandidates applies
+	// when a payload cannot be read.
+	unreadable := make(map[string]bool)
 	for rows.Next() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -613,6 +624,9 @@ func (s *OutputIndexService) loadIndexSnapshot(ctx context.Context) (*outputInde
 		var metadata audio.SourceMetadata
 		if json.Unmarshal([]byte(row.Payload), &metadata) == nil {
 			entry.metadata = compactOutputMetadata(&metadata)
+		} else if !unreadable[row.Root] {
+			unreadable[row.Root] = true
+			snapshot.unreadableRoots = append(snapshot.unreadableRoots, row.Root)
 		}
 		entry.candidate = outputCandidateFromRow(row, entry.metadata)
 		snapshot.rows = append(snapshot.rows, entry)
@@ -731,10 +745,15 @@ func (s *OutputIndexService) ensureDestinationCandidate(ctx context.Context, des
 		if json.Unmarshal([]byte(row.Payload), &metadata) != nil {
 			return nil, errors.New("indexed destination metadata is unreadable")
 		}
-		view := outputCandidateFromRow(row, compactOutputMetadata(&metadata))
-		return &view, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
+		// Reuse an existing row ONLY when its identity matches the live
+		// stat (D27): a stored row for a file that changed since the last
+		// scan is stale, so it is re-probed and refreshed below instead of
+		// being returned as the current occupant.
+		if sameOutputIdentity(row.Identity, outputFileIdentity(currentInfo)) {
+			view := outputCandidateFromRow(row, compactOutputMetadata(&metadata))
+			return &view, nil
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("read indexed destination: %w", err)
 	}
 

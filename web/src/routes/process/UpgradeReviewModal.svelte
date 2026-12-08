@@ -21,6 +21,11 @@
 		path: string;
 		evidence: string[];
 		exact_destination: boolean;
+		// replaceable reports whether this exact-destination candidate may be
+		// selected for replacement (D25/D34). A refused occupant (symlink,
+		// non-regular file, or outside every root) is an exact collision the
+		// review cannot replace; the modal hides Replace for it.
+		replaceable?: boolean;
 	}
 
 	export interface UpgradeBookReview {
@@ -350,6 +355,7 @@
 					{@const metrics = compared && comparisonMetrics(book.source, compared)}
 					{@const separate = book.candidates.filter((candidate) => !candidate.exact_destination)}
 					{@const replacing = Boolean(exact && decision.queue && decision.replace_candidate_id === exact.id)}
+					{@const canReplace = Boolean(exact && exact.replaceable !== false)}
 					<section class="space-y-3 py-4 first:pt-0 last:pb-0" aria-labelledby={`upgrade-book-${book.book_id}`}>
 						<h3 id={`upgrade-book-${book.book_id}`} class="break-words text-base font-semibold leading-6 text-[var(--text)]">{book.title}</h3>
 
@@ -358,9 +364,9 @@
 						{/if}
 
 						<fieldset class="file-decision" class:has-alternate={exact} aria-label={`Processing choice for ${book.title}`}>
-							<label class:replace-option={exact} data-review-help={exact ? actionHelp.replace : actionHelp.process}>
-								<input type="radio" class="sr-only" name={`action-${book.book_id}`} checked={exact ? replacing : decision.queue} aria-describedby={`${nameFormID}-help-${exact ? 'replace' : 'process'}`} disabled={busy} onchange={() => setBookAction(book.book_id, true, exact?.id)} />
-								<span>{exact ? 'Replace file' : 'Process new file'}</span>
+							<label class:replace-option={canReplace} data-review-help={canReplace ? actionHelp.replace : actionHelp.process}>
+								<input type="radio" class="sr-only" name={`action-${book.book_id}`} checked={canReplace ? replacing : decision.queue} aria-describedby={`${nameFormID}-help-${canReplace ? 'replace' : 'process'}`} disabled={busy} onchange={() => setBookAction(book.book_id, true, canReplace ? exact?.id : undefined)} />
+								<span>{canReplace ? 'Replace file' : 'Process new file'}</span>
 							</label>
 							{#if exact}
 								<label data-review-help={actionHelp.keep}>

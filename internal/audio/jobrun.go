@@ -148,10 +148,15 @@ type JobRunResult struct {
 // schema/resolver pair the job was captured under; the result must report it.
 // OnOutput, when set, receives stripped engine stderr lines as they arrive.
 type JobRunOptions struct {
-	OutputRoot    string
-	Identity      EngineIdentity
-	SourceRoots   []string
-	OnOutput      func(line string)
+	OutputRoot  string
+	Identity    EngineIdentity
+	SourceRoots []string
+	OnOutput    func(line string)
+	// Upgrade marks an upgrade job publishing into its FROZEN output root:
+	// the run must not recreate that root when it is absent at execution
+	// start (D30). Ordinary jobs keep the existing create-on-demand
+	// behavior.
+	Upgrade       bool
 	fileModeHooks fileModeHooks
 }
 
@@ -209,7 +214,16 @@ func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts J
 	if err != nil {
 		return nil, fmt.Errorf("abs output root: %w", err)
 	}
-	if err := os.MkdirAll(absRoot, 0o755); err != nil {
+	if opts.Upgrade {
+		// An upgrade job publishes into its FROZEN output root (D30): the
+		// root was verified to exist at execution start, and a job whose
+		// root is removed between that check and this run must NOT have the
+		// folder recreated — the engine would publish into a folder the
+		// operator no longer has. Fail before the engine starts instead.
+		if info, statErr := os.Stat(absRoot); statErr != nil || !info.IsDir() {
+			return nil, fmt.Errorf("frozen output root %s no longer exists; re-preview and requeue the book", absRoot)
+		}
+	} else if err := os.MkdirAll(absRoot, 0o755); err != nil {
 		return nil, fmt.Errorf("create output root %s: %w", absRoot, err)
 	}
 	canonicalRoot, err := filepath.EvalSymlinks(absRoot)

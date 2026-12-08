@@ -284,10 +284,17 @@ func TestLoadIndexSnapshotExcludesRowsOutsideConfiguredRoots(t *testing.T) {
 	root := t.TempDir()
 	profileDir := t.TempDir()
 	mediaPath := filepath.Join(root, "Author", "Title.m4b")
+	profileMediaPath := filepath.Join(profileDir, "Shelf", "Profile Title.m4b")
 	if err := os.MkdirAll(filepath.Dir(mediaPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(mediaPath, []byte("existing audiobook"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(profileMediaPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(profileMediaPath, []byte("profile audiobook"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	responsePath := filepath.Join(t.TempDir(), "probe.json")
@@ -301,21 +308,36 @@ func TestLoadIndexSnapshotExcludesRowsOutsideConfiguredRoots(t *testing.T) {
 		t.Fatalf("status = %q, want complete: %+v", status.Status, status)
 	}
 
+	// Both roots are configured: the snapshot must carry a row for EACH
+	// root's indexed file (D28). Asserting both before the deletion proves
+	// the filter is not silently dropping every row.
 	snapshot, err := svc.loadIndexSnapshot(context.Background())
 	if err != nil {
 		t.Fatalf("loadIndexSnapshot: %v", err)
 	}
-	if len(snapshot.rows) != 1 {
-		t.Fatalf("snapshot rows = %d, want only the configured-root row: %+v", len(snapshot.rows), snapshot.rows)
+	if len(snapshot.rows) != 2 {
+		t.Fatalf("snapshot rows = %d, want one row per configured root: %+v", len(snapshot.rows), snapshot.rows)
 	}
-	if snapshot.rows[0].row.Path != mediaPath {
-		t.Fatalf("snapshot row path = %q, want %q", snapshot.rows[0].row.Path, mediaPath)
+	paths := map[string]bool{}
+	for _, row := range snapshot.rows {
+		paths[row.row.Path] = true
+	}
+	if !paths[mediaPath] || !paths[profileMediaPath] {
+		t.Fatalf("snapshot row paths = %v, want both %q and %q", paths, mediaPath, profileMediaPath)
 	}
 
 	// A deleted profile leaves its row behind; the snapshot must exclude it
-	// while the configured roots still resolve (N10).
+	// while the configured roots still resolve (N10). The profile's row is
+	// still in the DB, but only the global-root row appears in the snapshot.
 	if _, err := svc.db.Exec(`DELETE FROM output_profiles WHERE name = 'Shelf'`); err != nil {
 		t.Fatal(err)
+	}
+	var profileRowExists bool
+	if err := svc.db.QueryRow(`SELECT COUNT(*) FROM output_index WHERE root = ?`, profileDir).Scan(&profileRowExists); err != nil {
+		t.Fatal(err)
+	}
+	if !profileRowExists {
+		t.Fatal("profile root row was removed from the DB; the snapshot filter must exclude it, not the scan")
 	}
 	snapshot, err = svc.loadIndexSnapshot(context.Background())
 	if err != nil {
@@ -328,11 +350,8 @@ func TestLoadIndexSnapshotExcludesRowsOutsideConfiguredRoots(t *testing.T) {
 		t.Fatalf("snapshot row path after delete = %q, want %q", snapshot.rows[0].row.Path, mediaPath)
 	}
 
-	// Deleting the configured root leaves no configured root: the snapshot is
-	// empty, matching FindCandidates' empty-root behavior.
-	if _, err := svc.db.Exec(`DELETE FROM output_profiles WHERE 0`); err != nil {
-		t.Fatal(err)
-	}
+	// Clearing the configured global root leaves no configured root: the
+	// snapshot is empty, matching FindCandidates' empty-root behavior.
 	live := svc.cfg.Config()
 	live.Directories.OutputDir = ""
 	svc.cfg.Store(live)
