@@ -220,6 +220,56 @@ func TestBookDetailKeepsSeriesName(t *testing.T) {
 	}
 }
 
+// TestBookDetailRangeKeepsNameWithoutPosition pins the ranged case after
+// #627: flexInt decodes a range ("1-4") as 0 because it has no single
+// position. With the nested title now preserved, re-marshalling a 0 would
+// make the Match page render and save a fabricated "Name #0". The proxy
+// must omit the position and keep the name.
+func TestBookDetailRangeKeepsNameWithoutPosition(t *testing.T) {
+	// Trimmed from GET https://audiobookdb.org/api/books/BWFkk3Vb9N83
+	// with include=series.
+	payload := []byte(`{
+		"id": "BWFkk3Vb9N83",
+		"title": "A Winter's Promise",
+		"series": [
+			{
+				"ordinal": "1",
+				"position": {"value": "1-4", "label": "1–4", "kind": "range"},
+				"series": {"id": "zVngdUDXgHNN", "title": "The Mirror Visitor Quartet"}
+			}
+		]
+	}`)
+
+	var book Book
+	if err := json.Unmarshal(payload, &book); err != nil {
+		t.Fatalf("unmarshal book: %v", err)
+	}
+
+	raw, err := json.Marshal(book)
+	if err != nil {
+		t.Fatalf("marshal book: %v", err)
+	}
+	var proxied struct {
+		Series []map[string]json.RawMessage `json:"series"`
+	}
+	if err := json.Unmarshal(raw, &proxied); err != nil {
+		t.Fatalf("unmarshal proxied book: %v", err)
+	}
+	if len(proxied.Series) != 1 {
+		t.Fatalf("proxied series entries = %d; want 1", len(proxied.Series))
+	}
+	if position, ok := proxied.Series[0]["position"]; ok {
+		t.Errorf("proxied ranged position = %s; want omitted (a range has no single position)", position)
+	}
+	var relation IdTitle
+	if err := json.Unmarshal(proxied.Series[0]["series"], &relation); err != nil {
+		t.Fatalf("proxied series relation: %v; got %s", err, string(raw))
+	}
+	if relation.Title != "The Mirror Visitor Quartet" {
+		t.Errorf("proxied series title = %q; want The Mirror Visitor Quartet", relation.Title)
+	}
+}
+
 // TestReleaseDecodesExternal pins the release-scoped Audible link: the
 // relation carries the identifier in `itemId` under an `Audible` category,
 // and the book's own `external` array is empty for these records.

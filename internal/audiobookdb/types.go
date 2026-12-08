@@ -156,7 +156,11 @@ type NameRef struct {
 type BookInSeries struct {
 	SeriesId string   `json:"seriesId"`
 	Series   *IdTitle `json:"series,omitempty"`
-	Position flexInt  `json:"position"`
+	// Omitted when the record carries no single integer position: a
+	// "1-4" range decodes as 0, and re-marshalling that 0 would make the
+	// Match page render and save a fabricated "Name #0". An absent
+	// position is "no position" on the client, which still saves the name.
+	Position flexInt `json:"position,omitempty"`
 }
 
 // flexInt accepts a JSON number or an object whose "value"/"label" field is
