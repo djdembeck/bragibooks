@@ -1196,8 +1196,17 @@ func (s *OutputIndexService) failPendingOutputRoots(detail string) {
 }
 
 func (s *OutputIndexService) scanRoot(ctx context.Context, root outputRoot, generation int64) {
-	s.mediaActionGate.Lock()
-	defer s.mediaActionGate.Unlock()
+	// The gate acquisition itself observes the scan context (C32): when
+	// SIGTERM lands while the root waits behind an encode that holds the
+	// gate, a bare blocking Lock() would hang the scan worker until the
+	// encode finishes, so shutdown would wait on the gate. A cancellable
+	// acquisition stops the wait; a cancelled root is left untouched for
+	// the next pass instead of recording a failed state.
+	release, ok := s.acquireMediaActionGate()
+	if !ok {
+		return
+	}
+	defer release()
 	if root.Error != "" {
 		_ = s.writeRootState(root.Path, generation, "failed", -1, time.Now().UTC().Format(time.RFC3339Nano), root.Error)
 		return

@@ -565,11 +565,40 @@ func recoverUpgradeCandidate(jobID string, candidate candidateIdentity, index in
 	} else if !errors.Is(originalErr, os.ErrNotExist) {
 		return "", fmt.Errorf("inspect restore path %s: %w; prior media remains at %s", candidate.Path, originalErr, backupPath)
 	}
-	// The restore is anchored to the candidate's authorized output root: the
-	// recovery copy, its directory, and the original path were all pinned
-	// under that root, so the restore re-validates containment through it
-	// before any mutation (N08).
-	restoreRoot := candidateOutputRootFromPath(candidate.Path)
+	// The restore is anchored to the candidate's STORED authorized output
+	// root, re-resolved and re-validated against the filesystem before any
+	// move. Deriving the anchor from the candidate's parent directory (the
+	// old lexical approach) never re-resolves the configured root: if the
+	// directory holding the recovery copy was moved outside its root while
+	// the service was stopped and its old path left as a symlink, the lexical
+	// parent would still contain the copy and the rename would follow the
+	// symlink outside the authorized tree. Using the durable root anchor and
+	// letting the anchor re-open and contain-check it refuses the restore and
+	// leaves the recovery copy untouched in that case (N08, R8).
+	restoreRoot := strings.TrimSpace(candidate.OutputRoot)
+	if restoreRoot == "" {
+		return "", fmt.Errorf("candidate %q has no authorized output root anchor; recovery copy remains at %s", candidate.Path, backupPath)
+	}
+	// Re-resolve the authorized root and the recovery copy and refuse any path
+	// that resolves outside it (R8). The lexical containment in the anchor is
+	// Clean-only and cannot see through a symlink: when the directory holding
+	// the recovery copy was moved outside its root while the service was
+	// stopped and its old path left as a symlink, the copy still reads as
+	// contained but renameNoReplace would follow the symlink outside the tree.
+	// Both paths exist here (the copy was just verified), so a resolution
+	// failure means the path is gone or unreachable and the restore must not
+	// move it; the recovery copy is left untouched and its location reported.
+	resolvedRoot, err := filepath.EvalSymlinks(filepath.Clean(restoreRoot))
+	if err != nil {
+		return "", fmt.Errorf("cannot re-resolve the authorized output root %s: %w; recovery copy remains at %s", restoreRoot, err, backupPath)
+	}
+	resolvedBackup, err := filepath.EvalSymlinks(filepath.Clean(backupPath))
+	if err != nil {
+		return "", fmt.Errorf("cannot re-resolve recovery copy %s: %w; recovery copy remains at %s", backupPath, err, backupPath)
+	}
+	if !outputPathContains(resolvedRoot, resolvedBackup) {
+		return "", fmt.Errorf("recovery copy %s resolves outside the authorized output root %s; it was left untouched at %s", backupPath, restoreRoot, backupPath)
+	}
 	if err := restoreBackupNoReplace(&mediaRecoveryBackup{Original: candidate.Path, Dir: dir, Path: backupPath, Root: restoreRoot, Identity: candidate.Identity}, candidate.Path, backupInfo); err != nil {
 		return "", err
 	}
@@ -585,17 +614,6 @@ func recoverUpgradeCandidate(jobID string, candidate candidateIdentity, index in
 		log.Printf("upgrade recovery: prior media restored to %s but recovery directory remains at %s: %v", candidate.Path, dir, err)
 	}
 	return "", nil
-}
-
-// candidateOutputRootFromPath derives the configured-root-style anchor for a
-// recovery path during restart recovery. The candidate path already lives
-// under its authorized root, so its parent directory is the anchor the restore
-// re-validates containment against (N08).
-func candidateOutputRootFromPath(path string) string {
-	if path == "" {
-		return ""
-	}
-	return filepath.Dir(filepath.Dir(filepath.Clean(path)))
 }
 
 func recoverUpgradeJobMedia(jobID string, args *jobArgs, ran bool) (string, error) {

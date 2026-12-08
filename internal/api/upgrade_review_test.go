@@ -1115,6 +1115,64 @@ func TestUpgradeReplacementRecoversAfterServiceRestart(t *testing.T) {
 	}
 }
 
+// TestUpgradeRestartRecoveryRefusesSymlinkEscapedRoot exercises R8: a
+// directory holding the recovery copy is moved outside its authorized root
+// while the service is stopped, and its old path is left as a symlink. The
+// lexical containment in the anchor cannot see through the symlink, so the
+// restart recovery must re-resolve the stored root and refuse the restore,
+// leaving the recovery copy untouched rather than renaming outside the root.
+func TestUpgradeRestartRecoveryRefusesSymlinkEscapedRoot(t *testing.T) {
+	fx := newUpgradeReviewFixture(t, false, false)
+	review := fx.review(t)
+	candidate := review.Books[0].Candidates[0]
+	w := fx.confirm(review, []UpgradeDecision{{BookID: 1, Queue: new(true), ReplaceCandidateID: candidate.ID}})
+	if w.Code != 200 {
+		t.Fatalf("confirmation status = %d: %s", w.Code, w.Body.String())
+	}
+	var response StartProcessingResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || len(response.Jobs) != 1 {
+		t.Fatalf("confirmation response = %+v (decode %v)", response, err)
+	}
+	var stored string
+	if err := fx.h.svc.DB.QueryRow("SELECT m4b_merge_args FROM processing_jobs WHERE id = ?", response.Jobs[0].ID).Scan(&stored); err != nil {
+		t.Fatalf("read persisted job arguments: %v", err)
+	}
+	var args jobArgs
+	if err := json.Unmarshal([]byte(stored), &args); err != nil || args.Upgrade == nil || args.Upgrade.Replace == nil || args.Upgrade.Replace.RecoveryPath == "" {
+		t.Fatalf("job recovery mapping = %+v (decode %v)", args.Upgrade, err)
+	}
+	if _, err := backupUpgradeCandidate(fx.index.outputRootForPath(args.Upgrade.Replace.Path), *args.Upgrade.Replace); err != nil {
+		t.Fatalf("simulate crash after exact backup: %v", err)
+	}
+	recoveryDir := filepath.Dir(args.Upgrade.Replace.RecoveryPath)
+	recoveryCopy := args.Upgrade.Replace.RecoveryPath
+	// Move the recovery directory outside the authorized root and leave the
+	// old path as a symlink pointing at it, so a lexical containment check
+	// still sees the copy as contained while a rename would follow the link.
+	outside := t.TempDir()
+	movedDir := filepath.Join(outside, "recovery")
+	if err := os.Rename(recoveryDir, movedDir); err != nil {
+		t.Skipf("cannot relocate recovery directory: %v", err)
+	}
+	if err := os.Symlink(movedDir, recoveryDir); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	// The recovery copy is still reachable through the symlink; assert it is
+	// there before the restart so the refusal is about the root, not absence.
+	if _, err := os.Lstat(recoveryCopy); err != nil {
+		t.Fatalf("recovery copy unreachable after symlink move: %v", err)
+	}
+	NewProcessingService(fx.h.svc.DB, fx.jobs.proc, 1)
+	// The restore must be refused: the prior media is NOT moved back over the
+	// destination, and the recovery copy is left untouched at its location.
+	if _, err := os.Lstat(recoveryCopy); err != nil {
+		t.Fatalf("recovery copy was moved during restart recovery (stat error %v); want it left untouched", err)
+	}
+	if _, err := os.Lstat(fx.exact); !os.IsNotExist(err) {
+		t.Fatalf("prior media was restored over the destination (stat error %v); want the restore refused", err)
+	}
+}
+
 func TestUpgradeRestartRecoveryRefusesRelocatingNonPublishedOccupant(t *testing.T) {
 	fx := newUpgradeReviewFixture(t, false, false)
 	review := fx.review(t)

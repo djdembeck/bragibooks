@@ -849,9 +849,18 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if h.svc.OutputIndexSvc != nil {
-		enabledOn := !prev.Directories.OutputIndexingEnabled && snap.Directories.OutputIndexingEnabled
-		rootMoved := snap.Directories.OutputIndexingEnabled &&
-			canonicalRoot(prev.Directories.OutputDir) != canonicalRoot(snap.Directories.OutputDir)
+		// The trigger must read the EFFECTIVE live flag, not the submitted
+		// snapshot value: a DIRECTORIES_OUTPUT_INDEXING_ENABLED=true pin
+		// re-asserts output indexing on the live config above even when this
+		// save submits output_indexing_enabled:false. Comparing against the
+		// snapshot would read the pin-restored root move as "indexing off"
+		// and skip the rescan, leaving the index stale on the new root.
+		// An unpinned request that disables indexing still reads false here
+		// (the pin is absent), so it schedules nothing, unchanged.
+		effective := live.Directories.OutputIndexingEnabled
+		enabledOn := !prev.Directories.OutputIndexingEnabled && effective
+		rootMoved := effective &&
+			canonicalRoot(prev.Directories.OutputDir) != canonicalRoot(live.Directories.OutputDir)
 		if enabledOn || rootMoved {
 			h.svc.OutputIndexSvc.RequestScan()
 		}
