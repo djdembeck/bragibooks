@@ -54,7 +54,7 @@ func (b *mediaRecoveryBackup) openBackupAnchor() (*os.Root, error) {
 	if !filepath.IsAbs(b.Root) {
 		return nil, fmt.Errorf("output root %q is not absolute", b.Root)
 	}
-	descriptor, err := os.OpenRoot(filepath.Clean(b.Root))
+	descriptor, err := openLifecycleRoot(filepath.Clean(b.Root))
 	if err != nil {
 		return nil, fmt.Errorf("open output root %s: %w", b.Root, err)
 	}
@@ -498,7 +498,7 @@ func preserveProducedOutput(path, recoveryPath, root string) (string, error) {
 	if root == "" {
 		return "", fmt.Errorf("produced output %s has no authorized output root anchor", path)
 	}
-	rootHandle, err := os.OpenRoot(filepath.Clean(root))
+	rootHandle, err := openLifecycleRoot(filepath.Clean(root))
 	if err != nil {
 		return "", fmt.Errorf("open output root %s: %w", root, err)
 	}
@@ -776,7 +776,7 @@ func recoverUpgradeCandidate(jobID string, candidate candidateIdentity, index in
 		// source (the occupant) and the destination (new-output) are resolved
 		// through the root handle, so the atomic no-replace rename cannot
 		// re-resolve either endpoint outside the validated tree.
-		rootHandle, err := os.OpenRoot(resolvedRoot)
+		rootHandle, err := openLifecycleRoot(resolvedRoot)
 		if err != nil {
 			return "", "", fmt.Errorf("open output root %s: %w; prior media remains at %s", resolvedRoot, err, backupPath)
 		}
@@ -789,16 +789,26 @@ func recoverUpgradeCandidate(jobID string, candidate candidateIdentity, index in
 		if err != nil {
 			return "", "", fmt.Errorf("cannot bind the recovery path to the authorized output root: %w; prior media remains at %s", err, backupPath)
 		}
-		// E3: re-verify the source identity IMMEDIATELY before the move. The
-		// publication check above and the rename below were separate path
-		// lookups; a concurrent writer could replace the occupant between
-		// them, and the relocation would then move the replacement as this
-		// job's published output. Re-stat through the opened root handle
-		// right before the rename and refuse if the entry is no longer the
-		// published file, binding the move to the verified identity.
-		if recheck, recheckErr := rootHandle.Lstat(srcName); recheckErr != nil {
-			return "", "", fmt.Errorf("cannot re-verify the published occupant %s: %w; prior media remains at %s", candidate.Path, recheckErr, backupPath)
-		} else if !recheck.Mode().IsRegular() || !sameOutputIdentity(outputFileIdentity(recheck), *published) {
+		// E3: bind the identity check to the move. A detached Lstat of
+		// srcName and the rename below resolved the occupant through two
+		// separate pathname lookups, so a concurrent writer could replace
+		// the entry between them and the relocation would move the
+		// replacement as this job's published output. Open the source
+		// through the rooted handle and verify the identity on the OPENED
+		// descriptor (fstat — no second pathname lookup), so the check is
+		// bound to the file object the open verified, immediately before
+		// the move. A replacement that is not a regular file or does not
+		// match the publication identity is refused.
+		srcFile, openErr := rootHandle.Open(srcName)
+		if openErr != nil {
+			return "", "", fmt.Errorf("cannot re-verify the published occupant %s: %w; prior media remains at %s", candidate.Path, openErr, backupPath)
+		}
+		srcInfo, statErr := srcFile.Stat()
+		srcFile.Close()
+		if statErr != nil {
+			return "", "", fmt.Errorf("cannot re-verify the published occupant %s: %w; prior media remains at %s", candidate.Path, statErr, backupPath)
+		}
+		if !srcInfo.Mode().IsRegular() || !sameOutputIdentity(outputFileIdentity(srcInfo), *published) {
 			return "", "", fmt.Errorf("cannot preserve output at %s: the occupant changed after publication verification (no publication evidence matches it); prior media remains at %s", candidate.Path, backupPath)
 		}
 		if err := renameNoReplaceRooted(rootHandle, srcName, dstName); err != nil {

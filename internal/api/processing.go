@@ -1690,13 +1690,19 @@ func (s *ProcessingService) restoreBookOnCancel(bookID int64, preStatus string) 
 }
 
 func requestUpgradeScanAfterMediaAction(indexSvc *OutputIndexService, releaseMediaAction *func()) {
+	// The coverage invalidation MUST land while the media action gate is
+	// still held (D1/4848470573): releasing first would let a waiting
+	// retirement worker acquire the gate, see no pending scan and still
+	// complete coverage from before the previous job changed the tree, and
+	// start a destructive action on stale coverage. Queue the refresh scan
+	// first (non-blocking, no gate), then release.
+	if indexSvc != nil && indexSvc.Enabled() {
+		indexSvc.RequestScan()
+	}
 	if releaseMediaAction != nil && *releaseMediaAction != nil {
 		release := *releaseMediaAction
 		*releaseMediaAction = nil
 		release()
-	}
-	if indexSvc != nil && indexSvc.Enabled() {
-		indexSvc.RequestScan()
 	}
 }
 

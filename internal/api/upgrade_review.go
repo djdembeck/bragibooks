@@ -275,13 +275,11 @@ func (h *Handler) replaceUpgradeReview(oldToken string, state *upgradeReviewStat
 	if _, exists := h.upgradeReviews[oldToken]; !exists {
 		return false
 	}
-	if len(h.upgradeReviews) >= upgradeReviewMaxSessions {
-		// The token being replaced occupies a slot, so the map cannot be
-		// over the cap here; guard anyway so a refresh can never insert an
-		// over-cap session.
-		return false
-	}
-	delete(h.upgradeReviews, oldToken)
+	// The token being replaced already occupies one of the map's slots, so
+	// a refresh can never insert an over-cap session: at the cap the map
+	// holds exactly one entry per session and this token is one of them,
+	// so the swap stays within the cap without evicting anything. The
+	// capacity check belongs on insertion (storeUpgradeReview), not here.
 	h.upgradeReviews[oldToken] = state
 	return true
 }

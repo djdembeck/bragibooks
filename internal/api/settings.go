@@ -730,6 +730,24 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		snap.Directories.OutputIndexingEnabled = *req.OutputIndexingEnabled
 		changed["directories"] = mergeChangedMap(changed, "directories", "output_indexing_enabled", *req.OutputIndexingEnabled)
 	}
+	// The rollback must restore the PREVIOUS DURABLE value, not the live
+	// config's effective value: prev carries the re-asserted
+	// DIRECTORIES_OUTPUT_INDEXING_ENABLED pin (the live config is exactly
+	// the contaminated copy). With a stored false and the pin set, a
+	// rollback built from prev would write the pin's true into the DB.
+	// Capture the durable value from the settings row under the settings
+	// lock, BEFORE the DB write.
+	var prevOutputIndexing bool
+	{
+		var stored int
+		if err := h.svc.DB.QueryRow(
+			`SELECT COALESCE(output_indexing_enabled, 0) FROM settings WHERE id = 1`,
+		).Scan(&stored); err != nil && err != sql.ErrNoRows {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("read saved output-indexing preference: %v", err))
+			return
+		}
+		prevOutputIndexing = stored != 0
+	}
 	if req.MetadataFields != nil {
 		// Store the normalized (trimmed, de-duplicated) list; nil would
 		// mean "reset to default" but a present array always yields a
@@ -786,8 +804,17 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 				} else if rbErr := h.saveSettingsToDB(&rbSnap); rbErr != nil {
 					log.Printf("Warning: settings file save failed and DB rollback also failed: %v", rbErr)
 				}
-			} else if rbErr := h.saveSettingsToDB(&rbSnap); rbErr != nil {
-				log.Printf("Warning: settings file save failed and DB rollback also failed: %v", rbErr)
+			} else {
+				// An explicit output_indexing_enabled change: the request's
+				// own value was applied to the row above, so the rollback
+				// must restore the PREVIOUS DURABLE value (captured before
+				// the write), not the live config's effective value — the
+				// effective value carries the re-asserted pin and would
+				// write the pin's value into the DB.
+				rbSnap.Directories.OutputIndexingEnabled = prevOutputIndexing
+				if rbErr := h.saveSettingsToDB(&rbSnap); rbErr != nil {
+					log.Printf("Warning: settings file save failed and DB rollback also failed: %v", rbErr)
+				}
 			}
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf("save config: %v", err))
 			return

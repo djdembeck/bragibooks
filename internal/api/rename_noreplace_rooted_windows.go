@@ -111,11 +111,12 @@ func rootedWindowsPathNames(name string) (string, string, error) {
 }
 
 // rootedWindowsDir opens the parent directory of a root-relative name
-// through the root handle. Each component is opened with
-// FILE_FLAG_OPEN_REPARSE_POINT from the previously verified parent handle,
-// so a symlink or junction component is refused instead of followed, and
-// the walk stays anchored to the root handle's descriptor instead of
-// re-resolving the root by pathname.
+// through the root handle. Each component is opened HANDLE-RELATIVE from
+// the previously verified parent handle (NtCreateFile with the parent handle
+// as RootDirectory), never by resolving the parent handle's own pathname
+// back into a path, so a writer that swaps an earlier component between the
+// opens cannot repoint the walk and a symlink or junction component is
+// refused instead of followed.
 func rootedWindowsDir(root *os.Root, parent string) (*os.File, error) {
 	if parent == "" {
 		return root.Open(".")
@@ -127,26 +128,16 @@ func rootedWindowsDir(root *os.Root, parent string) (*os.File, error) {
 	defer handle.Close()
 	dir := handle
 	for _, comp := range strings.Split(parent, "/") {
-		raw, rawErr := rootedWindowsRawPath(dir, comp)
-		if rawErr != nil {
-			dir.Close()
-			return nil, rawErr
-		}
-		ptr, ptrErr := windows.UTF16PtrFromString(raw)
-		if ptrErr != nil {
-			dir.Close()
-			return nil, ptrErr
-		}
-		h, openErr := windows.CreateFile(ptr, 0,
-			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
-			nil, windows.OPEN_EXISTING,
-			windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS,
-			0)
+		// The walk opens each component HANDLE-RELATIVE from the verified
+		// parent handle: the parent handle's own path is never resolved
+		// back into a pathname (a writer could change an earlier component
+		// between the handle open and a pathname resolution, and
+		// FILE_FLAG_OPEN_REPARSE_POINT protects only the last component).
+		next, openErr := rootedWindowsOpenChild(dir, comp)
 		if openErr != nil {
 			dir.Close()
 			return nil, openErr
 		}
-		next := os.NewFile(uintptr(h), raw)
 		dir.Close()
 		dir = next
 	}
@@ -231,6 +222,45 @@ type rootedWindowsFileRenameInformation struct {
 	FileName        [1]uint16
 }
 
+// rootedWindowsOpenChild opens a directory component handle-RELATIVE from
+// the verified parent handle: NtCreateFile with the parent handle as the
+// RootDirectory and the component name as the relative ObjectName, so the
+// parent handle's own pathname is never resolved back (a writer could
+// change an earlier component between the handle open and a pathname
+// resolution, and FILE_FLAG_OPEN_REPARSE_POINT protects only the last
+// component). The open carries OBJ_DONT_REPARSE and FILE_OPEN_REPARSE_POINT
+// so a reparse point swapped in at the name is refused instead of followed.
+func rootedWindowsOpenChild(dir *os.File, name string) (*os.File, error) {
+	nameUTF16, err := windows.UTF16FromString(name)
+	if err != nil || len(nameUTF16) > 32766 {
+		return nil, errors.New("invalid rooted rename directory component")
+	}
+	nameBytes := (len(nameUTF16) - 1) * 2
+	nameString := windows.NTUnicodeString{
+		Length:        uint16(nameBytes),
+		MaximumLength: uint16(nameBytes + 2),
+		Buffer:        &nameUTF16[0],
+	}
+	attributes := windows.OBJECT_ATTRIBUTES{
+		Length:        uint32(unsafe.Sizeof(windows.OBJECT_ATTRIBUTES{})),
+		RootDirectory: windows.Handle(dir.Fd()),
+		ObjectName:    &nameString,
+		Attributes:    windows.OBJ_CASE_INSENSITIVE | windows.OBJ_DONT_REPARSE,
+	}
+	var handle windows.Handle
+	var ioStatus windows.IO_STATUS_BLOCK
+	err = windows.NtCreateFile(&handle, 0, &attributes, &ioStatus, nil,
+		windows.FILE_ATTRIBUTE_NORMAL, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
+		windows.FILE_OPEN, windows.FILE_SYNCHRONOUS_IO_NONALERT|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_DIRECTORY_FILE, 0, 0)
+	if err != nil {
+		if errors.Is(err, windows.STATUS_OBJECT_NAME_NOT_FOUND) {
+			return nil, fs.ErrNotExist
+		}
+		return nil, err
+	}
+	return os.NewFile(uintptr(handle), name), nil
+}
+
 // rootedWindowsRawPath resolves a name inside a verified directory handle to
 // its raw path (the directory's resolved handle path joined with the name,
 // with the extended-length prefix preserved). The join base is the verified
@@ -243,14 +273,20 @@ func rootedWindowsRawPath(dir *os.File, name string) (string, error) {
 	return filepath.Join(dirRaw, name), nil
 }
 
-// rootedWindowsRootRaw resolves the root handle's own raw path.
+// rootedWindowsRootRaw resolves the root handle's own raw path for the
+// containment comparison. The comparison base is a resolved path by design:
+// the containment proof compares the endpoint identities against the root's
+// resolved location, so a root that no longer resolves to itself cannot be
+// used as the base. This does not bind any mutation — every mutation runs
+// through handles (rootedWindowsOpenChild, rootedWindowsOpenSource,
+// rootedWindowsRenameHandle) and never re-resolves a pathname.
 func rootedWindowsRootRaw(root *os.Root) (string, error) {
-	f, err := root.Open(".")
+	handle, err := root.Open(".")
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
-	raw, ok := rawPathByHandle(f)
+	defer handle.Close()
+	raw, ok := rawPathByHandle(handle)
 	if !ok {
 		return "", errors.New("resolve output root path for rooted rename")
 	}

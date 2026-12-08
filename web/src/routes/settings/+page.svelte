@@ -67,6 +67,12 @@
 	let outputIndexRefreshing = $state(false);
 	let outputIndexRefreshError = $state<string | null>(null);
 	let outputIndexSaved = $state<boolean | null>(null);
+	// True when the operator toggled the output-indexing checkbox since the
+	// last save/load. The echoed effective value (G4) is a DISPLAY value
+	// only: save() strips it from the PUT body unless this is true, so an
+	// unrelated save cannot submit the pin's effective true as an explicit
+	// change the backend would persist (finding 4848470624).
+	let outputIndexToggled = $state(false);
 	// Generation counter for output-index status requests (C25). Every
 	// consumer that applies a status response tags its dispatch with this
 	// counter and applies the response only while its tag is still the
@@ -675,7 +681,15 @@
 		}
 		saving = true;
 		try {
-			const updated = await put<Settings>('/settings', settings);
+			// The echoed effective value (G4) lives in settings.output_indexing_enabled
+			// for display. Submit it ONLY when the operator toggled the checkbox:
+			// an unrelated save (e.g. a region-only change) under the pin would
+			// otherwise send output_indexing_enabled: true as an explicit change
+			// the backend persists (finding 4848470624).
+			const body: Settings = outputIndexToggled
+				? settings
+				: { ...settings, output_indexing_enabled: undefined };
+			const updated = await put<Settings>('/settings', body);
 			if (updated) {
 				if (updated.audiobookdb_api_key_set !== settings.audiobookdb_api_key_set ||
 					updated.audiobookdb_api_key_env_managed !== settings.audiobookdb_api_key_env_managed ||
@@ -714,8 +728,13 @@
 			// A DIRECTORIES_OUTPUT_INDEXING_ENABLED=true pin makes the server
 			// return output_indexing_enabled: true even when the draft
 			// submitted false; without this the checkbox still reads the false
-			// draft and the status controls disappear.
+			// draft and the status controls disappear. The echoed true is a
+			// DISPLAY value only: save() strips it from the PUT body unless
+			// the operator toggled the checkbox (see outputIndexToggled), so
+			// an unrelated save cannot submit the pin's effective true as an
+			// explicit change the backend would persist.
 			settings.output_indexing_enabled = outputIndexSaved;
+			outputIndexToggled = false;
 			if (outputIndexSaved) {
 				// Under the request-generation guard (C25): this read can
 				// resolve after a newer Refresh started, and the guard
@@ -1337,7 +1356,11 @@
 							type="checkbox"
 							checked={settings.output_indexing_enabled === true}
 							aria-describedby="output_indexing_enabled_desc"
-							onchange={(event) => settings && (settings.output_indexing_enabled = event.currentTarget.checked)}
+							onchange={(event) => {
+								if (!settings) return;
+								settings.output_indexing_enabled = event.currentTarget.checked;
+								outputIndexToggled = true;
+							}}
 						/>
 						<span>Index finished audio</span>
 					</label>

@@ -38,7 +38,7 @@ func rootedAnchoredRootFD(root *os.Root) (int, error) {
 	// handle itself (a rooted lstat of "." resolves the same directory the
 	// handle refers to). A mismatch means the pathname no longer names the
 	// root handle's directory, so the walk is refused.
-	handleInfo, err := rootedLstat(root, ".")
+	handleInfo, err := root.Lstat(".")
 	if err != nil {
 		syscall.Close(fd)
 		return -1, err

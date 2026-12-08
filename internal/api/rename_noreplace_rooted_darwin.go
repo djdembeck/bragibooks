@@ -68,6 +68,12 @@ func rootedParentFD(root *os.Root, name string) (*os.File, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
+	// The walk owns the anchored root descriptor: it must be closed after
+	// the walk on BOTH success and failure, because only the final parent
+	// descriptor is transferred to the returned *os.File (the caller
+	// closes that one). Without this, every nested-parent walk leaked the
+	// root descriptor on both paths.
+	defer syscall.Close(rootFD)
 	dirFD := rootFD
 	for _, comp := range strings.Split(parent, "/") {
 		fd, err := unix.Openat(dirFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
