@@ -11,10 +11,10 @@ All notable changes to this project will be documented in this file. See [standa
   processing is marked `in_queue`, and the Import page renders it dimmed
   with a disabled checkbox and the plain word "Already in queue". Select
   all skips those entries, and a selected in-queue path stays out of the
-  import payload, so the batch cannot re-add a source the server would
-  reuse as an existing book. The listing carries the flag on the
-  filesystem, stream, and indexed responses; a listing that cannot read
-  the flag simply shows no graying, never a failure.
+  import payload, so the batch cannot re-add a source that already has a
+  book in the pipeline. The listing carries the flag on the filesystem,
+  stream, and indexed responses; a listing that cannot read the flag
+  simply shows no graying, never a failure.
 - Queue row actions: each "Ready to process" book on the Queue page now
   carries an **Unqueue** action and a **Remove…** action. Unqueue sends
   the book back to the previous stage (it needs a metadata match again)

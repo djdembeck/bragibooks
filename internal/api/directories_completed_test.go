@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -491,6 +492,10 @@ func TestListDirectoriesInQueueFlag(t *testing.T) {
 		// reuses the pending row). The in_queue flag is bound to the
 		// pipeline statuses only, so the entry is in queue.
 		if _, err := db.Exec("INSERT INTO books (title, src_path, status) VALUES (?, ?, ?)",
+			"History", filepath.Join(root, "fresh"), "done"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec("INSERT INTO books (title, src_path, status) VALUES (?, ?, ?)",
 			"Again", filepath.Join(root, "fresh"), "pending"); err != nil {
 			t.Fatal(err)
 		}
@@ -700,4 +705,56 @@ func containsNDJSONCompleted(body, name string, want bool) bool {
 		}
 	}
 	return false
+}
+
+// TestListIndexedChildrenInQueueFlag pins the indexed-listing path: the
+// Import page requests ?index=1 whenever indexing is enabled, so the
+// in_queue marking must ride the index-backed listing too, not only the
+// filesystem and stream shapes. One status-mismatched row (done) keeps a
+// regression to a done-only status set from passing.
+func TestListIndexedChildrenInQueueFlag(t *testing.T) {
+	root := t.TempDir()
+	for _, p := range []string{
+		filepath.Join(root, "pending-book", "a.mp3"),
+		filepath.Join(root, "done-book", "d.mp3"),
+	} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc, cm := newIndexTestService(t, root)
+	db := svc.db
+	if _, err := db.Exec("INSERT INTO books (title, src_path, status) VALUES (?, ?, ?)",
+		"Pending", filepath.Join(root, "pending-book"), "pending"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO books (title, src_path, status) VALUES (?, ?, ?)",
+		"Done", filepath.Join(root, "done-book"), "done"); err != nil {
+		t.Fatal(err)
+	}
+	h := &Handler{svc: &Services{DB: db, Config: cm, IndexSvc: svc}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go svc.Run(ctx)
+	if st := runToTerminal(t, svc); st.Status != "done" {
+		t.Fatalf("scan status = %s, want done (detail %q)", st.Status, st.Detail)
+	}
+
+	entries, ok, err := h.listIndexedChildren(root)
+	if err != nil || !ok {
+		t.Fatalf("listIndexedChildren: ok=%v err=%v", ok, err)
+	}
+	byName := map[string]IndexedDirectoryEntry{}
+	for _, e := range entries {
+		byName[e.Name] = e
+	}
+	if e, found := byName["pending-book"]; !found || !e.InQueue {
+		t.Fatalf("pending-book in_queue = %v (found=%v), want true", e.InQueue, found)
+	}
+	if e, found := byName["done-book"]; !found || e.InQueue {
+		t.Fatalf("done-book in_queue = %v (found=%v), want false", e.InQueue, found)
+	}
 }

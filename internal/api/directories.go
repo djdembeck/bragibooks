@@ -498,6 +498,19 @@ func srcPathForms(c string) []string {
 			if r, err := filepath.Rel(cwd, c); err == nil && !strings.HasPrefix(r, "..") {
 				add(r, r+sep)
 			}
+		default:
+			// A parent-relative spelling: the canonical path is not
+			// under the server's working directory, so the descendant
+			// branch above never runs. CreateBooks stores the client
+			// string verbatim (after Clean), so a source imported as
+			// "../input/book" while the server runs from a sibling
+			// directory is stored exactly that way. Emit the bounded
+			// cwd-relative spelling (filepath.Rel produces one clean
+			// relative path, never an unbounded chain) so the scoped
+			// IN lookup reaches such a row.
+			if r, err := filepath.Rel(cwd, c); err == nil {
+				add(r, r+sep)
+			}
 		}
 	}
 	return forms

@@ -978,9 +978,9 @@ describe('import in-queue exclusion', () => {
 		let inQueue = false;
 		getMock.mockImplementation(async (path: string) => {
 			if (path === '/settings') return settingsFixture();
-			if (path.startsWith('/directories?path=%2Fin%2Fin'))
+			if (path.startsWith('/directories?path=%2Fin%2Fsoon'))
 				return {
-					path: '/in/in',
+					path: '/in/soon',
 					entries: []
 				};
 			if (path.startsWith('/directories'))
@@ -1008,6 +1008,8 @@ describe('import in-queue exclusion', () => {
 		flushSync();
 		await vi.advanceTimersByTimeAsync(0);
 		flushSync();
+		// The navigation actually reached the child directory.
+		expect(target.textContent).toContain('/in/soon');
 		const parentBtn = [...target.querySelectorAll('button')].find(
 			(b) => b.textContent?.trim() === 'Parent'
 		);
