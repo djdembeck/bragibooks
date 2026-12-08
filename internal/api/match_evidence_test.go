@@ -110,7 +110,7 @@ func evidenceTestCatalog() *matchCatalog {
 			People: []audiobookdb.PersonRoleRelation{
 				{Role: audiobookdb.RoleRef{Name: "Author"}, Person: audiobookdb.PersonRef{ID: "p1", Name: "Ada Author"}},
 			},
-			Releases: []audiobookdb.IdTitle{{ID: "release-a", Title: "The Book"}},
+			Releases: []audiobookdb.ReleaseSummary{{ID: "release-a", Title: "The Book"}},
 		},
 		Release: &audiobookdb.Release{
 			ID:              "release-a",
@@ -120,7 +120,7 @@ func evidenceTestCatalog() *matchCatalog {
 			People: []audiobookdb.PersonRoleRelation{
 				{Role: audiobookdb.RoleRef{Name: "Narrator"}, Person: audiobookdb.PersonRef{ID: "p2", Name: "Nia Narrator"}},
 			},
-			Publishers: []audiobookdb.IdName{{ID: "pub", Name: "Test Press"}},
+			Publishers: []audiobookdb.Publisher{{ID: "pub", Name: "Test Press"}},
 			Language:   audiobookdb.NameRef{Name: "English"},
 		},
 	}
@@ -625,7 +625,7 @@ func TestBuildMatchEvidenceTruncatedValuesNeverVerify(t *testing.T) {
 
 func TestBuildMatchEvidenceSelectedEditionMustBelongToBook(t *testing.T) {
 	catalog := evidenceTestCatalog()
-	catalog.Book.Releases = []audiobookdb.IdTitle{{ID: "release-other", Title: "Another Edition"}}
+	catalog.Book.Releases = []audiobookdb.ReleaseSummary{{ID: "release-other", Title: "Another Edition"}}
 	snap := completeSourceSnap(map[string]audio.SourceField{
 		audio.FieldAudiobookdbReleaseID: {Values: []string{"release-a"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
 	})
