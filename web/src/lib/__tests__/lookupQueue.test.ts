@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
 	createLookupQueue,
-	orderRows,
+
 	defaultBackoffMs,
 	LOOKUP_MAX_ATTEMPTS
 } from '../lookupQueue';
@@ -233,30 +233,3 @@ describe('lookupQueue', () => {
 	});
 });
 
-describe('orderRows', () => {
-	it('renders ready rows above loading and pending, failed last', () => {
-		const rows = [
-			{ id: 1, state: 'failed' },
-			{ id: 2, state: 'pending' },
-			{ id: 3, state: 'loading' },
-			{ id: 4, state: 'ready' },
-			{ id: 5, state: 'loading' },
-			{ id: 6, state: 'ready' }
-		];
-		const ordered = orderRows(rows, (r) => r.state);
-		expect(ordered.map((r) => r.id)).toEqual([4, 6, 3, 5, 2, 1]);
-		// The underlying list is never reordered.
-		expect(rows.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6]);
-	});
-
-	it('keeps within-group order stable', () => {
-		const rows = [
-			{ id: 1, state: 'pending' },
-			{ id: 2, state: 'ready' },
-			{ id: 3, state: 'pending' },
-			{ id: 4, state: 'ready' }
-		];
-		const ordered = orderRows(rows, (r) => r.state);
-		expect(ordered.map((r) => r.id)).toEqual([2, 4, 1, 3]);
-	});
-});

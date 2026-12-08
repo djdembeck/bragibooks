@@ -115,7 +115,26 @@ describe('nudge copy', () => {
 		const copy = missingReleaseInline(missingReleaseView({ status: 'missing' }), 'batch');
 		expect(copy.lead).toBe('Choose one in Review, or ');
 		expect(copy.linkText).toBe('add it to AudiobookDB');
-		expect(copy.tail).toBe('.');
+		expect(copy.tail).toBe(
+			' (new tab). Once it is in the catalog, retry the lookup or search again.'
+		);
+	});
+
+	it('names the ASIN situation in the batch qualifier', () => {
+		const present = missingReleaseInline(
+			missingReleaseView({ status: 'present', value: 'B0DNRN1H54' }),
+			'batch'
+		);
+		expect(present.qualifier).toBe('ASIN B0DNRN1H54 found; it will be prefilled.');
+
+		const missing = missingReleaseInline(missingReleaseView({ status: 'missing' }), 'batch');
+		expect(missing.qualifier).toBe('No source ASIN found.');
+
+		const ambiguous = missingReleaseInline(missingReleaseView({ status: 'ambiguous', count: 2 }), 'batch');
+		expect(ambiguous.qualifier).toBe('Multiple source ASINs found; none prefilled.');
+
+		const unknown = missingReleaseInline(missingReleaseView({ status: 'unknown' }), 'batch');
+		expect(unknown.qualifier).toBeUndefined();
 	});
 
 	it('uses the search context at a zero-result search', () => {

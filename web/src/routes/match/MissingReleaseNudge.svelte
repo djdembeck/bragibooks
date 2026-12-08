@@ -1,7 +1,6 @@
 <script lang="ts">
 	import type { SourceASINEvidence } from '#lib/types.js';
 	import {
-		MISSING_RELEASE_HELPER,
 		missingReleaseBody,
 		missingReleaseInline,
 		missingReleaseLinkLabel,
@@ -52,7 +51,6 @@
 				</svg>
 			</a>
 		</p>
-		<p class="nudge__helper">{MISSING_RELEASE_HELPER}</p>
 	</section>
 {:else if inline}
 	<p
@@ -62,6 +60,7 @@
 		class:nudge-inline--search={context === 'search'}
 	>
 		{inline.lead}<span class="nudge-inline__action"><a class="nudge-inline__link" href={view.addUrl} target="_blank" rel="noopener noreferrer" aria-label={linkLabel}>{inline.linkText}<svg class="nudge-inline__icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6m0-6L10 14M10 4H4v16h16v-6" /></svg></a>{inline.tail}</span>
+		{#if inline.qualifier}<span class="nudge-inline__qualifier"> {inline.qualifier}</span>{/if}
 	</p>
 {/if}
 
@@ -152,13 +151,6 @@
 		stroke-linejoin: round;
 	}
 
-	.nudge__helper {
-		margin: 2px 0 0;
-		color: var(--m-muted, var(--text-muted));
-		font-size: 12px;
-		line-height: 1.5;
-	}
-
 	/* Action scale:
 	   block = primary recovery (14px, 44px)
 	   search/editor = contextual recovery (13.5px, 32px desktop / 44px phone)
@@ -195,6 +187,13 @@
 		align-items: center;
 		min-height: 32px;
 		white-space: nowrap;
+	}
+
+	/* The ASIN qualifier names the situation in one short clause, quieter
+	   than the action link beside it. */
+	.nudge-inline__qualifier {
+		color: var(--m-muted, var(--text-muted));
+		font-size: 12.5px;
 	}
 
 	.nudge-inline__link {

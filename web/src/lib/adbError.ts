@@ -14,6 +14,9 @@ export interface CleanedAdbError {
 	rateLimited: boolean;
 	/** True when the fix lives in the Settings page (bad path, binary, API key). */
 	needsSettings?: boolean;
+	/** Where the fix lives, when the sentence names it: the error block links
+	 *  it instead of leaving the operator to find it. */
+	settingsUrl?: string;
 	/** The original message, for "Technical detail" expandables. */
 	raw: string;
 }
@@ -165,6 +168,12 @@ export function cleanAdbError(message: string): CleanedAdbError {
 		break;
 	}
 
+	// Capture the HTTP status from the `API <code>: ` prefix BEFORE stripping
+	// it: a 5xx is an upstream failure regardless of the body text, and the
+	// stripped body may not name the cause.
+	const statusMatch = working.match(/^API (\d{3}):/);
+	const httpStatus = statusMatch ? Number(statusMatch[1]) : 0;
+
 	// Strip frontend/proxy prefixes: `API 502: `, `audiobookdb ...: `
 	working = working.replace(/^API \d{3}:\s*/, '');
 	working = working.replace(/^audiobookdb [^:]+:\s*/, '');
@@ -192,6 +201,26 @@ export function cleanAdbError(message: string): CleanedAdbError {
 			message:
 				'AudiobookDB rate limit reached — wait a minute and retry, or add an API key in Settings for higher limits (free account).',
 			rateLimited: true,
+			settingsUrl: '/settings',
+			raw
+		};
+	}
+
+	// The upstream itself failed (a 5xx from AudiobookDB, or a proxy that
+	// could not reach it): never render the raw envelope text. The operator
+	// can only retry, so the sentence says so. The HTTP status is the reliable
+	// signal (the stripped body may not name the cause).
+	if (
+		httpStatus >= 500 ||
+		/upstream (?:error|unavailable|failure)|bad gateway|service unavailable|gateway timeout|502|503|504/i.test(working)
+	) {
+		return {
+			message: 'AudiobookDB could not be reached — retry, or check its status in Settings.',
+			// A structured recovery target: the sentence names Settings, and
+			// the row's error block can link it instead of leaving the
+			// operator to find it.
+			settingsUrl: '/settings',
+			rateLimited: false,
 			raw
 		};
 	}
@@ -232,7 +261,11 @@ export function toCleanedError(e: unknown): CleanedAdbError {
 					message,
 					raw,
 					rateLimited: 'rateLimited' in cleaned && cleaned.rateLimited === true,
-					needsSettings: 'needsSettings' in cleaned && cleaned.needsSettings === true
+					needsSettings: 'needsSettings' in cleaned && cleaned.needsSettings === true,
+					settingsUrl:
+						'settingsUrl' in cleaned && typeof cleaned.settingsUrl === 'string'
+							? cleaned.settingsUrl
+							: undefined
 				};
 			}
 		}

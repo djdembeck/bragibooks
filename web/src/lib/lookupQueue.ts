@@ -87,28 +87,6 @@ export function defaultBackoffMs(attempt: number): number {
 }
 
 /**
- * The render order for a list of rows: ready rows first, then loading,
- * then pending, then failed, each group keeping its input order. The
- * underlying list is never reordered; the caller renders a derived copy.
- * A row's state predicate decides its group (the page passes its row
- * state classifier), so the view and the progress counts stay in step.
- */
-export function orderRows<T>(rows: readonly T[], stateOf: (row: T) => string): T[] {
-	const rank: Record<string, number> = { ready: 0, loading: 1, pending: 2, failed: 3 };
-	// Decorate-sort-undecorate: the comparator stays O(1) and the
-	// within-group order is exactly the input order.
-	return [...rows]
-		.map((row, i) => ({ row, i }))
-		.sort((a, b) => {
-			const ra = rank[stateOf(a.row)] ?? 4;
-			const rb = rank[stateOf(b.row)] ?? 4;
-			if (ra !== rb) return ra - rb;
-			return a.i - b.i;
-		})
-		.map((entry) => entry.row);
-}
-
-/**
  * Creates the queue. `concurrency` is fixed at construction; the page
  * passes LOOKUP_CONCURRENCY. `sleep` runs the cooldown window; tests
  * inject a fake-timer-backed sleep. `now` provides the cooldown clock.

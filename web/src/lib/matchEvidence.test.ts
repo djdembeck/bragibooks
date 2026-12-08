@@ -28,12 +28,12 @@ describe('candidate-scoped source evidence', () => {
 	it('labels an ASIN pick in the neutral fallback when the report is inconclusive', () => {
 		// The visible badge must reflect the ASIN pick source, not fall back
 		// to the title wording, when no report is available or it is inconclusive.
-		expect(evidenceBadge(undefined, false, true)).toEqual({ label: 'Selected by source ASIN', kind: 'neutral' });
+		expect(evidenceBadge(undefined, false, true)).toEqual({ label: 'Selected by source ASIN', kind: 'neutral', origin: 'Selected by source ASIN' });
 		const inconclusive = editionReport();
 		inconclusive.sourceRead = { status: 'not_read', detail: '' };
-		expect(evidenceBadge(inconclusive, false, true)).toEqual({ label: 'Selected by source ASIN', kind: 'neutral' });
+		expect(evidenceBadge(inconclusive, false, true)).toEqual({ label: 'Selected by source ASIN', kind: 'neutral', origin: 'Selected by source ASIN' });
 		// Manual still wins over the ASIN label.
-		expect(evidenceBadge(undefined, true, true)).toEqual({ label: 'Chosen manually', kind: 'neutral' });
+		expect(evidenceBadge(undefined, true, true)).toEqual({ label: 'Chosen manually', kind: 'neutral', origin: 'Chosen manually' });
 	});
 
 	it.each([
@@ -45,20 +45,20 @@ describe('candidate-scoped source evidence', () => {
 	])('suppresses badge verification and marks while selection is stale or not loaded: %o', (changed) => {
 		const report = currentEvidence(editionReport(), changed);
 		expect(report).toBeUndefined();
-		expect(evidenceBadge(report, true)).toEqual({ label: 'Chosen manually', kind: 'neutral' });
+		expect(evidenceBadge(report, true)).toEqual({ label: 'Chosen manually', kind: 'neutral', origin: 'Chosen manually' });
 		expect(comparisonMark(evidenceComparison(report, 'narrator'), 'narrator')).toBeNull();
 	});
 
 	it('allows only a verified selected edition relationship to produce green', () => {
 		const report = editionReport();
 		expect(evidenceBadge(currentEvidence(report, selection), false)).toEqual({
-			label: 'Exact edition ID', kind: 'verified', identityScope: 'edition'
+			label: 'Exact edition ID', kind: 'verified', identityScope: 'edition', origin: 'Title suggestion'
 		});
 		report.identifiers[0].releaseId = 'release-b';
-		expect(evidenceBadge(report, false)).toEqual({ label: 'Title suggestion', kind: 'neutral' });
+		expect(evidenceBadge(report, false)).toEqual({ label: 'Title suggestion', kind: 'neutral', origin: 'Title suggestion' });
 		report.identifiers[0].releaseId = 'release-a';
 		report.identifiers[0].bookId = 'book-b';
-		expect(evidenceBadge(report, false)).toEqual({ label: 'Title suggestion', kind: 'neutral' });
+		expect(evidenceBadge(report, false)).toEqual({ label: 'Title suggestion', kind: 'neutral', origin: 'Title suggestion' });
 	});
 
 	it.each([
@@ -75,8 +75,8 @@ describe('candidate-scoped source evidence', () => {
 			report.identifiers[0].scope = origin === 'book_id' ? 'book' : 'edition';
 			// Optional presentation inputs can arrive without a source value at runtime.
 			Object.assign(report.identifiers[0], { [field]: value });
-			expect(evidenceBadge(report, false)).toEqual({ label: 'Title suggestion', kind: 'neutral' });
-			expect(evidenceBadge(report, true)).toEqual({ label: 'Chosen manually', kind: 'neutral' });
+			expect(evidenceBadge(report, false)).toEqual({ label: 'Title suggestion', kind: 'neutral', origin: 'Title suggestion' });
+			expect(evidenceBadge(report, true)).toEqual({ label: 'Chosen manually', kind: 'neutral', origin: 'Chosen manually' });
 		}
 	});
 
@@ -90,15 +90,15 @@ describe('candidate-scoped source evidence', () => {
 		const report = editionReport();
 		report.origin = origin;
 		report.identifiers[0].scope = scope;
-		expect(evidenceBadge(report, false, true)).toEqual({ label: 'Selected by source ASIN', kind: manual.kind, identityScope: manual.identityScope });
+		expect(evidenceBadge(report, false, true)).toEqual({ label: 'Selected by source ASIN', kind: manual.kind, identityScope: manual.identityScope, origin: 'Selected by source ASIN' });
 		// A manual pick keeps the pre-existing identity label.
-		expect(evidenceBadge(report, true, true)).toEqual(manual);
+		expect(evidenceBadge(report, true, true)).toEqual({ ...manual, origin: 'Chosen manually' });
 	});
 
 	it('cannot verify an edition from partial extraction or a book-only selection', () => {
 		const report = editionReport();
 		report.sourceRead.status = 'partial';
-		expect(evidenceBadge(report, false)).toEqual({ label: 'Title suggestion', kind: 'neutral' });
+		expect(evidenceBadge(report, false)).toEqual({ label: 'Title suggestion', kind: 'neutral', origin: 'Title suggestion' });
 		report.sourceRead.status = 'read';
 		report.selection.releaseId = null;
 		expect(evidenceBadge(report, false).kind).toBe('neutral');
@@ -111,27 +111,27 @@ describe('candidate-scoped source evidence', () => {
 		report.origin = 'book_id';
 		report.identifiers[0].scope = 'book';
 		expect(evidenceBadge(report, false)).toEqual({
-			label: 'Exact book ID · edition unverified', kind: 'neutral', identityScope: 'book'
+			label: 'Exact book ID · edition unverified', kind: 'neutral', identityScope: 'book', origin: 'Title suggestion'
 		});
 		report.origin = 'edition_id';
-		expect(evidenceBadge(report, false)).toEqual({ label: 'Title suggestion', kind: 'neutral' });
+		expect(evidenceBadge(report, false)).toEqual({ label: 'Title suggestion', kind: 'neutral', origin: 'Title suggestion' });
 	});
 
 	it.each(['unresolved', 'not_found', 'lookup_failed'] as const)('keeps %s separate from conflict and blocks green', (state) => {
 		const report = editionReport();
 		report.identifiers.push({ ...report.identifiers[0], state });
-		expect(evidenceBadge(report, false)).toEqual({ label: 'Title suggestion', kind: 'neutral' });
+		expect(evidenceBadge(report, false)).toEqual({ label: 'Title suggestion', kind: 'neutral', origin: 'Title suggestion' });
 		expect(report.identifiers[1].state).toBe(state);
 	});
 
 	it('shows conflict rather than assurance when an identifier or comparable field disagrees', () => {
 		const report = editionReport();
 		report.identifiers[0].state = 'conflict';
-		expect(evidenceBadge(report, false)).toEqual({ label: 'Conflicting evidence', kind: 'conflict' });
+		expect(evidenceBadge(report, false)).toEqual({ label: 'Conflicting evidence', kind: 'conflict', origin: 'Title suggestion' });
 		report.identifiers[0].state = 'verified';
 		report.comparisons.runtime = { state: 'not_comparable', source: null, selected: '2 hr', provenance: 'Embedded runtime tag', reason: 'Source runtime uses an unsupported format.' };
 		report.comparisons.title = { state: 'different', source: 'Source title', selected: 'Other title', provenance: 'Embedded title tag', reason: 'Titles differ.' };
-		expect(evidenceBadge(report, false)).toEqual({ label: 'Conflicting evidence', kind: 'conflict' });
+		expect(evidenceBadge(report, false)).toEqual({ label: 'Conflicting evidence', kind: 'conflict', origin: 'Title suggestion' });
 		expect(conflictingEvidenceFields(report)).toEqual(['title']);
 		report.sourceRead.status = 'failed';
 		expect(conflictingEvidenceFields(report)).toEqual([]);
