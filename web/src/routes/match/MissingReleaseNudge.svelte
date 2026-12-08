@@ -260,6 +260,26 @@
 		}
 	}
 
+	/* The batch action carries a full recovery tail ("(new tab). Once it is
+	   in the catalog, retry the lookup or search again."), so at narrow
+	   widths it must wrap like the search/editor variants: the action span
+	   keeps its inline-flex box (the link stays one clickable target) but
+	   may break the line, and the link keeps its text inside the row. */
+	@media (max-width: 900px) {
+		.nudge-inline--batch .nudge-inline__action {
+			flex-wrap: wrap;
+			white-space: normal;
+		}
+
+		.nudge-inline--batch .nudge-inline__link {
+			max-width: 100%;
+			min-width: 0;
+			flex-wrap: wrap;
+			white-space: normal;
+			overflow-wrap: anywhere;
+		}
+	}
+
 	.nudge-inline__link:hover {
 		text-decoration-thickness: 2px;
 	}

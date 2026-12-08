@@ -150,14 +150,6 @@ export function cleanAdbError(message: string): CleanedAdbError {
 	const raw = message;
 	let working = message;
 
-	// Capture the HTTP status from the `API <code>: ` prefix BEFORE any
-	// unwrapping: a 5xx is an upstream failure regardless of the body text,
-	// and the unwrap loop below replaces `working` with the inner body, so a
-	// response like `API 502: {"error":"connection reset"}` would otherwise
-	// lose the 502 and skip the 5xx recovery message and settingsUrl.
-	const statusMatch = raw.match(/^API (\d{3}):/);
-	const httpStatus = statusMatch ? Number(statusMatch[1]) : 0;
-
 	// Nested bodies: the proxy wraps upstream text in {"error": "<text>"},
 	// and that text may itself carry a JSON:API body.
 	for (let i = 0; i < 3; i++) {
@@ -210,12 +202,22 @@ export function cleanAdbError(message: string): CleanedAdbError {
 
 	// The upstream itself failed (a 5xx from AudiobookDB, or a proxy that
 	// could not reach it): never render the raw envelope text. The operator
-	// can only retry, so the sentence says so. The HTTP status is the reliable
-	// signal (the stripped body may not name the cause).
-	if (
-		httpStatus >= 500 ||
-		/upstream (?:error|unavailable|failure)|bad gateway|service unavailable|gateway timeout|502|503|504/i.test(working)
-	) {
+	// can only retry, so the sentence says so. The sentence is only true when
+	// the failure carries AudiobookDB context: the API's OWN 5xx endpoints
+	// (query books 500, engine preview 502) are local failures the Settings
+	// link does not fix, and a bare 502/503/504 digit can sit inside an
+	// unrelated body (a 404 "no record for B0D502…" trips a bare digit
+	// match). The proxy's `audiobookdb <verb>:` frame names the failed
+	// request and is the upstream signal; the status only confirms it.
+	// The proxy's frame names the request (`audiobookdb search:`,
+	// `audiobookdb ASIN lookup:`). A transport failure inside the ADB client
+	// (client.go wraps every request error as `audiobookdb request failed: …`)
+	// arrives INSIDE that frame, so the proxy context may already be stripped
+	// when the message is cleaned: recognize the inner frame too, or the raw
+	// transport text reaches the operator instead of the recovery copy.
+	const adbProxyFrame =
+		/^audiobookdb (?:\d{3}|search|get book|get release|ASIN lookup|request failed):/i.test(working);
+	if (adbProxyFrame) {
 		return {
 			message: 'AudiobookDB could not be reached — retry, or check its status in Settings.',
 			// A structured recovery target: the sentence names Settings, and

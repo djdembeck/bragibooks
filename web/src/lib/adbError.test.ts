@@ -100,3 +100,83 @@ describe('cleanAdbError write-permission mapping', () => {
 		expect(cleaned.rateLimited).toBe(true);
 	});
 });
+
+describe('cleanAdbError outage scope', () => {
+	it('scopes the AudiobookDB outage copy to proxy/ADB-sourced failures', () => {
+		const cases: Array<{
+			name: string;
+			input: string;
+			expectOutage: boolean;
+			expectRateLimited: boolean;
+		}> = [
+			{
+				name: 'local 500 keeps its own message (no Settings link)',
+				input: 'API 500: {"error":"query books: sql: no rows in result set"}',
+				expectOutage: false,
+				expectRateLimited: false
+			},
+			{
+				name: 'proxy 502 carries the outage copy and settingsUrl',
+				input: 'API 502: {"error":"audiobookdb search: audiobookdb 502: bad gateway"}',
+				expectOutage: true,
+				expectRateLimited: false
+			},
+			{
+				name: 'proxy 502 get-book frame carries the outage copy',
+				input: 'API 502: {"error":"audiobookdb get book: audiobookdb 502: upstream failure"}',
+				expectOutage: true,
+				expectRateLimited: false
+			},
+			{
+				name: 'transport failure inside the proxy frame carries the outage copy',
+				// internal/api/search.go wraps the client error with
+				// `audiobookdb search: %v`; the client wraps every transport
+				// failure as `audiobookdb request failed: …`, so the frame the
+				// API writes is `audiobookdb search: audiobookdb request failed: …`.
+				input:
+					'API 502: {"error":"audiobookdb search: audiobookdb request failed: dial tcp 10.0.0.5:8443: connect: connection refused"}',
+				expectOutage: true,
+				expectRateLimited: false
+			},
+			{
+				name: 'ASIN lookup transport failure carries the outage copy',
+				input:
+					'API 502: {"error":"audiobookdb ASIN lookup: audiobookdb request failed: context deadline exceeded"}',
+				expectOutage: true,
+				expectRateLimited: false
+			},
+			{
+				name: 'a transport failure on a non-ADB path is NOT an outage',
+				input: 'API 502: {"error":"cover request failed (URL details redacted)"}',
+				expectOutage: false,
+				expectRateLimited: false
+			},
+			{
+				name: '404 body with 502 digits is NOT an outage',
+				input: 'API 404: {"error":"no record for B0D502XYZ9"}',
+				expectOutage: false,
+				expectRateLimited: false
+			},
+			{
+				name: 'rate-limit path is unaffected',
+				input: 'API 429: {"error":"audiobookdb search: audiobookdb 429: rate limit reached"}',
+				expectOutage: false,
+				expectRateLimited: true
+			}
+		];
+		for (const testCase of cases) {
+			const cleaned = cleanAdbError(testCase.input);
+			const isOutage = cleaned.message.includes('could not be reached');
+			expect(isOutage, testCase.name).toBe(testCase.expectOutage);
+			expect(cleaned.rateLimited, testCase.name).toBe(testCase.expectRateLimited);
+			if (testCase.expectOutage) {
+				expect(cleaned.settingsUrl, testCase.name).toBe('/settings');
+			}
+			// The rate-limit path also carries settingsUrl (the API-key
+			// hint); only the non-rate-limit, non-outage cases must not.
+			if (!testCase.expectOutage && !testCase.expectRateLimited) {
+				expect(cleaned.settingsUrl, testCase.name).toBeUndefined();
+			}
+		}
+	});
+});

@@ -5868,6 +5868,63 @@ describe('match retry controls', () => {
 		expect(retryAll!.disabled).toBe(true);
 	});
 
+	it('keeps the Exceptions only filter available while a row needs attention', async () => {
+		// The filter's availability reads the ATTENTION rows (isAttentionRow),
+		// not the retryable ones: a "Choose edition" row and a row in a 429
+		// cooldown need attention but are NOT bulk-retryable, so retryableRows
+		// is empty. The checkbox must stay enabled (the operator can filter
+		// the exceptions down), and it stays enabled while checked so the
+		// operator can never strand the filter on.
+		// The title path: a multi-release book with no matched release leaves
+		// the edition unselected ("Choose edition"), which isAttentionRow
+		// counts but isRetryEligibleRow does not. The hit title matches the
+		// source so the containment gate accepts it.
+		const multiRelease = {
+			...BOOK,
+			title: 'Book 1',
+			releases: [
+				{ id: 'r1', title: 'Book 1 (2021)' },
+				{ id: 'r2', title: 'Book 1 (2022)' }
+			]
+		};
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(1), total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: multiRelease }] };
+			}
+			if (path.startsWith('/search/books/')) {
+				return multiRelease;
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await settleRows();
+		const book1 = component.getCandidates()[0];
+		// The row is a "Choose edition" row: the book is loaded with more than
+		// one release and no edition chosen. It needs attention (isAttentionRow
+		// true) but is NOT bulk-retryable (isRetryEligibleRow false).
+		expect(book1.details.book).not.toBeNull();
+		expect(book1.selectedReleaseId).toBeNull();
+		expect(book1.error).toBeNull();
+		// The retryable count is empty, but the attention count is not: the
+		// checkbox is enabled (not disabled).
+		const checkbox = target.querySelector<HTMLInputElement>('.batch__exceptions input');
+		expect(checkbox).not.toBeNull();
+		expect(checkbox!.disabled).toBe(false);
+		// Toggling it on filters the list to the attention rows.
+		checkbox!.click();
+		flushSync();
+		expect(target.querySelectorAll('.batch__row')).toHaveLength(1);
+		// While checked it stays enabled even if the attention set drains, so
+		// the operator can always turn it back off.
+		expect(checkbox!.disabled).toBe(false);
+	});
+
 	it('retry-all includes no-match rows and keeps progress correct after', async () => {
 		// Book 1 is a no-match row (no error); book 2 fails. The bulk retry
 		// covers both, and the progress counts move correctly as the rows
@@ -6276,5 +6333,155 @@ describe('match retry controls', () => {
 		expect(book1.error).toBeNull();
 		expect(queue.inFlight()).toBe(0);
 		expect(queue.queued()).toBe(0);
+	}, 15000);
+
+	it('a manual pick during a 429 cooldown supersedes the armed retry', async () => {
+		// The row is paused by a 429 with the auto-retry armed: the row's
+		// cooldown marker says "retrying automatically". A manual pick during
+		// that cooldown takes the row over: the superseded run's settle must
+		// be a no-op (its stale seq discards it), and the pick must clear the
+		// queue-owned state — the cooldown marker and any queued wait — so the
+		// row does not keep reading "retrying automatically" with nothing
+		// armed to fire, and the progress count does not stay stuck.
+		let detailCalls = 0;
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(1), total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				return {
+					results: [
+						{ type: 'books', data: { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] } }
+					]
+				};
+			}
+			if (path.startsWith('/search/books/')) {
+				detailCalls += 1;
+				// The first detail fetch 429s: the row holds a selection and
+				// is paused by the queue with the auto-retry armed. The
+				// manual pick's re-fetch succeeds from here on.
+				if (detailCalls === 1) throw new ApiErrorStub(429, 'rate limit', 30);
+				return { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Book 1', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await settleRows();
+		const queue = component.getLookupQueue();
+		const book1 = component.getCandidates()[0];
+		// The row is paused with the auto-retry armed.
+		expect(book1.error).not.toBeNull();
+		expect(book1.error!.rateLimited).toBe(true);
+		expect(book1.cooldown).not.toBeNull();
+		expect(queue.queued()).toBe(1);
+		expect(queue.inFlight()).toBe(0);
+		// The operator picks the record manually WHILE the cooldown runs.
+		await component.selectResult(book1, 'b1', true, true);
+		flushSync();
+		// The pick supersedes the run: the cooldown marker and any queued wait
+		// are cleared, so the row does not read "retrying automatically" with
+		// nothing armed to fire, and the progress count does not stay stuck.
+		expect(book1.cooldown).toBeNull();
+		expect(book1.retryPending).toBe(false);
+		// The row recovers through the pick's own re-fetch (detail 2) and is
+		// ready — not waiting, not failed, not loading.
+		await vi.waitUntil(() => book1.error === null && book1.selectedBookId === 'b1', {
+			timeout: 6000,
+			interval: 10
+		});
+		expect(detailCalls).toBe(2);
+		expect(book1.selectedBookId).toBe('b1');
+		expect(book1.error).toBeNull();
+		expect(book1.cooldown).toBeNull();
+		expect(book1.loading).toBe(false);
+		// The superseded run's armed callback never fires: the queue holds no
+		// bookkeeping for the row, and the cooldown window passing changes
+		// nothing (no extra detail fetch, no stuck slot).
+		expect(queue.inFlight()).toBe(0);
+		expect(queue.queued()).toBe(0);
+		await new Promise<void>((r) => setTimeout(r, 60));
+		expect(detailCalls).toBe(2);
+		expect(book1.selectedBookId).toBe('b1');
+		expect(book1.error).toBeNull();
+		expect(book1.cooldown).toBeNull();
+	}, 15000);
+
+	it('a superseded run settles as a no-op and leaves the row untouched', async () => {
+		// An OLD lookup run is superseded while its detail fetch is pending.
+		// When the gate releases, the stale run returns a non-rate-limited
+		// outcome with its STALE runSeq. Its settle must be a no-op: the row
+		// keeps the NEWER generation's state (its selection, its loading
+		// flag, its cooldown) — the stale run's settle never clears or
+		// overwrites anything the live generation recorded. The pick targets a
+		// DISTINCT book id so its re-fetch does not await the same cached
+		// promise the gated OLD run holds (that would deadlock the pick).
+		let detailCalls = 0;
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		const gate = Promise.withResolvers<void>();
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(1), total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				return {
+					results: [
+						{ type: 'books', data: { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] } }
+					]
+				};
+			}
+			if (path.startsWith('/search/books/')) {
+				detailCalls += 1;
+				if (path.includes('/search/books/b1')) {
+					// The OLD run's detail fetch waits for the manual pick to
+					// take over, then succeeds — but the run is already
+					// superseded, so its settle returns a non-rate-limited
+					// outcome with its own (stale) runSeq.
+					await gate.promise;
+					return { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] };
+				}
+				// The manual pick's re-fetch of the DISTINCT book succeeds:
+				// the pick completes and the row is ready.
+				return { id: 'b2', title: 'Book 2', releases: [{ id: 'r2' }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return { id, title: 'Book', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		// Wait for the OLD run to reach its detail fetch (call 1 pending).
+		await vi.waitUntil(() => detailCalls === 1, { timeout: 4000, interval: 5 });
+		const book1 = component.getCandidates()[0];
+		// The operator picks a DIFFERENT record manually: the pick supersedes
+		// the OLD run and re-fetches the distinct book (call 2).
+		await component.selectResult(book1, 'b2', true, true);
+		flushSync();
+		// The pick completed: the row is ready (selected, no error, not loading).
+		expect(book1.selectedBookId).toBe('b2');
+		expect(book1.error).toBeNull();
+		expect(book1.loading).toBe(false);
+		// Release the OLD run: its detail fetch succeeds, but it is superseded
+		// (its seq is stale), so its settle returns a non-rate-limited outcome
+		// with its own stale runSeq.
+		gate.resolve();
+		// Let the stale settle run.
+		await new Promise<void>((r) => setTimeout(r, 20));
+		flushSync();
+		// The stale settle is a no-op: the row keeps the pick's state — the
+		// selection, the readiness, the loading flag, and no cooldown or error
+		// were introduced by the stale run.
+		expect(book1.selectedBookId).toBe('b2');
+		expect(book1.error).toBeNull();
+		expect(book1.loading).toBe(false);
+		expect(book1.cooldown).toBeNull();
 	}, 15000);
 });
