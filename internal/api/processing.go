@@ -1877,6 +1877,17 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		failInvalidStored(errors.New("job carries no valid output directory"))
 		return
 	}
+	// An upgrade job publishes into its frozen output root. If that folder is
+	// gone after enqueue, audio.RunJob's MkdirAll would recreate it and the
+	// job would publish into a folder the operator no longer has: refuse the
+	// upgrade before execution instead (N11). Ordinary jobs keep their
+	// existing behavior (the root is created on demand).
+	if args.Upgrade != nil {
+		if info, statErr := os.Stat(effRoot); statErr != nil || !info.IsDir() {
+			failInvalidStored(errors.New("the frozen output directory no longer exists; re-preview and requeue the book"))
+			return
+		}
+	}
 	effFormat := strings.TrimSpace(args.OutputScheme)
 	if effFormat == "" {
 		failInvalidStored(errors.New("job carries no frozen path format (row predates the frozen-destination schema); requeue the book"))
@@ -2152,8 +2163,15 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 	// Publication evidence for the confirmed action: the engine published
 	// at outputFile. Recorded on the action so a later cancel/recovery can
 	// identify the destination occupant as this job's output (C03, C31).
+	// The identity binding (N06) is captured here, while the published file
+	// is still in place, so a restart recovery can distinguish this job's
+	// output from a later occupant.
 	if args.Upgrade != nil && outputFile != "" {
 		args.Upgrade.PublishedOutput = outputFile
+		if info, statErr := os.Lstat(outputFile); statErr == nil && info.Mode().IsRegular() {
+			identity := outputFileIdentity(info)
+			args.Upgrade.PublishedIdentity = &identity
+		}
 	}
 	if args.Upgrade != nil && !sameUpgradePath(outputFile, args.Upgrade.DestinationPath) {
 		recovery, recoveryErr := preserveProducedOutput(outputFile, args.Upgrade.OutputRecoveryPath)
@@ -2163,7 +2181,11 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		} else if recovery != "" {
 			pathErr = fmt.Errorf("%w; unexpected output retained at %s", pathErr, recovery)
 		}
-		if rollbackErr := rollbackUpgradeLifecycle(exactBackup, nil, args.Upgrade.DestinationPath); rollbackErr != nil {
+		// The engine published, so the destination occupant is this job's
+		// own output: pass the verified publication evidence into the
+		// rollback so the post-success path restores the prior audiobook
+		// instead of treating the job's output as an unverified occupant (N01).
+		if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, args.Upgrade.DestinationPath, publishedEvidence(args.Upgrade)); rollbackErr != nil {
 			pathErr = fmt.Errorf("%w; media recovery: %v", pathErr, rollbackErr)
 		}
 		requestUpgradeScan()
@@ -2179,7 +2201,12 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 	if args.Upgrade != nil {
 		retiredBackups, err = retireUpgradeCopies(runCtx, indexSvc, args.Upgrade)
 		if err != nil {
-			rollbackErr := rollbackUpgradeLifecycle(exactBackup, retiredBackups, args.Upgrade.DestinationPath)
+			// The engine already published before retirement ran, so the
+			// destination occupant is this job's own output: pass the
+			// verified publication evidence into the rollback so the
+			// retire-failure branch restores the prior audiobook instead of
+			// refusing on an "unverified" occupant (N01).
+			rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, retiredBackups, args.Upgrade.DestinationPath, publishedEvidence(args.Upgrade))
 			if rollbackErr != nil {
 				err = fmt.Errorf("%w; media recovery: %v", err, rollbackErr)
 			}

@@ -111,6 +111,11 @@ type upgradeJobAction struct {
 	// so a later recovery pass can identify the destination occupant as
 	// this job's output instead of leaving it unverified (C03, C31).
 	PublishedOutput string `json:"published_output,omitempty"`
+	// PublishedIdentity is the stat identity of the published file, recorded
+	// alongside PublishedOutput. A restart recovery only relocates a
+	// destination occupant when the occupant's identity matches this binding,
+	// so a later occupant the job did not publish is left in place (N06).
+	PublishedIdentity *OutputFileIdentity `json:"published_identity,omitempty"`
 }
 
 type upgradeRequestBinding struct {
@@ -388,6 +393,21 @@ func (h *Handler) prepareUpgradeReview(ctx context.Context, scope upgradeReviewS
 			}
 			coverageParts[len(coverageParts)-1] = coverage
 		}
+		// Reconcile the snapshot matches with the live destination verdict
+		// before building the review (N07): a dead exact match (its path is
+		// now absent, so ensureDestinationCandidate dropped its stale row)
+		// must not be presented as a candidate, and a stale row must not
+		// crowd out the freshly indexed occupant.
+		if occupantErr == nil && occupant == nil {
+			filtered := found.Candidates[:0]
+			for _, existing := range found.Candidates {
+				if sameUpgradePath(existing.Path, destination) {
+					continue
+				}
+				filtered = append(filtered, existing)
+			}
+			found.Candidates = filtered
+		}
 		bookState.Coverage = coverage
 		if occupant != nil {
 			// The snapshot already carries the indexed row for this path;
@@ -402,6 +422,30 @@ func (h *Handler) prepareUpgradeReview(ctx context.Context, scope upgradeReviewS
 			}
 			if !duplicate {
 				found.Candidates = append(found.Candidates, *occupant)
+			}
+		}
+		// A refused occupant (symlink, non-regular, or outside every root)
+		// is still a direct collision the operator must resolve: represent
+		// it as an exact collision candidate so Keep both and Skip are
+		// offered and the default action is safe, instead of leaving the
+		// review with no exact candidate and a doomed "Process new file"
+		// default (N05).
+		if occupantErr != nil && occupant == nil {
+			if identity, inRoot, statErr := index.statRefusedDestination(destination); statErr == nil {
+				refused := OutputCandidate{
+					ID:       refusedOccupantCandidateID(destination),
+					Path:     destination,
+					Identity: identity,
+					Size:     identity.Size,
+					Evidence: []OutputCandidateEvidence{{
+						Type: "destination_path", Value: destination,
+						Detail: "The planned destination is occupied by a file this review cannot replace.",
+					}},
+				}
+				if inRoot {
+					refused.Root = index.outputRootForPath(destination)
+				}
+				found.Candidates = append(found.Candidates, refused)
 			}
 		}
 		reviewCandidates := make([]UpgradeReviewCandidate, 0, len(found.Candidates))
@@ -578,6 +622,24 @@ func (h *Handler) previewNamedKeepBoth(ctx context.Context, args *jobArgs, desti
 
 func upgradePathKey(path string) string {
 	return resolveOutputPath(filepath.Clean(path))
+}
+
+// refusedOccupantCandidateID derives a stable, distinct candidate identity for
+// a planned destination whose occupant ensureDestinationCandidate refused
+// (symlink, non-regular, or outside every root). The id is derived from the
+// destination path so a review and its confirmation reconcile to the same
+// candidate without a database row (N05).
+func refusedOccupantCandidateID(destination string) string {
+	return "refused-occupant-" + upgradePathKey(destination)
+}
+
+// isRefusedOccupantCandidateID reports whether a candidate id is a derived
+// refused-occupant candidate rather than an indexed row. Derived candidates
+// have no database row and are re-derived from the live destination on every
+// review preparation, so the confirmation reconcile loop must not revalidate
+// them through the index (N05).
+func isRefusedOccupantCandidateID(id string) bool {
+	return strings.HasPrefix(id, "refused-occupant-")
 }
 
 func (h *Handler) findKeepBothDestination(ctx context.Context, metadata audio.SuppliedMetadata, scheme, destination, root string, taken map[string]bool, engine audio.EngineIdentity) (string, string) {
@@ -1073,6 +1135,13 @@ func (h *Handler) confirmUpgradeReview(w http.ResponseWriter, r *http.Request, c
 	changed := false
 	for _, book := range state.ReviewBooks {
 		for _, old := range book.Candidates {
+			// A derived refused-occupant candidate (N05) has no database row
+			// and is re-derived from the live destination on every review
+			// preparation, so there is no indexed row to revalidate here;
+			// its freshness is verified by the fresh preparation below.
+			if isRefusedOccupantCandidateID(old.ID) {
+				continue
+			}
 			current, err := index.RevalidateCandidate(r.Context(), old.ID)
 			if err == nil && current.ID == old.ID && current.Path == old.Path && current.Root == old.Root && sameOutputIdentity(current.Identity, old.Identity) {
 				continue

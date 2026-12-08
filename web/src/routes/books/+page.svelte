@@ -144,6 +144,11 @@
 		const request = upgradeReviewRequest;
 		const review = upgradeReview;
 		if (!request || !review) return;
+		// Keep the modal busy for the whole confirmation POST so Cancel stays
+		// disabled while the server commits the batch, matching the record
+		// page's pattern (N04). bulkRequeue's finally clears bulkActing before
+		// this runs, so the busy state must be set here for the POST duration.
+		bulkActing = 'requeue';
 		upgradeReviewError = null;
 		try {
 			const response = await post<ProcessingResponse & { upgrade_review?: UpgradeReviewModel }>('/process', {
@@ -165,6 +170,8 @@
 			await goto('/process');
 		} catch (e) {
 			upgradeReviewError = toCleanedError(e).message;
+		} finally {
+			bulkActing = null;
 		}
 	}
 

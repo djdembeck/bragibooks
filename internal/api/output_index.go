@@ -571,10 +571,30 @@ type outputIndexSnapshotRow struct {
 }
 
 // loadIndexSnapshot reads every indexed row once for the caller's batch,
-// decoding each payload a single time.
+// decoding each payload a single time. Rows whose root is not in the current
+// configured root set are excluded, matching FindCandidates' root filter, so
+// rows left behind by a deleted output profile are never offered as review
+// candidates (N10).
 func (s *OutputIndexService) loadIndexSnapshot(ctx context.Context) (*outputIndexSnapshot, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT candidate_id, root, path, size, modtime, file_identity, payload FROM output_index ORDER BY path`,
+	roots, err := s.configuredRoots()
+	if err != nil {
+		return nil, fmt.Errorf("resolve output roots: %w", err)
+	}
+	rootPaths := make([]string, 0, len(roots))
+	for _, root := range roots {
+		if root.Error == "" {
+			rootPaths = append(rootPaths, root.Path)
+		}
+	}
+	var rows *sql.Rows
+	if len(rootPaths) == 0 {
+		// No configured root can index anything: an empty snapshot is the
+		// honest result, matching FindCandidates' empty-root behavior.
+		return &outputIndexSnapshot{}, nil
+	}
+	rows, err = s.db.QueryContext(ctx,
+		fmt.Sprintf(`SELECT candidate_id, root, path, size, modtime, file_identity, payload FROM output_index WHERE root IN (%s) ORDER BY path`, placeholders(len(rootPaths))),
+		toArgs(rootPaths)...,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("query output index: %w", err)
@@ -766,6 +786,36 @@ func (s *OutputIndexService) invalidateStaleDestinationRows(destination string) 
 	if _, err := s.db.Exec(`DELETE FROM output_index WHERE path = ?`, destination); err != nil {
 		log.Printf("output index: invalidate stale destination row %s: %v", destination, err)
 	}
+}
+
+// statRefusedDestination inspects a planned destination that
+// ensureDestinationCandidate refused (a symlink or non-regular occupant, or
+// one no configured root covers). It returns the occupant's stat identity and
+// whether a configured root covers it, so the review can represent the
+// refused occupant as an exact collision candidate instead of hiding it (N05).
+// The second result reports whether the path sits under a configured output
+// root; a false result means the occupant is outside every root (C14).
+func (s *OutputIndexService) statRefusedDestination(destination string) (OutputFileIdentity, bool, error) {
+	info, err := os.Lstat(destination)
+	if err != nil {
+		return OutputFileIdentity{}, false, err
+	}
+	identity := outputFileIdentity(info)
+	roots, rootErr := s.configuredRoots()
+	if rootErr != nil {
+		return identity, false, rootErr
+	}
+	resolved, resolveErr := filepath.EvalSymlinks(destination)
+	if resolveErr != nil {
+		resolved = destination
+	}
+	path := canonicalRoot(resolved)
+	for _, root := range roots {
+		if root.Error == "" && outputPathContains(root.Path, path) {
+			return identity, true, nil
+		}
+	}
+	return identity, false, nil
 }
 
 // RevalidateCandidate reopens and reprobes the indexed file before Queue uses

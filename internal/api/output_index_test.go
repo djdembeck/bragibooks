@@ -279,3 +279,68 @@ func TestOutputIndexStatusMarksStaleAndFailedRoots(t *testing.T) {
 		t.Fatalf("missing-root status = %+v, want failed", got)
 	}
 }
+
+func TestLoadIndexSnapshotExcludesRowsOutsideConfiguredRoots(t *testing.T) {
+	root := t.TempDir()
+	profileDir := t.TempDir()
+	mediaPath := filepath.Join(root, "Author", "Title.m4b")
+	if err := os.MkdirAll(filepath.Dir(mediaPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mediaPath, []byte("existing audiobook"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	responsePath := filepath.Join(t.TempDir(), "probe.json")
+	writeOutputIndexProbe(t, responsePath, "Title", "B012345678")
+	svc := newOutputIndexTestService(t, root, outputIndexProbeStub(t, responsePath))
+	if _, err := svc.db.Exec(`INSERT INTO output_profiles(name, output_dir, output_scheme) VALUES('Shelf', ?, '')`, profileDir); err != nil {
+		t.Fatal(err)
+	}
+	status := scanOutputIndexForTest(t, svc)
+	if status.Status != "complete" {
+		t.Fatalf("status = %q, want complete: %+v", status.Status, status)
+	}
+
+	snapshot, err := svc.loadIndexSnapshot(context.Background())
+	if err != nil {
+		t.Fatalf("loadIndexSnapshot: %v", err)
+	}
+	if len(snapshot.rows) != 1 {
+		t.Fatalf("snapshot rows = %d, want only the configured-root row: %+v", len(snapshot.rows), snapshot.rows)
+	}
+	if snapshot.rows[0].row.Path != mediaPath {
+		t.Fatalf("snapshot row path = %q, want %q", snapshot.rows[0].row.Path, mediaPath)
+	}
+
+	// A deleted profile leaves its row behind; the snapshot must exclude it
+	// while the configured roots still resolve (N10).
+	if _, err := svc.db.Exec(`DELETE FROM output_profiles WHERE name = 'Shelf'`); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err = svc.loadIndexSnapshot(context.Background())
+	if err != nil {
+		t.Fatalf("loadIndexSnapshot after profile delete: %v", err)
+	}
+	if len(snapshot.rows) != 1 {
+		t.Fatalf("snapshot rows after delete = %d, want only the configured-root row", len(snapshot.rows))
+	}
+	if snapshot.rows[0].row.Path != mediaPath {
+		t.Fatalf("snapshot row path after delete = %q, want %q", snapshot.rows[0].row.Path, mediaPath)
+	}
+
+	// Deleting the configured root leaves no configured root: the snapshot is
+	// empty, matching FindCandidates' empty-root behavior.
+	if _, err := svc.db.Exec(`DELETE FROM output_profiles WHERE 0`); err != nil {
+		t.Fatal(err)
+	}
+	live := svc.cfg.Config()
+	live.Directories.OutputDir = ""
+	svc.cfg.Store(live)
+	snapshot, err = svc.loadIndexSnapshot(context.Background())
+	if err != nil {
+		t.Fatalf("loadIndexSnapshot with no configured root: %v", err)
+	}
+	if len(snapshot.rows) != 0 {
+		t.Fatalf("snapshot rows with no configured root = %d, want 0", len(snapshot.rows))
+	}
+}

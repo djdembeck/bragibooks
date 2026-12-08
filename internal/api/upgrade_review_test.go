@@ -1086,6 +1086,21 @@ func TestUpgradeReplacementRecoversAfterServiceRestart(t *testing.T) {
 	if err := os.WriteFile(fx.exact, []byte("new output before crash"), 0o644); err != nil {
 		t.Fatalf("simulate published output: %v", err)
 	}
+	// Record the durable publication evidence the real run captures at
+	// publication, so the restart recovery can bind the destination occupant
+	// to this job's output (N06).
+	pubInfo, err := os.Lstat(fx.exact)
+	if err != nil {
+		t.Fatalf("stat published output: %v", err)
+	}
+	pubIdentity := outputFileIdentity(pubInfo)
+	args.Upgrade.PublishedOutput = fx.exact
+	args.Upgrade.PublishedIdentity = &pubIdentity
+	if reSerialized, marshalErr := json.Marshal(args); marshalErr != nil {
+		t.Fatalf("re-marshal job arguments: %v", marshalErr)
+	} else if _, updateErr := fx.h.svc.DB.Exec("UPDATE processing_jobs SET m4b_merge_args = ? WHERE id = ?", string(reSerialized), response.Jobs[0].ID); updateErr != nil {
+		t.Fatalf("persist publication evidence: %v", updateErr)
+	}
 	NewProcessingService(fx.h.svc.DB, fx.jobs.proc, 1)
 	if got, err := os.ReadFile(fx.exact); err != nil || !bytes.Equal(got, before) {
 		t.Fatalf("prior output after restart = %q, %v; want %q", got, err, before)
@@ -1097,6 +1112,118 @@ func TestUpgradeReplacementRecoversAfterServiceRestart(t *testing.T) {
 	status, err := jobStatusFromDB(t, fx.h.svc.DB, response.Jobs[0].ID)
 	if err != nil || status != jobStatusError {
 		t.Fatalf("orphan job status = %q, %v; want error", status, err)
+	}
+}
+
+func TestUpgradeRestartRecoveryRefusesRelocatingNonPublishedOccupant(t *testing.T) {
+	fx := newUpgradeReviewFixture(t, false, false)
+	review := fx.review(t)
+	candidate := review.Books[0].Candidates[0]
+	w := fx.confirm(review, []UpgradeDecision{{BookID: 1, Queue: new(true), ReplaceCandidateID: candidate.ID}})
+	if w.Code != 200 {
+		t.Fatalf("confirmation status = %d: %s", w.Code, w.Body.String())
+	}
+	var response StartProcessingResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || len(response.Jobs) != 1 {
+		t.Fatalf("confirmation response = %+v (decode %v)", response, err)
+	}
+	var stored string
+	if err := fx.h.svc.DB.QueryRow("SELECT m4b_merge_args FROM processing_jobs WHERE id = ?", response.Jobs[0].ID).Scan(&stored); err != nil {
+		t.Fatalf("read persisted job arguments: %v", err)
+	}
+	var args jobArgs
+	if err := json.Unmarshal([]byte(stored), &args); err != nil || args.Upgrade == nil || args.Upgrade.Replace == nil || args.Upgrade.Replace.RecoveryPath == "" {
+		t.Fatalf("job recovery mapping = %+v (decode %v)", args.Upgrade, err)
+	}
+	// The published file is the exact candidate the review indexed. Record its
+	// identity BEFORE the crash backup moves it away, so the publication
+	// evidence binds to the file this job published, not to a later occupant.
+	pubInfo, err := os.Lstat(fx.exact)
+	if err != nil {
+		t.Fatalf("stat exact candidate: %v", err)
+	}
+	pubIdentity := outputFileIdentity(pubInfo)
+	args.Upgrade.PublishedOutput = fx.exact
+	args.Upgrade.PublishedIdentity = &pubIdentity
+	if _, err := backupUpgradeCandidate(fx.index.outputRootForPath(args.Upgrade.Replace.Path), *args.Upgrade.Replace); err != nil {
+		t.Fatalf("simulate crash after exact backup: %v", err)
+	}
+	// A LATER occupant replaced the published file after publication, so the
+	// restart recovery must not relocate it (N06).
+	if err := os.WriteFile(fx.exact, []byte("later occupant"), 0o644); err != nil {
+		t.Fatalf("simulate later occupant: %v", err)
+	}
+	if reSerialized, marshalErr := json.Marshal(args); marshalErr != nil {
+		t.Fatalf("re-marshal job arguments: %v", marshalErr)
+	} else if _, updateErr := fx.h.svc.DB.Exec("UPDATE processing_jobs SET m4b_merge_args = ? WHERE id = ?", string(reSerialized), response.Jobs[0].ID); updateErr != nil {
+		t.Fatalf("persist publication evidence: %v", updateErr)
+	}
+	NewProcessingService(fx.h.svc.DB, fx.jobs.proc, 1)
+	if got, err := os.ReadFile(fx.exact); err != nil || !bytes.Equal(got, []byte("later occupant")) {
+		t.Fatalf("later occupant after restart = %q, %v; want it left in place", got, err)
+	}
+	// The recovery copy stays put when the occupant is not the published file.
+	newOutput := filepath.Join(filepath.Dir(args.Upgrade.Replace.RecoveryPath), "new-output")
+	if _, err := os.Stat(newOutput); !os.IsNotExist(err) {
+		t.Fatalf("occupant was relocated (stat error %v)", err)
+	}
+	if _, err := os.Stat(args.Upgrade.Replace.RecoveryPath); err != nil {
+		t.Fatalf("recovery copy was moved (stat error %v)", err)
+	}
+}
+
+func TestUpgradeRestartRecoveryRelocatesMatchingPublishedOccupant(t *testing.T) {
+	fx := newUpgradeReviewFixture(t, false, false)
+	before, err := os.ReadFile(fx.exact)
+	if err != nil {
+		t.Fatalf("read prior media: %v", err)
+	}
+	review := fx.review(t)
+	candidate := review.Books[0].Candidates[0]
+	w := fx.confirm(review, []UpgradeDecision{{BookID: 1, Queue: new(true), ReplaceCandidateID: candidate.ID}})
+	if w.Code != 200 {
+		t.Fatalf("confirmation status = %d: %s", w.Code, w.Body.String())
+	}
+	var response StartProcessingResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || len(response.Jobs) != 1 {
+		t.Fatalf("confirmation response = %+v (decode %v)", response, err)
+	}
+	var stored string
+	if err := fx.h.svc.DB.QueryRow("SELECT m4b_merge_args FROM processing_jobs WHERE id = ?", response.Jobs[0].ID).Scan(&stored); err != nil {
+		t.Fatalf("read persisted job arguments: %v", err)
+	}
+	var args jobArgs
+	if err := json.Unmarshal([]byte(stored), &args); err != nil || args.Upgrade == nil || args.Upgrade.Replace == nil || args.Upgrade.Replace.RecoveryPath == "" {
+		t.Fatalf("job recovery mapping = %+v (decode %v)", args.Upgrade, err)
+	}
+	if _, err := backupUpgradeCandidate(fx.index.outputRootForPath(args.Upgrade.Replace.Path), *args.Upgrade.Replace); err != nil {
+		t.Fatalf("simulate crash after exact backup: %v", err)
+	}
+	if err := os.WriteFile(fx.exact, []byte("new output before crash"), 0o644); err != nil {
+		t.Fatalf("simulate published output: %v", err)
+	}
+	// Record the durable publication evidence the real run captures at
+	// publication. The occupant written above is that published file, so the
+	// identity matches and the restart recovery relocates it (N06).
+	pubInfo, err := os.Lstat(fx.exact)
+	if err != nil {
+		t.Fatalf("stat published output: %v", err)
+	}
+	pubIdentity := outputFileIdentity(pubInfo)
+	args.Upgrade.PublishedOutput = fx.exact
+	args.Upgrade.PublishedIdentity = &pubIdentity
+	if reSerialized, marshalErr := json.Marshal(args); marshalErr != nil {
+		t.Fatalf("re-marshal job arguments: %v", marshalErr)
+	} else if _, updateErr := fx.h.svc.DB.Exec("UPDATE processing_jobs SET m4b_merge_args = ? WHERE id = ?", string(reSerialized), response.Jobs[0].ID); updateErr != nil {
+		t.Fatalf("persist publication evidence: %v", updateErr)
+	}
+	NewProcessingService(fx.h.svc.DB, fx.jobs.proc, 1)
+	if got, err := os.ReadFile(fx.exact); err != nil || !bytes.Equal(got, before) {
+		t.Fatalf("prior output after restart = %q, %v; want %q", got, err, before)
+	}
+	newOutput := filepath.Join(filepath.Dir(args.Upgrade.Replace.RecoveryPath), "new-output")
+	if got, err := os.ReadFile(newOutput); err != nil || string(got) != "new output before crash" {
+		t.Fatalf("new output recovery artifact = %q, %v", got, err)
 	}
 }
 
@@ -1428,6 +1555,73 @@ func TestMergeAndReprocessRefreshOutputIndex(t *testing.T) {
 	waitJobStatus(t, fx.h.svc.DB, second.Jobs[0].ID, jobStatusDone)
 	if after := waitForCompleteIndex(t, fx.index, firstScan.Generation); after.Generation <= firstScan.Generation {
 		t.Fatalf("reprocess output scan generation = %d; prior = %d", after.Generation, firstScan.Generation)
+	}
+}
+
+func TestUpgradeReviewRefusedOccupantIsExactCandidateAndAllowsKeepBoth(t *testing.T) {
+	fx := newUpgradeReviewFixture(t, false, false)
+	// Drop the exact candidate and rescan so the index carries no row for the
+	// destination. The scan with the symlink absent is complete, so the stale
+	// row is pruned (C18).
+	if err := os.Remove(fx.exact); err != nil {
+		t.Fatalf("remove exact candidate: %v", err)
+	}
+	rescanUpgradeIndex(t, fx, 2)
+	// A symlink appears after the last scan: a non-regular occupant the review
+	// cannot replace. ensureDestinationCandidate refuses it, so the review must
+	// still represent the collision as an exact candidate and accept a Keep
+	// both decision (N05).
+	outside := filepath.Join(t.TempDir(), "target.m4b")
+	if err := os.WriteFile(outside, []byte("outside target"), 0o644); err != nil {
+		t.Fatalf("write outside target: %v", err)
+	}
+	if err := os.Symlink(outside, fx.exact); err != nil {
+		t.Fatalf("create symlink occupant: %v", err)
+	}
+	fx.jobs.RunWorkers(t.Context(), 1)
+	review := fx.review(t)
+	if len(review.Books) != 1 {
+		t.Fatalf("review books = %d, want 1", len(review.Books))
+	}
+	book := review.Books[0]
+	if book.DestinationPath != fx.exact {
+		t.Fatalf("review destination = %q, want %q", book.DestinationPath, fx.exact)
+	}
+	var refused *UpgradeReviewCandidate
+	for i, candidate := range book.Candidates {
+		if candidate.ExactDestination && strings.HasPrefix(candidate.ID, "refused-occupant-") {
+			refused = &book.Candidates[i]
+			break
+		}
+	}
+	if refused == nil {
+		t.Fatalf("review offers no derived refused-occupant exact candidate: %+v", book.Candidates)
+	}
+	if refused.Path != fx.exact {
+		t.Fatalf("refused occupant candidate path = %q, want %q", refused.Path, fx.exact)
+	}
+	if book.KeepBothDestinationPath == "" {
+		t.Fatal("review offers no keep-both destination")
+	}
+	w := fx.confirm(review, []UpgradeDecision{{BookID: 1, Queue: new(true), KeepBoth: true}})
+	if w.Code != 200 {
+		t.Fatalf("keep-both confirmation status = %d: %s", w.Code, w.Body.String())
+	}
+	var response StartProcessingResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode confirmation response: %v: %s", err, w.Body.String())
+	}
+	if len(response.Jobs) != 1 {
+		t.Fatalf("confirmation response = %+v; want one job: %s", response, w.Body.String())
+	}
+	// The refusal still stands, so the symlink is untouched and the keep-both
+	// job published at the alternate destination, not over the occupant.
+	if _, err := os.Lstat(fx.exact); err != nil {
+		t.Fatalf("symlink occupant was disturbed (stat error %v)", err)
+	}
+	waitJobStatus(t, fx.h.svc.DB, response.Jobs[0].ID, jobStatusDone)
+	if got, err := os.ReadFile(book.KeepBothDestinationPath); err != nil || string(got) != "new processed media" {
+		t.Fatalf("alternate keep-both media = %q, %v", got, err)
 	}
 }
 
