@@ -412,11 +412,13 @@ export interface AudiobookDBBook {
 	images: AudiobookDBImage[];
 	people: AudiobookDBPersonRole[];
 	releases: { id: string; title: string }[];
-	/** Upstream sends two shapes. Detail payloads carry `series` as objects
-	 *  ({seriesId, position}). Search hits re-marshal raw: `series` is the
-	 *  bare NAMES and `seriesWithId` carries the objects. A position is a
-	 *  number, a numeric string, or a {value,label} object (the same shapes
-	 *  the Go detail decoder's flexInt accepts). */
+	/** Upstream sends two shapes. Detail payloads carry series entries as
+	 *  objects with the relation nested under `series` ({id,title}) and the
+	 *  position possibly object-shaped; the Go detail decoder preserves
+	 *  both. Search hits re-marshal raw: `series` is the bare NAMES and
+	 *  `seriesWithId` carries the objects. A position is a number, a numeric
+	 *  string, or a {value,label} object (the same shapes the Go detail
+	 *  decoder's flexInt accepts). */
 	series: (
 		| string
 		| {
@@ -424,6 +426,7 @@ export interface AudiobookDBBook {
 				id?: string;
 				ordinal?: string;
 				title?: string;
+				series?: { id?: string; title?: string; name?: string };
 				position?: number | string | { value?: unknown; label?: unknown; sortKey?: unknown };
 		  }
 	)[];

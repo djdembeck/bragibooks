@@ -147,9 +147,16 @@ type NameRef struct {
 // ({"value":"1","label":"1",...}) depending on the record; a box set or
 // omnibus carries a range instead ("1-4"), which has no single integer
 // position and decodes as 0.
+//
+// The relation itself has two shapes: the book detail endpoint nests
+// {id,title} under `series` ({"ordinal":"1","position":{...},"series":
+// {"id":"...","title":"..."}}), while search hits re-marshal it flat as
+// `seriesId` plus bare names. The proxy keeps both so the Match page can
+// save the series name from the detail payload.
 type BookInSeries struct {
-	SeriesId string  `json:"seriesId"`
-	Position flexInt `json:"position"`
+	SeriesId string   `json:"seriesId"`
+	Series   *IdTitle `json:"series,omitempty"`
+	Position flexInt  `json:"position"`
 }
 
 // flexInt accepts a JSON number or an object whose "value"/"label" field is

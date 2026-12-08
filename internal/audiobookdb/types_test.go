@@ -163,6 +163,63 @@ func TestBookDecodesMatchedReleaseID(t *testing.T) {
 	}
 }
 
+// TestBookDetailKeepsSeriesName is the repro+regression for issue #627:
+// the book detail endpoint nests the series relation under each entry as
+// `series: {id, title}` (with the position as an object), while
+// BookInSeries bound only the search-hit `seriesId` key. The decoder
+// dropped the name and id, so the proxied book carried a nameless series
+// entry, Match's buildUpdate omitted `series`, and the save left
+// books.series empty.
+func TestBookDetailKeepsSeriesName(t *testing.T) {
+	// Trimmed from GET https://audiobookdb.org/api/books/4RJ43LtxwMDW
+	// with include=series.
+	payload := []byte(`{
+		"id": "4RJ43LtxwMDW",
+		"title": "Suburban Warlock",
+		"series": [
+			{
+				"ordinal": "1",
+				"position": {"value": "1", "label": "1", "kind": "point"},
+				"series": {"id": "9QdigmA3N7wp", "title": "Suburban Warlock"}
+			}
+		]
+	}`)
+
+	var book Book
+	if err := json.Unmarshal(payload, &book); err != nil {
+		t.Fatalf("unmarshal book: %v", err)
+	}
+	if len(book.Series) != 1 {
+		t.Fatalf("series entries = %d; want 1", len(book.Series))
+	}
+	if got := book.Series[0].Position; got != 1 {
+		t.Errorf("position = %d; want 1", got)
+	}
+
+	// The proxy re-marshals Book and the Match page reads the name from
+	// that payload, so the nested relation must survive the round trip.
+	raw, err := json.Marshal(book)
+	if err != nil {
+		t.Fatalf("marshal book: %v", err)
+	}
+	var proxied struct {
+		Series []map[string]json.RawMessage `json:"series"`
+	}
+	if err := json.Unmarshal(raw, &proxied); err != nil {
+		t.Fatalf("unmarshal proxied book: %v", err)
+	}
+	if len(proxied.Series) != 1 {
+		t.Fatalf("proxied series entries = %d; want 1", len(proxied.Series))
+	}
+	var relation IdTitle
+	if err := json.Unmarshal(proxied.Series[0]["series"], &relation); err != nil {
+		t.Fatalf("proxied series relation: %v; got %s", err, string(raw))
+	}
+	if relation.ID != "9QdigmA3N7wp" || relation.Title != "Suburban Warlock" {
+		t.Errorf("proxied series relation = %+v; want {9QdigmA3N7wp Suburban Warlock}", relation)
+	}
+}
+
 // TestReleaseDecodesExternal pins the release-scoped Audible link: the
 // relation carries the identifier in `itemId` under an `Audible` category,
 // and the book's own `external` array is empty for these records.
