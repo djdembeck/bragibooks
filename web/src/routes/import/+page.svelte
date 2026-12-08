@@ -607,6 +607,9 @@
 
 	/** Start the check run. */
 	function runAsinCheck() {
+		// A run with nothing to check (no present ASINs) would never settle:
+		// isDone() stays false with zero rows. Guard against it.
+		if (checkRows.length === 0) return;
 		checkPhase = 'running';
 		checkError = null;
 		checkAbortController = new AbortController();

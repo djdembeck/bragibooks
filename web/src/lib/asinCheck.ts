@@ -219,6 +219,9 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 		try {
 			outcome = await lookup(row.asin);
 		} catch (e) {
+			// A cancelled run must not commit any error or retry state: the
+			// fetch rejection from an aborted run is not a real failure.
+			if (cancelled) return;
 			// A 429-classified error opens the shared cooldown and retries.
 			const rateError = asRateLimitError(e);
 			if (rateError) {

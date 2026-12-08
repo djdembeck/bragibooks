@@ -126,13 +126,13 @@
 			</p>
 		{/if}
 	{:else if phase === 'running'}
-		<div class="flex items-center gap-2">
+		<div class="flex items-center gap-2" role="status" aria-live="polite">
 			<Spinner size="1rem" />
 			<span class="text-sm text-[var(--text-secondary)]">
 				Checking {summary.checked} of {summary.pending + summary.checked}…
 			</span>
 		</div>
-		<p class="mt-2 text-sm text-[var(--text-muted)]">
+		<p class="mt-2 text-sm text-[var(--text-muted)]" aria-live="polite">
 			{summary.exists} found · {summary.missing} missing · {summary.failed} failed
 		</p>
 	{:else if phase === 'done'}
@@ -147,7 +147,7 @@
 					onclick={toggleList}
 					aria-expanded={listExpanded}
 				>
-					{listExpanded ? 'Hide' : 'Show'} ASINs missing from AudiobookDB
+					{listExpanded ? 'Hide' : 'Show'} ASINs not confirmed in AudiobookDB
 				</button>
 				{#if listExpanded}
 					<Button variant="secondary" onclick={copyAsins}>
@@ -178,11 +178,13 @@
 					<li class="border-b border-[var(--border-subtle)] px-3 py-2 last:border-b-0">
 						<div class="flex items-center gap-2">
 							<span
-								class="asincheck-missing-mark"
+								class={row.state === 'failed' ? 'asincheck-failed-mark' : 'asincheck-missing-mark'}
 								aria-hidden="true"
 							></span>
 							<p class="min-w-0 flex-1 truncate text-sm" title={row.name}>{row.name} — {row.asin}</p>
-							<span class="asincheck-missing-label">missing</span>
+							<span class={row.state === 'failed' ? 'asincheck-failed-label' : 'asincheck-missing-label'}>
+								{row.state === 'failed' ? 'unresolved' : 'missing'}
+							</span>
 						</div>
 						{#if row.state === 'failed' && row.error}
 							<p class="mt-0.5 truncate text-xs text-[var(--state-red)]" title={row.error}>{row.error}</p>
@@ -199,8 +201,8 @@
 		{#if phase === 'confirm'}
 			<div class="flex items-center gap-2">
 				<Button variant="ghost" onclick={oncancel}>Cancel</Button>
-				<Button variant="primary" onclick={onconfirm}>
-					Check {checkedCount}
+				<Button variant="primary" disabled={checkedCount === 0} onclick={onconfirm}>
+					{checkedCount === 0 ? 'Nothing to check' : `Check ${checkedCount}`}
 				</Button>
 			</div>
 		{:else if phase === 'running'}
@@ -245,5 +247,23 @@
 		font-size: 0.72rem;
 		font-weight: 600;
 		color: var(--state-amber);
+	}
+
+	/* A failed row is unresolved, not a confirmed miss: it gets the red
+	   error hue so the two states never read the same. */
+	.asincheck-failed-mark {
+		display: inline-block;
+		width: 0.5rem;
+		height: 0.5rem;
+		flex-shrink: 0;
+		border-radius: 9999px;
+		background: var(--state-red);
+	}
+
+	.asincheck-failed-label {
+		flex-shrink: 0;
+		font-size: 0.72rem;
+		font-weight: 600;
+		color: var(--state-red);
 	}
 </style>

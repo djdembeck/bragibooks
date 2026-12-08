@@ -1090,7 +1090,7 @@ describe('import ASIN pre-import catalog check', () => {
 		expect(list!.classList.contains('asincheck-list-hidden')).toBe(true);
 
 		const toggle = [...target.querySelectorAll('button')].find(
-			(b) => /Show ASINs missing from AudiobookDB/.test(b.textContent?.trim() ?? '')
+			(b) => /Show ASINs not confirmed in AudiobookDB/.test(b.textContent?.trim() ?? '')
 		);
 		expect(toggle).toBeTruthy();
 		toggle!.click();
@@ -1099,9 +1099,52 @@ describe('import ASIN pre-import catalog check', () => {
 		// After the toggle the list is revealed and the label flips to "Hide".
 		expect(list!.classList.contains('asincheck-list-hidden')).toBe(false);
 		const hide = [...target.querySelectorAll('button')].find(
-			(b) => /Hide ASINs missing from AudiobookDB/.test(b.textContent?.trim() ?? '')
+			(b) => /Hide ASINs not confirmed in AudiobookDB/.test(b.textContent?.trim() ?? '')
 		);
 		expect(hide).toBeTruthy();
+	});
+
+	it('labels a failed row unresolved, not missing', async () => {
+		// Mock the catalog lookup: a non-404 failure (transport error) so the
+		// row is failed, not a confirmed miss.
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), indexing_enabled: true };
+			if (path.startsWith('/directories')) return asinCheckFixture();
+			if (path.startsWith('/search/by-asin/')) {
+				throw new Error('connection refused');
+			}
+			return {};
+		});
+		await mountPage();
+		const box = asinCheckbox();
+		box.checked = true;
+		box.dispatchEvent(new Event('change', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+
+		const btn = checkAsinsButton();
+		btn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		const checkBtn = [...target.querySelectorAll('button')].find(
+			(b) => b.textContent?.trim() === 'Check 1'
+		);
+		checkBtn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(0);
+
+		// Expand the list so the row is rendered.
+		const toggle = [...target.querySelectorAll('button')].find(
+			(b) => /Show ASINs not confirmed in AudiobookDB/.test(b.textContent?.trim() ?? '')
+		);
+		toggle!.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		// The failed row is labeled "unresolved" with the error hue, never
+		// "missing".
+		const label = target.querySelector('.asincheck-failed-label');
+		expect(label).toBeTruthy();
+		expect(label!.textContent?.trim()).toBe('unresolved');
+		expect(target.querySelector('.asincheck-missing-label')).toBeNull();
 	});
 
 	it('copies the missing ASINs one per line to the clipboard', async () => {
@@ -1147,7 +1190,7 @@ describe('import ASIN pre-import catalog check', () => {
 
 		// Expand the list, then the copy button appears.
 		const toggle = [...target.querySelectorAll('button')].find(
-			(b) => /Show ASINs missing from AudiobookDB/.test(b.textContent?.trim() ?? '')
+			(b) => /Show ASINs not confirmed in AudiobookDB/.test(b.textContent?.trim() ?? '')
 		);
 		expect(toggle).toBeTruthy();
 		toggle!.click();
