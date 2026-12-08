@@ -374,6 +374,157 @@ func TestListDirectoriesCompletedFlag(t *testing.T) {
 	})
 }
 
+// TestListDirectoriesInQueueFlag pins the in_queue signal: a source whose
+// path is owned by a book already in the pipeline (pending, matched, or
+// processing) is marked, so the Import listing can gray it out instead of
+// letting the operator re-import it. Unlike the completed flag, no identity
+// check applies — the flag is a plain signal bound to the path, not to the
+// source's plausibility as the imported one.
+func TestListDirectoriesInQueueFlag(t *testing.T) {
+	root := t.TempDir()
+	for _, p := range []string{
+		filepath.Join(root, "pending-book", "a.mp3"),
+		filepath.Join(root, "matched-book", "b.mp3"),
+		filepath.Join(root, "processing-book", "c.mp3"),
+		filepath.Join(root, "done-book", "d.mp3"),
+		filepath.Join(root, "error-book", "e.mp3"),
+		filepath.Join(root, "fresh", "f.mp3"),
+	} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db, err := dbpkg.Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := dbpkg.RunMigrations(db); err != nil {
+		t.Fatal(err)
+	}
+	cm := config.NewConfigManager()
+	cm.SetConfigPath(filepath.Join(t.TempDir(), "config.yaml"))
+	cm.Config().Directories.InputDir = root
+	cm.Store(cm.Config())
+	h := &Handler{svc: &Services{DB: db, Config: cm}}
+
+	for _, pair := range []struct{ dir, status string }{
+		{"pending-book", "pending"},
+		{"matched-book", "matched"},
+		{"processing-book", "processing"},
+		{"done-book", "done"},
+		{"error-book", "error"},
+	} {
+		if _, err := db.Exec("INSERT INTO books (title, src_path, status) VALUES (?, ?, ?)",
+			pair.dir, filepath.Join(root, pair.dir), pair.status); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	inQueue := func(path string) map[string]bool {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/directories?path="+url.QueryEscape(path), nil)
+		rec := httptest.NewRecorder()
+		h.ListDirectories(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status = %d, want 200 (body %s)", path, rec.Code, rec.Body.String())
+		}
+		var resp ListDirectoriesResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		out := map[string]bool{}
+		for _, e := range resp.Entries {
+			out[e.Name] = e.InQueue
+		}
+		return out
+	}
+
+	t.Run("pipeline statuses mark in_queue", func(t *testing.T) {
+		got := inQueue(root)
+		for _, name := range []string{"pending-book", "matched-book", "processing-book"} {
+			if got[name] != true {
+				t.Fatalf("%s in_queue = %v, want true", name, got[name])
+			}
+		}
+		// Terminal statuses are NOT in the pipeline: the source is free
+		// to import again (a re-add reuses the completed row as history,
+		// but the listing must not gray the source out).
+		for _, name := range []string{"done-book", "error-book", "fresh"} {
+			if got[name] {
+				t.Fatalf("%s in_queue = %v, want false", name, got[name])
+			}
+		}
+	})
+
+	t.Run("file entry inside a pipeline directory", func(t *testing.T) {
+		// A book at the directory path is in queue; the file INSIDE it is
+		// a separate path with no book of its own, so it stays selectable.
+		got := inQueue(filepath.Join(root, "pending-book"))
+		if got["a.mp3"] {
+			t.Fatalf("a.mp3 in_queue = %v, want false (the book is at the directory, not the file)", got["a.mp3"])
+		}
+	})
+
+	t.Run("stream carries in_queue", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/directories/stream?path="+url.QueryEscape(root), nil)
+		rec := httptest.NewRecorder()
+		h.StreamDirectories(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET stream: status = %d, want 200 (body %s)", rec.Code, rec.Body.String())
+		}
+		lines := rec.Body.String()
+		if !containsNDJSONInQueue(lines, "pending-book", true) {
+			t.Fatalf("stream does not mark pending-book in queue: %s", lines)
+		}
+		if !containsNDJSONInQueue(lines, "fresh", false) {
+			t.Fatalf("stream marks fresh in queue: %s", lines)
+		}
+	})
+
+	t.Run("done book does not shadow a newer in-queue state", func(t *testing.T) {
+		// The same path carries a done book AND a pending book (the
+		// operator re-added the source after completion: the server
+		// reuses the pending row). The in_queue flag is bound to the
+		// pipeline statuses only, so the entry is in queue.
+		if _, err := db.Exec("INSERT INTO books (title, src_path, status) VALUES (?, ?, ?)",
+			"Again", filepath.Join(root, "fresh"), "pending"); err != nil {
+			t.Fatal(err)
+		}
+		got := inQueue(root)
+		if got["fresh"] != true {
+			t.Fatalf("fresh in_queue = %v, want true (a pending book at the path)", got["fresh"])
+		}
+	})
+}
+
+// containsNDJSONInQueue reports whether the NDJSON body carries an entry
+// named name whose in_queue field equals want. The field is decoded as
+// *bool: an OMITTED field (DirectoryEntry's zero false) must NOT match
+// want=false — only an explicit false does.
+func containsNDJSONInQueue(body, name string, want bool) bool {
+	type ndjsonEntry struct {
+		Name    string `json:"name"`
+		InQueue *bool  `json:"in_queue"`
+	}
+	for _, line := range strings.Split(body, "\n") {
+		if line == "" {
+			continue
+		}
+		var e ndjsonEntry
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			continue
+		}
+		if e.Name == name {
+			return e.InQueue != nil && *e.InQueue == want
+		}
+	}
+	return false
+}
+
 // TestDoneSourcePathsLexicalForms pins finding A: books.src_path stores the
 // client string VERBATIM, so a done book imported via a tilde or relative
 // alias of the listed path must still mark it completed. The scoped query

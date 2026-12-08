@@ -21,6 +21,12 @@ type DirectoryEntry struct {
 	Size      int64  `json:"size"`
 	ModTime   string `json:"mod_time"` // RFC 3339 timestamp
 	Completed bool   `json:"completed"`
+	// InQueue marks a source whose path is owned by a book already in the
+	// pipeline (pending, matched, or processing). It is a plain signal,
+	// like Completed: a book at the path is already on Match or the Queue,
+	// so the Import listing can gray the entry out instead of letting the
+	// operator re-import it.
+	InQueue bool `json:"in_queue"`
 }
 
 // DirectoryTreeEntry extends DirectoryEntry with recursive children.
@@ -237,6 +243,14 @@ func (h *Handler) ListDirectories(w http.ResponseWriter, r *http.Request) {
 	if done := h.doneSourcePaths(pathsOf(entries)); done != nil {
 		for i := range entries {
 			entries[i].Completed = done[canonicalRoot(entries[i].Path)]
+		}
+	}
+	// Mark entries whose source path is owned by a book already in the
+	// pipeline (pending, matched, processing): the same scoped lookup
+	// shape, the same client-facing path binding.
+	if queue := h.queueSourcePaths(pathsOf(entries)); queue != nil {
+		for i := range entries {
+			entries[i].InQueue = queue[canonicalRoot(entries[i].Path)]
 		}
 	}
 
@@ -656,6 +670,98 @@ func isImportedSource(p string, importedAt time.Time) bool {
 	return !fi.ModTime().Truncate(time.Second).After(importedAt)
 }
 
+// queueSourcePaths returns the subset of paths that are in the pipeline: a
+// book whose status is pending, matched, or processing. This is a plain
+// signal, like the done flag: a book at the path is already on Match or the
+// Queue, so the Import listing can gray the entry out instead of letting the
+// operator re-import it. The lookup is scoped to the forms of the canonical
+// paths being listed — never the full books table — so an empty or one-child
+// directory pays one lookup instead of a full-table scan on every listing
+// call. The forms per canonical path are the lexical forms (srcPathForms —
+// tilde, relative, trailing separator — plus canonicalForms, the bounded
+// dot-inserted and double-separator variants), so a book imported via a
+// relative or tilde path of the same location, or stored with lexical
+// redundancy ("/input/./book", which matches none of the Clean'd forms), is
+// found; and the INTAKE-NORMALIZED key (resolveSymlinkedDir of the
+// canonical path), so a book CreateBooks stored under the symlink-resolved
+// directory form of a listed path (intakeSrcPath) is found too. A matched
+// row is mapped back to the listed (lexical) canonical paths it names, so
+// the entry gets the flag regardless of which spelling matched.
+//
+// Unlike doneSourcePaths, the identity check does NOT apply: a pending or
+// matched book keeps its src_path even if the source is replaced, and the
+// flag is a hint, not a guarantee. A DB read failure degrades to an empty
+// set — the listing must never fail because the flag is unavailable.
+func (h *Handler) queueSourcePaths(paths []string) map[string]bool {
+	canonical := make([]string, 0, len(paths))
+	seen := make(map[string]struct{}, len(paths))
+	for _, p := range paths {
+		c := canonicalRoot(p)
+		if _, ok := seen[c]; !ok {
+			seen[c] = struct{}{}
+			canonical = append(canonical, c)
+		}
+	}
+	if len(canonical) == 0 {
+		return map[string]bool{}
+	}
+	intakeSeen := make(map[string][]string)
+	var args []any
+	seenForm := make(map[string]struct{})
+	addForm := func(f string) {
+		if _, ok := seenForm[f]; !ok {
+			seenForm[f] = struct{}{}
+			args = append(args, f)
+		}
+	}
+	for _, c := range canonical {
+		for _, f := range srcPathForms(c) {
+			addForm(f)
+		}
+		for _, f := range canonicalForms(c) {
+			addForm(f)
+		}
+		if ik := resolveSymlinkedDir(c); ik != c {
+			intakeSeen[ik] = append(intakeSeen[ik], c)
+			addForm(ik)
+		}
+	}
+	m := make(map[string]bool, len(canonical))
+	for start := 0; start < len(args); start += completionQueryMaxArgs {
+		end := start + completionQueryMaxArgs
+		if end > len(args) {
+			end = len(args)
+		}
+		rows, err := h.svc.DB.Query(
+			"SELECT src_path FROM books WHERE status IN ('pending', 'matched', 'processing') AND src_path IN ("+
+				strings.Repeat("?,", len(args[start:end])-1)+"?)",
+			args[start:end]...,
+		)
+		if err != nil {
+			return nil
+		}
+		for rows.Next() {
+			var p string
+			if rows.Scan(&p) == nil {
+				c := canonicalRoot(p)
+				if _, ok := seen[c]; ok {
+					m[c] = true
+				}
+				for _, lc := range intakeSeen[c] {
+					m[lc] = true
+				}
+			}
+		}
+		// A late iteration (or close) error degrades to the empty set
+		// (nil): a partial map would mark an arbitrary subset in queue,
+		// which is worse than marking nothing.
+		if rows.Close() != nil || rows.Err() != nil {
+			return nil
+		}
+	}
+	return m
+}
+
 // pathsOf extracts the entry paths for a scoped completion lookup.
 func pathsOf(entries []DirectoryEntry) []string {
 	paths := make([]string, len(entries))
@@ -684,6 +790,12 @@ func (h *Handler) StreamDirectories(w http.ResponseWriter, r *http.Request) {
 	if done := h.doneSourcePaths(pathsOf(entries)); done != nil {
 		for i := range entries {
 			entries[i].Completed = done[canonicalRoot(entries[i].Path)]
+		}
+	}
+
+	if queue := h.queueSourcePaths(pathsOf(entries)); queue != nil {
+		for i := range entries {
+			entries[i].InQueue = queue[canonicalRoot(entries[i].Path)]
 		}
 	}
 

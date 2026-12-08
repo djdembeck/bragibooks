@@ -12,7 +12,8 @@
 	import { PageHeader, Alert, ErrorDetail, Button, Skeleton, EmptyState } from '#lib/components/index.js';
 	import { delayedLoad, type DelayedLoadState } from '#lib/delayedLoad.svelte.js';
 	import { toCleanedError, type CleanedAdbError } from '#lib/adbError.js';
-	import { ChevronUp, ChevronDown, Folder, FileAudio, File } from '@lucide/svelte';
+	import { isInQueue, IN_QUEUE_LABEL } from '#lib/importQueue.js';
+	import { ChevronUp, ChevronDown, Folder, FileAudio, File, CheckCircle } from '@lucide/svelte';
 
 	let currentPath = $state('');
 	// Monotonic identity for in-flight directory listings: a response
@@ -52,6 +53,13 @@
 	// completed, or a stale completed cleared) re-runs the derived
 	// selection count and the dispatch button state.
 	let completedPaths = new SvelteSet<string>();
+	// Paths observed in the pipeline (a book already pending, matched, or
+	// processing) across listings, retained across directory navigation
+	// for the same reason as completedPaths: a selection made in one
+	// directory stays excluded from the import payload after the user
+	// browses elsewhere, and a stale flag clears on a re-list that no
+	// longer reports it. Same SvelteSet reactivity contract.
+	let inQueuePaths = new SvelteSet<string>();
 	// Filter to entries the index proved an ASIN for: present (one valid
 	// ASIN) or ambiguous (multiple detected). missing/unknown/absent are
 	// "without an ASIN detected" and drop out when this is on.
@@ -151,6 +159,7 @@
 			if (seq !== listingSeq || (background && (bg !== bgListingSeq || reListPath !== currentPath))) return;
 			entries = validEntries(response.entries || []);
 			syncCompletedPaths(entries);
+			syncInQueuePaths(entries);
 			currentPath = response.path || path;
 			return;
 		}
@@ -161,6 +170,7 @@
 		if (seq !== listingSeq || (background && (bg !== bgListingSeq || reListPath !== currentPath))) return;
 		entries = validEntries(response.entries || []);
 		syncCompletedPaths(entries);
+		syncInQueuePaths(entries);
 		currentPath = response.path || path;
 	}
 
@@ -276,6 +286,16 @@
 		for (const e of list) {
 			if (e.completed === true) completedPaths.add(e.path);
 			else completedPaths.delete(e.path);
+		}
+	}
+
+	// Same contract as syncCompletedPaths for the in-queue signal: the
+	// paths this response covers are added/removed, and paths in OTHER
+	// directories keep their status across navigation.
+	function syncInQueuePaths(list: IndexedDirectoryEntry[]) {
+		for (const e of list) {
+			if (e.in_queue === true) inQueuePaths.add(e.path);
+			else inQueuePaths.delete(e.path);
 		}
 	}
 
@@ -424,7 +444,19 @@
 		filtered = result;
 	}
 
+	// A selectable entry is a supported-type entry that is NOT already in
+	// the pipeline: an in-queue source has a book pending/matched/processing
+	// at its path, so re-importing it would duplicate the queue item (the
+	// server reuses the existing book row). The predicate is the single
+	// source of truth for the row checkbox, the select-all checkbox, the
+	// allSelected state, and the payload filter.
+	function isSelectable(e: DirectoryEntry): boolean {
+		return isSupportedType(e) && !isInQueue(e);
+	}
+
 	function togglePath(path: string) {
+		const entry = filtered.find((e) => e.path === path);
+		if (entry && !isSelectable(entry)) return;
 		const next = new Set(selectedPaths);
 		if (next.has(path)) next.delete(path);
 		else next.add(path);
@@ -432,10 +464,11 @@
 	}
 
 	function toggleSelectAll() {
-		// Unsupported files have disabled checkboxes, so bulk selection only
-		// applies to entries the supported-type predicate accepts; with none
-		// selectable the click is a no-op, matching the derived allSelected.
-		const selectable = filtered.filter((e) => isSupportedType(e));
+		// Unsupported and in-queue entries have disabled checkboxes, so
+		// bulk selection only applies to entries the selectable predicate
+		// accepts; with none selectable the click is a no-op, matching the
+		// derived allSelected.
+		const selectable = filtered.filter((e) => isSelectable(e));
 		if (selectable.length === 0) return;
 		const allSelected = selectable.every((e) => selectedPaths.has(e.path));
 		const next = new Set(selectedPaths);
@@ -463,8 +496,14 @@
 	}
 
 	function selectedSourcePaths(): string[] {
+		// A selected path is excluded from the payload when it is hidden
+		// (completed and the filter is off) or in the pipeline (a book
+		// already at the path): the retention sets are cross-directory, so
+		// a selection made before the user browses elsewhere (or before a
+		// re-list marked the source in queue) must never ride into the
+		// import payload.
 		const paths = Array.from(selectedPaths)
-			.filter((p) => showCompleted || !completedPaths.has(p))
+			.filter((p) => (showCompleted || !completedPaths.has(p)) && !inQueuePaths.has(p))
 			.sort((a, b) => a.length - b.length || a.localeCompare(b));
 		const kept: string[] = [];
 		for (const path of paths) {
@@ -508,14 +547,14 @@
 	});
 
 	// Checkbox state tracks the same selectable set toggleSelectAll uses.
-	// An empty selectable set (a filter that matches only unsupported files)
-	// must not read as "everything is selected": Array.prototype.every on an
-	// empty list is true, which would render the checkbox checked and make
-	// clicking it a no-op.
-	const selectableCount = $derived(filtered.filter((e) => isSupportedType(e)).length);
+	// An empty selectable set (a filter that matches only unsupported or
+	// in-queue entries) must not read as "everything is selected":
+	// Array.prototype.every on an empty list is true, which would render
+	// the checkbox checked and make clicking it a no-op.
+	const selectableCount = $derived(filtered.filter((e) => isSelectable(e)).length);
 	const allSelected = $derived(
 		selectableCount > 0 &&
-			filtered.filter((e) => isSupportedType(e)).every((e) => selectedPaths.has(e.path))
+			filtered.filter((e) => isSelectable(e)).every((e) => selectedPaths.has(e.path))
 	);
 	const selectedCount = $derived(selectedSourcePaths().length);
 	const canSelect = $derived(selectableCount > 0);
@@ -726,25 +765,33 @@
 			</div>
 
 			{#each filtered as entry (entry.path)}
+				{@const inQueue = isInQueue(entry)}
 				{#if entry.type === 'dir'}
 					{@const asin = asinCell(entry.evidence)}
-					<!-- Directory row — navigable -->
-					<div class="import-entry group flex items-center gap-3 border-b border-[var(--border-subtle)] px-4 py-2 last:border-b-0 hover:bg-[var(--surface-hover)] transition-colors">
+					<!-- Directory row — navigable; in-queue entries are grayed out and not selectable -->
+					<div class={["import-entry group flex items-center gap-3 border-b border-[var(--border-subtle)] px-4 py-2 last:border-b-0 transition-colors", inQueue ? 'opacity-60' : 'hover:bg-[var(--surface-hover)]'].join(' ')}>
 						<input
 							type="checkbox"
 							class="h-4 w-4 flex-shrink-0"
 							checked={selectedPaths.has(entry.path)}
-							onchange={() => togglePath(entry.path)}
-							aria-label="Select directory {entry.name}"
+							disabled={inQueue}
+							onchange={() => !inQueue && togglePath(entry.path)}
+							aria-label={inQueue ? `${IN_QUEUE_LABEL}: directory ${entry.name}` : `Select directory ${entry.name}`}
 						/>
 						<button
 							type="button"
-							class="import-entry__name flex min-w-0 flex-1 items-center gap-1.5 truncate text-left text-sm font-medium text-[var(--text)] hover:text-[var(--workspace-action)]"
+							class={["import-entry__name flex min-w-0 flex-1 items-center gap-1.5 text-left text-sm font-medium", inQueue ? 'text-[var(--text-muted)]' : 'truncate text-[var(--text)] hover:text-[var(--workspace-action)]'].join(' ')}
 							title={entry.name}
 							onclick={() => loadDirectory(entry.path)}
 						>
 							<Folder class="h-4 w-4 flex-shrink-0 text-[var(--workspace-action)]" aria-hidden="true" />
-							<span class="truncate">{entry.name}</span>
+							<span class={inQueue ? 'shrink-0' : 'truncate'}>{entry.name}</span>
+							{#if inQueue}
+								<span class="import-queue-state inline-flex items-center gap-1 whitespace-nowrap">
+									<CheckCircle class="h-3.5 w-3.5 flex-shrink-0" aria-hidden="true" />
+									{IN_QUEUE_LABEL}
+								</span>
+							{/if}
 						</button>
 						<div class="import-evidence-cell w-28 text-xs">
 							{#if asin.kind === 'value'}
@@ -762,25 +809,32 @@
 				{:else}
 					{@const supported = isSupportedType(entry)}
 					{@const asin = asinCell(entry.evidence)}
-					<!-- File row — selectable; unsupported files are muted -->
-					<div class={["import-entry flex items-center gap-3 border-b border-[var(--border-subtle)] px-4 py-2 last:border-b-0 transition-colors", supported ? 'hover:bg-[var(--surface-hover)]' : 'opacity-50'].join(' ')}>
+					<!-- File row — selectable; unsupported files and in-queue entries are muted -->
+					<div class={["import-entry flex items-center gap-3 border-b border-[var(--border-subtle)] px-4 py-2 last:border-b-0 transition-colors", supported && !inQueue ? 'hover:bg-[var(--surface-hover)]' : 'opacity-60'].join(' ')}>
 						<input
 							type="checkbox"
 							class="h-4 w-4 flex-shrink-0"
 							checked={selectedPaths.has(entry.path)}
-							disabled={!supported}
-							onchange={() => supported && togglePath(entry.path)}
-							aria-label="Select file {entry.name}"
+							disabled={!supported || inQueue}
+							onchange={() => supported && !inQueue && togglePath(entry.path)}
+							aria-label={inQueue ? `${IN_QUEUE_LABEL}: file ${entry.name}` : `Select file ${entry.name}`}
 						/>
 						<div class="import-entry__name flex min-w-0 flex-1 items-center gap-1.5">
-							{#if supported}
+							{#if supported && !inQueue}
 								<FileAudio class="h-4 w-4 flex-shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
+							{:else if inQueue}
+								<CheckCircle class="h-4 w-4 flex-shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
 							{:else}
 								<File class="h-4 w-4 flex-shrink-0 text-[var(--border-strong)]" aria-hidden="true" />
 							{/if}
-							<span class={["truncate text-sm", supported ? 'text-[var(--text)]' : 'text-[var(--text-muted)] line-through'].join(' ')} title={entry.name}>
+							<span class={["text-sm", inQueue ? 'text-[var(--text-muted)]' : supported ? 'truncate text-[var(--text)]' : 'truncate text-[var(--text-muted)] line-through'].join(' ')} title={entry.name}>
 								{entry.name}
 							</span>
+							{#if inQueue}
+								<span class="import-queue-state inline-flex items-center gap-1 whitespace-nowrap text-xs">
+									{IN_QUEUE_LABEL}
+								</span>
+							{/if}
 						</div>
 						<div class="import-evidence-cell w-28 text-xs">
 							{#if asin.kind === 'value'}
@@ -883,6 +937,16 @@
 		border-radius: 0.125rem;
 		background: var(--surface);
 		color: var(--text-secondary);
+	}
+
+	/* The in-queue state: a quiet sentence-case word beside the name,
+	   never a chip or a second column. The check glyph and the word carry
+	   the state together; the muted ink keeps it below the row's own
+	   primary text. */
+	.import-queue-state {
+		color: var(--text-muted);
+		font-size: 12px;
+		font-weight: 500;
 	}
 
 	@media (max-width: 639px) {

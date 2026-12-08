@@ -1946,6 +1946,14 @@ func (h *Handler) listIndexedChildren(dir string) ([]IndexedDirectoryEntry, bool
 			out[i].Completed = done[canonicalRoot(out[i].Path)]
 		}
 	}
+	// Mark entries whose source path is owned by a book already in the
+	// pipeline (pending, matched, processing): same scoped lookup shape,
+	// same rebased paths.
+	if queue := h.queueSourcePaths(indexedPathsOf(out)); queue != nil {
+		for i := range out {
+			out[i].InQueue = queue[canonicalRoot(out[i].Path)]
+		}
+	}
 	// Same rule as the page's filesystem listing: dirs first, name
 	// ascending.
 	sort.Slice(out, func(i, j int) bool {
