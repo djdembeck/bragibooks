@@ -164,7 +164,14 @@ type JobRunOptions struct {
 	// the run must not recreate that root when it is absent at execution
 	// start (D30). Ordinary jobs keep the existing create-on-demand
 	// behavior.
-	Upgrade       bool
+	Upgrade bool
+	// InputBindings are the reviewed input identities the engine must read:
+	// the engine opens its inputs by pathname, so the identities are verified
+	// AT THE POINT OF OPENING (immediately before the engine child is
+	// launched), not only in the worker's preflight check. A mismatch refuses
+	// the run before the engine can read a file that changed after review
+	// (finding 4849278899). Empty for jobs without a reviewed identity.
+	InputBindings []InputBinding
 	fileModeHooks fileModeHooks
 }
 
@@ -360,11 +367,21 @@ func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts J
 	if statErr == nil {
 		launched, lerr := os.Stat(jobFile)
 		if lerr != nil {
-			return nil, fmt.Errorf("job file vanished before launch: %w", lerr)
+			return nil, fmt.Errorf("job file vanished before launch: %s", jobFile)
 		}
 		if launched.Size() != created.Size() || !launched.ModTime().Equal(created.ModTime()) {
 			return nil, fmt.Errorf("job file %q was modified between write and launch", jobFile)
 		}
+	}
+
+	// The engine opens its inputs by pathname. The reviewed input identities
+	// (opts.InputBindings) are verified HERE — at the point of the engine's
+	// open, immediately before the child is launched — so the binding is
+	// kept THROUGH the engine's read, not just through the worker's preflight
+	// check (finding 4849278899). A source file replaced at the same path
+	// after review refuses the run before the engine can read it.
+	if err := verifyInputIdentities(opts.InputBindings); err != nil {
+		return nil, err
 	}
 
 	cmd := newEngineCommand(ctx, binary, jobFile, logLevel, numCPUs, false)

@@ -487,17 +487,18 @@ func preserveProducedOutput(path, recoveryPath, root string) (string, error) {
 	if path == "" {
 		return "", nil
 	}
-	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
-		return "", nil
-	} else if err != nil {
-		return "", fmt.Errorf("inspect produced output %s: %w", path, err)
-	}
 	if recoveryPath == "" {
 		return "", errors.New("produced output has no durable recovery path")
 	}
 	if root == "" {
 		return "", fmt.Errorf("produced output %s has no authorized output root anchor", path)
 	}
+	// The produced output is opened through the ROOTED handle with the rooted
+	// nonblocking no-follow open (openVerifiedInput): the descriptor binds the
+	// file the move will relocate, and a FIFO swapped in at the name after the
+	// scan opens without blocking the worker. The detached pre-check Lstat is
+	// gone: the open's own errors cover it (a missing source surfaces as
+	// ErrNotExist from the open below, reported as-is).
 	rootHandle, err := openLifecycleRoot(filepath.Clean(root))
 	if err != nil {
 		return "", fmt.Errorf("open output root %s: %w", root, err)
@@ -544,6 +545,47 @@ func preserveProducedOutput(path, recoveryPath, root string) (string, error) {
 			_ = rootedRemove(rootHandle, dir)
 		}
 		return "", fmt.Errorf("inspect output recovery path %s: %w", recoveryPath, err)
+	}
+	// Open the source through the verified root with the rooted nonblocking
+	// no-follow open (openVerifiedInput) and keep the descriptor OPEN through
+	// the move: a FIFO swapped in at the name opens without blocking the
+	// worker, and the descriptor's own type is what the check below refuses.
+	// A missing source is reported as the caller expects (ErrNotExist).
+	srcFile, openErr := openVerifiedInput(rootHandle, srcName)
+	if openErr != nil {
+		if created {
+			_ = rootedRemove(rootHandle, dir)
+		}
+		if errors.Is(openErr, fs.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("inspect produced output %s: %w", path, openErr)
+	}
+	defer srcFile.Close()
+	srcInfo, statErr := srcFile.Stat()
+	if statErr != nil {
+		if created {
+			_ = rootedRemove(rootHandle, dir)
+		}
+		return "", fmt.Errorf("inspect produced output %s: %w", path, statErr)
+	}
+	if !srcInfo.Mode().IsRegular() {
+		if created {
+			_ = rootedRemove(rootHandle, dir)
+		}
+		return "", fmt.Errorf("produced output %s is not a regular file", path)
+	}
+	// The rename re-resolves the source basename, so immediately before the
+	// move re-verify that the entry at srcName is STILL the file the open
+	// descriptor refers to. A concurrent writer that swapped the entry after
+	// the verification above is refused instead of having its replacement
+	// relocated as this job's output (finding 4849278887).
+	entryInfo, statErr := rootHandle.Lstat(srcName)
+	if statErr != nil || !entryInfo.Mode().IsRegular() || !sameOutputIdentity(outputFileIdentity(entryInfo), outputFileIdentity(srcInfo)) {
+		if created {
+			_ = rootedRemove(rootHandle, dir)
+		}
+		return "", fmt.Errorf("produced output %s changed before it could be preserved", path)
 	}
 	if err := renameNoReplaceRooted(rootHandle, srcName, dstName); err != nil {
 		if created {
@@ -615,10 +657,17 @@ func persistPublicationEvidence(db *sql.DB, jobID string, argsJSON []byte) error
 func rollbackUpgradeLifecycleWithEvidence(exact *mediaRecoveryBackup, retire []*mediaRecoveryBackup, destination, published string, publishedIdentity *OutputFileIdentity) error {
 	failures := restoreUpgradeBackups(retire)
 	if exact != nil {
+		preservedPath := ""
 		if published != "" && sameUpgradePath(destination, published) && rollbackOccupantVerified(destination, publishedIdentity) {
 			if preserved, err := preserveProducedOutput(destination, filepath.Join(exact.Dir, "new-output"), exact.Root); err != nil {
 				failures = append(failures, err.Error())
 			} else if preserved != "" {
+				// Report the ACTUAL artifact location after the rollback:
+				// the new output was moved out of PublishedOutput to its
+				// recovery path, so saying it "remains at PublishedOutput"
+				// would name a path the job's output no longer occupies
+				// (finding 4849278865).
+				preservedPath = preserved
 				failures = append(failures, "new output retained at "+preserved)
 			}
 		} else if info, err := os.Lstat(destination); err == nil && info.Mode().IsRegular() {
@@ -626,6 +675,12 @@ func rollbackUpgradeLifecycleWithEvidence(exact *mediaRecoveryBackup, retire []*
 		}
 		if err := exact.restore(); err != nil {
 			failures = append(failures, err.Error())
+		}
+		if preservedPath != "" {
+			// The new output was relocated to its recovery path; report where
+			// it actually is instead of claiming it remains at the published
+			// destination.
+			failures = append(failures, fmt.Sprintf("the published output was moved to %s", preservedPath))
 		}
 	}
 	if len(failures) == 0 {
@@ -793,27 +848,35 @@ func recoverUpgradeCandidate(jobID string, candidate candidateIdentity, index in
 		if err != nil {
 			return "", "", fmt.Errorf("cannot bind the recovery path to the authorized output root: %w; prior media remains at %s", err, backupPath)
 		}
-		// E3: bind the identity check to the move. A detached Lstat of
-		// srcName and the rename below resolved the occupant through two
-		// separate pathname lookups, so a concurrent writer could replace
-		// the entry between them and the relocation would move the
-		// replacement as this job's published output. Open the source
-		// through the rooted handle and verify the identity on the OPENED
-		// descriptor (fstat — no second pathname lookup), so the check is
-		// bound to the file object the open verified, immediately before
-		// the move. A replacement that is not a regular file or does not
-		// match the publication identity is refused.
-		srcFile, openErr := rootHandle.Open(srcName)
+		// Open the occupant through the verified root with the rooted
+		// nonblocking no-follow open (openVerifiedInput): a FIFO swapped in at
+		// the name after the earlier Lstat opens WITHOUT blocking — the restart
+		// recovery runs synchronously during processing-service construction,
+		// so a blocking read-open of a writerless FIFO would stall service
+		// startup — and the descriptor's own type is what the checks below
+		// refuse. The descriptor is kept OPEN through the move.
+		srcFile, openErr := openVerifiedInput(rootHandle, srcName)
 		if openErr != nil {
 			return "", "", fmt.Errorf("cannot re-verify the published occupant %s: %w; prior media remains at %s", candidate.Path, openErr, backupPath)
 		}
+		defer srcFile.Close()
 		srcInfo, statErr := srcFile.Stat()
-		srcFile.Close()
 		if statErr != nil {
 			return "", "", fmt.Errorf("cannot re-verify the published occupant %s: %w; prior media remains at %s", candidate.Path, statErr, backupPath)
 		}
 		if !srcInfo.Mode().IsRegular() || !sameOutputIdentity(outputFileIdentity(srcInfo), *published) {
 			return "", "", fmt.Errorf("cannot preserve output at %s: the occupant changed after publication verification (no publication evidence matches it); prior media remains at %s", candidate.Path, backupPath)
+		}
+		// The rename re-resolves the source basename, so bind the move to the
+		// verified file object: the rename API takes root-relative names, not
+		// handles, so immediately before the move re-verify that the entry at
+		// srcName is STILL the file the open descriptor refers to. A concurrent
+		// writer that swapped the entry after the verification above is refused
+		// instead of having its replacement relocated as this job's published
+		// output.
+		entryInfo, statErr := rootHandle.Lstat(srcName)
+		if statErr != nil || !entryInfo.Mode().IsRegular() || !sameOutputIdentity(outputFileIdentity(entryInfo), outputFileIdentity(srcInfo)) {
+			return "", "", fmt.Errorf("cannot preserve output at %s: the occupant changed before the move (no publication evidence matches it); prior media remains at %s", candidate.Path, backupPath)
 		}
 		if err := renameNoReplaceRooted(rootHandle, srcName, dstName); err != nil {
 			if errors.Is(err, fs.ErrExist) {

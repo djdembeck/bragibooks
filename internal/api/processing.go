@@ -2035,6 +2035,10 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		requestUpgradeScanAfterMediaAction(indexSvc, &releaseMediaAction)
 	}
 	var mediaGateErr error
+	// gateHeld records whether the media action gate is already held for this
+	// run, so the exceptional wrong-path branch below knows whether it must
+	// acquire it before relocating (finding 4849278910).
+	gateHeld := false
 	if args.Upgrade != nil && len(args.Upgrade.Retire) > 0 {
 		if indexSvc == nil || !indexSvc.Enabled() {
 			mediaGateErr = errors.New("cannot retire separate copies because output index is unavailable")
@@ -2044,6 +2048,8 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 			releaseMediaAction, status, complete = indexSvc.BeginCompleteMediaAction()
 			if !complete {
 				mediaGateErr = fmt.Errorf("cannot retire separate copies because output scan coverage is %s", status.Status)
+			} else {
+				gateHeld = true
 			}
 		}
 	} else if args.Upgrade != nil && (args.Upgrade.Replace != nil || len(args.Upgrade.Retire) > 0) && indexSvc != nil && indexSvc.Enabled() {
@@ -2058,6 +2064,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		// serialize on the gate, because the complete-coverage retirement
 		// contract requires it.
 		releaseMediaAction = indexSvc.BeginMediaAction()
+		gateHeld = true
 	}
 	if mediaGateErr != nil {
 		s.failWorkerJob(job, state, fmt.Errorf("confirmed existing-media action: %w", mediaGateErr), "")
@@ -2120,12 +2127,36 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 	if args.ReprocessInput != nil {
 		sourceRoots = append(sourceRoots, args.ReprocessInput.Root)
 	}
+	// The engine opens its inputs by pathname, so the reviewed source
+	// identities must stay bound THROUGH the engine's read (finding
+	// 4849278899): the preflight check above only stats the paths before
+	// prepareUpgradeLifecycle and RunJob setup run. The bindings are passed
+	// into RunJob, which verifies them AT THE POINT OF OPENING (immediately
+	// before the engine child is launched) — the engine cannot read a file
+	// that changed after review without the run refusing. Each binding's
+	// identity is the NATIVE identity derived from the review's captured
+	// identity (the same stat the worker re-verified in the preflight check),
+	// so the point-of-opening check compares the entry the engine is about to
+	// read against the entry the review bound to.
+	var inputBindings []audio.InputBinding
+	if args.Upgrade != nil && len(args.Upgrade.SourceIdentities) == len(args.SrcPaths) {
+		inputBindings = make([]audio.InputBinding, len(args.SrcPaths))
+		for i, path := range args.SrcPaths {
+			reviewed := args.Upgrade.SourceIdentities[i]
+			inputBindings[i] = audio.InputBinding{Path: path, Identity: audio.ReviewedInputIdentity{
+				Size:    reviewed.Size,
+				ModTime: reviewed.ModTime,
+				FileID:  reviewed.FileID,
+			}}
+		}
+	}
 	result, err := runJob(runCtx, job.ID, jf, audio.JobRunOptions{
-		OutputRoot:  effRoot,
-		Identity:    args.Snapshot.Engine,
-		SourceRoots: sourceRoots,
-		OnOutput:    appendOutputFn(state),
-		Upgrade:     args.Upgrade != nil,
+		OutputRoot:    effRoot,
+		Identity:      args.Snapshot.Engine,
+		SourceRoots:   sourceRoots,
+		OnOutput:      appendOutputFn(state),
+		Upgrade:       args.Upgrade != nil,
+		InputBindings: inputBindings,
 	})
 	if err != nil {
 		// A cancellation during the run kills m4b-merge via its context;
@@ -2266,6 +2297,19 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		if recoveryRoot == "" {
 			recoveryRoot = effRoot
 		}
+		// A destination-only upgrade normally just publishes and never takes
+		// the media action gate (D1), but THIS exceptional branch relocates a
+		// published entry out of the scanned tree, so the gate MUST be held
+		// before the relocation (finding 4849278910). When the run already
+		// holds the gate (a confirmed replace/retire action), it is held for
+		// the relocation too; when the run did NOT take the gate (a plain
+		// publish-only upgrade), the gate is acquired here — before the
+		// relocation, not after the run — so a concurrent scan or retirement
+		// cannot race it. The normal engine run stays ungated.
+		var releaseExceptionalGate func()
+		if !gateHeld && indexSvc != nil && indexSvc.Enabled() {
+			releaseExceptionalGate = indexSvc.BeginMediaAction()
+		}
 		recovery, recoveryErr := preserveProducedOutput(outputFile, args.Upgrade.OutputRecoveryPath, recoveryRoot)
 		pathErr := fmt.Errorf("engine published %s instead of the confirmed destination %s", outputFile, args.Upgrade.DestinationPath)
 		if recoveryErr != nil {
@@ -2280,7 +2324,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, args.Upgrade.DestinationPath, publishedEvidence(args.Upgrade), publishedIdentity(args.Upgrade)); rollbackErr != nil {
 			pathErr = fmt.Errorf("%w; media recovery: %v", pathErr, rollbackErr)
 		}
-		requestUpgradeScan()
+		requestUpgradeScanAfterMediaAction(indexSvc, &releaseExceptionalGate)
 		output := result.Stderr
 		if result.MachineJSON != "" {
 			output = strings.TrimRight(output, "\n") + "\n\n" + result.MachineJSON

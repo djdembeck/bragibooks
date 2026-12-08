@@ -428,9 +428,18 @@ func (h *Handler) prepareUpgradeReview(ctx context.Context, scope upgradeReviewS
 		// would pass it while the refreshed comparison still reads the saved
 		// source metadata. Recording the identity lets the confirmation
 		// re-stat the current inputs and require a new review on mismatch.
-		if identities, ok := captureSourceIdentities(item.SrcPaths); ok {
-			state.SourceIdentities[item.BookID] = identities
+		//
+		// A track that disappears or cannot be stat'ed makes the binding
+		// unavailable, and the review is NOT issued for that book: the
+		// confirmation's sameSourceIdentities skips a missing map entry, so a
+		// review without a binding would carry nothing for the worker to
+		// verify (finding 4849278880). Refusing the review until the inputs
+		// can be bound keeps every queued action identity-bound.
+		identities, ok := captureSourceIdentities(item.SrcPaths)
+		if !ok {
+			return nil, nil, fmt.Errorf("book %d source files cannot be bound to a review; start a new review when the inputs are readable", item.BookID)
 		}
+		state.SourceIdentities[item.BookID] = identities
 
 		metadata := snap.Snapshot.toSupplied()
 		query := OutputIndexQuery{

@@ -76,14 +76,26 @@ func openLifecycleRoot(root string) (*os.Root, error) {
 // the final directory component. O_NOFOLLOW refuses a symlink at ANY level,
 // so the walk anchors to the real directory the path names, never to a
 // swapped ancestor. The caller owns the descriptor and closes it.
+//
+// Every INTERMEDIATE component is opened with the search-only access mode
+// (openLifecycleSearchMode): traversing an ancestor needs only search (x)
+// permission, not read (r), so a service account that legitimately holds a
+// search-only parent of the output root can still reach it (finding
+// 4849278873). The FINAL component keeps O_RDONLY: it is the directory the
+// handle binds to and the lifecycle operations enumerate and mutate it.
 func anchoredWalkFromRootFD(root string) (int, error) {
 	components := strings.Split(strings.TrimPrefix(filepath.Clean(root), string(filepath.Separator)), string(filepath.Separator))
 	dirFD, err := unix.Open(string(filepath.Separator), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return -1, err
 	}
-	for _, comp := range components {
-		next, err := unix.Openat(dirFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	for i, comp := range components {
+		final := i == len(components)-1
+		access := openLifecycleSearchMode
+		if final {
+			access = unix.O_RDONLY
+		}
+		next, err := unix.Openat(dirFD, comp, access|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		if err != nil {
 			syscall.Close(dirFD)
 			return -1, err

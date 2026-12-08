@@ -310,18 +310,6 @@ func openOutputParent(root *os.Root, rootPath, relative string, expected os.File
 	return parent, dir, resolved, nil
 }
 
-// rootedStatAt stats an entry through an anchored directory handle, so the
-// returned stat result describes the entry the handle refers to — not a
-// second pathname lookup a concurrent same-path replacement could slip into.
-func rootedStatAt(dir *os.File, name string) (os.FileInfo, error) {
-	f, err := openReadFileAt(dir, name)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	return f.Stat()
-}
-
 func fileIdentityFromRoot(root *os.Root, rootPath, relative string, parentInfo os.FileInfo) (fileID, os.FileInfo, bool, error) {
 	parent, dir, _, err := openOutputParent(root, rootPath, relative, parentInfo)
 	if err != nil {
@@ -329,19 +317,31 @@ func fileIdentityFromRoot(root *os.Root, rootPath, relative string, parentInfo o
 	}
 	defer parent.Close()
 	defer dir.Close()
-	id, ok := fileIdentityAt(dir, filepath.Base(relative))
+	name := filepath.Base(relative)
+	// ONE observation for both the identity check and the evidence: open the
+	// entry through the anchored directory handle and read its identity from
+	// the OPENED descriptor (fstat — no second pathname lookup); the
+	// descriptor's own stat is the evidence, so both describe the same file
+	// object (finding 4849278887). When the open cannot complete (on Unix a
+	// published symlink, where O_NOFOLLOW refuses the link itself), the
+	// identity falls back to the anchored fstatat and the evidence stays
+	// UNSET — never a second observation of a possibly different entry.
+	if f, openErr := openReadFileAt(dir, name); openErr == nil {
+		id, idOK := fileIdentityOfHandle(f)
+		info, statErr := f.Stat()
+		_ = f.Close()
+		if idOK && statErr == nil {
+			return id, info, true, nil
+		}
+		if idOK {
+			return id, nil, true, nil
+		}
+	}
+	id, ok := fileIdentityAt(dir, name)
 	if !ok {
 		return id, nil, false, nil
 	}
-	// Capture the entry's stat through the SAME anchored directory handle the
-	// identity was read from, so the returned stat result describes the entry
-	// the identity check validated — not a second pathname lookup a
-	// concurrent same-path replacement could slip into.
-	info, err := rootedStatAt(dir, filepath.Base(relative))
-	if err != nil {
-		return id, nil, ok, nil
-	}
-	return id, info, ok, nil
+	return id, nil, ok, nil
 }
 
 func newFileModeTempName(root *os.Root, suffix string) (string, error) {

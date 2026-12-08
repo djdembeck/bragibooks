@@ -249,7 +249,13 @@ func rootedWindowsOpenChild(dir *os.File, name string) (*os.File, error) {
 	}
 	var handle windows.Handle
 	var ioStatus windows.IO_STATUS_BLOCK
-	err = windows.NtCreateFile(&handle, 0, &attributes, &ioStatus, nil,
+	// FILE_SYNCHRONOUS_IO_NONALERT requires SYNCHRONIZE in the desired-access
+	// mask: a zero mask makes Windows reject the open even for an ordinary
+	// directory, so the rooted rename failed as soon as either endpoint had a
+	// parent below the root. rootedWindowsOpenSource already requests
+	// SYNCHRONIZE alongside its access; the directory child open requests it
+	// too (no DELETE/READ_ATTRIBUTES is needed to walk or rename through it).
+	err = windows.NtCreateFile(&handle, windows.SYNCHRONIZE, &attributes, &ioStatus, nil,
 		windows.FILE_ATTRIBUTE_NORMAL, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
 		windows.FILE_OPEN, windows.FILE_SYNCHRONOUS_IO_NONALERT|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_DIRECTORY_FILE, 0, 0)
 	if err != nil {
