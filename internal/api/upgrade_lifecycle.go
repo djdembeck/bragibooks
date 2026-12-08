@@ -721,6 +721,10 @@ func recoverUpgradeCandidate(jobID string, candidate candidateIdentity, index in
 	if resolvedRoot != filepath.Clean(restoreRoot) {
 		return "", "", fmt.Errorf("the authorized output root %s no longer resolves to itself; recovery copy remains at %s", restoreRoot, backupPath)
 	}
+	// retained is the new-output path once the first rename has moved the
+	// published file there; it is reported alongside any later restore error
+	// so the operator still gets the artifact path (N03).
+	var retained string
 	if originalInfo, originalErr := os.Lstat(candidate.Path); originalErr == nil {
 		if !originalInfo.Mode().IsRegular() {
 			return "", "", fmt.Errorf("cannot preserve non-regular occupant at %s; prior media remains at %s", candidate.Path, backupPath)
@@ -817,6 +821,10 @@ func recoverUpgradeCandidate(jobID string, candidate candidateIdentity, index in
 			}
 			return "", "", fmt.Errorf("preserve output at %s: %w; prior media remains at %s", candidate.Path, err, backupPath)
 		}
+		// The rename succeeded: the published file now lives at new-output.
+		// Record the retained path so a later restore failure can still
+		// report it (N03).
+		retained = newOutput
 	} else if !errors.Is(originalErr, os.ErrNotExist) {
 		return "", "", fmt.Errorf("inspect restore path %s: %w; prior media remains at %s", candidate.Path, originalErr, backupPath)
 	}
@@ -831,7 +839,11 @@ func recoverUpgradeCandidate(jobID string, candidate candidateIdentity, index in
 	// letting the anchor re-open and contain-check it refuses the restore and
 	// leaves the recovery copy untouched in that case (N08, R8).
 	if err := restoreBackupNoReplace(&mediaRecoveryBackup{Original: candidate.Path, Dir: dir, Path: backupPath, Root: restoreRoot, Identity: candidate.Identity}, candidate.Path, backupInfo); err != nil {
-		return "", "", err
+		// The first rename above moved the published file to new-output, so
+		// the retained path is known to exist even though the restore that
+		// follows failed. Return it alongside the error so the operator gets
+		// the artifact path; when the rename did not run, retained stays "".
+		return retained, "", err
 	}
 	// E2: the prior media is restored at this point — the restore SUCCEEDED.
 	// Recovery-dir cleanup is reported SEPARATELY from that success: a

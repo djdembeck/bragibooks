@@ -837,7 +837,17 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 	if finalMode.applied && !symlinkMode && entryInfo.Mode()&os.ModeSymlink != 0 {
 		return failFinal(errors.New("final audio entry changed to a symlink after validation"))
 	}
-	actualID, actualIDOK, identityErr := fileIdentityFromRoot(outputRoot, root, audioRelative, audioParentInfo)
+	// Capture the entry's stat identity through the SAME anchored rooted walk
+	// that validates it (fileIdentityFromRoot -> openOutputParent ->
+	// fileIdentityAt), and keep the returned stat result. A detached Lstat
+	// (regularInfo above) and this identity check resolved the entry through
+	// two separate pathname lookups: a concurrent writer that temporarily
+	// replaced the entry with a different file could make the anchored check
+	// pass for the restored file while regularInfo still describes the
+	// replacement. Recording the identity's own stat result as the
+	// publication evidence (below) binds the evidence to the entry the
+	// anchored check actually validated.
+	actualID, actualInfo, actualIDOK, identityErr := fileIdentityFromRoot(outputRoot, root, audioRelative, audioParentInfo)
 	if identityErr != nil {
 		return failFinal(fmt.Errorf("final audio directory changed after validation: %w", identityErr))
 	}
@@ -847,6 +857,14 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 	}
 	if fileIdentitySupported() && (!expectedIDOK || !actualIDOK || !actualID.equal(expectedID)) {
 		return failFinal(errors.New("final audio entry changed after file-mode verification"))
+	}
+	if !symlinkMode && actualInfo != nil {
+		// Bind the publication evidence to the anchored stat result, not the
+		// detached regularInfo: a temporary same-path replacement can make
+		// the detached Lstat and the anchored identity check observe
+		// different files, so the evidence must describe the entry the
+		// anchored check validated.
+		regularInfo = actualInfo
 	}
 	if symlinkMode {
 		if source == nil {

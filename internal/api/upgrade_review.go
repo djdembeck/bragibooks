@@ -124,6 +124,12 @@ type upgradeJobAction struct {
 	// destination occupant when the occupant's identity matches this binding,
 	// so a later occupant the job did not publish is left in place (N06).
 	PublishedIdentity *OutputFileIdentity `json:"published_identity,omitempty"`
+	// SourceIdentities is the stat identity of each reviewed source file,
+	// captured at review preparation and verified at confirmation. The worker
+	// re-verifies it against the current source files before the engine runs,
+	// so a source file replaced at the same path after review is refused
+	// before it is processed (finding 9).
+	SourceIdentities []OutputFileIdentity `json:"source_identities,omitempty"`
 }
 
 type upgradeRequestBinding struct {
@@ -155,8 +161,15 @@ type upgradeReviewState struct {
 	Destinations map[int64]string
 	Findings     map[int64]*upgradeReviewBookState
 	ReviewBooks  map[int64]*upgradeReviewBookState
-	ExpiresAt    time.Time
-	busy         bool
+	// SourceIdentities binds each book's reviewed source files to the stat
+	// identity captured at review preparation. The path-only input check
+	// cannot see a source file replaced at the SAME path, so the
+	// confirmation re-stats the current inputs and compares against these
+	// identities; a mismatch requires a new review instead of queueing
+	// inputs the operator never reviewed.
+	SourceIdentities map[int64][]OutputFileIdentity
+	ExpiresAt        time.Time
+	busy             bool
 }
 
 // upgradeReprocessState freezes the recorded run a reprocess review was built
@@ -218,7 +231,7 @@ const upgradeReviewMaxSessions = 64
 
 // errUpgradeReviewFull reports that every retained review session is busy
 // (D13): no slot is available, so the caller must return a retryable response
-// instead of inserting an over-cap session. The refresh path replaces the
+// instead of inserting an over-cap session. The refresh path rotates the
 // existing session's token under the same lock and does not need a new slot.
 var errUpgradeReviewFull = errors.New("upgrade review sessions are all busy; retry shortly")
 
@@ -226,7 +239,7 @@ var errUpgradeReviewFull = errors.New("upgrade review sessions are all busy; ret
 // cap is reached after the expired sweep and every remaining session is busy,
 // it returns errUpgradeReviewFull WITHOUT inserting a 65th session (D13):
 // the caller maps that to a retryable status. The refresh path uses
-// replaceUpgradeReview, which swaps the token under the same lock.
+// rotateUpgradeReviewToken, which swaps the token under the same lock.
 func (h *Handler) storeUpgradeReview(state *upgradeReviewState) (string, error) {
 	token := uuid.NewString()
 	state.ExpiresAt = time.Now().Add(upgradeReviewTTL)
@@ -262,26 +275,25 @@ func (h *Handler) storeUpgradeReview(state *upgradeReviewState) (string, error) 
 	return token, nil
 }
 
-// replaceUpgradeReview swaps an existing session's state for a fresh one
-// under the SAME token, so a refresh does not need an extra slot (D13). The
-// old state is removed; the new state keeps the token the caller already
-// holds.
-func (h *Handler) replaceUpgradeReview(oldToken string, state *upgradeReviewState) bool {
+// rotateUpgradeReviewToken atomically replaces an existing session's token
+// with a NEW one and stores the fresh state under it. The old token is
+// deleted in the same critical section, so a stale retry carrying the old
+// token can never queue the refreshed (changed) inputs: only the client that
+// receives the new token can confirm. Deleting the old token frees its slot,
+// so the insert never exceeds the session cap.
+func (h *Handler) rotateUpgradeReviewToken(oldToken string, state *upgradeReviewState) (string, bool) {
 	h.upgradeReviewsMu.Lock()
 	defer h.upgradeReviewsMu.Unlock()
 	if h.upgradeReviews == nil {
-		return false
+		return "", false
 	}
 	if _, exists := h.upgradeReviews[oldToken]; !exists {
-		return false
+		return "", false
 	}
-	// The token being replaced already occupies one of the map's slots, so
-	// a refresh can never insert an over-cap session: at the cap the map
-	// holds exactly one entry per session and this token is one of them,
-	// so the swap stays within the cap without evicting anything. The
-	// capacity check belongs on insertion (storeUpgradeReview), not here.
-	h.upgradeReviews[oldToken] = state
-	return true
+	delete(h.upgradeReviews, oldToken)
+	token := uuid.NewString()
+	h.upgradeReviews[token] = state
+	return token, true
 }
 
 func queueableBookIDs(items []queueBatchItem) []int64 {
@@ -304,13 +316,14 @@ func (h *Handler) prepareUpgradeReview(ctx context.Context, scope upgradeReviewS
 	}
 	h.svc.ProcessingSvc.setOutputIndexService(index)
 	state := &upgradeReviewState{
-		Request:      scope.Binding,
-		Reprocess:    scope.Reprocess,
-		RunOpts:      runOpts,
-		Items:        make([]queueBatchItem, 0, len(items)),
-		Destinations: make(map[int64]string, len(items)),
-		Findings:     make(map[int64]*upgradeReviewBookState, len(items)),
-		ReviewBooks:  make(map[int64]*upgradeReviewBookState),
+		Request:          scope.Binding,
+		Reprocess:        scope.Reprocess,
+		RunOpts:          runOpts,
+		Items:            make([]queueBatchItem, 0, len(items)),
+		Destinations:     make(map[int64]string, len(items)),
+		Findings:         make(map[int64]*upgradeReviewBookState, len(items)),
+		ReviewBooks:      make(map[int64]*upgradeReviewBookState),
+		SourceIdentities: make(map[int64][]OutputFileIdentity, len(items)),
 	}
 	forced := forceReview
 	if forced == nil {
@@ -407,6 +420,17 @@ func (h *Handler) prepareUpgradeReview(ctx context.Context, scope upgradeReviewS
 			path   string
 		}{item.BookID, destination})
 		state.Destinations[item.BookID] = destination
+
+		// Capture the reviewed source files' stat identity NOW, while the
+		// source is still the one the operator is about to review. The
+		// path-only input check (sameUpgradeInputPaths) compares path
+		// strings, so a source file replaced at the SAME path after review
+		// would pass it while the refreshed comparison still reads the saved
+		// source metadata. Recording the identity lets the confirmation
+		// re-stat the current inputs and require a new review on mismatch.
+		if identities, ok := captureSourceIdentities(item.SrcPaths); ok {
+			state.SourceIdentities[item.BookID] = identities
+		}
 
 		metadata := snap.Snapshot.toSupplied()
 		query := OutputIndexQuery{
@@ -1256,6 +1280,15 @@ func (h *Handler) confirmUpgradeReview(w http.ResponseWriter, r *http.Request, c
 		writeError(w, http.StatusConflict, "review inputs changed; start a new review to confirm the updated files")
 		return
 	}
+	// A source file replaced at the SAME path after review passes the
+	// path-only check above (the path string is unchanged) while the
+	// refreshed comparison still reads the saved source metadata. Verify the
+	// captured source identity against the current inputs and require a new
+	// review on mismatch.
+	if !sameSourceIdentities(state, currentItems) {
+		writeError(w, http.StatusConflict, "review inputs changed; start a new review to confirm the updated files")
+		return
+	}
 
 	changed := false
 	for _, book := range state.ReviewBooks {
@@ -1388,6 +1421,13 @@ func (h *Handler) confirmUpgradeReview(w http.ResponseWriter, r *http.Request, c
 			}
 		}
 		if action.DestinationPath != "" {
+			// Carry the reviewed source identity on the action so the worker
+			// re-verifies it against the current source files before the
+			// engine runs (finding 9). A source file replaced at the same
+			// path after review is refused before it is processed.
+			if identities, ok := state.SourceIdentities[item.BookID]; ok && len(identities) == len(item.SrcPaths) {
+				action.SourceIdentities = append([]OutputFileIdentity(nil), identities...)
+			}
 			item.Upgrade = action
 		}
 		item.ExpectedArgs = state.Items[itemIndex].ExpectedArgs
@@ -1715,6 +1755,69 @@ func reviewBookIDs(state *upgradeReviewState) map[int64]bool {
 	return ids
 }
 
+// captureSourceIdentities records the stat identity of each source file at
+// the paths the review is binding to. A same-path replacement after review
+// changes the identity even when the path string is unchanged, so the
+// confirmation can re-stat and detect it. ok is false when any path cannot
+// be stat'd as a regular file (the review then carries no identity binding
+// for that book, and the confirmation skips the check for it).
+func captureSourceIdentities(paths []string) ([]OutputFileIdentity, bool) {
+	if len(paths) == 0 {
+		return nil, false
+	}
+	identities := make([]OutputFileIdentity, 0, len(paths))
+	for _, path := range paths {
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			return nil, false
+		}
+		identities = append(identities, outputFileIdentity(info))
+	}
+	return identities, true
+}
+
+// sameSourceIdentities reports whether every current input still matches the
+// identity captured at review preparation. A source file replaced at the
+// same path after review fails this check even though the path string is
+// unchanged, so the confirmation refuses to queue inputs the operator never
+// reviewed. Order is significant, matching the captured order.
+func sameSourceIdentities(state *upgradeReviewState, current []queueBatchItem) bool {
+	if state == nil || len(state.SourceIdentities) == 0 {
+		return true
+	}
+	for _, item := range current {
+		captured, ok := state.SourceIdentities[item.BookID]
+		if !ok || len(captured) == 0 || len(captured) != len(item.SrcPaths) {
+			continue
+		}
+		for i, path := range item.SrcPaths {
+			info, err := os.Lstat(path)
+			if err != nil || !info.Mode().IsRegular() || !sameOutputIdentity(outputFileIdentity(info), captured[i]) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// verifySourceIdentitiesBeforeRun re-verifies the reviewed source identity
+// against the current source files before the engine runs (finding 9). The
+// identity is only checked when the action carries it and the counts match;
+// a mismatch refuses the job so a source file replaced at the same path
+// after review is never processed.
+func verifySourceIdentitiesBeforeRun(action *upgradeJobAction, srcPaths []string) error {
+	if action == nil || len(action.SourceIdentities) == 0 || len(action.SourceIdentities) != len(srcPaths) {
+		return nil
+	}
+	for i, path := range srcPaths {
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() || !sameOutputIdentity(outputFileIdentity(info), action.SourceIdentities[i]) {
+			return fmt.Errorf("source file %q changed after review; start a new review to process the updated files", path)
+		}
+	}
+	return nil
+}
+
 // sameUpgradeInputPaths compares the REVIEWED input list against the
 // confirmation's resolved input list (C5). The confirmation is bound to the
 // exact paths the operator reviewed: a book whose inputs changed (a new file
@@ -1789,19 +1892,28 @@ func mergeArchivedReviewItems(req StartProcessingRequest, scanned []queueBatchIt
 }
 
 // returnFreshUpgradeReview replaces the confirmed session's state with the
-// refreshed one under the SAME token (D13): a refresh does not need an extra
-// session slot, so the cap is never exceeded by a refresh. The old token is
-// never freed — the client keeps using it — so the replacement always has a
-// slot available.
+// refreshed one under a NEW token: the old token is deleted atomically and
+// the new one is returned to the client, so a stale retry carrying the old
+// token can never queue the refreshed inputs. Deleting the old token frees
+// its slot, so the replacement never exceeds the session cap.
 func (h *Handler) returnFreshUpgradeReview(w http.ResponseWriter, oldToken string, oldState, nextState *upgradeReviewState, review *UpgradeReview) bool {
 	nextState.ExpiresAt = time.Now().Add(upgradeReviewTTL)
-	if !h.replaceUpgradeReview(oldToken, nextState) {
-		// The session slot is gone (expired sweep or eviction) or the cap
-		// is reached: refuse the refresh instead of inserting an unslot'd
-		// session (C4). The caller reports the conflict.
+	// The refresh stores the NEW arguments under the session. Reusing the old
+	// token would let a stale retry (the operator changed the write selection
+	// without changing the paths or candidates) queue the refreshed inputs
+	// under the token it already holds, which QueueBatch then rejects as
+	// stale. Rotate the token instead: the old token is deleted atomically
+	// and the new one is returned to the client, so an unchanged review can
+	// still queue on its first confirmation and a changed one can only queue
+	// under the token the client just received.
+	token, ok := h.rotateUpgradeReviewToken(oldToken, nextState)
+	if !ok {
+		// The session slot is gone (expired sweep or eviction): refuse the
+		// refresh instead of inserting an unslot'd session (C4). The caller
+		// reports the conflict.
 		return false
 	}
-	review.Token = oldToken
+	review.Token = token
 	writeJSON(w, http.StatusOK, StartProcessingResponse{Jobs: []ProcessingJobCreated{}, UpgradeReview: review})
 	return true
 }

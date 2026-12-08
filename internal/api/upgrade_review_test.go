@@ -890,11 +890,21 @@ func TestUpgradeReviewRefreshesChangedCandidateWithoutCreatingJobs(t *testing.T)
 	if len(response.Jobs) != 0 || response.UpgradeReview == nil {
 		t.Fatalf("stale response = %+v; want fresh review and no jobs", response)
 	}
-	// The refresh replaces the session's state under the same token (D13):
-	// the client keeps using the token it holds, so the refreshed review
-	// carries the token it confirmed against.
-	if response.UpgradeReview.Token != review.Token {
-		t.Fatalf("refreshed review token = %q; want the confirmed token %q", response.UpgradeReview.Token, review.Token)
+	// The refresh rotates the token (finding 10): the old token is deleted
+	// atomically and a new one is returned, so a stale retry carrying the
+	// old token can never queue the refreshed inputs.
+	if response.UpgradeReview.Token == review.Token {
+		t.Fatalf("refreshed review token = %q; want a NEW token (the confirmed token must be rotated)", response.UpgradeReview.Token)
+	}
+	fx.h.upgradeReviewsMu.Lock()
+	_, oldStill := fx.h.upgradeReviews[review.Token]
+	_, newStored := fx.h.upgradeReviews[response.UpgradeReview.Token]
+	fx.h.upgradeReviewsMu.Unlock()
+	if oldStill {
+		t.Fatal("old token still resolves after refresh; a stale retry could queue the refreshed inputs")
+	}
+	if !newStored {
+		t.Fatal("refreshed review token is not stored; the client could not confirm the refreshed review")
 	}
 	if response.UpgradeReview.Coverage.Complete {
 		t.Fatal("candidate point refresh left output coverage marked complete")

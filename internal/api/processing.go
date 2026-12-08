@@ -2046,15 +2046,17 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 				mediaGateErr = fmt.Errorf("cannot retire separate copies because output scan coverage is %s", status.Status)
 			}
 		}
-	} else if args.Upgrade != nil && indexSvc != nil && indexSvc.Enabled() {
-		// D1: only a CONFIRMED upgrade action mutates the output tree (the
-		// exact backup and any retirement), so only it takes the media
-		// action gate. A plain job just publishes a new file, which a
-		// read-only scan tolerates, so it deliberately does NOT take the
-		// gate: holding it across a plain run blocked a second, unrelated
-		// book (and every scan/request) behind that run. Residual: two
-		// concurrent UPGRADE jobs still serialize on the gate, because the
-		// complete-coverage retirement contract requires it.
+	} else if args.Upgrade != nil && (args.Upgrade.Replace != nil || len(args.Upgrade.Retire) > 0) && indexSvc != nil && indexSvc.Enabled() {
+		// D1: only a CONFIRMED action that REPLACES or RETIRES media mutates
+		// the output tree (the exact backup, the retirement, or the
+		// replace's occupant relocation), so only it takes the media action
+		// gate. A plain job (including a no-match upgrade that only publishes
+		// a new file) just publishes, which a read-only scan tolerates, so it
+		// deliberately does NOT take the gate: holding it across a plain run
+		// blocked a second, unrelated book (and every scan/request) behind
+		// that run. Residual: two concurrent REPLACE/RETIRE upgrade jobs still
+		// serialize on the gate, because the complete-coverage retirement
+		// contract requires it.
 		releaseMediaAction = indexSvc.BeginMediaAction()
 	}
 	if mediaGateErr != nil {
@@ -2063,6 +2065,23 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		return
 	}
 	if args.Upgrade != nil {
+		// Re-verify the reviewed source identity before the engine runs
+		// (finding 9). A source file replaced at the same path after review
+		// passes the path-only confirmation check, so the worker re-stats the
+		// current inputs and refuses the job when the identity no longer
+		// matches: the reviewed source is the one the operator approved.
+		if err := verifySourceIdentitiesBeforeRun(args.Upgrade, args.SrcPaths); err != nil {
+			requestUpgradeScan()
+			if job.BookID.Valid {
+				s.db.Exec("UPDATE books SET status = 'error', status_message = ? WHERE id = ?", err.Error(), job.BookID.Int64)
+			}
+			s.db.Exec("UPDATE processing_jobs SET status = ?, error = ?, completed_at = datetime('now') WHERE id = ?", jobStatusError, err.Error(), job.ID)
+			if state != nil {
+				state.finalize(`{"status":"error","message":"`+escapeJSON(err.Error())+`"}`, err)
+			}
+			s.forgetJob(job.ID)
+			return
+		}
 		exactBackup, err = prepareUpgradeLifecycle(runCtx, indexSvc, job.ID, args.Upgrade, args.SrcPaths)
 		if err != nil {
 			if state != nil && state.jobCtx != nil && state.jobCtx.Err() != nil {
@@ -2222,8 +2241,23 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 			return
 		}
 		if err := persistPublicationEvidence(s.db, job.ID, argsJSON); err != nil {
+			// The publication identity is already in memory (D2), so the
+			// evidence-bound rollback can move the published file aside and
+			// restore the prior audiobook instead of leaving the job's output
+			// as an unverified occupant. The database error stays the cause;
+			// any recovery path or rollback error is reported separately.
+			var rollbackErr error
+			if exactBackup != nil || len(args.Upgrade.Retire) > 0 {
+				if rerr := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade), publishedIdentity(args.Upgrade)); rerr != nil {
+					rollbackErr = rerr
+				}
+			}
 			requestUpgradeScan()
-			s.failWorkerJob(job, state, fmt.Errorf("%w; the job aborted before completion and the published output remains at %s; restart recovery cannot relocate it without the recorded evidence", err, args.Upgrade.PublishedOutput), result.Stderr)
+			abortErr := fmt.Errorf("%w; the job aborted before completion and the published output remains at %s; restart recovery cannot relocate it without the recorded evidence", err, args.Upgrade.PublishedOutput)
+			if rollbackErr != nil {
+				abortErr = fmt.Errorf("%w; media recovery: %v", abortErr, rollbackErr)
+			}
+			s.failWorkerJob(job, state, abortErr, result.Stderr)
 			return
 		}
 	}

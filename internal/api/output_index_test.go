@@ -88,7 +88,9 @@ func TestSimilarOutputTitleKeepsEditionSuggestionsButNotSeriesSiblings(t *testin
 }
 
 func TestOutputIndexFindsIdentityAndSuggestionWithQuality(t *testing.T) {
-	root := t.TempDir()
+	// H2: resolve the temp root through its symlinked ancestors so the
+	// fixture paths match the symlink-resolved paths the scanner stores.
+	root := canonicalTempDir(t, t.TempDir())
 	album := filepath.Join(root, "Suzanne Collins", "The Hunger Games Special Edition")
 	if err := os.MkdirAll(album, 0o755); err != nil {
 		t.Fatal(err)
@@ -237,7 +239,9 @@ func TestUpgradeScanHandoffInvalidatesCoverageBeforeReleasingMediaAction(t *test
 }
 
 func TestOutputIndexScansSavedProfilesWithoutGlobalRoot(t *testing.T) {
-	root := t.TempDir()
+	// H2: resolve the temp root through its symlinked ancestors so the
+	// stored root path and the fixture path agree on both sides.
+	root := canonicalTempDir(t, t.TempDir())
 	mediaPath := filepath.Join(root, "profile-book.m4b")
 	if err := os.WriteFile(mediaPath, []byte("profile audiobook"), 0o644); err != nil {
 		t.Fatal(err)
@@ -263,7 +267,9 @@ func TestOutputIndexScansSavedProfilesWithoutGlobalRoot(t *testing.T) {
 }
 
 func TestOutputIndexStatusMarksStaleAndFailedRoots(t *testing.T) {
-	root := t.TempDir()
+	// H2: resolve the temp root through its symlinked ancestors so the
+	// stored root path and the fixture path agree on both sides.
+	root := canonicalTempDir(t, t.TempDir())
 	mediaPath := filepath.Join(root, "existing.m4b")
 	if err := os.WriteFile(mediaPath, []byte("audio"), 0o644); err != nil {
 		t.Fatal(err)

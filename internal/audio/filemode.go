@@ -310,15 +310,38 @@ func openOutputParent(root *os.Root, rootPath, relative string, expected os.File
 	return parent, dir, resolved, nil
 }
 
-func fileIdentityFromRoot(root *os.Root, rootPath, relative string, parentInfo os.FileInfo) (fileID, bool, error) {
+// rootedStatAt stats an entry through an anchored directory handle, so the
+// returned stat result describes the entry the handle refers to — not a
+// second pathname lookup a concurrent same-path replacement could slip into.
+func rootedStatAt(dir *os.File, name string) (os.FileInfo, error) {
+	f, err := openReadFileAt(dir, name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return f.Stat()
+}
+
+func fileIdentityFromRoot(root *os.Root, rootPath, relative string, parentInfo os.FileInfo) (fileID, os.FileInfo, bool, error) {
 	parent, dir, _, err := openOutputParent(root, rootPath, relative, parentInfo)
 	if err != nil {
-		return fileID{}, false, err
+		return fileID{}, nil, false, err
 	}
 	defer parent.Close()
 	defer dir.Close()
 	id, ok := fileIdentityAt(dir, filepath.Base(relative))
-	return id, ok, nil
+	if !ok {
+		return id, nil, false, nil
+	}
+	// Capture the entry's stat through the SAME anchored directory handle the
+	// identity was read from, so the returned stat result describes the entry
+	// the identity check validated — not a second pathname lookup a
+	// concurrent same-path replacement could slip into.
+	info, err := rootedStatAt(dir, filepath.Base(relative))
+	if err != nil {
+		return id, nil, ok, nil
+	}
+	return id, info, ok, nil
 }
 
 func newFileModeTempName(root *os.Root, suffix string) (string, error) {
