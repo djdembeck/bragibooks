@@ -968,4 +968,55 @@ describe('import in-queue exclusion', () => {
 		expect(rowCheckbox('plain.m4b').disabled).toBe(false);
 		expect(target.textContent).toContain('Already in queue');
 	});
+
+	it('drops a stale selection when a re-list marks the path in queue', async () => {
+		// The path starts importable (no book yet), the user selects it,
+		// then a re-list reports a book at that path: the row must not
+		// stay checked-while-disabled, and the footer must not count it.
+		// The re-list is driven by navigating into the directory and back
+		// (the page has no manual refresh control of its own).
+		let inQueue = false;
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return settingsFixture();
+			if (path.startsWith('/directories?path=%2Fin%2Fin'))
+				return {
+					path: '/in/in',
+					entries: []
+				};
+			if (path.startsWith('/directories'))
+				return {
+					path: '/in',
+					entries: [
+						{ name: 'soon', type: 'dir', path: '/in/soon', in_queue: inQueue, size: 0, mod_time: '' }
+					]
+				};
+			return {};
+		});
+		await mountPage();
+
+		rowCheckbox('soon').click();
+		flushSync();
+		expect(footerCount()).toBe('1');
+
+		// A re-list now reports the book: the selection is dropped.
+		inQueue = true;
+		const navSoon = [...target.querySelectorAll<HTMLButtonElement>('button.import-entry__name')].find(
+			(b) => b.textContent?.trim() === 'soon'
+		);
+		if (!navSoon) throw new Error('soon directory navigation button not rendered');
+		navSoon.click();
+		flushSync();
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		const parentBtn = [...target.querySelectorAll('button')].find(
+			(b) => b.textContent?.trim() === 'Parent'
+		);
+		expect(parentBtn).toBeTruthy();
+		parentBtn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+
+		expect(rowCheckbox('soon').checked).toBe(false);
+		expect(footerCount()).toBe('0');
+	});
 });

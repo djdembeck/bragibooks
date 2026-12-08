@@ -291,11 +291,26 @@
 
 	// Same contract as syncCompletedPaths for the in-queue signal: the
 	// paths this response covers are added/removed, and paths in OTHER
-	// directories keep their status across navigation.
+	// directories keep their status across navigation. A path that turns
+	// in queue is also dropped from the live selection: the row checkbox
+	// is disabled once in queue, so a checked-while-disabled row would
+	// read as selected while the footer and the payload both skip it.
+	// (A selection made in another directory stays selected and stays
+	// excluded from the payload by the cross-directory filter below.)
 	function syncInQueuePaths(list: IndexedDirectoryEntry[]) {
+		let droppedSelection = false;
 		for (const e of list) {
-			if (e.in_queue === true) inQueuePaths.add(e.path);
-			else inQueuePaths.delete(e.path);
+			if (e.in_queue === true) {
+				inQueuePaths.add(e.path);
+				if (selectedPaths.has(e.path)) {
+					droppedSelection = true;
+				}
+			} else {
+				inQueuePaths.delete(e.path);
+			}
+		}
+		if (droppedSelection) {
+			selectedPaths = new Set(Array.from(selectedPaths).filter((p) => !inQueuePaths.has(p)));
 		}
 	}
 
@@ -785,7 +800,7 @@
 							onclick={() => loadDirectory(entry.path)}
 						>
 							<Folder class="h-4 w-4 flex-shrink-0 text-[var(--workspace-action)]" aria-hidden="true" />
-							<span class={inQueue ? 'shrink-0' : 'truncate'}>{entry.name}</span>
+							<span class="truncate">{entry.name}</span>
 							{#if inQueue}
 								<span class="import-queue-state inline-flex items-center gap-1 whitespace-nowrap">
 									<CheckCircle class="h-3.5 w-3.5 flex-shrink-0" aria-hidden="true" />
@@ -827,7 +842,7 @@
 							{:else}
 								<File class="h-4 w-4 flex-shrink-0 text-[var(--border-strong)]" aria-hidden="true" />
 							{/if}
-							<span class={["text-sm", inQueue ? 'text-[var(--text-muted)]' : supported ? 'truncate text-[var(--text)]' : 'truncate text-[var(--text-muted)] line-through'].join(' ')} title={entry.name}>
+							<span class={["truncate text-sm", inQueue ? 'text-[var(--text-muted)]' : supported ? 'text-[var(--text)]' : 'text-[var(--text-muted)] line-through'].join(' ')} title={entry.name}>
 								{entry.name}
 							</span>
 							{#if inQueue}
