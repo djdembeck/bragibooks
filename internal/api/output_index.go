@@ -205,6 +205,14 @@ func (s *OutputIndexService) Enabled() bool {
 // RequestScan schedules one incremental scan. Repeated requests coalesce
 // while another scan is already queued; a request during an active scan
 // schedules one follow-up so media published during the active pass is seen.
+//
+// The request path deliberately does NOT take the exclusive media action
+// gate (D1): queueing a scan is a DB-only mutation guarded by s.mu, so a
+// running job that holds the gate for its whole encode no longer blocks a
+// scan request (and the profile-save/request endpoints behind it). The
+// exclusive gate is taken only by the scan worker itself (scanRoot) and the
+// complete-coverage retirement path (BeginCompleteMediaAction), which is
+// where the coverage-generation invariant actually needs it.
 func (s *OutputIndexService) RequestScan() OutputIndexStatus {
 	if !s.Enabled() {
 		return s.Status()
@@ -213,35 +221,15 @@ func (s *OutputIndexService) RequestScan() OutputIndexStatus {
 	if err != nil {
 		return OutputIndexStatus{Enabled: true, Status: "failed", Detail: err.Error(), Roots: []OutputIndexRootStatus{}}
 	}
-	s.mediaActionGate.Lock()
-	s.queueScanLocked(roots)
-	s.mediaActionGate.Unlock()
+	s.queueScan(roots)
 	return s.Status()
 }
 
-// requestScanWhileMediaActionHeld publishes queued coverage before the
-// caller releases mediaActionGate, closing the gap between publishing media
-// and invalidating the scan that described the prior output tree.
-func (s *OutputIndexService) requestScanWhileMediaActionHeld() {
-	if !s.Enabled() {
-		return
-	}
-	roots, err := s.configuredRoots()
-	if err != nil {
-		// Keep complete-coverage actions fail-closed even if root resolution
-		// fails during the handoff; the worker can retry resolution and record
-		// a failed scan instead of allowing the previous generation again.
-		s.queueScanLocked(nil)
-		log.Printf("output index: queue scan after media action: %v", err)
-		return
-	}
-	s.queueScanLocked(roots)
-}
-
-// queueScanLocked is called while mediaActionGate is held. It marks the
-// in-memory scan pending before releasing s.mu, so complete-coverage actions
-// also refuse if persisting a queued root state fails.
-func (s *OutputIndexService) queueScanLocked(roots []outputRoot) {
+// queueScan marks the in-memory scan pending under s.mu and signals the
+// scan worker. It is the non-blocking request-side entry point (no media
+// action gate); complete-coverage actions hold the gate themselves before
+// calling this through the scan worker's own path.
+func (s *OutputIndexService) queueScan(roots []outputRoot) {
 	s.mu.Lock()
 	if s.queued {
 		s.mu.Unlock()

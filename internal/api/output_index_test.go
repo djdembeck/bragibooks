@@ -14,6 +14,20 @@ import (
 	dbpkg "github.com/bragibooks/bragibooks/internal/db"
 )
 
+// canonicalTempDir resolves a temp-directory path through its symlinked
+// ancestors so a t.TempDir() path (which can sit under a symlinked ancestor,
+// e.g. macOS /var -> /private/var) matches the symlink-resolved paths the
+// scanner stores. The scanner records root paths via EvalSymlinks; comparing
+// an unresolved fixture path against a resolved stored path would mismatch.
+func canonicalTempDir(t *testing.T, dir string) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatalf("resolve temp dir %s: %v", dir, err)
+	}
+	return resolved
+}
+
 func newOutputIndexTestService(t *testing.T, root, ffprobe string) *OutputIndexService {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "output-index.db")
@@ -283,6 +297,13 @@ func TestOutputIndexStatusMarksStaleAndFailedRoots(t *testing.T) {
 func TestLoadIndexSnapshotExcludesRowsOutsideConfiguredRoots(t *testing.T) {
 	root := t.TempDir()
 	profileDir := t.TempDir()
+	// H2: t.TempDir() can return a path with a symlinked ancestor (e.g. on
+	// macOS where /var is a symlink to /private/var). The scanner stores
+	// symlink-resolved paths while the fixture paths are unresolved, so the
+	// comparison must canonicalize BOTH sides. Resolve the temp roots once so
+	// every fixture path below is already canonical.
+	root = canonicalTempDir(t, root)
+	profileDir = canonicalTempDir(t, profileDir)
 	mediaPath := filepath.Join(root, "Author", "Title.m4b")
 	profileMediaPath := filepath.Join(profileDir, "Shelf", "Profile Title.m4b")
 	if err := os.MkdirAll(filepath.Dir(mediaPath), 0o755); err != nil {

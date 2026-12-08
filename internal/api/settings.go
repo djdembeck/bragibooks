@@ -206,6 +206,14 @@ func (h *Handler) persistAPIEndpointState(w http.ResponseWriter, enabled bool, k
 		writeError(w, http.StatusInternalServerError, ferr.Error())
 		return false
 	}
+	// F1: the external-API state flow is a full-row write that never
+	// changes output_indexing_enabled, so the output-indexing pin freeze
+	// always applies here — the re-asserted live true must not ride into
+	// the durable row.
+	if ferr := h.freezePinnedOutputIndexing(&snap); ferr != nil {
+		writeError(w, http.StatusInternalServerError, ferr.Error())
+		return false
+	}
 	snap.Server.APIEndpoint = config.APIEndpointConfig{
 		Enabled:   enabled,
 		KeyDigest: keyDigest,
@@ -241,6 +249,11 @@ func (h *Handler) persistAPIEndpointState(w http.ResponseWriter, enabled bool, k
 		}
 		if ferr := h.freezePinnedCoverResolution(&rbSnap); ferr != nil {
 			log.Printf("Warning: external API state file save failed and DB rollback also failed (cover-resolution pin freeze: %v; file error: %v)", ferr, err)
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("save external API state: %v", err))
+			return false
+		}
+		if ferr := h.freezePinnedOutputIndexing(&rbSnap); ferr != nil {
+			log.Printf("Warning: external API state file save failed and DB rollback also failed (output-indexing pin freeze: %v; file error: %v)", ferr, err)
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf("save external API state: %v", err))
 			return false
 		}
@@ -559,6 +572,18 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, ferr.Error())
 		return
 	}
+	// F1: keep the output-indexing pin out of an UNRELATED save. When the
+	// exact DIRECTORIES_OUTPUT_INDEXING_ENABLED=true pin is set and this
+	// request does NOT explicitly change output_indexing_enabled, restore
+	// the saved preference so the re-asserted live true does not ride into
+	// the durable row (it would leak into saved settings once the operator
+	// removes the pin and restarts). An explicit change is applied below.
+	if req.OutputIndexingEnabled == nil {
+		if ferr := h.freezePinnedOutputIndexing(&snap); ferr != nil {
+			writeError(w, http.StatusInternalServerError, ferr.Error())
+			return
+		}
+	}
 	// Token-vocabulary validation for this request's output scheme runs
 	// HERE, under the lock: the lock-free precheck above covered only the
 	// engine-independent structure, and only the in-lock comparison
@@ -755,6 +780,12 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 				log.Printf("Warning: settings file save failed and DB rollback also failed (file-mode pin freeze: %v)", ferr)
 			} else if ferr := h.freezePinnedCoverResolution(&rbSnap); ferr != nil {
 				log.Printf("Warning: settings file save failed and DB rollback also failed (cover-resolution pin freeze: %v)", ferr)
+			} else if req.OutputIndexingEnabled == nil {
+				if ferr := h.freezePinnedOutputIndexing(&rbSnap); ferr != nil {
+					log.Printf("Warning: settings file save failed and DB rollback also failed (output-indexing pin freeze: %v)", ferr)
+				} else if rbErr := h.saveSettingsToDB(&rbSnap); rbErr != nil {
+					log.Printf("Warning: settings file save failed and DB rollback also failed: %v", rbErr)
+				}
 			} else if rbErr := h.saveSettingsToDB(&rbSnap); rbErr != nil {
 				log.Printf("Warning: settings file save failed and DB rollback also failed: %v", rbErr)
 			}
@@ -1007,6 +1038,35 @@ func (h *Handler) freezePinnedCoverResolution(snap *config.Config) error {
 		stored = audio.CoverResolutionOriginal
 	}
 	snap.Processing.CoverResolution = normalizedCoverResolution(stored)
+	return nil
+}
+
+// freezePinnedOutputIndexing restores the saved output-indexing preference
+// when the exact DIRECTORIES_OUTPUT_INDEXING_ENABLED=true pin force-enables
+// it, mirroring freezePinnedCoverResolution (F1): a full-row write must not
+// let the re-asserted pin ride into the durable row. The leak this prevents:
+// a saved preference of false, YAML that omits the key, and the pin set —
+// a PUT that only changes an unrelated field (e.g. region) would otherwise
+// copy the live re-asserted true into the full settings row; after the
+// operator removes the pin and restarts, that saved true leaks into the
+// settings as if it were a user selection. Only an EXPLICIT output_indexing_enabled
+// change in the request (handled by the caller before this freeze) may
+// override the saved preference.
+func (h *Handler) freezePinnedOutputIndexing(snap *config.Config) error {
+	if !h.svc.Config.OutputIndexingEnvManaged() {
+		return nil
+	}
+	var stored int
+	err := h.svc.DB.QueryRow(
+		`SELECT COALESCE(output_indexing_enabled, 0) FROM settings WHERE id = 1`,
+	).Scan(&stored)
+	if err != nil && err != sql.ErrNoRows {
+		return fmt.Errorf("cannot save while DIRECTORIES_OUTPUT_INDEXING_ENABLED is set: the saved output-indexing preference is unreadable: %w", err)
+	}
+	if err == sql.ErrNoRows {
+		stored = 0
+	}
+	snap.Directories.OutputIndexingEnabled = stored != 0
 	return nil
 }
 

@@ -266,15 +266,24 @@ func (h *Handler) storeUpgradeReview(state *upgradeReviewState) (string, error) 
 // under the SAME token, so a refresh does not need an extra slot (D13). The
 // old state is removed; the new state keeps the token the caller already
 // holds.
-func (h *Handler) replaceUpgradeReview(oldToken string, state *upgradeReviewState) {
+func (h *Handler) replaceUpgradeReview(oldToken string, state *upgradeReviewState) bool {
 	h.upgradeReviewsMu.Lock()
-	if h.upgradeReviews != nil {
-		if _, exists := h.upgradeReviews[oldToken]; exists {
-			delete(h.upgradeReviews, oldToken)
-		}
-		h.upgradeReviews[oldToken] = state
+	defer h.upgradeReviewsMu.Unlock()
+	if h.upgradeReviews == nil {
+		return false
 	}
-	h.upgradeReviewsMu.Unlock()
+	if _, exists := h.upgradeReviews[oldToken]; !exists {
+		return false
+	}
+	if len(h.upgradeReviews) >= upgradeReviewMaxSessions {
+		// The token being replaced occupies a slot, so the map cannot be
+		// over the cap here; guard anyway so a refresh can never insert an
+		// over-cap session.
+		return false
+	}
+	delete(h.upgradeReviews, oldToken)
+	h.upgradeReviews[oldToken] = state
+	return true
 }
 
 func queueableBookIDs(items []queueBatchItem) []int64 {
@@ -325,13 +334,19 @@ func (h *Handler) prepareUpgradeReview(ctx context.Context, scope upgradeReviewS
 	// load and downgraded when the generation changed during it — the same
 	// downgrade FindCandidates applies when coverage changed during its
 	// read.
+	// The coverage status is read BEFORE the rows (C1): a scan committing
+	// during the load can let both status reads agree on a new complete
+	// status while the snapshot still misses the copies that scan indexed,
+	// so the status is read again AFTER the load and downgraded when the
+	// generation changed during it — the same bracket-and-downgrade
+	// FindCandidates applies when coverage changed during its read.
+	snapshotStatus := index.Status()
 	snapshot, snapErr := index.loadIndexSnapshot(ctx)
 	if snapErr != nil {
 		return nil, nil, fmt.Errorf("load output index snapshot: %w", snapErr)
 	}
-	snapshotStatus := index.Status()
-	// A scan committing between the snapshot load and this status read would
-	// leave a complete status over a snapshot missing that copy (D14): the
+	// A scan committing between the pre-read status and this post-read would
+	// leave a complete status over a snapshot missing that copy (C1): the
 	// status is re-read and downgraded when the generation changed during
 	// the load, the same downgrade FindCandidates applies when coverage
 	// changed during its read.
@@ -449,11 +464,21 @@ func (h *Handler) prepareUpgradeReview(ctx context.Context, scope upgradeReviewS
 		// as the current occupant. Candidates at other paths stay. The
 		// dropped matches' evidence is carried onto the live occupant so the
 		// review still reports why the destination matched the query.
+		// The dropped matches' evidence is carried onto the live occupant
+		// ONLY when the snapshot row's identity matches the live occupant's
+		// (C3): a file replaced before the review shows only its own probe
+		// evidence, never the old file's match evidence.
 		var occupantEvidence []OutputCandidateEvidence
+		var occupantEvidenceIdentity OutputFileIdentity
+		occupantEvidenceBound := false
 		filtered := found.Candidates[:0]
 		for _, existing := range found.Candidates {
 			if sameUpgradePath(existing.Path, destination) {
-				occupantEvidence = append(occupantEvidence, existing.Evidence...)
+				if !occupantEvidenceBound {
+					occupantEvidence = append(occupantEvidence, existing.Evidence...)
+					occupantEvidenceIdentity = existing.Identity
+					occupantEvidenceBound = true
+				}
 				continue
 			}
 			filtered = append(filtered, existing)
@@ -462,8 +487,16 @@ func (h *Handler) prepareUpgradeReview(ctx context.Context, scope upgradeReviewS
 		if occupant != nil {
 			// Point-indexing a destination invalidates root coverage; the
 			// pre-point-index snapshot status would report the stale
-			// complete state, so re-read after the point index.
-			coverage = upgradeCoverage(index.Status())
+			// complete state, so re-read after the point index. The live
+			// exact occupant must NEVER erase the snapshot's incomplete
+			// verdict (C2): the live re-read only refreshes the coverage
+			// when the snapshot was already complete, so a snapshot computed
+			// over unreadable rows stays incomplete and cannot authorize
+			// separate-copy retirement off the live match.
+			liveCoverage := upgradeCoverage(index.Status())
+			if coverage.Complete {
+				coverage = liveCoverage
+			}
 			if !outputDestinationCovered(destination, snapshotStatus.Roots) {
 				coverage.Complete = false
 				coverage.State = "incomplete"
@@ -475,7 +508,7 @@ func (h *Handler) prepareUpgradeReview(ctx context.Context, scope upgradeReviewS
 				coverage.Message = appendOutputDetail(coverage.Message, occupantErr.Error())
 			}
 			live := *occupant
-			if len(occupantEvidence) > 0 {
+			if len(occupantEvidence) > 0 && sameOutputIdentity(occupantEvidenceIdentity, occupant.Identity) {
 				live.Evidence = mergeOutputEvidence(occupantEvidence, occupant.Evidence)
 			}
 			found.Candidates = append(found.Candidates, live)
@@ -1162,15 +1195,19 @@ func reprocessUpgradeItems(state *upgradeReviewState) ([]queueBatchItem, int, st
 func (h *Handler) confirmUpgradeReview(w http.ResponseWriter, r *http.Request, c upgradeConfirmRequest) {
 	h.upgradeReviewsMu.Lock()
 	state := h.upgradeReviews[c.Token]
+	// Busy is checked BEFORE expiry (C4): a second confirmation with the
+	// same token after expiry must not delete a session that is mid-flight.
+	// An in-progress confirmation owns its slot; the expiry branch only
+	// removes sessions that are not busy.
+	if state != nil && state.busy {
+		h.upgradeReviewsMu.Unlock()
+		writeError(w, http.StatusConflict, "upgrade review confirmation is already in progress")
+		return
+	}
 	if state == nil || time.Now().After(state.ExpiresAt) {
 		delete(h.upgradeReviews, c.Token)
 		h.upgradeReviewsMu.Unlock()
 		writeError(w, http.StatusConflict, "upgrade review expired; start processing again")
-		return
-	}
-	if state.busy {
-		h.upgradeReviewsMu.Unlock()
-		writeError(w, http.StatusConflict, "upgrade review confirmation is already in progress")
 		return
 	}
 	if !sameRequestBinding(state.Request, c.Binding) {
@@ -1209,18 +1246,16 @@ func (h *Handler) confirmUpgradeReview(w http.ResponseWriter, r *http.Request, c
 		return
 	}
 	force := reviewBookIDs(state)
-	if !sameQueueItems(state.Items, currentItems) {
-		nextState, nextReview, err := h.prepareUpgradeReview(r.Context(), upgradeReviewScope{Binding: c.Binding, Reprocess: state.Reprocess}, state.RunOpts, h.svc.ProcessingSvc.proc.QueueSnapshot(), currentItems, force)
-		if err != nil {
-			writeError(w, http.StatusBadGateway, "refresh existing-media review: "+err.Error())
-			return
-		}
-		if nextReview == nil {
-			writeError(w, http.StatusConflict, "review inputs changed; start processing again")
-			return
-		}
-		h.returnFreshUpgradeReview(w, c.Token, state, nextState, nextReview)
-		completed = true
+	// C5: the confirmation is bound to the EXACT input list the operator
+	// reviewed. A confirmation whose input list changed must not queue the
+	// changed inputs under the old token — a retried or stale confirmation
+	// would otherwise pass the binding checks and queue inputs the operator
+	// never reviewed (Replace retires the existing exact file). Refuse with
+	// a conflict requiring a new review, for both Keep and Replace
+	// decisions. The refreshed review is NOT returned under the same token:
+	// the client must start a new review for the changed inputs.
+	if !sameUpgradeInputPaths(state.Items, currentItems) {
+		writeError(w, http.StatusConflict, "review inputs changed; start a new review to confirm the updated files")
 		return
 	}
 
@@ -1304,7 +1339,10 @@ func (h *Handler) confirmUpgradeReview(w http.ResponseWriter, r *http.Request, c
 				return
 			}
 		}
-		h.returnFreshUpgradeReview(w, c.Token, state, freshState, freshReview)
+		if !h.returnFreshUpgradeReview(w, c.Token, state, freshState, freshReview) {
+			writeError(w, http.StatusConflict, "output review is no longer available; start processing again")
+			return
+		}
 		completed = true
 		return
 	}
@@ -1369,7 +1407,10 @@ func (h *Handler) confirmUpgradeReview(w http.ResponseWriter, r *http.Request, c
 			writeError(w, http.StatusConflict, "review inputs changed; start processing again")
 			return
 		}
-		h.returnFreshUpgradeReview(w, c.Token, state, freshState, freshReview)
+		if !h.returnFreshUpgradeReview(w, c.Token, state, freshState, freshReview) {
+			writeError(w, http.StatusConflict, "output review is no longer available; start processing again")
+			return
+		}
 		completed = true
 		return
 	}
@@ -1676,12 +1717,18 @@ func reviewBookIDs(state *upgradeReviewState) map[int64]bool {
 	return ids
 }
 
-func sameQueueItems(a, b []queueBatchItem) bool {
+// sameUpgradeInputPaths compares the REVIEWED input list against the
+// confirmation's resolved input list (C5). The confirmation is bound to the
+// exact paths the operator reviewed: a book whose inputs changed (a new file
+// appeared in the source, an archived input was replaced) fails this check,
+// so a retried or stale confirmation can never queue inputs the operator
+// never reviewed. Order is significant, matching the reviewed order.
+func sameUpgradeInputPaths(a, b []queueBatchItem) bool {
 	if len(a) != len(b) {
 		return false
 	}
 	for i := range a {
-		if a[i].BookID != b[i].BookID || a[i].Source != b[i].Source || len(a[i].SrcPaths) != len(b[i].SrcPaths) {
+		if a[i].BookID != b[i].BookID || len(a[i].SrcPaths) != len(b[i].SrcPaths) {
 			return false
 		}
 		for j := range a[i].SrcPaths {
@@ -1748,9 +1795,15 @@ func mergeArchivedReviewItems(req StartProcessingRequest, scanned []queueBatchIt
 // session slot, so the cap is never exceeded by a refresh. The old token is
 // never freed — the client keeps using it — so the replacement always has a
 // slot available.
-func (h *Handler) returnFreshUpgradeReview(w http.ResponseWriter, oldToken string, oldState, nextState *upgradeReviewState, review *UpgradeReview) {
+func (h *Handler) returnFreshUpgradeReview(w http.ResponseWriter, oldToken string, oldState, nextState *upgradeReviewState, review *UpgradeReview) bool {
 	nextState.ExpiresAt = time.Now().Add(upgradeReviewTTL)
-	h.replaceUpgradeReview(oldToken, nextState)
+	if !h.replaceUpgradeReview(oldToken, nextState) {
+		// The session slot is gone (expired sweep or eviction) or the cap
+		// is reached: refuse the refresh instead of inserting an unslot'd
+		// session (C4). The caller reports the conflict.
+		return false
+	}
 	review.Token = oldToken
 	writeJSON(w, http.StatusOK, StartProcessingResponse{Jobs: []ProcessingJobCreated{}, UpgradeReview: review})
+	return true
 }

@@ -1691,13 +1691,9 @@ func (s *ProcessingService) restoreBookOnCancel(bookID int64, preStatus string) 
 
 func requestUpgradeScanAfterMediaAction(indexSvc *OutputIndexService, releaseMediaAction *func()) {
 	if releaseMediaAction != nil && *releaseMediaAction != nil {
-		if indexSvc != nil && indexSvc.Enabled() {
-			indexSvc.requestScanWhileMediaActionHeld()
-		}
 		release := *releaseMediaAction
 		*releaseMediaAction = nil
 		release()
-		return
 	}
 	if indexSvc != nil && indexSvc.Enabled() {
 		indexSvc.RequestScan()
@@ -2044,7 +2040,15 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 				mediaGateErr = fmt.Errorf("cannot retire separate copies because output scan coverage is %s", status.Status)
 			}
 		}
-	} else if indexSvc != nil && indexSvc.Enabled() {
+	} else if args.Upgrade != nil && indexSvc != nil && indexSvc.Enabled() {
+		// D1: only a CONFIRMED upgrade action mutates the output tree (the
+		// exact backup and any retirement), so only it takes the media
+		// action gate. A plain job just publishes a new file, which a
+		// read-only scan tolerates, so it deliberately does NOT take the
+		// gate: holding it across a plain run blocked a second, unrelated
+		// book (and every scan/request) behind that run. Residual: two
+		// concurrent UPGRADE jobs still serialize on the gate, because the
+		// complete-coverage retirement contract requires it.
 		releaseMediaAction = indexSvc.BeginMediaAction()
 	}
 	if mediaGateErr != nil {
@@ -2140,16 +2144,6 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		s.forgetJob(job.ID)
 		return
 	}
-	if state != nil && state.jobCtx != nil && state.jobCtx.Err() != nil && exactBackup != nil {
-		stdout := result.Stderr
-		if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade), publishedIdentity(args.Upgrade)); rollbackErr != nil {
-			stdout = strings.TrimRight(stdout, "\n") + "\n\nMedia recovery: " + rollbackErr.Error()
-		}
-		requestUpgradeScan()
-		s.finalizeCancelled(job, stdout)
-		return
-	}
-
 	// Success: the engine has published the validated artifacts under the
 	// output root. Confirmed upgrade actions are applied only after this point;
 	// their recovery copies remain available until the durable job result is
@@ -2164,12 +2158,49 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 	// Publication evidence for the confirmed action: the engine published
 	// at outputFile. Recorded on the action so a later cancel/recovery can
 	// identify the destination occupant as this job's output (C03, C31).
-	// The identity binding (N06) is captured here, while the published file
-	// is still in place, so a restart recovery can distinguish this job's
-	// output from a later occupant. The evidence is persisted on the running
-	// job row as part of publication (D18): a crash after publication would
-	// otherwise leave the row without identity, and the restart recovery
-	// could not distinguish this job's output from a later occupant.
+	//
+	// D2: this capture runs BEFORE the post-success cancellation branch
+	// below. A cancellation that lands after the engine published still has
+	// the evidence on the action, so the rollback can move the published
+	// file aside instead of reporting an unverified occupant. The evidence
+	// is captured from the run result (D3) while the published file is still
+	// in place; persistence on the running job row (D18) follows once the
+	// cancellation branch has passed, so a cancel does not race a half
+	// written row.
+	if args.Upgrade != nil && outputFile != "" {
+		args.Upgrade.PublishedOutput = outputFile
+		// D3: bind the evidence to the entry RunJob validated (the stat the
+		// engine captured through the opened output-root handle during
+		// finalization), NOT a fresh os.Lstat of the path. A concurrent
+		// writer that replaces the entry after finalization would otherwise
+		// be recorded as this job's own output. The run result carries the
+		// validated identity; a hook that does not provide one (or a
+		// non-regular entry) leaves the evidence without an identity, and
+		// the rollback/restart recovery then refuses to relocate the
+		// occupant — the safe direction.
+		if result.PrimaryOutputInfo != nil && result.PrimaryOutputInfo.Mode().IsRegular() {
+			identity := outputFileIdentity(result.PrimaryOutputInfo)
+			args.Upgrade.PublishedIdentity = &identity
+		}
+	}
+
+	// A cancellation that lands after the run published: the evidence is
+	// already on the action (D2), so the rollback below can move the
+	// published file aside instead of leaving it as an unverified occupant.
+	if state != nil && state.jobCtx != nil && state.jobCtx.Err() != nil && exactBackup != nil {
+		stdout := result.Stderr
+		if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade), publishedIdentity(args.Upgrade)); rollbackErr != nil {
+			stdout = strings.TrimRight(stdout, "\n") + "\n\nMedia recovery: " + rollbackErr.Error()
+		}
+		requestUpgradeScan()
+		s.finalizeCancelled(job, stdout)
+		return
+	}
+
+	// Persist the publication evidence on the running job row as part of
+	// publication (D18): a crash after publication would otherwise leave the
+	// row without identity, and the restart recovery could not distinguish
+	// this job's output from a later occupant.
 	//
 	// A failed evidence persistence aborts the job (failWorkerJob) before
 	// retirement or terminal writes. Continuing is not safe: the restart
@@ -2177,12 +2208,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 	// identity evidence on this row, so a crash before the terminal write
 	// would leave the prior audiobook stranded in its recovery copy. The
 	// published output is retained and reported instead.
-	if args.Upgrade != nil && outputFile != "" {
-		args.Upgrade.PublishedOutput = outputFile
-		if info, statErr := os.Lstat(outputFile); statErr == nil && info.Mode().IsRegular() {
-			identity := outputFileIdentity(info)
-			args.Upgrade.PublishedIdentity = &identity
-		}
+	if args.Upgrade != nil && args.Upgrade.PublishedOutput != "" {
 		argsJSON, marshalErr := json.Marshal(args)
 		if marshalErr != nil {
 			requestUpgradeScan()
@@ -2191,7 +2217,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		}
 		if err := persistPublicationEvidence(s.db, job.ID, argsJSON); err != nil {
 			requestUpgradeScan()
-			s.failWorkerJob(job, state, fmt.Errorf("%w; the job aborted before completion and the published output remains at %s; restart recovery cannot relocate it without the recorded evidence", err, outputFile), result.Stderr)
+			s.failWorkerJob(job, state, fmt.Errorf("%w; the job aborted before completion and the published output remains at %s; restart recovery cannot relocate it without the recorded evidence", err, args.Upgrade.PublishedOutput), result.Stderr)
 			return
 		}
 	}

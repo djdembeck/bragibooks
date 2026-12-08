@@ -367,6 +367,9 @@
 		try {
 			const status = await get<OutputIndexStatus>('/output-index');
 			if (gen !== outputIndexRequestGen) return;
+			// A successful read applies the busy flag only for a terminal
+			// status (G2): an active (queued/running) response must not
+			// clear outputIndexRefreshing while a refresh owns it.
 			outputIndexStatus = status;
 			if (!['queued', 'running'].includes(status.status)) outputIndexRefreshing = false;
 		} catch {
@@ -394,10 +397,14 @@
 		try {
 			const status = await post<OutputIndexStatus>('/output-index/refresh', {});
 			outputIndexRefreshOwned = false;
-			if (status) {
+			// G3: reconcile generations — an older POST response must not
+			// overwrite a newer status the page already applied. A status
+			// read dispatched after this POST (a newer generation) owns the
+			// state; this response only applies while it is still latest.
+			if (gen === outputIndexRequestGen && status) {
 				outputIndexStatus = status;
 				if (!['queued', 'running'].includes(status.status)) outputIndexRefreshing = false;
-			} else {
+			} else if (!status) {
 				outputIndexRefreshing = false;
 			}
 		} catch (error) {
@@ -703,6 +710,12 @@
 			// The server's response is the saved truth, not the draft.
 			indexingSaved = (updated ?? settings).indexing_enabled === true;
 			outputIndexSaved = (updated ?? settings).output_indexing_enabled === true;
+			// G4: reconcile the checkbox with the confirmed effective value.
+			// A DIRECTORIES_OUTPUT_INDEXING_ENABLED=true pin makes the server
+			// return output_indexing_enabled: true even when the draft
+			// submitted false; without this the checkbox still reads the false
+			// draft and the status controls disappear.
+			settings.output_indexing_enabled = outputIndexSaved;
 			if (outputIndexSaved) {
 				// Under the request-generation guard (C25): this read can
 				// resolve after a newer Refresh started, and the guard

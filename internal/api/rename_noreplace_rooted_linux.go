@@ -27,13 +27,13 @@ func renameNoReplaceRootedPlatform(root *os.Root, srcName, dstName string) error
 	if err != nil {
 		return err
 	}
-	defer syscall.Close(srcDir)
+	defer srcDir.Close()
 	dstDir, dstBase, err := rootedParentFD(root, dstName)
 	if err != nil {
 		return err
 	}
-	defer syscall.Close(dstDir)
-	if err := unix.Renameat2(srcDir, srcBase, dstDir, dstBase, unix.RENAME_NOREPLACE); err != nil {
+	defer dstDir.Close()
+	if err := unix.Renameat2(int(srcDir.Fd()), srcBase, int(dstDir.Fd()), dstBase, unix.RENAME_NOREPLACE); err != nil {
 		if errors.Is(err, syscall.EEXIST) {
 			return fs.ErrExist
 		}
@@ -43,44 +43,46 @@ func renameNoReplaceRootedPlatform(root *os.Root, srcName, dstName string) error
 }
 
 // rootedParentFD opens the parent directory of a root-relative name and
-// returns its descriptor plus the final component name. The walk is anchored
-// per component from the root descriptor (openat + O_NOFOLLOW), so every
-// intermediate component is resolved against a verified parent fd: a
+// returns its descriptor plus the final component name. The descriptor is
+// owned by the returned *os.File: the caller closes it with Close, so the
+// file's finalizer can never close a borrowed integer or a reused descriptor.
+// The walk is anchored per component from the ROOT HANDLE's own descriptor
+// (openat + O_NOFOLLOW), so the walk never re-opens the root by pathname —
+// O_NOFOLLOW guards only the final component, and a pathname reopen would
+// let a swapped root ancestor redirect the walk outside the validated tree.
+// Every intermediate component is resolved against a verified parent fd: a
 // component swapped to an escaping symlink is refused by the walk instead of
 // followed outside the authorized tree.
-func rootedParentFD(root *os.Root, name string) (int, string, error) {
+func rootedParentFD(root *os.Root, name string) (*os.File, string, error) {
 	name = filepath.ToSlash(name)
-	if name == "." {
-		f, err := root.Open(".")
-		if err != nil {
-			return -1, "", err
-		}
-		return int(f.Fd()), "", nil
-	}
 	parent := filepath.Dir(name)
 	if parent == "." {
 		f, err := root.Open(".")
 		if err != nil {
-			return -1, "", err
+			return nil, "", err
 		}
-		return int(f.Fd()), filepath.Base(name), nil
+		if name == "." {
+			return f, "", nil
+		}
+		return f, filepath.Base(name), nil
 	}
-	rootFD, err := unix.Open(root.Name(), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	rootFD, err := rootedAnchoredRootFD(root)
 	if err != nil {
-		return -1, "", err
+		return nil, "", err
 	}
 	dirFD := rootFD
 	for _, comp := range strings.Split(parent, "/") {
 		fd, err := unix.Openat(dirFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		if err != nil {
-			syscall.Close(rootFD)
-			return -1, "", err
+			if dirFD != rootFD {
+				syscall.Close(dirFD)
+			}
+			return nil, "", err
 		}
 		if dirFD != rootFD {
 			syscall.Close(dirFD)
 		}
 		dirFD = fd
 	}
-	syscall.Close(rootFD)
-	return dirFD, filepath.Base(name), nil
+	return os.NewFile(uintptr(dirFD), root.Name()), filepath.Base(name), nil
 }

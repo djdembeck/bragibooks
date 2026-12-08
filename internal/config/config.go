@@ -450,6 +450,18 @@ func (cm *ConfigManager) CoverResolutionEnvManaged() bool {
 	return os.Getenv("PROCESSING_COVER_RESOLUTION") != ""
 }
 
+// OutputIndexingEnvManaged reports whether the exact
+// DIRECTORIES_OUTPUT_INDEXING_ENABLED=true deployment pin force-enables the
+// output index. Matching the load-time on-only contract (applyEnvPriority),
+// ONLY the exact value "true" pins; any other value is not a pin. The
+// settings-save pin freeze uses this to keep the pin out of the durable row
+// (F1): an unrelated save must not copy the live re-asserted true into the
+// saved settings, or the pin leaks into the saved settings once the operator
+// removes it.
+func (cm *ConfigManager) OutputIndexingEnvManaged() bool {
+	return os.Getenv("DIRECTORIES_OUTPUT_INDEXING_ENABLED") == "true"
+}
+
 // ReassertCoverResolutionPin keeps PROCESSING_COVER_RESOLUTION active after a
 // settings save, mirroring ReassertFileModePin.
 func ReassertCoverResolutionPin(cfg *Config) {

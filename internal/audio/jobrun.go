@@ -109,6 +109,14 @@ type JobRunResult struct {
 	// PrimaryOutput is the audio artifact's final path ("" if none), for the
 	// book's output_file column.
 	PrimaryOutput string
+	// PrimaryOutputInfo is the stat identity of the primary output entry as
+	// validated during finalization (the entry RunJob verified through the
+	// opened output-root handle). The worker records the publication evidence
+	// from this identity instead of a fresh os.Lstat of the path, so a
+	// concurrent same-path replacement after finalization is not recorded as
+	// this job's own output (D3). Nil when the run did not reach a validated
+	// publication.
+	PrimaryOutputInfo os.FileInfo
 	// MovedSourcePath is set when move mode consumed its input.
 	MovedSourcePath string
 	// MovedSourceRoot and MovedSourceRelative identify the canonical output
@@ -798,6 +806,7 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 		}
 		result.PrimaryOutput = ""
 		result.OutputFiles = nil
+		result.PrimaryOutputInfo = nil
 		result.MovedSourcePath = ""
 		result.MovedSourceRoot = ""
 		result.MovedSourceRelative = ""
@@ -876,6 +885,10 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 	if !rootPathMatchesHandle(root, outputRoot) {
 		return failFinal(errors.New("output root changed after artifact validation; the job was not marked complete"))
 	}
+	// Record the stat identity of the entry this run validated (D3): the
+	// worker binds its publication evidence to THIS entry, not to a fresh
+	// path lookup that a concurrent same-path replacement could slip into.
+	result.PrimaryOutputInfo = regularInfo
 	if finalMode.transaction != nil {
 		if warning := finalMode.transaction.commit(); warning != "" {
 			result.Warnings = append(result.Warnings, warning)

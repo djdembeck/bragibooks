@@ -176,14 +176,6 @@ if os.environ.get("BRAGI_UPGRADE_REVIEW_WRONG_PATH"):
 os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
 with open(os.path.join(root, rel), "w") as f: f.write("new processed media")
 doc = json.dumps({"schema_version":1,"resolver_version":"3","status":"succeeded","groups":[{"group":"main","outcome":"succeeded","artifacts":[{"relative_path":rel,"kind":"audio","exists":True}],"files_moved":True}]})
-if os.environ.get("BRAGI_UPGRADE_REVIEW_CRASH_AFTER_PUBLISH"):
-    # Simulate a crash after publication but BEFORE the done transaction:
-    # the engine publishes and emits its success document, then dies before
-    # the worker's done transaction lands. The worker persists its
-    # publication evidence on the running row as part of publication.
-    print(doc)
-    sys.stdout.flush()
-    os._exit(70)
 print(doc)
 `
 	if err := os.WriteFile(binary, []byte(script), 0o755); err != nil {

@@ -364,10 +364,12 @@
 						{/if}
 
 						<fieldset class="file-decision" class:has-alternate={exact} aria-label={`Processing choice for ${book.title}`}>
-							<label class:replace-option={canReplace} data-review-help={canReplace ? actionHelp.replace : actionHelp.process}>
-								<input type="radio" class="sr-only" name={`action-${book.book_id}`} checked={canReplace ? replacing : decision.queue} aria-describedby={`${nameFormID}-help-${canReplace ? 'replace' : 'process'}`} disabled={busy} onchange={() => setBookAction(book.book_id, true, canReplace ? exact?.id : undefined)} />
-								<span>{canReplace ? 'Replace file' : 'Process new file'}</span>
-							</label>
+							{#if !exact || canReplace}
+								<label class:replace-option={canReplace} data-review-help={canReplace ? actionHelp.replace : actionHelp.process}>
+									<input type="radio" class="sr-only" name={`action-${book.book_id}`} checked={canReplace ? replacing : decision.queue} aria-describedby={`${nameFormID}-help-${canReplace ? 'replace' : 'process'}`} disabled={busy} onchange={() => setBookAction(book.book_id, true, canReplace ? exact?.id : undefined)} />
+									<span>{canReplace ? 'Replace file' : 'Process new file'}</span>
+								</label>
+							{/if}
 							{#if exact}
 								<label data-review-help={actionHelp.keep}>
 									<input type="radio" class="sr-only" name={`action-${book.book_id}`} checked={decision.keep_both} aria-describedby={`${nameFormID}-help-keep`} disabled={busy} onclick={() => { if (decision.keep_both) void openName(book); }} onchange={() => void openName(book)} />
