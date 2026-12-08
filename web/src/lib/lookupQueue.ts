@@ -73,6 +73,12 @@ export interface LookupQueue {
 	queued(): number;
 	/** The shared delay the last 429 produced, for the UI and tests. */
 	lastDelayMs(): number | null;
+	/** The shared cooldown deadline in `now()` clock units, or null while
+	 *  admission is open. A row's countdown must use this, not its own
+	 *  response delay: a later 429 can extend the shared window past the
+	 *  deadline this row's own delay computed, and the row must not promise
+	 *  an imminent retry the queue cannot yet admit. */
+	cooldownDeadlineMs(): number | null;
 	/** Drop all state (a page reload rebuilds the queue). */
 	reset(): void;
 }
@@ -298,6 +304,9 @@ export function createLookupQueue(
 		},
 		lastDelayMs(): number | null {
 			return lastDelay;
+		},
+		cooldownDeadlineMs(): number | null {
+			return cooldownUntil;
 		},
 		reset(): void {
 			inFlight.clear();

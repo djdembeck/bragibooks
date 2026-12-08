@@ -201,14 +201,23 @@
 		let loading = 0;
 		let pending = 0;
 		let failed = 0;
+		// inProgress counts ACTUAL queued or in-flight lookup work, not
+		// settled rows that merely await operator action. A settled no-match
+		// row (no selection, not loading, no error) is `pending` in rowState
+		// but is NOT work in progress — counting it would spin the status
+		// line forever after the queue goes idle. Only a row that is loading
+		// or genuinely waiting for a queue slot (retryPending, or a first run
+		// with no attempts yet) counts as in progress.
+		let inProgress = 0;
 		for (const c of candidates) {
 			const state = rowState(c);
 			if (state === 'ready') ready++;
 			else if (state === 'loading') loading++;
 			else if (state === 'failed') failed++;
 			else pending++;
+			if (c.loading || c.retryPending || (!c.details.book && !c.attempts?.length)) inProgress++;
 		}
-		return { ready, loading, pending, failed };
+		return { ready, loading, pending, failed, inProgress };
 	});
 
 	/** A row the bulk retry can re-run: a failed lookup, or a row that
@@ -287,6 +296,11 @@
 			// so the row stays failed and the progress line names it.
 			candidate.cooldown = null;
 			if (candidate.error?.rateLimited) candidate.error = null;
+			// Announce the outcome so the live region does not stay stuck on
+			// "Retrying…" after the row settled: a screen-reader user learns
+			// whether the retry recovered the row.
+			clearRetryNoticeIf(candidate.bookId);
+			announceRetry(retryOutcomeText(candidate), candidate.bookId);
 			return;
 		}
 		const paused = lookupQueue.pauseFor(candidate.bookId, outcome.retryAfterMs);
@@ -307,8 +321,18 @@
 		// back to the rate-limit sentence when the next 429 lands — one
 		// flash per attempt. Keeping it makes the whole cycle read as one
 		// sentence.
+		// The countdown uses the queue's SHARED cooldown deadline, not this
+		// row's own response delay: a later 429 can extend the shared window
+		// past the deadline this row's own delay computed, and the row must
+		// not promise an imminent retry the queue cannot yet admit. The
+		// queue's clock is performance.now()-based; convert to Date.now()
+		// for the render's countdown.
+		const sharedDeadline = lookupQueue.cooldownDeadlineMs();
 		candidate.cooldown = {
-			deadline: Date.now() + (outcome.retryAfterMs ?? defaultBackoffMs(lookupQueue.attemptsOf(candidate.bookId))),
+			deadline:
+				sharedDeadline !== null
+					? Date.now() + Math.max(0, sharedDeadline - performance.now())
+					: Date.now() + (outcome.retryAfterMs ?? defaultBackoffMs(lookupQueue.attemptsOf(candidate.bookId))),
 			attempt: lookupQueue.attemptsOf(candidate.bookId) + 1
 		};
 		// The queue owns the shared cooldown timer. Register the retry
@@ -560,7 +584,12 @@
 
 	// Retry outcomes are announced to assistive tech: the row's visual state
 	// (chip, nudge, error) changes without a live-region message otherwise.
+	// The notice is tied to the row it announced (retryNoticeBookId) so it
+	// can be cleared and replaced with the row's actual outcome when the
+	// lookup settles — a screen-reader user must learn whether the retry
+	// recovered the row, not just that one was queued.
 	let retryNotice = $state('');
+	let retryNoticeBookId = $state<number | null>(null);
 
 	const announcements = $derived.by(() => {
 		if (retryNotice) return retryNotice;
@@ -573,8 +602,27 @@
 			: `${active.title} has no selected record.`;
 	});
 
-	function announceRetry(text: string) {
+	function announceRetry(text: string, bookId: number | null = null) {
 		retryNotice = text;
+		retryNoticeBookId = bookId;
+	}
+
+	/** Clear a retry notice once the row it announced has settled, so the
+	 *  live region does not stay stuck on "Retrying…" after the outcome is
+	 *  known. Called from the row's settlement paths. */
+	function clearRetryNoticeIf(bookId: number) {
+		if (retryNoticeBookId === bookId) {
+			retryNotice = '';
+			retryNoticeBookId = null;
+		}
+	}
+
+	/** The row's settled outcome, as one sentence for the live region: did
+	 *  the retry recover the row, or did it settle with no match / fail? */
+	function retryOutcomeText(candidate: MatchCandidate): string {
+		if (candidate.details.book && isReady(candidate)) return `${candidate.title} matched.`;
+		if (candidate.error || candidate.releaseError) return `${candidate.title} could not be matched.`;
+		return `${candidate.title} has no close match.`;
 	}
 
 	function setMode(next: ReviewMode) {
@@ -1659,6 +1707,13 @@
 			}
 		} finally {
 			if (seq === candidate.seq) candidate.loading = false;
+			// Announce the settled outcome so the live region does not stay
+			// stuck on "Retrying…" after the re-fetch finished: a
+			// screen-reader user learns whether the retry recovered the row.
+			if (seq === candidate.seq) {
+				clearRetryNoticeIf(candidate.bookId);
+				announceRetry(retryOutcomeText(candidate), candidate.bookId);
+			}
 		}
 	}
 
@@ -1737,7 +1792,7 @@
 				);
 			});
 			lookupQueue.requeue(bookId);
-			announceRetry(`Retrying ${candidate.title}.`);
+			announceRetry(`Retrying ${candidate.title}.`, candidate.bookId);
 			return;
 		}
 		// A manual retry clears the row's 429 attempt count: the operator
@@ -1758,7 +1813,7 @@
 			void startLookup(candidate);
 		});
 		lookupQueue.requeue(candidate.bookId);
-		announceRetry(`Retrying ${candidate.title}.`);
+		announceRetry(`Retrying ${candidate.title}.`, candidate.bookId);
 	}
 
 	/** Retries every failed and no-match row through the queue (issue #599).
@@ -1789,12 +1844,15 @@
 			candidate.error = null;
 			candidate.releaseError = null;
 			candidate.retryPending = true;
-			const admitted = enqueueLookup(candidate);
-			if (admitted) {
-				queued++;
-			} else {
-				candidate.retryPending = false;
-			}
+			// enqueueLookup admits the row now (loading) or queues it for a
+			// free slot. EITHER way the row is queued work: keep it pending
+			// (the admission callback clears retryPending when a slot frees)
+			// and count it, so a settled no-match row does not keep reading
+			// "No catalog match" while its retry waits, and the announcement
+			// does not claim nothing was queued when every row was deferred
+			// behind a full queue.
+			enqueueLookup(candidate);
+			queued++;
 		}
 		announceRetry(
 			queued === 0
@@ -2952,8 +3010,14 @@
 			// of truth, the tick only forces the read.
 			void cooldownTick;
 			const seconds = Math.max(1, Math.ceil((candidate.cooldown.deadline - Date.now()) / 1000));
+			// kind 'loading', not 'error': the queue is actively re-running
+			// the row, so this is a wait, not a failure. 'loading' makes
+			// matchStatus expose the sentence as a live status
+			// (role="status"), so assistive tech is told the automatic retry
+			// is armed. The error block stays hidden via the c.cooldown gate
+			// in the markup, independent of this kind.
 			return {
-				kind: 'error',
+				kind: 'loading',
 				text: `Rate limited — retrying automatically in ${seconds}s`
 			};
 		}
@@ -3887,19 +3951,22 @@
 						</button>
 					</div>
 				</div>
-				{#if progressCounts.loading > 0 || progressCounts.pending > 0 || progressCounts.failed > 0}
+				{#if progressCounts.inProgress > 0 || progressCounts.failed > 0}
 					<!-- One stable status line, never a pile of segments: a
-					     spinner while lookups are in flight (loading or pending)
-					     plus ONE total count, and the failure count only as a
-					     quiet tail. The old "N loading · M pending · K failed"
-					     line re-composed on every count change — that was the
-					     flashing text. -->
+					     spinner while lookups are actually in flight (loading
+					     or waiting for a queue slot) plus ONE total count,
+					     and the failure count only as a quiet tail. The old
+					     "N loading · M pending · K failed" line re-composed
+					     on every count change — that was the flashing text.
+					     inProgress counts real queued work, not settled rows
+					     awaiting operator action, so the line never spins
+					     forever after the queue goes idle. -->
 					<p class="batch__progress" role="status">
-						{#if progressCounts.loading > 0 || progressCounts.pending > 0}
+						{#if progressCounts.inProgress > 0}
 							<Spinner size="0.85rem" />
 						{/if}
-						{progressCounts.loading + progressCounts.pending}
-						{progressCounts.loading + progressCounts.pending === 1 ? 'lookup' : 'lookups'} in progress
+						{progressCounts.inProgress}
+						{progressCounts.inProgress === 1 ? 'lookup' : 'lookups'} in progress
 						{#if progressCounts.failed > 0}
 							<span class="batch__progress-failed">· {progressCounts.failed} failed</span>
 						{/if}
@@ -3949,7 +4016,7 @@
 								{#if rowKind !== 'error' || c.cooldown}{@render matchStatus(rowKind, statusText(c))}{/if}
 								{#if rowKind === 'none' || rowKind === 'low'}<MissingReleaseNudge variant="inline" context="batch" evidence={c.sourceAsin} />{/if}
 							{/if}
-							{#if c.error && !c.cooldown}<div class="batch__error" role="alert"><div class="batch__error-stack"><Button variant="secondary" class="batch__retry" disabled={saving || removingMany} onclick={() => retryCandidate(c)} aria-label="Retry {sourceBase(c)}"><svg class="batch__retry-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6" /></svg>Retry</Button><p>{errorLine(c)}{#if c.error.settingsUrl}<a class="batch__error-settings" href={c.error.settingsUrl}>Settings</a>{/if}</p>{#if errorStage(c)}<p class="batch__error-stage">{errorStage(c)}</p>{/if}</div><ErrorDetail raw={c.error.raw} needsSettings={c.error.needsSettings} /></div>{/if}
+							{#if c.error && !c.cooldown && !c.retryPending}<div class="batch__error" role="alert"><div class="batch__error-stack"><Button variant="secondary" class="batch__retry" disabled={saving || removingMany} onclick={() => retryCandidate(c)} aria-label="Retry {sourceBase(c)}"><svg class="batch__retry-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6" /></svg>Retry</Button><p>{errorLine(c)}{#if c.error.settingsUrl}<a class="batch__error-settings" href={c.error.settingsUrl}>Settings</a>{/if}</p>{#if errorStage(c)}<p class="batch__error-stage">{errorStage(c)}</p>{/if}</div><ErrorDetail raw={c.error.raw} needsSettings={c.error.needsSettings} /></div>{/if}
 							{#if rowKind === 'none' || rowKind === 'low'}<div class="batch__nomatch"><span class="batch__nomatch-note">{#if rowKind === 'none'}No records found by auto match. Tried {attemptTrailText(c, c.attempts ?? [])}. Search the catalog below, or add it to AudiobookDB.{:else}Title search returned {c.searchResults.length} record{c.searchResults.length === 1 ? '' : 's'} ({attemptTrailText(c, c.attempts ?? [])}), but none was close enough to select automatically. Open Review to choose one.{/if}</span></div>{/if}
 							{#if c.releaseError}<div class="batch__error" role="alert"><p>{c.releaseError.message}</p><button type="button" class="match__text-action" disabled={saving || removingMany || c.releaseLoading} onclick={() => chooseRelease(c, c.selectedReleaseId)}>Retry edition</button><ErrorDetail raw={c.releaseError.raw} needsSettings={c.releaseError.needsSettings} /></div>{/if}
 							{#if c.pickNotice}<p class="batch__note" role="status">{c.pickNotice}</p>{/if}
@@ -4129,21 +4196,23 @@
 									<Skeleton height="0.9rem" width="11rem" />
 								</div>
 							</div>
-						{:else if c.error && !c.cooldown}
+						{:else if c.error && !c.cooldown && !c.retryPending}
 							<!-- Per-source failure — the same hierarchy as the
 							     batch view: Retry leads, one cleaned cause, the
 							     stage that broke stays quiet, raw detail stays
 							     disclosed. One failure reads the same way in
 							     both modes. While a 429 cooldown has an armed
-							     automatic retry, proposalStatus names the wait
-							     and this block stays hidden (no flash). -->
+							     automatic retry, or a manual retry waits for a
+							     queue slot, proposalStatus names the wait and
+							     this block stays hidden (no flash, no stale
+							     Retry control next to the wait). -->
 							{@const cleaned = c.error}
 							<div class="match__failed" role="alert">
 								<div class="batch__error-stack">
 									<Button variant="secondary" class="batch__retry" disabled={saving || removingMany} onclick={() => retryCandidate(c)} aria-label="Retry {sourceBase(c)}">
 										<svg class="batch__retry-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6" /></svg>Retry
 									</Button>
-									<p class="match__failed-msg">{errorLine(c)}</p>
+									<p class="match__failed-msg">{errorLine(c)}{#if cleaned.settingsUrl}<a class="batch__error-settings" href={cleaned.settingsUrl}>Settings</a>{/if}</p>
 									{#if errorStage(c)}<p class="batch__error-stage">{errorStage(c)}</p>{/if}
 								</div>
 								<ErrorDetail raw={cleaned.raw} needsSettings={cleaned.needsSettings} class="mt-3" />

@@ -150,6 +150,14 @@ export function cleanAdbError(message: string): CleanedAdbError {
 	const raw = message;
 	let working = message;
 
+	// Capture the HTTP status from the `API <code>: ` prefix BEFORE any
+	// unwrapping: a 5xx is an upstream failure regardless of the body text,
+	// and the unwrap loop below replaces `working` with the inner body, so a
+	// response like `API 502: {"error":"connection reset"}` would otherwise
+	// lose the 502 and skip the 5xx recovery message and settingsUrl.
+	const statusMatch = raw.match(/^API (\d{3}):/);
+	const httpStatus = statusMatch ? Number(statusMatch[1]) : 0;
+
 	// Nested bodies: the proxy wraps upstream text in {"error": "<text>"},
 	// and that text may itself carry a JSON:API body.
 	for (let i = 0; i < 3; i++) {
@@ -167,12 +175,6 @@ export function cleanAdbError(message: string): CleanedAdbError {
 		}
 		break;
 	}
-
-	// Capture the HTTP status from the `API <code>: ` prefix BEFORE stripping
-	// it: a 5xx is an upstream failure regardless of the body text, and the
-	// stripped body may not name the cause.
-	const statusMatch = working.match(/^API (\d{3}):/);
-	const httpStatus = statusMatch ? Number(statusMatch[1]) : 0;
 
 	// Strip frontend/proxy prefixes: `API 502: `, `audiobookdb ...: `
 	working = working.replace(/^API \d{3}:\s*/, '');
