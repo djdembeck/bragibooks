@@ -138,6 +138,7 @@ func TestRunJobRequestsSupportedProcessingStamps(t *testing.T) {
 		capability string
 		fileMode   string
 		inputs     []string
+		srcReal    bool
 		wantEngine bool
 		wantCustom bool
 		wantPreset bool
@@ -147,7 +148,7 @@ func TestRunJobRequestsSupportedProcessingStamps(t *testing.T) {
 		{name: "engine stamp without custom capability", capability: `,"engine_stamp":true`, wantEngine: true},
 		{name: "custom stamp without engine capability", capability: `,"custom_stamps":true`, wantCustom: true},
 		{name: "preset fallback without custom capability", capability: `,"processing_stamps":["bragibooks_v1"]`, wantPreset: true},
-		{name: "native source replacement omits stamps", capability: `,"engine_stamp":true,"custom_stamps":true`, fileMode: "hardlink", wantEngine: false, inputs: []string{"/tmp/a.m4b"}},
+		{name: "native source replacement still sends stamps", capability: `,"engine_stamp":true,"custom_stamps":true`, fileMode: "hardlink", srcReal: true, wantEngine: true, wantCustom: true},
 		{name: "non-native file-mode fallback retains stamps", capability: `,"engine_stamp":true,"custom_stamps":true`, fileMode: "hardlink", wantEngine: true, wantCustom: true, inputs: []string{"/tmp/a.mp3"}},
 	}
 	for _, tt := range tests {
@@ -166,11 +167,27 @@ func TestRunJobRequestsSupportedProcessingStamps(t *testing.T) {
 			if tt.inputs != nil {
 				jf.Inputs = tt.inputs
 			}
+			sourceRoots := []string{}
+			if tt.srcReal {
+				// A real, capturable single native-copy input under an
+				// authorized root. The file mode is expected to replace the
+				// engine output with the source bytes, but the stamps are
+				// still requested in the job file: a replacement that falls
+				// back keeps the engine output WITH its stamps (C10).
+				srcDir := t.TempDir()
+				src := filepath.Join(srcDir, "a.m4b")
+				if err := os.WriteFile(src, []byte("source-bytes"), 0o644); err != nil {
+					t.Fatalf("write source: %v", err)
+				}
+				jf.Inputs = []string{src}
+				sourceRoots = []string{srcDir}
+			}
 			root := t.TempDir()
 			jf.OutputRoot = root
 			if _, err := proc.RunJob(context.Background(), "stamps", jf, JobRunOptions{
-				OutputRoot: root,
-				Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+				OutputRoot:  root,
+				Identity:    EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+				SourceRoots: sourceRoots,
 			}); err != nil {
 				t.Fatalf("RunJob: %v", err)
 			}

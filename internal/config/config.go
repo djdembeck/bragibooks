@@ -458,6 +458,17 @@ func ReassertCoverResolutionPin(cfg *Config) {
 	}
 }
 
+// ReassertOutputIndexingPin keeps the DIRECTORIES_OUTPUT_INDEXING_ENABLED=true
+// deployment pin active after a settings save, mirroring the load-time
+// on-only re-assertion in applyEnvPriority: a settings save stores a freshly
+// merged config that would otherwise drop the pin from the live state (C19).
+// Only the exact "true" value pins; any other value is not a pin.
+func ReassertOutputIndexingPin(cfg *Config) {
+	if os.Getenv("DIRECTORIES_OUTPUT_INDEXING_ENABLED") == "true" {
+		cfg.Directories.OutputIndexingEnabled = true
+	}
+}
+
 // ReassertMetadataPins re-applies the PROCESSING_METADATA_* pins to a live
 // config. The full env priority runs at load time (applyEnvPriority), but
 // the settings save path stores a freshly merged config that would silently

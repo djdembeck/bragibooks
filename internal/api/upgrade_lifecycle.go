@@ -2,8 +2,11 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,6 +30,10 @@ type mediaRecoveryBackup struct {
 	Original string
 	Dir      string
 	Path     string
+	// Identity is the stat snapshot of the retired candidate, re-checked
+	// before restore so a changed recovery copy is never moved back over
+	// live media.
+	Identity OutputFileIdentity
 }
 
 func upgradeCandidateRecoveryPath(jobID string, candidate candidateIdentity, index int) string {
@@ -52,26 +59,33 @@ func assignUpgradeRecoveryPaths(jobID string, action *upgradeJobAction) {
 	}
 }
 
-func backupUpgradeCandidate(candidate candidateIdentity) (*mediaRecoveryBackup, error) {
-	path := filepath.Clean(candidate.Path)
+func backupUpgradeCandidate(root string, candidate candidateIdentity) (*mediaRecoveryBackup, error) {
+	path, err := pinUpgradePath(root, candidate.Path)
+	if err != nil {
+		return nil, err
+	}
 	info, err := os.Lstat(path)
 	if err != nil {
-		return nil, fmt.Errorf("candidate %q is unavailable: %w", path, err)
+		return nil, fmt.Errorf("candidate %q is unavailable: %w", candidate.Path, err)
 	}
 	if !info.Mode().IsRegular() || !sameOutputIdentity(candidate.Identity, outputFileIdentity(info)) {
-		return nil, fmt.Errorf("candidate %q changed before it could be retired", path)
+		return nil, fmt.Errorf("candidate %q changed before it could be retired", candidate.Path)
 	}
-	if candidate.RecoveryPath == "" || filepath.Dir(filepath.Clean(candidate.RecoveryPath)) == filepath.Dir(filepath.Clean(candidate.Path)) {
-		return nil, fmt.Errorf("candidate %q has no valid job-scoped recovery path", path)
+	if candidate.RecoveryPath == "" || filepath.Dir(filepath.Clean(candidate.RecoveryPath)) == filepath.Dir(path) {
+		return nil, fmt.Errorf("candidate %q has no valid job-scoped recovery path", candidate.Path)
 	}
-	dir := filepath.Dir(filepath.Clean(candidate.RecoveryPath))
+	recoveryPath, err := pinUpgradePath(root, candidate.RecoveryPath)
+	if err != nil {
+		return nil, err
+	}
+	dir := filepath.Dir(recoveryPath)
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create recovery directory %q: %w", dir, err)
 	}
-	backup := &mediaRecoveryBackup{Original: path, Dir: dir, Path: filepath.Clean(candidate.RecoveryPath)}
+	backup := &mediaRecoveryBackup{Original: path, Dir: dir, Path: recoveryPath, Identity: candidate.Identity}
 	if err := os.Rename(path, backup.Path); err != nil {
 		_ = os.Remove(dir)
-		return nil, fmt.Errorf("move candidate %q into recovery: %w", path, err)
+		return nil, fmt.Errorf("move candidate %q into recovery: %w", candidate.Path, err)
 	}
 	moved, err := os.Lstat(backup.Path)
 	if err != nil || !moved.Mode().IsRegular() || !sameOutputIdentity(candidate.Identity, outputFileIdentity(moved)) {
@@ -79,40 +93,90 @@ func backupUpgradeCandidate(candidate candidateIdentity) (*mediaRecoveryBackup, 
 		if err != nil {
 			cause = err.Error()
 		}
+		// The rename succeeded but the moved file is not what the candidate
+		// recorded: restore the original path by rename (no hard links) when
+		// it is free; keep the recovery copy visible otherwise.
 		if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
-			if restoreErr := os.Link(backup.Path, path); restoreErr == nil {
-				if removeErr := os.Remove(backup.Path); removeErr == nil {
-					_ = os.Remove(dir)
-					return nil, fmt.Errorf("candidate %q changed while moving; original path restored", path)
-				} else {
-					return nil, fmt.Errorf("candidate %q changed while moving; path restored but recovery copy remains at %s: %v", path, backup.Path, removeErr)
-				}
-			} else {
-				return nil, fmt.Errorf("candidate %q changed while moving (%s); recoverable media remains at %s: %v", path, cause, backup.Path, restoreErr)
+			if err != nil {
+				return nil, fmt.Errorf("candidate %q changed while moving (%s); recoverable media remains at %s", candidate.Path, cause, backup.Path)
 			}
+			if restoreErr := restoreBackupNoReplace(backup, path, moved); restoreErr != nil {
+				return nil, fmt.Errorf("candidate %q changed while moving (%s); %v", candidate.Path, cause, restoreErr)
+			}
+			return nil, fmt.Errorf("candidate %q changed while moving; original path restored", candidate.Path)
 		}
-		return nil, fmt.Errorf("candidate %q changed while moving (%s); recoverable media remains at %s", path, cause, backup.Path)
+		return nil, fmt.Errorf("candidate %q changed while moving (%s); recoverable media remains at %s", candidate.Path, cause, backup.Path)
 	}
 	return backup, nil
+}
+
+// pinUpgradePath resolves path and refuses a symlink anywhere below its
+// configured root. The recovery directory is created inside the root, so a
+// renamed component would let an external writer redirect every lifecycle
+// operation (backup, restore, retire) to a file outside the authorized tree.
+func pinUpgradePath(root, path string) (string, error) {
+	root = filepath.Clean(root)
+	path = filepath.Clean(path)
+	if !filepath.IsAbs(root) || !filepath.IsAbs(path) {
+		return "", fmt.Errorf("path %q is not absolute", path)
+	}
+	if !outputPathContains(root, path) {
+		return "", fmt.Errorf("path %q is outside the configured output root %s", path, root)
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", fmt.Errorf("resolve output root %s: %w", root, err)
+	}
+	canonical := resolveOutputPath(path)
+	if !outputPathContains(resolvedRoot, canonical) {
+		return "", fmt.Errorf("path %q escapes output root %s through a symlink", path, root)
+	}
+	return canonical, nil
+}
+
+// restoreBackupNoReplace moves the recovery copy back to the original path
+// without following symlinks and without hard links, so a volume that
+// refuses link(2) can still restore prior media. An occupied or changed
+// destination is refused and the recovery copy is kept. The move is an
+// ATOMIC no-replace rename (renameNoReplace), not a check-then-rename: a
+// concurrent writer that creates the destination between the absence check
+// below and the move cannot have its file overwritten — the kernel refuses
+// the move and the recovery copy stays put.
+func restoreBackupNoReplace(backup *mediaRecoveryBackup, destination string, info os.FileInfo) error {
+	if _, err := os.Lstat(destination); err == nil {
+		return fmt.Errorf("cannot restore prior media to occupied path %s; recovery copy remains at %s", destination, backup.Path)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("cannot inspect restore path %s: %w; recovery copy remains at %s", destination, err, backup.Path)
+	}
+	if err := renameNoReplace(backup.Path, destination); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return fmt.Errorf("cannot restore prior media to occupied path %s; recovery copy remains at %s", destination, backup.Path)
+		}
+		return fmt.Errorf("restore prior media to %s: %w; recovery copy remains at %s", destination, err, backup.Path)
+	}
+	moved, err := os.Lstat(destination)
+	if err != nil || !moved.Mode().IsRegular() || !os.SameFile(info, moved) {
+		return fmt.Errorf("restored media at %s changed identity during restore; recovery copy is gone", destination)
+	}
+	if err := os.Remove(backup.Dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("prior media restored to %s but recovery directory remains at %s: %w", destination, backup.Dir, err)
+	}
+	return nil
 }
 
 func (b *mediaRecoveryBackup) restore() error {
 	if b == nil {
 		return nil
 	}
-	if _, err := os.Lstat(b.Original); err == nil {
-		return fmt.Errorf("cannot restore prior media to occupied path %s; recovery copy remains at %s", b.Original, b.Path)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("cannot inspect restore path %s: %w; recovery copy remains at %s", b.Original, err, b.Path)
+	info, err := os.Lstat(b.Path)
+	if err != nil {
+		return fmt.Errorf("cannot inspect recovery copy %s: %w; prior media was not restored", b.Path, err)
 	}
-	if err := os.Link(b.Path, b.Original); err != nil {
-		return fmt.Errorf("restore prior media to %s: %w; recovery copy remains at %s", b.Original, err, b.Path)
+	if !info.Mode().IsRegular() || !sameOutputIdentity(b.Identity, outputFileIdentity(info)) {
+		return fmt.Errorf("recovery copy %s no longer matches the retired candidate; prior media was not restored", b.Path)
 	}
-	if err := os.Remove(b.Path); err != nil {
-		return fmt.Errorf("prior media restored to %s but recovery copy remains at %s: %w", b.Original, b.Path, err)
-	}
-	if err := os.Remove(b.Dir); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("prior media restored to %s but recovery directory remains at %s: %w", b.Original, b.Dir, err)
+	if err := restoreBackupNoReplace(b, b.Original, info); err != nil {
+		return err
 	}
 	return nil
 }
@@ -218,7 +282,29 @@ func prepareUpgradeLifecycle(ctx context.Context, index *OutputIndexService, job
 		}
 		return nil, nil
 	}
-	return backupUpgradeCandidate(*action.Replace)
+	root, err := candidateOutputRoot(index, *action.Replace)
+	if err != nil {
+		return nil, err
+	}
+	return backupUpgradeCandidate(root, *action.Replace)
+}
+
+// candidateOutputRoot resolves the configured output root that authorizes a
+// lifecycle operation on candidate. A candidate without a pinned root falls
+// back to the index's current root lookup; an unresolvable root refuses the
+// operation instead of guessing (C23).
+func candidateOutputRoot(index *OutputIndexService, candidate candidateIdentity) (string, error) {
+	if candidate.OutputRoot != "" {
+		return candidate.OutputRoot, nil
+	}
+	if index == nil {
+		return "", fmt.Errorf("output index is unavailable to pin candidate %q", candidate.Path)
+	}
+	root := index.outputRootForPath(candidate.Path)
+	if root == "" {
+		return "", fmt.Errorf("candidate %q is outside every configured output root", candidate.Path)
+	}
+	return root, nil
 }
 
 func retireUpgradeCopies(ctx context.Context, index *OutputIndexService, action *upgradeJobAction) ([]*mediaRecoveryBackup, error) {
@@ -233,7 +319,11 @@ func retireUpgradeCopies(ctx context.Context, index *OutputIndexService, action 
 		if err := validateCandidateForJob(ctx, index, candidate); err != nil {
 			return backups, err
 		}
-		backup, err := backupUpgradeCandidate(candidate)
+		root, err := candidateOutputRoot(index, candidate)
+		if err != nil {
+			return backups, err
+		}
+		backup, err := backupUpgradeCandidate(root, candidate)
 		if err != nil {
 			return backups, err
 		}
@@ -288,9 +378,12 @@ func preserveProducedOutput(path, recoveryPath string) (string, error) {
 		}
 		return "", fmt.Errorf("inspect output recovery path %s: %w", recoveryPath, err)
 	}
-	if err := os.Rename(path, recoveryPath); err != nil {
+	if err := renameNoReplace(path, recoveryPath); err != nil {
 		if created {
 			_ = os.Remove(dir)
+		}
+		if errors.Is(err, fs.ErrExist) {
+			return "", fmt.Errorf("output recovery path %s is already occupied", recoveryPath)
 		}
 		return "", fmt.Errorf("move produced output to recovery path %s: %w", recoveryPath, err)
 	}
@@ -298,12 +391,36 @@ func preserveProducedOutput(path, recoveryPath string) (string, error) {
 }
 
 func rollbackUpgradeLifecycle(exact *mediaRecoveryBackup, retire []*mediaRecoveryBackup, destination string) error {
+	return rollbackUpgradeLifecycleWithEvidence(exact, retire, destination, "")
+}
+
+// publishedEvidence returns the durable publication evidence recorded on a
+// confirmed action: the path the engine published at, or "" when the job
+// never reached publication (C04).
+func publishedEvidence(action *upgradeJobAction) string {
+	if action == nil {
+		return ""
+	}
+	return action.PublishedOutput
+}
+
+// rollbackUpgradeLifecycleWithEvidence rolls back a confirmed media action.
+// published is the durable publication evidence for this job's output: the
+// destination occupant is only relocated to the recovery path when that
+// evidence identifies it as this job's output (C04). An unverified occupant
+// stays in place and is reported, so a rollback never moves a file the job
+// did not publish.
+func rollbackUpgradeLifecycleWithEvidence(exact *mediaRecoveryBackup, retire []*mediaRecoveryBackup, destination, published string) error {
 	failures := restoreUpgradeBackups(retire)
 	if exact != nil {
-		if preserved, err := preserveProducedOutput(destination, filepath.Join(exact.Dir, "new-output")); err != nil {
-			failures = append(failures, err.Error())
-		} else if preserved != "" {
-			failures = append(failures, "new output retained at "+preserved)
+		if published != "" && sameUpgradePath(destination, published) {
+			if preserved, err := preserveProducedOutput(destination, filepath.Join(exact.Dir, "new-output")); err != nil {
+				failures = append(failures, err.Error())
+			} else if preserved != "" {
+				failures = append(failures, "new output retained at "+preserved)
+			}
+		} else if info, err := os.Lstat(destination); err == nil && info.Mode().IsRegular() {
+			failures = append(failures, fmt.Sprintf("unverified file at %s was left in place; the job has no publishing record for it", destination))
 		}
 		if err := exact.restore(); err != nil {
 			failures = append(failures, err.Error())
@@ -315,6 +432,13 @@ func rollbackUpgradeLifecycle(exact *mediaRecoveryBackup, retire []*mediaRecover
 	return errors.New(strings.Join(failures, "; "))
 }
 
+// recoverUpgradeCandidate restores a retired candidate's prior media from its
+// job-scoped recovery copy. The verified recovery copy is the durable
+// evidence that this job's lifecycle ran, so the occupant at the candidate
+// path is relocated as the output that appeared after the backup; an
+// unverified occupant (no matching recovery copy) is never moved. Restore
+// uses rename, never a hard link, so a volume without hard-link support
+// still restores (C03, C11).
 func recoverUpgradeCandidate(jobID string, candidate candidateIdentity, index int, exact bool) (string, error) {
 	if candidate.RecoveryPath == "" {
 		info, err := os.Lstat(candidate.Path)
@@ -362,23 +486,28 @@ func recoverUpgradeCandidate(jobID string, candidate candidateIdentity, index in
 			}
 			return "", nil
 		}
+		// The recovery copy at backupPath was verified to match the
+		// candidate above: it is the durable evidence that this job's
+		// lifecycle ran, so the occupant at candidate.Path is the output
+		// that appeared after the backup. Relocate it (the normal-case
+		// backup restore) rather than leaving an unverified file in place.
 		newOutput := filepath.Join(dir, "new-output")
 		if _, err := os.Lstat(newOutput); err == nil {
 			return "", fmt.Errorf("cannot preserve output at %s because recovery path %s is occupied; prior media remains at %s", candidate.Path, newOutput, backupPath)
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return "", fmt.Errorf("inspect output recovery path %s: %w", newOutput, err)
 		}
-		if err := os.Rename(candidate.Path, newOutput); err != nil {
+		if err := renameNoReplace(candidate.Path, newOutput); err != nil {
+			if errors.Is(err, fs.ErrExist) {
+				return "", fmt.Errorf("cannot preserve output at %s because recovery path %s is occupied; prior media remains at %s", candidate.Path, newOutput, backupPath)
+			}
 			return "", fmt.Errorf("preserve output at %s: %w; prior media remains at %s", candidate.Path, err, backupPath)
 		}
 	} else if !errors.Is(originalErr, os.ErrNotExist) {
 		return "", fmt.Errorf("inspect restore path %s: %w; prior media remains at %s", candidate.Path, originalErr, backupPath)
 	}
-	if err := os.Link(backupPath, candidate.Path); err != nil {
-		return "", fmt.Errorf("restore prior media to %s: %w; recovery copy remains at %s", candidate.Path, err, backupPath)
-	}
-	if err := os.Remove(backupPath); err != nil {
-		return "", fmt.Errorf("prior media restored to %s but recovery copy remains at %s: %w", candidate.Path, backupPath, err)
+	if err := restoreBackupNoReplace(&mediaRecoveryBackup{Original: candidate.Path, Dir: dir, Path: backupPath, Identity: candidate.Identity}, candidate.Path, backupInfo); err != nil {
+		return "", err
 	}
 	if err := os.Remove(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
 		newOutput := filepath.Join(dir, "new-output")
@@ -477,12 +606,76 @@ func retireUpgradeJobBackups(jobID string, args *jobArgs) error {
 		if !info.Mode().IsRegular() || !sameOutputIdentity(candidate.Identity, outputFileIdentity(info)) {
 			return fmt.Errorf("retired media at %s no longer matches candidate %q; it was left untouched", candidate.RecoveryPath, candidate.Path)
 		}
-		backup := &mediaRecoveryBackup{Original: candidate.Path, Dir: filepath.Dir(candidate.RecoveryPath), Path: candidate.RecoveryPath}
+		backup := &mediaRecoveryBackup{Original: candidate.Path, Dir: filepath.Dir(candidate.RecoveryPath), Path: candidate.RecoveryPath, Identity: candidate.Identity}
 		if err := backup.retire(); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// reconcileRecoveredUpgradeArgs re-verifies the recovery provenance of a
+// job whose run was rolled back: the rollback can move the consumed input
+// back to its recorded location, so the pre-rollback MovedSource/
+// ArchivedInputs/ReprocessInput records may name a stale identity. Each
+// record is re-verified against the filesystem; a record that no longer
+// verifies is left untouched (the next reprocess fails closed, exactly as
+// before). ok reports whether any record was re-pointed. (C29)
+func reconcileRecoveredUpgradeArgs(args *jobArgs) (jobArgs, []string, bool) {
+	if args == nil {
+		return jobArgs{}, nil, false
+	}
+	reconciled := *args
+	changed := false
+	if args.MovedSource != nil {
+		if path, identity, err := verifyMovedSource(*args.MovedSource); err == nil {
+			reconciled.MovedSource = &movedSourceProvenance{Root: args.MovedSource.Root, Relative: args.MovedSource.Relative, Identity: identity}
+			reconciled.MovedSourcePath = path
+			changed = true
+		}
+	}
+	if args.ReprocessInput != nil {
+		if path, identity, err := verifyMovedSource(*args.ReprocessInput); err == nil {
+			reconciled.ReprocessInput = &movedSourceProvenance{Root: args.ReprocessInput.Root, Relative: args.ReprocessInput.Relative, Identity: identity}
+			changed = true
+			if len(args.SrcPaths) == 1 && filepath.Clean(path) != filepath.Clean(args.SrcPaths[0]) {
+				reconciled.SrcPaths = []string{path}
+			}
+		}
+	}
+	if args.ArchivedInputs != nil && len(args.ArchivedInputs.Inputs) == len(args.SrcPaths) {
+		inputs := append([]movedSourceProvenance(nil), args.ArchivedInputs.Inputs...)
+		paths := append([]string(nil), args.SrcPaths...)
+		recordChanged := false
+		for i, in := range args.ArchivedInputs.Inputs {
+			path, identity, err := verifyMovedSource(in)
+			if err != nil {
+				continue
+			}
+			inputs[i] = movedSourceProvenance{Root: in.Root, Relative: in.Relative, Identity: identity}
+			paths[i] = path
+			recordChanged = true
+		}
+		if recordChanged {
+			reconciled.ArchivedInputs = &archivedInputs{SourcePath: args.ArchivedInputs.SourcePath, Inputs: inputs}
+			reconciled.SrcPaths = paths
+			changed = true
+		}
+	}
+	return reconciled, reconciled.SrcPaths, changed
+}
+
+// recordCancelledOutput keeps the verified published output of a cancelled
+// job discoverable: the job row carries the path, so an operator or a later
+// recovery pass can find the media instead of it sitting at the destination
+// with no job artifact (C31).
+func recordCancelledOutput(db *sql.DB, jobID, path string) {
+	if db == nil || jobID == "" || path == "" {
+		return
+	}
+	if _, err := db.Exec("UPDATE processing_jobs SET output_file = ? WHERE id = ?", path, jobID); err != nil {
+		log.Printf("record cancelled job %s output %s: %v", jobID, path, err)
+	}
 }
 
 func finishUpgradeLifecycle(exact *mediaRecoveryBackup, retire []*mediaRecoveryBackup) []string {

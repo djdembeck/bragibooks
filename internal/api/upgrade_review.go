@@ -91,6 +91,11 @@ type candidateIdentity struct {
 	Exact        bool                      `json:"exact_destination,omitempty"`
 	Evidence     []OutputCandidateEvidence `json:"evidence,omitempty"`
 	RecoveryPath string                    `json:"recovery_path,omitempty"`
+	// OutputRoot is the configured output root the lifecycle operation is
+	// authorized against. It pins the candidate and its recovery path to
+	// one root so a renamed path component cannot redirect a backup,
+	// restore, or retire outside the authorized tree (C23).
+	OutputRoot string `json:"output_root,omitempty"`
 }
 
 type upgradeJobAction struct {
@@ -101,6 +106,11 @@ type upgradeJobAction struct {
 	OutputRecoveryPath string              `json:"output_recovery_path,omitempty"`
 	Replace            *candidateIdentity  `json:"replace,omitempty"`
 	Retire             []candidateIdentity `json:"retire,omitempty"`
+	// PublishedOutput is the durable publication evidence for this job's
+	// output: the path the engine published at, recorded after publication
+	// so a later recovery pass can identify the destination occupant as
+	// this job's output instead of leaving it unverified (C03, C31).
+	PublishedOutput string `json:"published_output,omitempty"`
 }
 
 type upgradeRequestBinding struct {
@@ -187,6 +197,12 @@ func sameRequestBinding(a, b upgradeRequestBinding) bool {
 	return a.Reprocess == b.Reprocess && a.OutputDir == b.OutputDir && a.PathFormat == b.PathFormat
 }
 
+// upgradeReviewMaxSessions bounds the retained review sessions so a long
+// uptime cannot accumulate unbounded per-session snapshots (C21). Expired
+// sessions are swept on every access; when the cap is still reached after
+// the sweep, the oldest non-busy session is evicted to make room.
+const upgradeReviewMaxSessions = 64
+
 func (h *Handler) storeUpgradeReview(state *upgradeReviewState) string {
 	token := uuid.NewString()
 	state.ExpiresAt = time.Now().Add(upgradeReviewTTL)
@@ -198,6 +214,21 @@ func (h *Handler) storeUpgradeReview(state *upgradeReviewState) string {
 	for oldToken, old := range h.upgradeReviews {
 		if now.After(old.ExpiresAt) && !old.busy {
 			delete(h.upgradeReviews, oldToken)
+		}
+	}
+	if len(h.upgradeReviews) >= upgradeReviewMaxSessions {
+		var oldestToken string
+		var oldestExpires time.Time
+		for oldToken, old := range h.upgradeReviews {
+			if old.busy {
+				continue
+			}
+			if oldestToken == "" || old.ExpiresAt.Before(oldestExpires) {
+				oldestToken, oldestExpires = oldToken, old.ExpiresAt
+			}
+		}
+		if oldestToken != "" {
+			delete(h.upgradeReviews, oldestToken)
 		}
 	}
 	h.upgradeReviews[token] = state
@@ -244,6 +275,14 @@ func (h *Handler) prepareUpgradeReview(ctx context.Context, scope upgradeReviewS
 		bookID int64
 		path   string
 	}, 0, len(items))
+	// One index snapshot for the whole batch: the rows are loaded and
+	// decoded once, and every book matches its query against the same
+	// snapshot instead of re-querying the index per book (C12).
+	snapshot, snapErr := index.loadIndexSnapshot(ctx)
+	if snapErr != nil {
+		return nil, nil, fmt.Errorf("load output index snapshot: %w", snapErr)
+	}
+	snapshotStatus := index.Status()
 	for itemIndex, originalItem := range items {
 		item := originalItem
 		itemOpts := runOpts
@@ -302,26 +341,80 @@ func (h *Handler) prepareUpgradeReview(ctx context.Context, scope upgradeReviewS
 		}
 		sourceMetadata, _ := loadSourceMetadataSnapshot(h.svc.DB, item.BookID)
 		appendCompleteSourceQueryValues(&query, sourceMetadata)
-		if _, err := index.ensureDestinationCandidate(ctx, destination); err != nil {
-			return nil, nil, fmt.Errorf("check planned destination for book %d: %w", item.BookID, err)
+		found := index.matchCandidates(snapshot, query)
+		// The per-run destination may sit outside the configured roots
+		// (an explicit reprocess output_dir override, a profile root that
+		// is not indexed). That is a direct collision the operator must
+		// resolve, not a request error: it makes this book's library
+		// coverage incomplete and disables separate-copy retirement for
+		// it, while keep-both and skip stay reachable (C14).
+		coverage := upgradeCoverage(snapshotStatus)
+		if !outputDestinationCovered(destination, snapshotStatus.Roots) {
+			coverage.Complete = false
+			coverage.State = "incomplete"
+			coverage.Message = appendOutputDetail(coverage.Message, "The planned destination is outside the indexed output roots.")
 		}
-		found, err := index.FindCandidates(ctx, query)
-		if err != nil {
-			return nil, nil, fmt.Errorf("find candidates for book %d: %w", item.BookID, err)
-		}
-		coverage := upgradeCoverage(found.Status)
 		coverageParts = append(coverageParts, coverage)
 		bookState := &upgradeReviewBookState{
 			BookID: item.BookID, Destination: destination, Coverage: coverage,
 			Candidates: make(map[string]candidateIdentity, len(found.Candidates)),
 		}
+		// A destination occupant must never hide behind a stale or
+		// incomplete scan: point-index it so the review sees the real file
+		// (C18). A symlink or non-regular occupant is refused for
+		// replacement (C24), and an out-of-root destination is a direct
+		// collision (C14); neither error aborts the review, so the
+		// operator can choose another filename, keep both, or skip.
+		occupant, occupantErr := index.ensureDestinationCandidate(ctx, destination)
+		if occupantErr != nil {
+			coverage.Complete = false
+			coverage.State = "incomplete"
+			coverage.Message = appendOutputDetail(coverage.Message, occupantErr.Error())
+		}
+		if occupant != nil {
+			// Point-indexing a destination invalidates root coverage; the
+			// pre-point-index snapshot status would report the stale
+			// complete state, so re-read after the point index.
+			coverage = upgradeCoverage(index.Status())
+			if !outputDestinationCovered(destination, snapshotStatus.Roots) {
+				coverage.Complete = false
+				coverage.State = "incomplete"
+				coverage.Message = appendOutputDetail(coverage.Message, "The planned destination is outside the indexed output roots.")
+			}
+			if occupantErr != nil {
+				coverage.Complete = false
+				coverage.State = "incomplete"
+				coverage.Message = appendOutputDetail(coverage.Message, occupantErr.Error())
+			}
+			coverageParts[len(coverageParts)-1] = coverage
+		}
+		bookState.Coverage = coverage
+		if occupant != nil {
+			// The snapshot already carries the indexed row for this path;
+			// only append the point-indexed view when the batch snapshot
+			// does not already show it (C18 dedupe).
+			duplicate := false
+			for _, existing := range found.Candidates {
+				if sameUpgradePath(existing.Path, occupant.Path) {
+					duplicate = true
+					break
+				}
+			}
+			if !duplicate {
+				found.Candidates = append(found.Candidates, *occupant)
+			}
+		}
 		reviewCandidates := make([]UpgradeReviewCandidate, 0, len(found.Candidates))
 		for _, candidate := range found.Candidates {
 			exact := hasOutputEvidence(candidate.Evidence, "destination_path")
+			if !exact {
+				exact = sameUpgradePath(candidate.Path, destination)
+			}
 			identity := candidateIdentity{
 				ID: candidate.ID, Path: candidate.Path, Root: candidate.Root,
 				Identity: candidate.Identity, Exact: exact,
-				Evidence: append([]OutputCandidateEvidence(nil), candidate.Evidence...),
+				Evidence:   append([]OutputCandidateEvidence(nil), candidate.Evidence...),
+				OutputRoot: index.outputRootForPath(candidate.Path),
 			}
 			bookState.Candidates[candidate.ID] = identity
 			reviewCandidates = append(reviewCandidates, upgradeCandidateView(candidate, exact))
@@ -798,12 +891,64 @@ func (h *Handler) confirmProcessing(w http.ResponseWriter, r *http.Request, req 
 		Items: func(state *upgradeReviewState) ([]queueBatchItem, int, string) {
 			items, status, message := collectUpgradeInputs(req)
 			if status != 0 {
-				return items, status, message
+				// A source that stopped yielding audio (the run moved the
+				// files to the completed directory) is not a 400 here: the
+				// same fallback StartProcessing applies resolves the
+				// verified archived inputs, so the confirmation accepts the
+				// missing source exactly like the queue request (C13).
+				if fallback, fbStatus, _ := h.confirmFallbackInputs(r, req); fbStatus == 0 {
+					items = fallback
+				} else {
+					return items, status, message
+				}
 			}
 			return mergeArchivedReviewItems(req, items, state), 0, ""
 		},
 		BatchID: uuid.NewString(),
 	})
+}
+
+// confirmFallbackInputs applies the StartProcessing queued-fallback policy
+// to a confirmation request whose source paths no longer hold audio: each
+// book whose source is absent or empty resolves its verified archived
+// inputs from the completed directory, exactly as the queue pre-pass does.
+// The result is the FULL batch — every requested book, archived inputs for
+// the books whose source vanished, the current source scan for the others —
+// so a confirmation never queues a partial batch (C13 whole-batch rule).
+func (h *Handler) confirmFallbackInputs(r *http.Request, req StartProcessingRequest) ([]queueBatchItem, int, string) {
+	queueQue := h.svc.ProcessingSvc.proc.QueueSnapshot()
+	items := make([]queueBatchItem, 0, len(req.BookIDs))
+	for i, bookID := range req.BookIDs {
+		if bookID <= 0 {
+			continue
+		}
+		srcDir := req.SrcDirs[i%len(req.SrcDirs)]
+		inputPaths, readErr := sourceAudioPaths(srcDir)
+		if len(inputPaths) == 0 && (readErr == nil || errors.Is(readErr, os.ErrNotExist)) {
+			// The source stopped yielding audio (the run moved the files
+			// into the completed directory): resolve the book's verified
+			// archived inputs, exactly as the queue pre-pass does. A book
+			// that resolves from neither its source nor the archive is a
+			// whole-batch failure, never a silent book drop.
+			if resolved, record, ok := h.queuedFallbackInputs(r.Context(), bookID, srcDir, queueQue.CompletedDir); ok {
+				inputPaths = resolved
+				items = append(items, queueBatchItem{BookID: bookID, SrcPaths: resolved, Source: srcDir, ArchivedInputs: record})
+			} else if readErr != nil {
+				return nil, http.StatusBadRequest, fmt.Sprintf("cannot read src_dir %s: %v", srcDir, readErr)
+			} else {
+				return nil, http.StatusBadRequest, fmt.Sprintf("no audio files found in %s: the directory contains no .mp3, .m4a, or .m4b files", srcDir)
+			}
+			continue
+		}
+		if readErr != nil {
+			return nil, http.StatusBadRequest, fmt.Sprintf("cannot read src_dir %s: %v", srcDir, readErr)
+		}
+		if unsupported := firstUnsupportedMergePath(inputPaths); unsupported != "" {
+			return nil, http.StatusBadRequest, fmt.Sprintf("unsupported input format %q: m4b-merge accepts .mp3, .m4a, .m4b only", unsupported)
+		}
+		items = append(items, queueBatchItem{BookID: bookID, SrcPaths: inputPaths, Source: srcDir})
+	}
+	return items, 0, ""
 }
 
 func (h *Handler) confirmReprocess(w http.ResponseWriter, r *http.Request, req StartReprocessRequest) {
@@ -989,6 +1134,14 @@ func (h *Handler) confirmUpgradeReview(w http.ResponseWriter, r *http.Request, c
 				writeError(w, http.StatusBadGateway, "refresh existing-media review: "+err.Error())
 				return
 			}
+			// Indexing can be disabled between preparations: the refreshed
+			// state is then nil and storeUpgradeReview would dereference
+			// it (C06). Refuse with the same refresh path as the first
+			// preparation instead.
+			if freshState == nil || freshReview == nil {
+				writeError(w, http.StatusConflict, "output review is no longer available; start processing again")
+				return
+			}
 		}
 		h.returnFreshUpgradeReview(w, c.Token, state, freshState, freshReview)
 		completed = true
@@ -1108,13 +1261,22 @@ func (h *Handler) confirmNamedUpgradeOutputs(ctx context.Context, state *upgrade
 	if count == 0 {
 		return nil, nil
 	}
+	// A book accepting its own prefilled suggested keep-both name must not
+	// conflict with the reservation that same suggestion created (C01):
+	// collect the reserved paths per owner first, then exclude the naming
+	// book's own prefilled keep-both path when checking its named decision.
+	// Collisions with other books' paths, destinations, batch inputs, and
+	// existing on-disk files still reject.
 	reserved := make(map[string]bool, len(state.Destinations)+len(batchInputs)+count)
+	ownerKeepBoth := make(map[string]int64, len(state.ReviewBooks))
 	for _, path := range state.Destinations {
 		reserved[upgradePathKey(path)] = true
 	}
-	for _, book := range state.ReviewBooks {
+	for id, book := range state.ReviewBooks {
 		if book.KeepBothPath != "" {
-			reserved[upgradePathKey(book.KeepBothPath)] = true
+			key := upgradePathKey(book.KeepBothPath)
+			reserved[key] = true
+			ownerKeepBoth[key] = id
 		}
 	}
 	for _, path := range batchInputs {
@@ -1122,7 +1284,9 @@ func (h *Handler) confirmNamedUpgradeOutputs(ctx context.Context, state *upgrade
 	}
 	for id, decision := range decisions {
 		if decision.KeepBoth && decision.KeepBothName == nil {
-			reserved[upgradePathKey(state.ReviewBooks[id].KeepBothPath)] = true
+			if book := state.ReviewBooks[id]; book != nil && book.KeepBothPath != "" {
+				reserved[upgradePathKey(book.KeepBothPath)] = true
+			}
 		}
 	}
 	outputs := make(map[int64]namedUpgradeOutput, count)
@@ -1158,7 +1322,10 @@ func (h *Handler) confirmNamedUpgradeOutputs(ctx context.Context, state *upgrade
 			return nil, &upgradeConfirmError{http.StatusBadRequest, err.Error()}
 		}
 		key := upgradePathKey(output.path)
-		if reserved[key] {
+		// The book's own prefilled keep-both suggestion is not a conflict
+		// for its own named decision (C01); another book's reservation,
+		// destination, input, or an on-disk file still is.
+		if reserved[key] && ownerKeepBoth[key] != item.BookID {
 			return nil, &upgradeConfirmError{http.StatusConflict, fmt.Sprintf("The output name %q is already assigned. Choose another name.", filepath.Base(output.path))}
 		}
 		if _, err := os.Lstat(output.path); err == nil {
@@ -1178,6 +1345,24 @@ func validateUpgradeDecisions(state *upgradeReviewState, decisions []UpgradeDeci
 	}
 	byBook := make(map[int64]UpgradeDecision, len(decisions))
 	usedAcrossBooks := make(map[string]int64)
+	// Protected destinations: a Skip decision keeps the book's exact-
+	// destination candidate in place, so no other book may retire that
+	// path (C07). Collected in a first pass so the check does not depend
+	// on decision order. A Keep-both book replaces its exact candidate by
+	// design and is not a protection; its KeepBothPath reservation is
+	// checked separately.
+	protectedDestinations := make(map[string]int64, len(decisions))
+	for _, decision := range decisions {
+		book := state.ReviewBooks[decision.BookID]
+		if book == nil || decision.Queue == nil || *decision.Queue {
+			continue
+		}
+		for _, candidate := range book.Candidates {
+			if candidate.Exact {
+				protectedDestinations[upgradePathKey(candidate.Path)] = decision.BookID
+			}
+		}
+	}
 	for _, decision := range decisions {
 		if _, exists := byBook[decision.BookID]; exists {
 			return fmt.Errorf("duplicate upgrade decision for book %d", decision.BookID)
@@ -1261,6 +1446,13 @@ func validateUpgradeDecisions(state *upgradeReviewState, decisions []UpgradeDeci
 			}
 			if priorBook, exists := usedAcrossBooks[id]; exists {
 				return fmt.Errorf("candidate %q was selected for books %d and %d", id, priorBook, decision.BookID)
+			}
+			// A retirement must not destroy a path another book's decision
+			// protects: a Skip or Keep-both choice keeps its exact-
+			// destination candidate in place, so retiring that same path
+			// here would retire media the other book relies on (C07).
+			if protectedBook, exists := protectedDestinations[upgradePathKey(candidate.Path)]; exists {
+				return fmt.Errorf("cannot retire %q: book %d keeps it in place", candidate.Path, protectedBook)
 			}
 			used[id] = true
 			usedAcrossBooks[id] = decision.BookID

@@ -67,6 +67,15 @@
 	let outputIndexRefreshing = $state(false);
 	let outputIndexRefreshError = $state<string | null>(null);
 	let outputIndexSaved = $state<boolean | null>(null);
+	// Generation counter for output-index status requests (C25). Every
+	// consumer that applies a status response tags its dispatch with this
+	// counter and applies the response only while its tag is still the
+	// latest dispatched. An older response — a save-triggered read resolving
+	// after a newer Refresh or effect read — must not clobber the
+	// queued/running state the newer request owns, which would strand
+	// outputIndexRefreshing true and leave Refresh disabled. Plain (not
+	// $state): reading it must not re-run the $effects that use it.
+	let outputIndexRequestGen = 0;
 
 	const pickerTitles: Record<PathField, string> = {
 		input_dir: 'Choose input directory',
@@ -263,12 +272,19 @@
 
 	// Read output-index coverage only after the preference is saved. Queue
 	// needs a fresh scan state before it can trust a missing candidate.
+	// The read is tagged with the request generation (C25): a response that
+	// resolves AFTER a newer Refresh or save read started is older than the
+	// in-flight request, and applying it would overwrite the queued/running
+	// state with a pre-refresh terminal — stranding outputIndexRefreshing
+	// true and leaving Refresh disabled.
 	$effect(() => {
 		if (!settings?.output_indexing_enabled || outputIndexSaved !== true) return;
 		let cancelled = false;
+		const gen = ++outputIndexRequestGen;
 		void get<OutputIndexStatus>('/output-index')
 			.then((status) => {
-				if (!cancelled && !outputIndexRefreshing) outputIndexStatus = status;
+				if (cancelled || gen !== outputIndexRequestGen) return;
+				if (!outputIndexRefreshing) outputIndexStatus = status;
 			})
 			.catch(() => {});
 		return () => {
@@ -320,12 +336,36 @@
 		}
 	}
 
+	// Fetch the output-index coverage state and apply it only while this
+	// request is still the latest dispatched generation. The save-triggered
+	// read uses this: an older response (resolving after a newer Refresh or
+	// effect read) must not clobber the queued/running state the newer
+	// request owns, which would strand outputIndexRefreshing true and leave
+	// Refresh disabled (C25).
+	async function requestOutputIndexStatus() {
+		const gen = ++outputIndexRequestGen;
+		try {
+			const status = await get<OutputIndexStatus>('/output-index');
+			if (gen !== outputIndexRequestGen) return;
+			outputIndexStatus = status;
+			if (!['queued', 'running'].includes(status.status)) outputIndexRefreshing = false;
+		} catch {
+			// A failed read leaves the last known state and the refresh
+			// flag untouched.
+		}
+	}
+
 	async function refreshOutputIndex() {
 		if (!settings?.output_indexing_enabled || outputIndexSaved !== true) return;
 		outputIndexRefreshError = null;
 		outputIndexRefreshing = true;
+		// Tag the refresh FIRST: the POST bumps the server generation, so
+		// the guard must reject any status response dispatched before this
+		// click from applying over it.
+		const gen = ++outputIndexRequestGen;
 		try {
 			const status = await post<OutputIndexStatus>('/output-index/refresh', {});
+			if (gen !== outputIndexRequestGen) return;
 			if (status) {
 				outputIndexStatus = status;
 				if (!['queued', 'running'].includes(status.status)) outputIndexRefreshing = false;
@@ -635,9 +675,11 @@
 			indexingSaved = (updated ?? settings).indexing_enabled === true;
 			outputIndexSaved = (updated ?? settings).output_indexing_enabled === true;
 			if (outputIndexSaved) {
-				void get<OutputIndexStatus>('/output-index')
-					.then((status) => (outputIndexStatus = status))
-					.catch(() => {});
+				// Under the request-generation guard (C25): this read can
+				// resolve after a newer Refresh started, and the guard
+				// rejects the stale response instead of clobbering the
+				// queued/running state the newer request owns.
+				void requestOutputIndexStatus();
 			}
 			const binary = (updated ?? settings).m4b_merge_binary;
 			// A swap is detectable only against the last SERVER-CONFIRMED

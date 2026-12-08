@@ -2063,7 +2063,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		}
 	}
 	if state != nil && state.jobCtx != nil && state.jobCtx.Err() != nil {
-		if err := rollbackUpgradeLifecycle(exactBackup, nil, upgradeDestination(args.Upgrade)); err != nil {
+		if err := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade)); err != nil {
 			log.Printf("restore confirmed media for cancelled job %s: %v", job.ID, err)
 		}
 		requestUpgradeScan()
@@ -2094,14 +2094,14 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 			if result != nil {
 				stdout = result.Stderr
 			}
-			if rollbackErr := rollbackUpgradeLifecycle(exactBackup, nil, upgradeDestination(args.Upgrade)); rollbackErr != nil {
+			if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade)); rollbackErr != nil {
 				stdout = strings.TrimRight(stdout, "\n") + "\n\nMedia recovery: " + rollbackErr.Error()
 			}
 			requestUpgradeScan()
 			s.finalizeCancelled(job, stdout)
 			return
 		}
-		if rollbackErr := rollbackUpgradeLifecycle(exactBackup, nil, upgradeDestination(args.Upgrade)); rollbackErr != nil {
+		if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade)); rollbackErr != nil {
 			err = fmt.Errorf("%w; media recovery: %v", err, rollbackErr)
 		}
 		requestUpgradeScan()
@@ -2130,7 +2130,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 	}
 	if state != nil && state.jobCtx != nil && state.jobCtx.Err() != nil && exactBackup != nil {
 		stdout := result.Stderr
-		if rollbackErr := rollbackUpgradeLifecycle(exactBackup, nil, upgradeDestination(args.Upgrade)); rollbackErr != nil {
+		if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade)); rollbackErr != nil {
 			stdout = strings.TrimRight(stdout, "\n") + "\n\nMedia recovery: " + rollbackErr.Error()
 		}
 		requestUpgradeScan()
@@ -2148,6 +2148,12 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		args.MovedSource = &movedSourceProvenance{
 			Root: result.MovedSourceRoot, Relative: result.MovedSourceRelative, Identity: result.MovedSourceIdentity,
 		}
+	}
+	// Publication evidence for the confirmed action: the engine published
+	// at outputFile. Recorded on the action so a later cancel/recovery can
+	// identify the destination occupant as this job's output (C03, C31).
+	if args.Upgrade != nil && outputFile != "" {
+		args.Upgrade.PublishedOutput = outputFile
 	}
 	if args.Upgrade != nil && !sameUpgradePath(outputFile, args.Upgrade.DestinationPath) {
 		recovery, recoveryErr := preserveProducedOutput(outputFile, args.Upgrade.OutputRecoveryPath)
@@ -2196,8 +2202,16 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 	}
 	if state != nil && state.jobCtx != nil && state.jobCtx.Err() != nil && (exactBackup != nil || len(retiredBackups) > 0) {
 		stdout := result.Stderr
-		if rollbackErr := rollbackUpgradeLifecycle(exactBackup, retiredBackups, upgradeDestination(args.Upgrade)); rollbackErr != nil {
+		if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, retiredBackups, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade)); rollbackErr != nil {
 			stdout = strings.TrimRight(stdout, "\n") + "\n\nMedia recovery: " + rollbackErr.Error()
+		}
+		// A retire-only job publishes at its destination with no exact
+		// backup to restore: the published file stays there, so record the
+		// verified output on the cancelled job instead of leaving the media
+		// with no job artifact (C31).
+		if exactBackup == nil && len(retiredBackups) > 0 && args.Upgrade != nil && args.Upgrade.PublishedOutput != "" {
+			recordCancelledOutput(s.db, job.ID, args.Upgrade.PublishedOutput)
+			stdout = strings.TrimRight(stdout, "\n") + "\n\nPublished output retained at " + args.Upgrade.PublishedOutput
 		}
 		requestUpgradeScan()
 		s.finalizeCancelled(job, stdout)
@@ -2291,10 +2305,36 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 			_ = tx.Rollback()
 		}
 		persistErr := fmt.Errorf("persist completed job: %v", txErr)
-		if rollbackErr := rollbackUpgradeLifecycle(exactBackup, retiredBackups, upgradeDestination(args.Upgrade)); rollbackErr != nil {
+		rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, retiredBackups, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade))
+		if rollbackErr != nil {
 			persistErr = fmt.Errorf("%w; media recovery: %v", persistErr, rollbackErr)
 		}
+		// The success transaction failed but the engine already published:
+		// keep the verified output discoverable on the failed job so the
+		// media is not left at the destination with no job artifact (C31).
+		// A rollback that restored prior media over the destination owns the
+		// destination again; only a retire-only rollback leaves the published
+		// output in place.
+		if args.Upgrade != nil && args.Upgrade.PublishedOutput != "" && outputFile != "" && exactBackup == nil && rollbackErr == nil {
+			recordCancelledOutput(s.db, job.ID, outputFile)
+		}
 		requestUpgradeScan()
+		// The rollback may have moved the consumed input back (restore of a
+		// retired candidate or the exact prior file). The recovery record
+		// serialized before the rollback then names a stale identity and
+		// the next reprocess fails closed: re-verify and re-serialize the
+		// recovery provenance AFTER the rollback so the record matches the
+		// restored state (C29).
+		if rollbackErr == nil && args.Upgrade != nil {
+			if reconciled, paths, ok := reconcileRecoveredUpgradeArgs(&args); ok {
+				args = reconciled
+				args.SrcPaths = paths
+				if reSerialized, err := json.Marshal(args); err == nil {
+					argsJSON = reSerialized
+					argsJSONErr = nil
+				}
+			}
+		}
 		recoveryPath := ""
 		if args.MovedSource != nil {
 			recoveryPath = filepath.Join(args.MovedSource.Root, args.MovedSource.Relative)

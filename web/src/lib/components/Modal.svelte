@@ -17,7 +17,11 @@
 		// dismissal for now (a deletion in flight), the X must not look
 		// live. Escape stays gated by beforeClose.
 		closeDisabled = false,
-		closeHint
+		closeHint,
+		// Optional cleanup hook: called on EVERY dismissal path (Escape,
+		// backdrop, X button) after the dialog closes, so a caller's review
+		// state is cleared no matter how the dialog was dismissed (C20).
+		onClose
 	}: {
 		open?: boolean;
 		title?: string;
@@ -27,6 +31,7 @@
 		beforeClose?: () => boolean;
 		closeDisabled?: boolean;
 		closeHint?: string;
+		onClose?: () => void;
 	} = $props();
 
 	// One id per dialog instance: two dialogs can be mounted on one page,
@@ -52,11 +57,12 @@
 		}
 	});
 
-	function onClose() {
+	function closeDialog() {
 		// Native close events are queued: an earlier close can arrive after
 		// the caller has reopened this dialog (for example, a deletion retry).
 		if (dialog?.open) return;
 		open = false;
+		if (onClose) onClose();
 	}
 
 	function onPointerDown(e: PointerEvent) {
@@ -135,7 +141,7 @@
 	bind:this={dialog}
 	aria-labelledby={title ? titleId : undefined}
 	class={`w-[calc(100%-2rem)] ${wide ? 'max-w-5xl' : 'max-w-lg'} rounded-[var(--radius-md)] border border-[var(--border-strong)] bg-[var(--bg-panel)] p-0 text-[var(--text)] shadow-2xl backdrop:bg-[var(--enamel)]/50`}
-	onclose={onClose}
+	onclose={closeDialog}
 	onkeydown={onKeydown}
 	oncancel={onCancel}
 	onpointerdown={onPointerDown}

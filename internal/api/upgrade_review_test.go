@@ -1080,7 +1080,7 @@ func TestUpgradeReplacementRecoversAfterServiceRestart(t *testing.T) {
 	if err := json.Unmarshal([]byte(stored), &args); err != nil || args.Upgrade == nil || args.Upgrade.Replace == nil || args.Upgrade.Replace.RecoveryPath == "" {
 		t.Fatalf("job recovery mapping = %+v (decode %v)", args.Upgrade, err)
 	}
-	if _, err := backupUpgradeCandidate(*args.Upgrade.Replace); err != nil {
+	if _, err := backupUpgradeCandidate(fx.index.outputRootForPath(args.Upgrade.Replace.Path), *args.Upgrade.Replace); err != nil {
 		t.Fatalf("simulate crash after exact backup: %v", err)
 	}
 	if err := os.WriteFile(fx.exact, []byte("new output before crash"), 0o644); err != nil {

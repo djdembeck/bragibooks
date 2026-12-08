@@ -37,6 +37,15 @@ const (
 var (
 	ErrOutputCandidateChanged  = errors.New("output candidate changed since indexing")
 	ErrOutputCandidateNotFound = errors.New("output candidate is no longer indexed")
+
+	// errUnreplaceableDestination marks a planned destination whose
+	// occupant is a symlink or a non-regular file: the review stays
+	// reachable, but the occupant can never be replaced (C24).
+	errUnreplaceableDestination = errors.New("planned destination exists but is not a regular media file")
+	// errDestinationOutsideRoots marks a planned destination no configured
+	// output root covers: it is a direct collision the operator must
+	// resolve, not a request error (C14).
+	errDestinationOutsideRoots = errors.New("planned destination is outside configured output roots")
 )
 
 // OutputIndexQuery names the incoming book metadata and exact destination
@@ -153,6 +162,11 @@ type OutputIndexService struct {
 	db      *sql.DB
 	cfg     *config.ConfigManager
 	ffprobe string
+
+	// shutdownCtx is the worker's cancellation context, captured by Run.
+	// Gate acquisitions observe it so a shutdown cannot block behind an
+	// encode that holds the media action gate (C32).
+	shutdownCtx context.Context
 
 	mu              sync.Mutex
 	mediaActionGate sync.RWMutex
@@ -298,42 +312,108 @@ func (s *OutputIndexService) Status() OutputIndexStatus {
 	return status
 }
 
+// acquireMediaActionGate takes the exclusive media action gate while
+// observing shutdown cancellation: once the worker context is done, the
+// acquisition stops waiting so a shutdown join stays bounded even when an
+// encode holds the gate for hours (C32). The returned release is nil when
+// the acquisition was cancelled.
+func (s *OutputIndexService) acquireMediaActionGate() (func(), bool) {
+	ctx := s.shutdownCtx
+	if ctx == nil {
+		s.mediaActionGate.Lock()
+		return s.mediaActionGate.Unlock, true
+	}
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	acquired := make(chan struct{})
+	go func() {
+		s.mediaActionGate.Lock()
+		close(acquired)
+	}()
+	select {
+	case <-acquired:
+		return s.mediaActionGate.Unlock, true
+	case <-ctx.Done():
+		// The lock may still be granted after cancellation; drain it so
+		// the gate is never left held by an abandoned acquisition.
+		go func() { <-acquired; s.mediaActionGate.Unlock() }()
+		return nil, false
+	}
+}
+
 func (s *OutputIndexService) BeginMediaAction() func() {
-	s.mediaActionGate.Lock()
-	return s.mediaActionGate.Unlock
+	release, ok := s.acquireMediaActionGate()
+	if !ok {
+		return func() {}
+	}
+	return release
 }
 
 // BeginCompleteMediaAction holds the output tree's coverage generation stable
 // for one destructive media operation. A queued refresh takes the exclusive
 // side before publishing queued coverage, so no retirement can start while a
 // scan is already pending or begin midway through the operation.
+//
+// The running/queued verdict is re-read under the gate after acquisition
+// (C08): a scan releases the gate before its terminal status write lands,
+// so a stale flag read at acquisition time must not fail the waiting
+// retirement job. One bounded re-check lets a scan that settled in the
+// window clear the flags; a verdict that is still stale after the re-check
+// refuses, so a genuinely running scan never proceeds.
 func (s *OutputIndexService) BeginCompleteMediaAction() (func(), OutputIndexStatus, bool) {
-	s.mediaActionGate.Lock()
-	s.mu.Lock()
-	pending := s.queued || s.running
-	s.mu.Unlock()
-	status := s.Status()
-	if pending && status.Status == "complete" {
-		s.mu.Lock()
-		running := s.running
-		s.mu.Unlock()
-		if running {
-			status.Status = "running"
-		} else {
-			status.Status = "queued"
-		}
-		status.Detail = "An output scan is pending."
+	release, ok := s.acquireMediaActionGate()
+	if !ok {
+		return nil, s.Status(), false
 	}
-	if pending || status.Status != "complete" {
-		s.mediaActionGate.Unlock()
+	if running, queued := s.scanPendingFlags(); running || queued {
+		if running, queued = s.recheckScanPendingFlags(); running || queued {
+			release()
+			status := s.Status()
+			if running {
+				status.Status = "running"
+			} else {
+				status.Status = "queued"
+			}
+			status.Detail = "An output scan is pending."
+			return nil, status, false
+		}
+	}
+	status := s.Status()
+	if status.Status != "complete" {
+		release()
 		return nil, status, false
 	}
-	return s.mediaActionGate.Unlock, status, true
+	return release, status, true
+}
+
+// scanPendingFlags reports whether a scan is queued or running under s.mu.
+func (s *OutputIndexService) scanPendingFlags() (running, queued bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.running, s.queued
+}
+
+// recheckScanPendingFlags re-reads the pending flags after a short bounded
+// wait. The flags are only cleared by the scan worker itself, so a settled
+// worker clears them and the waiting retirement proceeds; a timeout keeps
+// the stale verdict fail-closed.
+func (s *OutputIndexService) recheckScanPendingFlags() (running, queued bool) {
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		running, queued = s.scanPendingFlags()
+		if !running && !queued {
+			return false, false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return s.scanPendingFlags()
 }
 
 // Run is the single scanner worker. Its context cancels directory walking
 // and bounded ffprobe subprocesses; Wait joins the worker before DB shutdown.
 func (s *OutputIndexService) Run(ctx context.Context) {
+	s.shutdownCtx = ctx
 	defer close(s.done)
 	for {
 		select {
@@ -344,13 +424,20 @@ func (s *OutputIndexService) Run(ctx context.Context) {
 			s.failPendingOutputRoots("scan interrupted")
 			return
 		case <-s.req:
-			roots, err := s.configuredRoots()
+			// Consume the queued flag and capture the generation under
+			// s.mu BEFORE resolving roots (C27): a profile refresh that
+			// lands during root resolution sees the cleared flag, queues
+			// a fresh generation, and its signal is not dropped against
+			// a stale queued flag that would leave its root unscanned.
 			s.mu.Lock()
 			s.queued = false
+			generation := s.generation
 			s.running = true
+			s.mu.Unlock()
+			roots, err := s.configuredRoots()
+			s.mu.Lock()
 			rootSet := outputRootSetKey(roots)
 			s.activeRootSet = rootSet
-			generation := s.generation
 			s.mu.Unlock()
 			if err != nil {
 				log.Printf("output index: resolve roots: %v", err)
@@ -400,6 +487,11 @@ func (s *OutputIndexService) FindCandidates(ctx context.Context, query OutputInd
 	if len(roots) == 0 {
 		return result, nil
 	}
+	// Invariant resolution runs ONCE per query, not per row: the
+	// destination comparison paths and the normalized query values never
+	// change inside the row loop (C12).
+	comparable := comparableDestinationPaths(query.DestinationPath)
+	normalized := normalizeQueryIdentityValues(query)
 	rows, err := s.db.QueryContext(ctx,
 		fmt.Sprintf(`SELECT candidate_id, root, path, size, modtime, file_identity, payload FROM output_index WHERE root IN (%s) ORDER BY path`, placeholders(len(roots))),
 		toArgs(roots)...,
@@ -430,7 +522,7 @@ func (s *OutputIndexService) FindCandidates(ctx context.Context, query OutputInd
 			seenRoots[row.Root] = true
 		}
 		candidate := outputCandidateFromRow(row, metadataPtr)
-		evidence := outputCandidateEvidence(query, candidate, metadataPtr)
+		evidence := outputCandidateEvidenceWith(query, candidate, metadataPtr, comparable, normalized)
 		if len(evidence) == 0 {
 			continue
 		}
@@ -463,19 +555,123 @@ func (s *OutputIndexService) FindCandidates(ctx context.Context, query OutputInd
 	return result, nil
 }
 
+// outputIndexSnapshot is one batch's read of the indexed rows: loaded and
+// decoded once, then matched against every book's query so a batch does not
+// re-load and re-decode the whole table per book (C12). The decoded
+// metadata and candidate view are kept per row so matching never re-parses
+// or re-compacts the payload.
+type outputIndexSnapshot struct {
+	rows []outputIndexSnapshotRow
+}
+
+type outputIndexSnapshotRow struct {
+	row       outputIndexRow
+	metadata  *audio.SourceMetadata
+	candidate OutputCandidate
+}
+
+// loadIndexSnapshot reads every indexed row once for the caller's batch,
+// decoding each payload a single time.
+func (s *OutputIndexService) loadIndexSnapshot(ctx context.Context) (*outputIndexSnapshot, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT candidate_id, root, path, size, modtime, file_identity, payload FROM output_index ORDER BY path`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query output index: %w", err)
+	}
+	defer rows.Close()
+	snapshot := &outputIndexSnapshot{}
+	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var row outputIndexRow
+		if err := rows.Scan(&row.ID, &row.Root, &row.Path, &row.Identity.Size, &row.Identity.ModTime, &row.Identity.FileID, &row.Payload); err != nil {
+			return nil, fmt.Errorf("read output index row: %w", err)
+		}
+		entry := outputIndexSnapshotRow{row: row}
+		var metadata audio.SourceMetadata
+		if json.Unmarshal([]byte(row.Payload), &metadata) == nil {
+			entry.metadata = compactOutputMetadata(&metadata)
+		}
+		entry.candidate = outputCandidateFromRow(row, entry.metadata)
+		snapshot.rows = append(snapshot.rows, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate output index rows: %w", err)
+	}
+	return snapshot, nil
+}
+
+// outputRootForPath returns the longest configured output root containing
+// path, or "" when no root covers it. It pins lifecycle candidates to one
+// root so a renamed path component cannot redirect a backup, restore, or
+// retire outside the authorized tree (C23).
+func (s *OutputIndexService) outputRootForPath(path string) string {
+	roots, err := s.configuredRoots()
+	if err != nil {
+		return ""
+	}
+	canonical := resolveOutputPath(filepath.Clean(path))
+	root := ""
+	for _, candidate := range roots {
+		if candidate.Error != "" {
+			continue
+		}
+		if outputPathContains(candidate.Path, canonical) && len(candidate.Path) > len(root) {
+			root = candidate.Path
+		}
+	}
+	return root
+}
+
+// matchCandidates applies one book's query to the batch snapshot, returning
+// the same candidate set FindCandidates would produce for that query. The
+// destination comparison paths and the normalized identity values are
+// resolved once per call, not per row (C12).
+func (s *OutputIndexService) matchCandidates(snapshot *outputIndexSnapshot, query OutputIndexQuery) OutputCandidateResults {
+	result := OutputCandidateResults{Candidates: []OutputCandidate{}}
+	if snapshot == nil {
+		return result
+	}
+	comparable := comparableDestinationPaths(query.DestinationPath)
+	normalized := normalizeQueryIdentityValues(query)
+	for _, entry := range snapshot.rows {
+		candidate := entry.candidate
+		evidence := outputCandidateEvidenceWith(query, candidate, entry.metadata, comparable, normalized)
+		if len(evidence) == 0 {
+			continue
+		}
+		candidate.Evidence = evidence
+		result.Candidates = append(result.Candidates, candidate)
+	}
+	sort.Slice(result.Candidates, func(i, j int) bool {
+		return result.Candidates[i].Path < result.Candidates[j].Path
+	})
+	return result
+}
+
 // ensureDestinationCandidate point-indexes an existing planned destination
 // that appeared after the last tree scan. A direct collision must not be
 // invisible just because the read-only scan is stale or incomplete.
+//
+// The result is either a candidate (an in-root regular occupant) or a
+// classified refusal the caller can turn into a review instead of an error:
+// errUnreplaceableDestination (symlink/non-regular occupant, C24) or
+// errDestinationOutsideRoots (no configured root covers it, C14). A stale
+// index row at a path that is now absent is dropped so FindCandidates never
+// offers the dead row as an exact collision (C18).
 func (s *OutputIndexService) ensureDestinationCandidate(ctx context.Context, destination string) (*OutputCandidate, error) {
 	info, err := os.Lstat(destination)
 	if errors.Is(err, fs.ErrNotExist) {
+		s.invalidateStaleDestinationRows(destination)
 		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("inspect planned destination: %w", err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("planned destination %q exists but is not a regular media file", destination)
+		return nil, fmt.Errorf("%w: %s", errUnreplaceableDestination, destination)
 	}
 	resolved, err := filepath.EvalSymlinks(destination)
 	if err != nil {
@@ -493,7 +689,7 @@ func (s *OutputIndexService) ensureDestinationCandidate(ctx context.Context, des
 		}
 	}
 	if root == "" {
-		return nil, fmt.Errorf("planned destination %q is outside configured output roots", destination)
+		return nil, fmt.Errorf("%w: %s", errDestinationOutsideRoots, destination)
 	}
 
 	s.mediaActionGate.Lock()
@@ -562,6 +758,16 @@ func (s *OutputIndexService) ensureDestinationCandidate(ctx context.Context, des
 	return &view, nil
 }
 
+// invalidateStaleDestinationRows drops index rows whose paths no longer
+// exist, so a live absence result never leaves a stale row that a later
+// candidate query would offer as an exact collision (C18).
+func (s *OutputIndexService) invalidateStaleDestinationRows(destination string) {
+	destination = canonicalRoot(resolveOutputPath(filepath.Clean(destination)))
+	if _, err := s.db.Exec(`DELETE FROM output_index WHERE path = ?`, destination); err != nil {
+		log.Printf("output index: invalidate stale destination row %s: %v", destination, err)
+	}
+}
+
 // RevalidateCandidate reopens and reprobes the indexed file before Queue uses
 // its evidence. It rejects path/stat/identity or metadata changes instead of
 // trusting the persisted candidate row.
@@ -600,7 +806,12 @@ func (s *OutputIndexService) RevalidateCandidate(ctx context.Context, candidateI
 	}
 	identity, current, err := s.probeOutputFile(ctx, row.Root, row.Path, nil)
 	if err != nil && !stored.Complete() {
-		info, statErr := os.Lstat(row.Path)
+		// Degraded-metadata fallback: the unrestricted Lstat below must
+		// never bypass root containment (C05). A parent symlink that
+		// redirects the path outside the root must be refused like any
+		// other openInsideRoot failure; only a successful root-anchored
+		// open+stat may serve the degraded snapshot.
+		info, statErr := s.statInsideRoot(row.Root, row.Path)
 		if statErr != nil || !info.Mode().IsRegular() {
 			return OutputCandidate{}, fmt.Errorf("%w: re-read candidate: %v", ErrOutputCandidateChanged, err)
 		}
@@ -957,7 +1168,22 @@ func (s *OutputIndexService) scanRoot(ctx context.Context, root outputRoot, gene
 		_ = s.writeRootState(root.Path, generation, "failed", -1, time.Now().UTC().Format(time.RFC3339Nano), "read indexed files: "+err.Error())
 		return
 	}
-	writes := make([]outputIndexWrite, 0, len(files))
+	// Probes are persisted in bounded batches as extraction runs (C28): a
+	// deadline expiry cancels the scan context, and a single end-of-pass
+	// write would lose every probe the pass already paid for. Committed
+	// batches survive the cancelled pass and the next pass reuses them.
+	writes := make([]outputIndexWrite, 0, outputIndexWriteBatch)
+	persistErr := error(nil)
+	flushWrites := func() {
+		if len(writes) == 0 {
+			return
+		}
+		if err := s.writeOutputFiles(context.WithoutCancel(scanCtx), writes); err != nil {
+			persistErr = err
+			return
+		}
+		writes = writes[:0]
+	}
 	probeFailures := 0
 	for _, file := range files {
 		if scanCtx.Err() != nil {
@@ -1000,11 +1226,21 @@ func (s *OutputIndexService) scanRoot(ctx context.Context, root outputRoot, gene
 			}
 		}
 		writes = append(writes, outputIndexWrite{ID: candidateID, Root: root.Path, Path: file.Path, Identity: file.Identity, Payload: payload})
+		if len(writes) >= outputIndexWriteBatch {
+			flushWrites()
+			if persistErr != nil {
+				break
+			}
+		}
 	}
-	if err := s.writeOutputFiles(scanCtx, writes); err != nil {
-		_ = s.writeRootState(root.Path, generation, "failed", len(files), time.Now().UTC().Format(time.RFC3339Nano), "persist indexed files: "+err.Error())
+	flushWrites()
+	if persistErr != nil {
+		_ = s.writeRootState(root.Path, generation, "failed", len(files), time.Now().UTC().Format(time.RFC3339Nano), "persist indexed files: "+persistErr.Error())
 		return
 	}
+	// A pass that did not finish keeps coverage incomplete and skips
+	// pruning: the committed batches prove the walked files, not that the
+	// rest of the tree is unchanged (C28).
 	if completeWalk && scanCtx.Err() == nil {
 		if err := s.pruneOutputFiles(scanCtx, root.Path, files); err != nil {
 			_ = s.writeRootState(root.Path, generation, "failed", len(files), time.Now().UTC().Format(time.RFC3339Nano), "prune vanished paths: "+err.Error())
@@ -1124,6 +1360,23 @@ func (s *OutputIndexService) pruneOutputFiles(ctx context.Context, root string, 
 		}
 	}
 	return nil
+}
+
+// statInsideRoot stats path through a root-anchored open so the stat verdict
+// binds to the file the open verified inside root (C05). A containment,
+// path, or identity failure from the anchored open is an error, never a
+// degraded-metadata signal.
+func (s *OutputIndexService) statInsideRoot(root, path string) (fs.FileInfo, error) {
+	file, err := openInsideRoot(path, root, false)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	return info, nil
 }
 
 func (s *OutputIndexService) probeOutputFile(ctx context.Context, root, path string, expected fs.FileInfo) (OutputFileIdentity, *audio.SourceMetadata, error) {
@@ -1331,18 +1584,7 @@ func compactOutputMetadata(metadata *audio.SourceMetadata) *audio.SourceMetadata
 		return nil
 	}
 	compact := *metadata
-	compact.RawTags = make([]audio.SourceFileTags, 0, len(metadata.RawTags))
-	for _, file := range metadata.RawTags {
-		tags := make(map[string]string)
-		for _, key := range []string{"----:org.m4b-merge:m4b_merge_processor", "----:org.m4b-merge:m4b_merge_audio_action", "----:com.bragibooks:bragibooks_caller", "----:org.bragibooks:bragibooks_processor", "----:org.bragibooks:bragibooks_audio_action", "m4b_merge_processor", "m4b_merge_audio_action", "bragibooks_caller", "bragibooks_processor", "bragibooks_audio_action"} {
-			if value, ok := file.Tags[key]; ok {
-				tags[key] = outputIndexLimitText(value, 4096)
-			}
-		}
-		if len(tags) > 0 {
-			compact.RawTags = append(compact.RawTags, audio.SourceFileTags{File: outputIndexLimitText(file.File, 2048), Tags: tags})
-		}
-	}
+	compact.RawTags = compactOutputRawTags(metadata.RawTags)
 	compact.Files = append([]audio.SourceFile(nil), metadata.Files...)
 	compact.Fields = make(map[string]audio.SourceField, len(metadata.Fields))
 	for i := range compact.Files {
@@ -1389,25 +1631,21 @@ func outputCandidateFromRow(row outputIndexRow, metadata *audio.SourceMetadata) 
 	return candidate
 }
 
-func outputCandidateEvidence(query OutputIndexQuery, candidate OutputCandidate, metadata *audio.SourceMetadata) []OutputCandidateEvidence {
-	evidence := make([]OutputCandidateEvidence, 0, 5)
-	add := func(kind, value, detail string) {
-		for _, old := range evidence {
-			if old.Type == kind && old.Value == value {
-				return
-			}
-		}
-		evidence = append(evidence, OutputCandidateEvidence{Type: kind, Value: value, Detail: detail})
+// normalizedQueryIdentity holds the query values resolved once per batch so
+// the per-row evidence loop only normalizes candidate values (C12).
+type normalizedQueryIdentity struct {
+	identities []struct {
+		kind  string
+		field string
+		value string
 	}
-	for _, path := range comparableDestinationPaths(query.DestinationPath) {
-		if path == candidate.Path {
-			add("destination_path", candidate.Path, "The indexed file is at the exact planned destination.")
-			break
-		}
-	}
-	if metadata == nil || !metadata.Complete() {
-		return evidence
-	}
+	titles    []string
+	authors   []string
+	narrators []string
+}
+
+func normalizeQueryIdentityValues(query OutputIndexQuery) normalizedQueryIdentity {
+	normalized := normalizedQueryIdentity{}
 	for _, pair := range []struct {
 		kind  string
 		field string
@@ -1422,23 +1660,59 @@ func outputCandidateEvidence(query OutputIndexQuery, candidate OutputCandidate, 
 			if want == "" {
 				continue
 			}
-			for _, got := range completeFieldValues(metadata, pair.field) {
-				if normalizeIdentity(got) == want {
-					add(pair.kind, got, "Exact metadata identity match.")
-				}
+			normalized.identities = append(normalized.identities, struct {
+				kind  string
+				field string
+				value string
+			}{pair.kind, pair.field, want})
+		}
+	}
+	normalized.titles = append([]string(nil), query.Titles...)
+	normalized.authors = append([]string(nil), query.Authors...)
+	normalized.narrators = append([]string(nil), query.Narrators...)
+	return normalized
+}
+
+func outputCandidateEvidence(query OutputIndexQuery, candidate OutputCandidate, metadata *audio.SourceMetadata) []OutputCandidateEvidence {
+	return outputCandidateEvidenceWith(query, candidate, metadata, comparableDestinationPaths(query.DestinationPath), normalizeQueryIdentityValues(query))
+}
+
+func outputCandidateEvidenceWith(query OutputIndexQuery, candidate OutputCandidate, metadata *audio.SourceMetadata, comparable []string, normalized normalizedQueryIdentity) []OutputCandidateEvidence {
+	evidence := make([]OutputCandidateEvidence, 0, 5)
+	add := func(kind, value, detail string) {
+		for _, old := range evidence {
+			if old.Type == kind && old.Value == value {
+				return
+			}
+		}
+		evidence = append(evidence, OutputCandidateEvidence{Type: kind, Value: value, Detail: detail})
+	}
+	for _, path := range comparable {
+		if path == candidate.Path {
+			add("destination_path", candidate.Path, "The indexed file is at the exact planned destination.")
+			break
+		}
+	}
+	if metadata == nil || !metadata.Complete() {
+		return evidence
+	}
+	for _, pair := range normalized.identities {
+		for _, got := range completeFieldValues(metadata, pair.field) {
+			if normalizeIdentity(got) == pair.value {
+				add(pair.kind, got, "Exact metadata identity match.")
 			}
 		}
 	}
 	candidateTitles := completeFieldValues(metadata, audio.FieldTitle)
 	candidateAuthors := completeFieldValues(metadata, audio.FieldAuthor)
 	candidateNarrators := completeFieldValues(metadata, audio.FieldNarrator)
-	for _, title := range query.Titles {
+	for _, title := range normalized.titles {
 		for _, existingTitle := range candidateTitles {
 			if !similarOutputTitle(title, existingTitle) {
 				continue
 			}
 			creditMatched := false
-			for _, author := range query.Authors {
+			for _, author := range normalized.authors {
 				for _, existingAuthor := range candidateAuthors {
 					if normalizeDisplay(author) != "" && normalizeDisplay(author) == normalizeDisplay(existingAuthor) {
 						add("title_author_suggestion", existingTitle+" — "+existingAuthor, "Title and author are similar; review the edition manually.")
@@ -1446,7 +1720,7 @@ func outputCandidateEvidence(query OutputIndexQuery, candidate OutputCandidate, 
 					}
 				}
 			}
-			for _, narrator := range query.Narrators {
+			for _, narrator := range normalized.narrators {
 				for _, existingNarrator := range candidateNarrators {
 					if normalizeDisplay(narrator) != "" && normalizeDisplay(narrator) == normalizeDisplay(existingNarrator) {
 						add("title_narrator_suggestion", existingTitle+" — "+existingNarrator, "Title and narrator are similar; review the edition manually.")
@@ -1642,10 +1916,15 @@ func outputIndexStateIsStale(lastRunAt string, now time.Time) bool {
 	return now.Sub(last) > outputIndexFreshFor
 }
 
+// outputMetadataEqual compares two indexed metadata snapshots. Raw tags are
+// reduced to the stamped keys the review displays: a stamp-only change must
+// fail revalidation so the refreshed review shows the new stamp instead of
+// the old indexed one (C26). Other tag content stays out of the comparison
+// because the index only retains the stamped keys anyway.
 func outputMetadataEqual(a, b audio.SourceMetadata) bool {
 	left, right := a, b
-	left.RawTags = []audio.SourceFileTags{}
-	right.RawTags = []audio.SourceFileTags{}
+	left.RawTags = compactOutputRawTags(a.RawTags)
+	right.RawTags = compactOutputRawTags(b.RawTags)
 	left.Files = append([]audio.SourceFile(nil), a.Files...)
 	right.Files = append([]audio.SourceFile(nil), b.Files...)
 	for i := range left.Files {
@@ -1663,4 +1942,30 @@ func outputMetadataEqual(a, b audio.SourceMetadata) bool {
 		}
 	}
 	return reflect.DeepEqual(left, right)
+}
+
+// outputStampTagKeys are the raw-tag keys compactOutputMetadata retains:
+// the processing/caller stamps the review evidence reads.
+var outputStampTagKeys = []string{
+	"----:org.m4b-merge:m4b_merge_processor", "----:org.m4b-merge:m4b_merge_audio_action",
+	"----:com.bragibooks:bragibooks_caller", "----:org.bragibooks:bragibooks_processor",
+	"----:org.bragibooks:bragibooks_audio_action",
+	"m4b_merge_processor", "m4b_merge_audio_action",
+	"bragibooks_caller", "bragibooks_processor", "bragibooks_audio_action",
+}
+
+func compactOutputRawTags(tags []audio.SourceFileTags) []audio.SourceFileTags {
+	compact := make([]audio.SourceFileTags, 0, len(tags))
+	for _, file := range tags {
+		stamped := make(map[string]string)
+		for _, key := range outputStampTagKeys {
+			if value, ok := file.Tags[key]; ok {
+				stamped[key] = outputIndexLimitText(value, 4096)
+			}
+		}
+		if len(stamped) > 0 {
+			compact = append(compact, audio.SourceFileTags{File: outputIndexLimitText(file.File, 2048), Tags: stamped})
+		}
+	}
+	return compact
 }

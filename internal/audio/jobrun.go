@@ -135,6 +135,12 @@ type JobRunResult struct {
 	// these to the job's output log so the operator sees them in the
 	// job detail.
 	Warnings []string
+	// RestoredProcessingStamps reports that the file mode was expected to
+	// replace the engine output with the captured source bytes, but
+	// applyFileMode fell back to keeping the processed copy, so the
+	// engine-written stamps (requested in the job file, never suppressed)
+	// are still in the published bytes and the job record must claim them.
+	RestoredProcessingStamps bool
 }
 
 // JobRunOptions carries per-run inputs. OutputRoot is the engine's claim root
@@ -227,17 +233,10 @@ func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts J
 		return nil, errors.New("output root changed while opening")
 	}
 
-	// Add provenance only to this execution's local copy. In native-copy
-	// move/hardlink/symlink modes applyFileMode replaces the engine output
-	// with the original source bytes, so no engine-written stamp could survive.
-	// Non-native requests (and failed file-mode operations) retain the engine
-	// output and therefore can retain the requested stamps.
-	jf = withProcessingStamps(jf, launchCaps, fileMode)
-	data, err := JobFileJSON(jf)
-	if err != nil {
-		return nil, fmt.Errorf("serialize job: %w", err)
-	}
-
+	// Capture the file-mode source BEFORE the job file is serialized: the
+	// stamp decision below depends on whether the source was captured, and
+	// the engine's own staging baseline must pre-date the capture's reads.
+	//
 	// Baseline of staging that pre-dates THIS run (any pid): the engine
 	// names its staging siblings with its own process pid, which the OS
 	// recycles, so cleanup must not treat a recycled pid's name as this
@@ -258,6 +257,31 @@ func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts J
 	}
 	if source != nil {
 		defer source.close()
+	}
+
+	// Request the provenance stamps for this execution's engine output. They
+	// are ALWAYS sent in the serialized job file: whether they survive in the
+	// published bytes depends on what the file mode does AFTER the run, and
+	// that is only known at finalization:
+	//   - when the mode actually replaces the engine output with the captured
+	//     source bytes (move/hardlink/symlink on a single native-copy input),
+	//     the engine-written stamps are replaced along with the bytes, so the
+	//     published output carries no stamp — this is the C10 invariant
+	//     (stamps suppressed ONLY when the mode actually replaces the engine
+	//     output), achieved by the replacement itself;
+	//   - every other outcome keeps the engine output (copy mode, a non-native
+	//     request, a source capture failure, or an applyFileMode fallback), so
+	//     the requested stamps remain in the published bytes.
+	// Pre-emptively suppressing the stamps when the source was captured was a
+	// bug: source capture does not guarantee the replacement succeeds, so an
+	// applyFileMode fallback would keep a processed output with no stamps, and
+	// re-applying them to the local job file after the run cannot change the
+	// already-serialized job file or the published output. Passing false here
+	// tells withProcessingStamps not to pre-emptively suppress.
+	jf = withProcessingStamps(jf, launchCaps, fileMode, false)
+	data, err := JobFileJSON(jf)
+	if err != nil {
+		return nil, fmt.Errorf("serialize job: %w", err)
 	}
 
 	// Job-owned manifest in a job-scoped 0700 directory under the
@@ -583,14 +607,27 @@ func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts J
 	// describes an interrupted tree, not a normal engine failure, so it
 	// cannot confirm one.
 	runInterrupted := ctx.Err() != nil || drainTimedOut
-	return p.finishJobRun(result, doc, opts, canonicalRoot, outputRoot, engPID, enginePIDOwned, preExisting, preExistingComplete, fileMode, source, sourceWarning, runInterrupted)
+	// The stamps were requested (never pre-emptively suppressed) in the
+	// serialized job file above. When the source was captured, the file mode
+	// was EXPECTED to replace the engine output with the source bytes; if it
+	// instead fell back to keeping the processed copy, the engine-written
+	// stamps are still in the published bytes, so finishJobRun reports that
+	// and the job record's provenance is restored below (C10).
+	stampsSuppressed := source != nil
+	finalResult, finishErr := p.finishJobRun(result, doc, opts, canonicalRoot, outputRoot, engPID, enginePIDOwned, preExisting, preExistingComplete, fileMode, source, sourceWarning, runInterrupted, stampsSuppressed)
+	if finishErr == nil && stampsSuppressed && finalResult.RestoredProcessingStamps {
+		// The run kept the engine output (its stamps are in the published
+		// bytes): the job record claims the provenance the bytes carry.
+		jf = withProcessingStamps(jf, launchCaps, fileMode, false)
+	}
+	return finalResult, finishErr
 }
 
 // finishJobRun validates a parsed machine document and reports the outcome.
 // A CONFIRMED failure removes this run's own staging (scoped by engine pid and
 // the pre-run baseline); it never deletes a previous or concurrent run's
 // staging, the staging of an outcome it cannot verify, or a published tree.
-func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts JobRunOptions, root string, outputRoot *os.Root, engPID int, enginePIDOwned bool, preExisting map[string]bool, preExistingComplete bool, fileMode string, source *fileModeSource, sourceWarning string, runInterrupted bool) (*JobRunResult, error) {
+func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts JobRunOptions, root string, outputRoot *os.Root, engPID int, enginePIDOwned bool, preExisting map[string]bool, preExistingComplete bool, fileMode string, source *fileModeSource, sourceWarning string, runInterrupted bool, stampsSuppressed bool) (*JobRunResult, error) {
 	result.Status = doc.Status
 	for _, g := range doc.Groups {
 		if g.Error != nil && *g.Error != "" {
@@ -836,6 +873,15 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 		result.MovedSourceIdentity = persistedFileIdentity(actualID)
 		result.MovedSourceIdentityOK = actualIDOK
 	}
+	// The stamps were suppressed at launch because the file mode was
+	// expected to replace the engine output with the source bytes. When
+	// applyFileMode instead fell back to keeping the processed copy, the
+	// engine-written stamps are still in the published bytes: report that so
+	// the caller can restore the job record's provenance instead of losing
+	// it (C10).
+	if stampsSuppressed && !finalMode.applied {
+		result.RestoredProcessingStamps = true
+	}
 	if err := removeStagingSiblingsAt(outputRoot, engPID, preExisting, preExistingComplete); err != nil {
 		log.Printf("remove staging siblings under %s: %v", root, err)
 	}
@@ -878,11 +924,21 @@ func rootPathMatchesHandle(path string, root *os.Root) bool {
 	return err == nil && os.SameFile(want, got)
 }
 
-func withProcessingStamps(jf JobFile, caps *Capabilities, fileMode string) JobFile {
+// withProcessingStamps requests provenance stamps for this run's engine
+// output, unless the published bytes are guaranteed to be the ORIGINAL
+// source instead: sourceCaptured reports whether captureFileModeSource
+// captured a single native-copy input that a move/hardlink/symlink mode can
+// replace the engine output with. When the source was captured, the engine
+// output is replaced and no engine-written stamp can survive, so the stamps
+// are suppressed; when it was not (a non-native input, an unauthorized root,
+// an unreadable source), the engine output is kept and the stamps remain
+// accurate. applyFileMode's fallback outcomes keep the engine output too, so
+// suppression only happens when the mode will actually replace the output.
+func withProcessingStamps(jf JobFile, caps *Capabilities, fileMode string, sourceCaptured bool) JobFile {
 	jf.EngineStamp = false
 	jf.CustomStamps = nil
 	jf.ProcessingStamp = ""
-	if caps == nil || (fileMode != "" && fileMode != "copy" && NativeCopySingleInput(jf.Inputs)) {
+	if caps == nil || (fileMode != "" && fileMode != "copy" && sourceCaptured && NativeCopySingleInput(jf.Inputs)) {
 		return jf
 	}
 	jf.EngineStamp = caps.EngineStamp

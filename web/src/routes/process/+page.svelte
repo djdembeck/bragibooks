@@ -942,6 +942,13 @@
 				);
 				return;
 			}
+			// Same cleanup as the immediate queue path: a queued batch
+			// supersedes a failed row action (its targets may be inside the
+			// batch, and a queued job rejects a re-PUT), so the stale Retry
+			// must not point at them.
+			rowActionError = null;
+			rowErrorTargets = [];
+			rowErrorAction = 'unqueue';
 			await acceptQueuedJobs(response, request.selected);
 			clearUpgradeReview();
 		} catch (e) {

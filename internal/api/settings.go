@@ -789,6 +789,7 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	config.ReassertMetadataPins(&live)
 	config.ReassertFileModePin(&live)
 	config.ReassertCoverResolutionPin(&live)
+	config.ReassertOutputIndexingPin(&live)
 	h.svc.Config.Store(&live)
 	for _, k := range changedDottedKeys(changed) {
 		h.svc.Config.AddYAMLKeys(k)

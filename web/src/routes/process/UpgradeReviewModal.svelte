@@ -329,7 +329,7 @@
 </script>
 
 {#if review}
-	<Modal bind:open title="Review possible audiobook upgrades" closeHint={actionHelp.cancel} closeDisabled={busy} beforeClose={() => !busy} wide>
+	<Modal bind:open title="Review possible audiobook upgrades" closeHint={actionHelp.cancel} closeDisabled={busy} beforeClose={() => !busy} onClose={onCancel} wide>
 		<span class="review-tooltip" popover="manual" role="tooltip" use:showActionHelp></span>
 		{#each Object.entries(actionHelp) as [action, hint] (action)}
 			<span hidden id={`${nameFormID}-help-${action}`}>{hint}</span>
