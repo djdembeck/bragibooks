@@ -163,6 +163,161 @@ func TestBookDecodesMatchedReleaseID(t *testing.T) {
 	}
 }
 
+// TestBookDetailKeepsSeriesName is the repro+regression for issue #627:
+// the book detail endpoint nests the series relation under each entry as
+// `series: {id, title}` (with the position as an object), while
+// BookInSeries bound only the search-hit `seriesId` key. The decoder
+// dropped the name and id, so the proxied book carried a nameless series
+// entry, Match's buildUpdate omitted `series`, and the save left
+// books.series empty.
+func TestBookDetailKeepsSeriesName(t *testing.T) {
+	// Trimmed from GET https://audiobookdb.org/api/books/4RJ43LtxwMDW
+	// with include=series.
+	payload := []byte(`{
+		"id": "4RJ43LtxwMDW",
+		"title": "Suburban Warlock",
+		"series": [
+			{
+				"ordinal": "1",
+				"position": {"value": "1", "label": "1", "kind": "point"},
+				"series": {"id": "9QdigmA3N7wp", "title": "Suburban Warlock"}
+			}
+		]
+	}`)
+
+	var book Book
+	if err := json.Unmarshal(payload, &book); err != nil {
+		t.Fatalf("unmarshal book: %v", err)
+	}
+	if len(book.Series) != 1 {
+		t.Fatalf("series entries = %d; want 1", len(book.Series))
+	}
+	if got := book.Series[0].Position; got != 1 {
+		t.Errorf("position = %d; want 1", got)
+	}
+
+	// The proxy re-marshals Book and the Match page reads the name from
+	// that payload, so the nested relation must survive the round trip.
+	raw, err := json.Marshal(book)
+	if err != nil {
+		t.Fatalf("marshal book: %v", err)
+	}
+	var proxied struct {
+		Series []map[string]json.RawMessage `json:"series"`
+	}
+	if err := json.Unmarshal(raw, &proxied); err != nil {
+		t.Fatalf("unmarshal proxied book: %v", err)
+	}
+	if len(proxied.Series) != 1 {
+		t.Fatalf("proxied series entries = %d; want 1", len(proxied.Series))
+	}
+	var relation IdTitle
+	if err := json.Unmarshal(proxied.Series[0]["series"], &relation); err != nil {
+		t.Fatalf("proxied series relation: %v; got %s", err, string(raw))
+	}
+	if relation.ID != "9QdigmA3N7wp" || relation.Title != "Suburban Warlock" {
+		t.Errorf("proxied series relation = %+v; want {9QdigmA3N7wp Suburban Warlock}", relation)
+	}
+}
+
+// TestBookDetailRangeKeepsNameWithoutPosition pins the ranged case after
+// #627: flexInt decodes a range ("1-4") as 0 because it has no single
+// position. With the nested title now preserved, re-marshalling a 0 would
+// make the Match page render and save a fabricated "Name #0". The proxy
+// must omit the position and keep the name.
+func TestBookDetailRangeKeepsNameWithoutPosition(t *testing.T) {
+	// Trimmed from GET https://audiobookdb.org/api/books/BWFkk3Vb9N83
+	// with include=series.
+	payload := []byte(`{
+		"id": "BWFkk3Vb9N83",
+		"title": "A Winter's Promise",
+		"series": [
+			{
+				"ordinal": "1",
+				"position": {"value": "1-4", "label": "1–4", "kind": "range"},
+				"series": {"id": "zVngdUDXgHNN", "title": "The Mirror Visitor Quartet"}
+			}
+		]
+	}`)
+
+	var book Book
+	if err := json.Unmarshal(payload, &book); err != nil {
+		t.Fatalf("unmarshal book: %v", err)
+	}
+
+	raw, err := json.Marshal(book)
+	if err != nil {
+		t.Fatalf("marshal book: %v", err)
+	}
+	var proxied struct {
+		Series []map[string]json.RawMessage `json:"series"`
+	}
+	if err := json.Unmarshal(raw, &proxied); err != nil {
+		t.Fatalf("unmarshal proxied book: %v", err)
+	}
+	if len(proxied.Series) != 1 {
+		t.Fatalf("proxied series entries = %d; want 1", len(proxied.Series))
+	}
+	if position, ok := proxied.Series[0]["position"]; ok {
+		t.Errorf("proxied ranged position = %s; want omitted (a range has no single position)", position)
+	}
+	var relation IdTitle
+	if err := json.Unmarshal(proxied.Series[0]["series"], &relation); err != nil {
+		t.Fatalf("proxied series relation: %v; got %s", err, string(raw))
+	}
+	if relation.Title != "The Mirror Visitor Quartet" {
+		t.Errorf("proxied series title = %q; want The Mirror Visitor Quartet", relation.Title)
+	}
+}
+
+// TestBookDetailKeepsExplicitZeroPosition pins the other half of the
+// ranged fix: an explicit 0 is a parsed position (a prequel), not the
+// fallback for a range, so the proxy must emit it. Only an absent or
+// unparseable position is omitted.
+func TestBookDetailKeepsExplicitZeroPosition(t *testing.T) {
+	payload := []byte(`{
+		"id": "zeroPos",
+		"title": "Prequel",
+		"series": [
+			{
+				"ordinal": "0",
+				"position": 0,
+				"series": {"id": "s0", "title": "Prequel Series"}
+			}
+		]
+	}`)
+
+	var book Book
+	if err := json.Unmarshal(payload, &book); err != nil {
+		t.Fatalf("unmarshal book: %v", err)
+	}
+	raw, err := json.Marshal(book)
+	if err != nil {
+		t.Fatalf("marshal book: %v", err)
+	}
+	var proxied struct {
+		Series []struct {
+			Position *flexInt `json:"position"`
+			Series   *IdTitle `json:"series"`
+		} `json:"series"`
+	}
+	if err := json.Unmarshal(raw, &proxied); err != nil {
+		t.Fatalf("unmarshal proxied book: %v", err)
+	}
+	if len(proxied.Series) != 1 {
+		t.Fatalf("proxied series entries = %d; want 1", len(proxied.Series))
+	}
+	if proxied.Series[0].Position == nil {
+		t.Fatalf("proxied position = nil; want explicit 0; got %s", string(raw))
+	}
+	if got := *proxied.Series[0].Position; got != 0 {
+		t.Errorf("proxied position = %d; want 0", got)
+	}
+	if proxied.Series[0].Series == nil || proxied.Series[0].Series.Title != "Prequel Series" {
+		t.Errorf("proxied series relation = %+v; want title Prequel Series", proxied.Series[0].Series)
+	}
+}
+
 // TestReleaseDecodesExternal pins the release-scoped Audible link: the
 // relation carries the identifier in `itemId` under an `Audible` category,
 // and the book's own `external` array is empty for these records.

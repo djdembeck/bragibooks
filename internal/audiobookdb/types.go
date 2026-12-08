@@ -147,9 +147,61 @@ type NameRef struct {
 // ({"value":"1","label":"1",...}) depending on the record; a box set or
 // omnibus carries a range instead ("1-4"), which has no single integer
 // position and decodes as 0.
+//
+// The relation itself has two shapes: the book detail endpoint nests
+// {id,title} under `series` ({"ordinal":"1","position":{...},"series":
+// {"id":"...","title":"..."}}), while search hits re-marshal it flat as
+// `seriesId` plus bare names. The proxy keeps both so the Match page can
+// save the series name from the detail payload.
 type BookInSeries struct {
-	SeriesId string  `json:"seriesId"`
-	Position flexInt `json:"position"`
+	SeriesId string   `json:"seriesId"`
+	Series   *IdTitle `json:"series,omitempty"`
+	Position flexInt  `json:"position"`
+	// hasPosition separates a parsed integer (including an explicit 0,
+	// which the Match page renders) from the flexInt fallback used for a
+	// "1-4" range or an absent/unparseable position. Only a parsed
+	// position is re-marshalled, so the proxy never invents "Name #0" for
+	// a range yet keeps a real zero.
+	hasPosition bool
+}
+
+// UnmarshalJSON keeps parse success alongside the integer, which the
+// plain flexInt decode discards.
+func (b *BookInSeries) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		SeriesId string          `json:"seriesId"`
+		Series   *IdTitle        `json:"series"`
+		Position json.RawMessage `json:"position"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	b.SeriesId = raw.SeriesId
+	b.Series = raw.Series
+	b.Position = 0
+	b.hasPosition = false
+	if len(raw.Position) > 0 {
+		if n, ok := flexIntValue(raw.Position); ok {
+			b.Position = n
+			b.hasPosition = true
+		}
+	}
+	return nil
+}
+
+// MarshalJSON re-emits the position only when one was parsed. A pointer
+// keeps an explicit 0 while omitting the range/absent fallback.
+func (b BookInSeries) MarshalJSON() ([]byte, error) {
+	wire := struct {
+		SeriesId string   `json:"seriesId"`
+		Series   *IdTitle `json:"series,omitempty"`
+		Position *flexInt `json:"position,omitempty"`
+	}{SeriesId: b.SeriesId, Series: b.Series}
+	if b.hasPosition {
+		position := b.Position
+		wire.Position = &position
+	}
+	return json.Marshal(wire)
 }
 
 // flexInt accepts a JSON number or an object whose "value"/"label" field is
@@ -161,13 +213,21 @@ type flexInt int
 
 func (f *flexInt) UnmarshalJSON(data []byte) error {
 	*f = 0
+	if n, ok := flexIntValue(data); ok {
+		*f = n
+	}
+	return nil
+}
+
+// flexIntValue parses one upstream position value and reports whether an
+// integer was actually parsed. false covers an absent/null value and a
+// shape with no single integer (a "1-4" range, an object without a numeric
+// value/label).
+func flexIntValue(data []byte) (flexInt, bool) {
 	// A bare number or string position.
 	var flat flexText
 	if err := json.Unmarshal(data, &flat); err == nil && flat != "" {
-		if n, ok := flexIntOf(flat); ok {
-			*f = n
-		}
-		return nil
+		return flexIntOf(flat)
 	}
 	// An object position: {"value":"1","label":"1","kind":"range",...}.
 	var obj struct {
@@ -175,7 +235,7 @@ func (f *flexInt) UnmarshalJSON(data []byte) error {
 		Label flexText `json:"label"`
 	}
 	if err := json.Unmarshal(data, &obj); err != nil {
-		return nil
+		return 0, false
 	}
 	// value wins over label, but an unparseable value falls through to the
 	// label ({"value":1.0,"label":"1"}) rather than pinning the position to
@@ -185,11 +245,10 @@ func (f *flexInt) UnmarshalJSON(data []byte) error {
 			continue
 		}
 		if n, ok := flexIntOf(cand); ok {
-			*f = n
-			return nil
+			return n, true
 		}
 	}
-	return nil
+	return 0, false
 }
 
 // flexText keeps a JSON string or number as its literal text; any other
