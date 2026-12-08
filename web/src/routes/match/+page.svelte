@@ -24,7 +24,7 @@
 		decodeHtmlEntities,
 		AUDIO_FILE_EXTS
 	} from '#lib/types.js';
-	import { Button, Alert, ErrorDetail, Skeleton, EmptyState, Modal } from '#lib/components/index.js';
+	import { Button, Alert, ErrorDetail, Skeleton, EmptyState, Modal, Spinner } from '#lib/components/index.js';
 	import { toCleanedError, type CleanedAdbError } from '#lib/adbError.js';
 	import { showBlockNudge, showEditorNudge, showPanelNudge } from '#lib/missingRelease.js';
 	import SourceEvidence from './SourceEvidence.svelte';
@@ -47,12 +47,7 @@
 	import { delayedLoad, type DelayedLoadState } from '#lib/delayedLoad.svelte.js';
 	import { trimSegment } from '#lib/scheme.js';
 	import { newPreviewBatchState, plan, settle, cancelDispatch } from '#lib/previewBatch.js';
-	import {
-		createLookupQueue,
-		orderRows,
-		defaultBackoffMs,
-		type LookupQueue
-	} from '#lib/lookupQueue.js';
+	import { createLookupQueue, defaultBackoffMs, type LookupAdmission, type LookupQueue } from '#lib/lookupQueue.js';
 
 	type ReviewMode = 'batch' | 'focused';
 
@@ -64,6 +59,21 @@
 		 *  `external`, so a save that clears an ASIN from it must first be
 		 *  verified against the canonical detail (saveMatches preflight). */
 		detailLoaded: boolean;
+	}
+
+	/** One stage of the automatic match, recorded as it runs. The trail is
+	 *  the row's answer to "what was tried": a present ASIN lookup, a title
+	 *  search (with its result count), the containment-gate outcome, and the
+	 *  record/edition fetch. Rendered as one outcome line per row. */
+	interface MatchAttempt {
+		/** The stage that ran. */
+		kind: 'asin' | 'title-search' | 'gate' | 'fetch';
+		/** The query or identifier the stage used (ASIN value, search term). */
+		query?: string;
+		/** How many records the stage produced (title searches only). */
+		results?: number;
+		/** What the stage concluded. */
+		outcome: 'matched' | 'none' | 'rejected' | 'failed' | 'queued';
 	}
 
 	interface MatchCandidate {
@@ -97,6 +107,12 @@
 		details: CandidateDetails;
 		loading: boolean;
 		error: CleanedAdbError | null;
+		/** The lookup generation (candidate.seq) that recorded the current
+		 *  error. A settle only clears the error its own run recorded: a
+		 *  superseded run returning {rateLimited: false} must not erase an
+		 *  error a newer generation recorded (or one the queue decided to
+		 *  keep). */
+		errorSeq: number;
 		/** Edition detail request in flight / failed. */
 		releaseLoading: boolean;
 		releaseError: CleanedAdbError | null;
@@ -111,6 +127,20 @@
 		manualPick: boolean;
 		/** Auto-selection via the source ASIN fast path (not title search). */
 		asinPick: boolean;
+		/** The automatic match's attempt trail: which stages ran and what
+		 *  each produced. Rendered as one outcome line per row so the
+		 *  operator can see WHAT WAS TRIED (ASIN vs title search vs a
+		 *  failed lookup) without opening Review. Rebuilt on every
+		 *  autoMatch run; null until the first run starts. */
+		attempts: MatchAttempt[] | null;
+		/** True while a manual retry waits for a queue slot: the row is
+		 *  neither loading nor failed yet, and must not be mistaken for a
+		 *  settled no-match. Cleared when the queue admits the lookup. */
+		retryPending: boolean;
+		/** Set while a 429 cooldown has an automatic retry armed: the row is
+		 *  not terminally failed, the queue will re-run it. Null when no
+		 *  cooldown is running. */
+		cooldown: { deadline: number; attempt: number } | null;
 		removing: boolean;
 		removingConfirming: boolean;
 		descriptionOpen: boolean;
@@ -189,10 +219,29 @@
 		reviewedVersion++;
 	}
 
-	/** The row state the progress counts and render order derive from. */
+	/** True while a 429 cooldown has an automatic retry armed for the row:
+	 *  the queue will re-run it, so the row is a wait, not a terminal
+	 *  failure. The attempt limit clears the cooldown (the error stays), so
+	 *  a terminal row never reads as armed here. */
+	function cooldownArmed(c: MatchCandidate): boolean {
+		return c.cooldown !== null;
+	}
+
+	/** The row state the progress counts derive from. A row with an armed
+	 *  automatic retry is a wait (`loading`), not a terminal failure: the
+	 *  error it carries is the 429 the queue is retrying, and the batch bar
+	 *  must not count it as failed while the row's own chip says "retrying
+	 *  automatically". */
 	function rowState(c: MatchCandidate): 'ready' | 'loading' | 'pending' | 'failed' {
 		if (isReady(c)) return 'ready';
 		if (c.loading) return 'loading';
+		if (cooldownArmed(c) && c.error) return 'loading';
+		// A queued retry is a wait, not a terminal failure: the row carries
+		// its old error while its retry waits for a queue slot, and the
+		// chip says "retrying automatically" / "waiting". Counting it failed
+		// would make the toolbar report a failure the row itself denies.
+		// Once the retry settles (retryPending false) the error counts again.
+		if (c.retryPending) return 'pending';
 		if (c.error || c.releaseError) return 'failed';
 		return 'pending';
 	}
@@ -203,122 +252,298 @@
 		let loading = 0;
 		let pending = 0;
 		let failed = 0;
+		// inProgress counts ACTUAL queued or in-flight lookup work, not
+		// settled rows that merely await operator action. A settled no-match
+		// row (no selection, not loading, no error) is `pending` in rowState
+		// but is NOT work in progress — counting it would spin the status
+		// line forever after the queue goes idle. A row with an armed
+		// automatic retry IS work in progress: the queue re-runs it when the
+		// shared cooldown expires. Only a row that is loading, genuinely
+		// waiting for a queue slot (retryPending, or a first run with no
+		// attempts yet), or armed for its retry counts as in progress. A row
+		// carrying an error is a settled failure, not a wait: a failed manual
+		// pick has no attempt trail, and the empty trail must not read as a
+		// first-run wait (the error branch owns the row).
+		let inProgress = 0;
 		for (const c of candidates) {
 			const state = rowState(c);
 			if (state === 'ready') ready++;
 			else if (state === 'loading') loading++;
 			else if (state === 'failed') failed++;
 			else pending++;
+			if (c.loading || c.retryPending || cooldownArmed(c) || (!c.error && !c.details.book && !c.attempts?.length)) inProgress++;
 		}
-		return { ready, loading, pending, failed };
+		return { ready, loading, pending, failed, inProgress };
 	});
 
-	/** A row the bulk retry can re-run: a failed lookup, or a row that
-	 *  settled with no close title match and no error. The no-match row is
-	 *  a real state, not a failed lookup, so it is excluded from the failed
-	 *  count and from "Select all ready"; retry-all includes it so one click
-	 *  after adding the missing record re-runs every row that needs a retry
-	 *  (the operator's single action). A row already loading is skipped. */
-	function isRetryableRow(c: MatchCandidate): boolean {
+	/** A row that needs the operator's attention: a failed lookup, an
+	 *  edition that failed to load, a row settled without a close title
+	 *  match, or a book loaded but with no edition chosen ("Choose edition"
+	 *  is an operator action, not a failed lookup). The no-match row is a
+	 *  real state, not a failed lookup, so it is excluded from the failed
+	 *  count and from "Select all ready"; the attention filter includes it
+	 *  so one click after adding the missing record re-runs every row that
+	 *  needs a retry (the operator's single action). A row already loading
+	 *  is not an exception. A row with its inline removal confirmation open
+	 *  stays visible so the operator can confirm or cancel it: the filter
+	 *  must not strand the confirmation off-screen. */
+	function isAttentionRow(c: MatchCandidate): boolean {
+		if (c.removing) return true;
 		if (c.loading) return false;
+		if (c.error || c.releaseError) return true;
+		if (c.cooldown !== null) return true;
+		if (!c.details.book) return true;
+		// A loaded book with no edition chosen is an operator action.
+		return !c.selectedReleaseId && (c.details.book.releases?.length ?? 0) > 1;
+	}
+
+	/** A row the bulk retry can re-run: the attention rows that a lookup
+	 *  re-run can actually resolve — a failed lookup or a no-match row.
+	 *  Rows already queued or in a 429 cooldown are excluded: their
+	 *  admission callback and armed retry already own the row, and a bulk
+	 *  re-run must not overwrite them. A "Choose edition" row is NOT
+	 *  bulk-retryable (the operator chooses the edition; a lookup re-run
+	 *  cannot resolve it). */
+	function isRetryEligibleRow(c: MatchCandidate): boolean {
+		if (c.loading || c.retryPending || c.cooldown !== null) return false;
 		if (c.error || c.releaseError) return true;
 		return !c.details.book && !c.removing;
 	}
 
-	const retryableRows = $derived(candidates.filter(isRetryableRow));
+	const retryableRows = $derived(candidates.filter(isRetryEligibleRow));
 
-	/** The batch rows in render order: ready first, then loading, pending,
-	 *  failed. A row the operator reviewed or acted on (a manual pick, an
-	 *  inclusion edit, or a removal) is PINNED: it keeps its original
-	 *  position so the list does not jump while they work, and the other
-	 *  rows reorder around it. The save set and every other derivation
-	 *  read `candidates` directly, so the render order never changes what
-	 *  gets saved. */
-	const orderedRows = $derived.by(() => {
-		void reviewedVersion;
-		const pinned = new Set<number>();
-		const movable = candidates.filter((c) => {
-			if (!reviewedRows.has(c.bookId)) return true;
-			pinned.add(c.bookId);
-			return false;
-		});
-		const ordered = orderRows(movable, rowState);
-		// Splice each pinned row back at its original index (ascending, so
-		// every splice sees the row it replaces in the growing list).
-		for (const c of candidates) {
-			if (!pinned.has(c.bookId)) continue;
-			const index = candidates.indexOf(c);
-			ordered.splice(index, 0, c);
-		}
-		return ordered;
-	});
+	/** The rows the "Exceptions only" filter shows (isAttentionRow) — a
+	 *  superset of the retryable rows: queued/cooldown rows and "Choose
+	 *  edition" rows need attention too, but a lookup re-run cannot resolve
+	 *  them. The filter's AVAILABILITY reads this count, not the retryable
+	 *  one: when only those rows need attention, retryableRows is empty and
+	 *  the operator must still be able to filter them down. The checkbox
+	 *  stays enabled while checked (see the markup), so the filter can
+	 *  never strand the operator with no way to turn it back off. */
+	const attentionRows = $derived(candidates.filter(isAttentionRow));
+
+	/** Exception-only filter (F11): a large batch is mostly ready rows; the
+	 *  operator's real question is "which rows need me?". Toggled on, the
+	 *  list shows only rows that failed, are waiting, settled without a
+	 *  close match, or need the operator to choose an edition. */
+	let exceptionsOnly = $state(false);
+	const visibleCandidates = $derived(
+		exceptionsOnly ? candidates.filter(isAttentionRow) : candidates
+	);
 
 	/** Admit one row's lookup through the queue. A row already in flight
 	 *  is never enqueued twice (the queue's track() rejects the second).
 	 *  A 429 outcome pauses admission and re-runs the row after the
 	 *  shared cooldown; past the attempt limit the row stays failed. */
-	function enqueueLookup(candidate: MatchCandidate) {
+	function enqueueLookup(candidate: MatchCandidate): boolean {
 		const id = candidate.bookId;
-		const admitted = lookupQueue.track(id);
-		if (admitted) {
-			// Admitted now: run the lookup under the held slot.
-			void startLookup(candidate);
-			return;
+		const admission = lookupQueue.track(id);
+		if (admission !== null) {
+			// Admitted now: the lookup is actually running, so the row is
+			// loading (not merely queued). The run releases the admission
+			// it holds (startLookup carries the token), never a newer
+			// admission's slot.
+			candidate.loading = true;
+			candidate.retryPending = false;
+			void startLookup(candidate, admission);
+			return true;
 		}
+		// Queued: the row waits for a slot. It is NOT loading yet — the
+		// honest state is "waiting for automatic match", not a fetch that
+		// has not started. Mark it retryPending: the row is waiting for a
+		// queue slot, so the retry-eligibility predicate excludes it (a bulk
+		// retry must not overwrite this queued row's admission callback) and
+		// the focused view names the wait instead of a settled no-match.
+		candidate.loading = false;
+		candidate.retryPending = true;
 		// Queued (the cap is full) or already counted: the queue runs the
 		// lookup when a slot frees (onAdmit) or the row is already
 		// running, so no second fetch starts. The callback is bound to
 		// this row and selection generation: a pick supersedes it and a
-		// removal or reload can replace the row. A removed
-		// row's callback releases the admitted slot before returning
-		// (settle is a no-op for an already-forgotten id), so a removal
-		// during the 429 cooldown cannot strand the slot.
+		// removal or reload can replace the row. The callback releases ONLY
+		// the admission it was handed, so a stale callback can never touch
+		// a newer admission's slot.
 		const seq = candidate.seq;
-		lookupQueue.onAdmit(id, () => {
+		lookupQueue.onAdmit(id, (admission) => {
 			if (candidate.seq !== seq || candidates.find((c) => c.bookId === id) !== candidate) {
-				lookupQueue.settle(id);
+				lookupQueue.settle(admission);
 				return;
 			}
-			void startLookup(candidate);
+			// The slot freed: the lookup starts now, so the row is loading.
+			candidate.retryPending = false;
+			candidate.loading = true;
+			void startLookup(candidate, admission);
 		});
+		return false;
 	}
 
-	/** Starts one admitted lookup: fetch, then the 429 retry path. */
-	async function startLookup(candidate: MatchCandidate) {
-		const run = autoMatch(candidate);
-		const seq = candidate.seq;
+	/** Starts one admitted lookup: fetch, then the 429 retry path. The
+	 *  admission token is the run's queue identity: every release this run
+	 *  makes (its settle, its superseded settle, its 429 pause) releases
+	 *  ONLY the admission the token holds, so a superseded run can never
+	 *  release the newer admission a retry admitted under. */
+	async function startLookup(candidate: MatchCandidate, admission: LookupAdmission) {
+		const run = autoMatch(candidate, admission);
 		const outcome = await run;
-		if (!outcome.rateLimited) return;
+		// The run's OWN generation, which autoMatch returns: the seq the run
+		// recorded any error under. A superseded run returns {rateLimited:
+		// false} with its own (stale) seq, so its settle never touches an
+		// error a newer generation recorded.
+		const seq = outcome.runSeq;
+		// A SUPERSEDED run (a newer pick or retry owns the row) must not
+		// touch the row's state or the live region: its settle releases
+		// ONLY the admission it was admitted under (supersededRun), so the
+		// newer admission's slot survives. Without the token, the stale run
+		// would release the retry's admission while the retry is still
+		// running — more lookups than the concurrency cap can run. Without
+		// this guard at all, a stale run's non-429 outcome would clear the
+		// cooldown a newer generation armed and announce its own outcome
+		// ("has no close match") while the newer pick is still loading.
 		if (candidate.seq !== seq) {
-			lookupQueue.settle(candidate.bookId);
+			lookupQueue.settle(admission);
 			return;
 		}
-		const paused = lookupQueue.pauseFor(candidate.bookId, outcome.retryAfterMs);
+		if (!outcome.rateLimited) {
+			// The lookup settled (a record, a no-match, or a non-429
+			// failure): the cooldown cycle is over. Clear the armed-retry
+			// state. The error is cleared ONLY when the queue had armed an
+			// automatic retry for this row (cooldown !== null) AND the error
+			// belongs to a generation STRICTLY EARLIER than the settling
+			// run's (candidate.errorSeq < the settling run's runSeq): the
+			// cooldown proves the error is stale, and the strict compare
+			// keeps a retry run's OWN failure (recorded under its own
+			// runSeq, e.g. a 502 whose body says "rate limit") from being
+			// cleared the moment it lands. The ordinary retry cycle still
+			// clears: the retry run's runSeq is strictly newer than the
+			// error's generation, so errorSeq < runSeq holds. A newer
+			// generation's error (a 429 recorded under a later generation)
+			// is NOT cleared — it owns the row.
+			// A terminal failure the queue decided to keep (attempt limit:
+			// cooldown null, error kept) must stay visible even when its body
+			// says "rate limit" — a 502 whose body trips the rate-limit
+			// classifier is still a terminal failure the operator must see and
+			// retry by hand.
+			// The cooldown marker alone identifies staleness: it is armed
+			// only by the run that recorded the error, so a cleaned error
+			// that does NOT match the rate-limited classifier (a 429 whose
+			// detail trips an earlier branch, e.g. "permission denied") is
+			// still stale once the retry settles — the rateLimited condition
+			// would leave that old failure on the row forever.
+			const staleKeptError = candidate.cooldown !== null && candidate.errorSeq < seq;
+			candidate.cooldown = null;
+			if (staleKeptError) {
+				candidate.error = null;
+				candidate.errorSeq = 0;
+			}
+			// Announce the outcome so the live region does not stay stuck on
+			// "Retrying…" after the row settled: a screen-reader user learns
+			// whether the retry recovered the row. The notice is NOT retired
+			// here: the outcome must reach the live region first (a notice
+			// starves the batch count and source announcements while it is
+			// up), and a later user action retires it.
+			clearRetryNoticeIf(candidate.bookId);
+			announceRetry(retryOutcomeText(candidate), candidate.bookId);
+			return;
+		}
+		const paused = lookupQueue.pauseFor(candidate.bookId, admission, outcome.retryAfterMs);
 		extendCatalogCooldown(lookupQueue.lastDelayMs() ?? 0);
 		if (!paused) {
 			// The attempt limit is reached: the row stays failed with the
-			// rate-limit message and remains retryable by hand.
+			// rate-limit message and remains retryable by hand. Clear the
+			// armed-retry state so the error block (with its Retry button)
+			// renders — a cooldown would hide it and read as "retrying
+			// automatically" when the queue will no longer retry. Publish the
+			// terminal outcome like the non-429 settlement path, so the live
+			// region does not stay stuck on "Retrying…" while the row reads
+			// terminal: assistive tech learns the retry cycle ended.
+			candidate.cooldown = null;
+			clearRetryNoticeIf(candidate.bookId);
+			announceRetry(retryOutcomeText(candidate), candidate.bookId);
 			return;
 		}
+		// An automatic retry is armed: record the cooldown so the row reads
+		// as "retrying automatically", not as a terminal failure the operator
+		// must fix by hand. The cooldown state PERSISTS through the retry
+		// fetch: clearing it (and the error) when the queue admits the row
+		// would flip the status to "Loading record…" for the fetch, then
+		// back to the rate-limit sentence when the next 429 lands — one
+		// flash per attempt. Keeping it makes the whole cycle read as one
+		// sentence.
+		// The countdown uses the queue's SHARED cooldown deadline, not this
+		// row's own response delay: a later 429 can extend the shared window
+		// past the deadline this row's own delay computed, and the row must
+		// not promise an imminent retry the queue cannot yet admit. The
+		// queue's clock is performance.now()-based; convert to Date.now()
+		// for the render's countdown.
+		const sharedDeadline = lookupQueue.cooldownDeadlineMs();
+		candidate.cooldown = {
+			deadline:
+				sharedDeadline !== null
+					? Date.now() + Math.max(0, sharedDeadline - performance.now())
+					: Date.now() + (outcome.retryAfterMs ?? defaultBackoffMs(lookupQueue.attemptsOf(candidate.bookId))),
+			attempt: lookupQueue.attemptsOf(candidate.bookId) + 1
+		};
 		// The queue owns the shared cooldown timer. Register the retry
 		// callback NOW, before that timer fires: the queue admits the
 		// paused row when the cooldown expires, and an unregistered
 		// callback would leave the row in flight with no lookup running.
-		lookupQueue.onAdmit(candidate.bookId, () => {
+		lookupQueue.onAdmit(candidate.bookId, (admission) => {
 			// The row may have been removed (or its callback superseded by
 			// a fresh pick) while the cooldown ran: release the admitted
-			// slot and run nothing instead of stranding it. settle is a
-			// no-op for an already-forgotten id, so a removal that already
-			// called forget leaves the queue clean.
+			// slot and run nothing instead of stranding it. The release is
+			// token-scoped, so a removal that already called forget leaves
+			// the queue clean.
 			if (candidate.seq !== seq || candidates.find((c) => c.bookId === candidate.bookId) !== candidate) {
-				lookupQueue.settle(candidate.bookId);
+				lookupQueue.settle(admission);
 				return;
 			}
-			candidate.error = null;
+			// Keep the cooldown state and the error through the retry fetch
+			// (see above); the fetch's own outcome clears or re-arms them.
 			candidate.loading = true;
-			void startLookup(candidate);
+			void startLookup(candidate, admission);
 		});
 	}
+	// The cooldown sentence ("Rate limited — retrying automatically in Ns")
+	// derives its countdown from Date.now() at render time, but nothing
+	// re-renders a paused row while the queue's cooldown timer runs. Tick a
+	// counter once a second while any row is in cooldown so the number
+	// counts down honestly instead of freezing.
+	let cooldownTick = $state(0);
+	$effect(() => {
+		// Track which rows are in cooldown so the effect re-runs when one is
+		// armed or cleared, then run a 1s timer only while at least one is.
+		const timer = window.setInterval(() => {
+			// Refresh every armed row's deadline from the queue's CURRENT
+			// shared deadline: a later 429 can extend the shared window past
+			// the deadline an earlier-armed row copied, and the row must not
+			// promise an imminent retry the queue cannot yet admit. The timer
+			// body mutates cooldownTick and the deadline only — never a
+			// candidate's state — so it cannot retrigger the effect itself.
+			const deadline = lookupQueue.cooldownDeadlineMs();
+			if (deadline !== null) {
+				const next = Date.now() + Math.max(0, deadline - performance.now());
+				for (const c of candidates) {
+					if (c.cooldown !== null && c.cooldown.deadline !== next) {
+						c.cooldown = { ...c.cooldown, deadline: next };
+					}
+				}
+			} else {
+				// The queue reports no shared deadline (admission open): the
+				// shared cooldown is over. Clear the page-side cooldown marker
+				// on rows that still carry one and are NOT actively loading —
+				// a stale deadline would promise a retry the queue will not
+				// run. A row the queue is admitting right now is loading (its
+				// admission callback set it), so it keeps its marker until its
+				// own outcome settles; only the abandoned wait is cleared.
+				for (const c of candidates) {
+					if (c.cooldown !== null && !c.loading) c.cooldown = null;
+				}
+			}
+			cooldownTick++;
+		}, 1000);
+		return () => window.clearInterval(timer);
+	});
+
 	const dl: DelayedLoadState = delayedLoad({ delay: 200 });
 	let saving = $state(false);
 	let pageError = $state<CleanedAdbError | null>(null);
@@ -453,7 +678,9 @@
 		if (removingMany) reasons.push('A source removal is in progress.');
 		const included = candidates.filter((c) => c.included && !c.removing);
 		if (included.length === 0) {
-			reasons.push('No sources are included in the save.');
+			// Inclusion is opt-in, so an empty save set is the normal
+			// resting state, not an error: name the action, not a fault.
+			reasons.push('No sources are included in the save; check a row to include it.');
 			return reasons;
 		}
 		// The preview effect dispatches nothing without output settings, so
@@ -524,7 +751,27 @@
 	/** A per-row delete is already committing; a bulk removal waits for it. */
 	const removalInFlight = $derived(candidates.some((c) => c.removingConfirming));
 
+	// Retry outcomes are announced to assistive tech: the row's visual state
+	// (chip, nudge, error) changes without a live-region message otherwise.
+	// The notice is tied to the row it announced (retryNoticeBookId) so it
+	// can be cleared and replaced with the row's actual outcome when the
+	// lookup settles — a screen-reader user must learn whether the retry
+	// recovered the row, not just that one was queued.
+	// The notice retires on a LATER user action (an inclusion edit, a mode
+	// change): a later announcement (the batch count, the active record)
+	// must not be permanently starved by a notice that never retires. It
+	// does NOT retire at the moment the settle announces its outcome — that
+	// announcement must REACH the live region first (the batch count and
+	// source announcements never reach it while a notice is up).
+	let retryNotice = $state('');
+	let retryNoticeBookId = $state<number | null>(null);
+
 	const announcements = $derived.by(() => {
+		// A notice holds the live region until a later user action retires
+		// it: the settle's outcome announcement must be spoken first, and a
+		// later announcement (the batch count, the active record) is never
+		// starved by a notice that never retires.
+		if (retryNotice) return retryNotice;
 		if (mode === 'batch') {
 			return `${includedReadyCount} of ${candidates.length} included in this save.`;
 		}
@@ -534,11 +781,57 @@
 			: `${active.title} has no selected record.`;
 	});
 
+	/** Retire the current notice so the batch count / source announcement
+	 *  takes the live region back. Called by later USER ACTIONS (an
+	 *  inclusion edit, a mode change), never by the settle that announces
+	 *  the row's outcome — that announcement must reach the region first. */
+	function retireRetryNotice() {
+		retryNotice = '';
+		retryNoticeBookId = null;
+	}
+
+	function announceRetry(text: string, bookId: number | null = null) {
+		retryNotice = text;
+		retryNoticeBookId = bookId;
+	}
+
+	/** Clear a retry notice once the row it announced has settled, so the
+	 *  live region does not stay stuck on "Retrying…" after the outcome is
+	 *  known. Called from the row's settlement paths, immediately before the
+	 *  settled outcome is announced. */
+	function clearRetryNoticeIf(bookId: number) {
+		if (retryNoticeBookId === bookId) {
+			retryNotice = '';
+			retryNoticeBookId = null;
+		}
+	}
+
+	/** The row's settled outcome, as one sentence for the live region: did
+	 *  the retry recover the row, or did it settle with no match / fail? A
+	 *  loaded record with several releases and no edition chosen is NOT a
+	 *  no-match: the operator must choose an edition, so the announcement
+	 *  says that instead of "has no close match". */
+	function retryOutcomeText(candidate: MatchCandidate): string {
+		if (candidate.details.book && isReady(candidate)) return `${candidate.title} matched.`;
+		if (candidate.error || candidate.releaseError) return `${candidate.title} could not be matched.`;
+		if (
+			candidate.details.book &&
+			!candidate.selectedBookId &&
+			(candidate.details.book.releases?.length ?? 0) > 1
+		) {
+			return `${candidate.title} loaded ${candidate.details.book.releases!.length} editions. Choose an edition.`;
+		}
+		return `${candidate.title} has no close match.`;
+	}
+
 	function setMode(next: ReviewMode) {
 		if (mode === next || removingMany) return;
 		mode = next;
 		closePicker();
 		removalNotice = '';
+		// A mode change supersedes a pending retry notice: the region falls
+		// back to the active source's announcement.
+		retireRetryNotice();
 		if (next === 'focused' && activeId == null && candidates.length > 0) {
 			activeId = candidates[0].bookId;
 		}
@@ -637,7 +930,6 @@
 			// A reload rebuilds the queue: the old rows' slots, cooldowns,
 			// and retry counts are dead state (the ids are new).
 			lookupQueue.reset();
-			reviewedRows.clear();
 			try {
 				// Naming preview needs the root + scheme (a failure leaves
 				// the previews unresolved with a retry, not a reload).
@@ -671,15 +963,25 @@
 					selectedBookId: null,
 					selectedReleaseId: null,
 					details: { book: null, release: null, detailLoaded: false },
-					loading: true,
+					// Rows start QUEUED, not loading: the lookup has not been
+					// admitted yet. enqueueLookup sets loading when the queue
+					// admits the row.
+					loading: false,
 					error: null,
+					errorSeq: 0,
 					releaseLoading: false,
 					releaseError: null,
-					included: true,
+					// Rows start OUT of the save: inclusion is a deliberate
+					// act (checking the row, or picking a record manually),
+					// never an implicit default.
+					included: false,
 					inclusionRev: 0,
 					seq: 0,
 					manualPick: false,
 					asinPick: false,
+					attempts: null,
+					retryPending: false,
+					cooldown: null,
 					removing: false,
 					removingConfirming: false,
 					descriptionOpen: false,
@@ -712,20 +1014,42 @@
 	interface AutoMatchOutcome {
 		rateLimited: boolean;
 		retryAfterMs?: number;
+		/** The run's OWN generation (candidate.seq after the bump): the seq
+		 *  the run recorded any error under. startLookup compares it with
+		 *  candidate.errorSeq so a superseded run's settle never clears an
+		 *  error a newer generation recorded. */
+		runSeq: number;
 	}
 
 	/** True when a newer generation (a manual pick or a retry) superseded
 	 *  this run. The superseded run still owns the queue slot it was
-	 *  admitted under, so release it; otherwise the slot leaks and the
-	 *  remaining rows wait forever. */
-	function supersededRun(candidate: MatchCandidate, seq: number): boolean {
+	 *  admitted under, so release it — the admission's OWN token, so a
+	 *  retry that re-admitted the row keeps its new slot; otherwise the
+	 *  slot leaks and the remaining rows wait forever. */
+	function supersededRun(candidate: MatchCandidate, seq: number, admission: LookupAdmission): boolean {
 		if (seq === candidate.seq) return false;
-		lookupQueue.settle(candidate.bookId);
+		lookupQueue.settle(admission);
 		return true;
 	}
 
-	async function autoMatch(candidate: MatchCandidate): Promise<AutoMatchOutcome> {
+	/** Records one stage of the attempt trail on the candidate. The trail is
+	 *  rebuilt from scratch on every autoMatch run (a retry re-runs the whole
+	 *  sequence), so a stale stage never survives into a new run. */
+	function recordAttempt(candidate: MatchCandidate, attempt: MatchAttempt) {
+		(candidate.attempts ??= []).push(attempt);
+	}
+
+	async function autoMatch(candidate: MatchCandidate, admission: LookupAdmission): Promise<AutoMatchOutcome> {
 		const seq = ++candidate.seq;
+		// A new run rebuilds the trail: the previous run's stages are dead
+		// state once the operator retries or re-picks.
+		candidate.attempts = [];
+		// The stage currently running: when the run throws, the catch names
+		// THIS stage as the one that failed, so the error line distinguishes
+		// a search that could not reach the catalog from a record fetch that
+		// could not load.
+		let stage: MatchAttempt['kind'] = 'asin';
+		let stageQuery: string | undefined;
 		try {
 			// ASIN fast path: resolve directly when the source carries a
 			// present, unambiguous ASIN. An empty/missing value (status
@@ -735,9 +1059,20 @@
 				? candidate.sourceAsin.value
 				: undefined;
 			if (asin) {
+				stageQuery = asin;
 				const hit = await searchByASIN(asin);
-				if (supersededRun(candidate, seq)) return { rateLimited: false };
+				if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
+				recordAttempt(candidate, {
+					kind: 'asin',
+					query: asin,
+					outcome: hit ? 'matched' : 'none'
+				});
 				if (hit) {
+					// The ASIN lookup SUCCEEDED: from here the run is loading
+					// the record and its edition, so a later failure names the
+					// fetch, not the ASIN that already resolved.
+					stage = 'fetch';
+					stageQuery = undefined;
 					candidate.selectedBookId = hit.id;
 					candidate.details = { book: null, release: null, detailLoaded: false };
 					// The by-asin payload lacks `external` and `series`, which
@@ -757,7 +1092,7 @@
 					} catch {
 						book = hit;
 					}
-					if (supersededRun(candidate, seq)) return { rateLimited: false };
+					if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
 					candidate.searchResults = [book];
 					// Read the edition the CATALOG resolved for this ASIN
 					// (matchedReleaseId), captured BEFORE the detail swap: the
@@ -770,14 +1105,15 @@
 					// saved the wrong edition's title and runtime.
 					const releaseId = selectReleaseId(book, hit.matchedReleaseId);
 					const release = releaseId ? await getReleaseDetail(releaseId) : null;
-					if (supersededRun(candidate, seq)) return { rateLimited: false };
+					if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
 					candidate.details = { book, release, detailLoaded };
 					candidate.selectedReleaseId = release?.id ?? null;
 					candidate.manualPick = false;
 					candidate.asinPick = true;
+					recordAttempt(candidate, { kind: 'fetch', outcome: 'matched' });
 					void loadEvidence(candidate);
-					lookupQueue.settle(candidate.bookId);
-					return { rateLimited: false };
+					lookupQueue.settle(admission);
+					return { rateLimited: false, runSeq: seq };
 				}
 			}
 			// Title search fallback. A leading volume ordinal ("01 Apex …")
@@ -794,8 +1130,16 @@
 			// ("12 Rules for Life") also stays gated ("21 Rules for Life"
 			// must not win).
 			const fullQuery = catalogSeedQuery(candidate);
+			stage = 'title-search';
+			stageQuery = fullQuery;
 			let hits = await searchBooks(fullQuery);
-			if (supersededRun(candidate, seq)) return { rateLimited: false };
+			if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
+			recordAttempt(candidate, {
+				kind: 'title-search',
+				query: fullQuery,
+				results: hits.length,
+				outcome: hits.length > 0 ? 'matched' : 'none'
+			});
 			// Only auto-select a result that clearly IS the source: the
 			// shorter title's tokens must be fully contained in the other
 			// (containment >= 0.9). Blindly taking hits[0] attaches unrelated
@@ -816,14 +1160,29 @@
 					// title, so its own ordinal read is meaningless: keep the
 					// FULL title's asserted position for the gate.
 					let retryHits: AudiobookDBBook[];
+					// The fallback search itself failed: record it as a failed
+					// attempt, not a zero-result search. A failure must not
+					// discard the first-pass hits: they stay as the picker's
+					// manual options. An HTTP 429 is NOT a failed search: it
+					// rethrows to the run's catch so the queue's bounded
+					// automatic retry (startLookup → pauseFor) owns the row —
+					// settling here as a no-match would swallow the rate limit
+					// and never arm the retry.
+					let fallbackFailed = false;
 					try {
 						retryHits = await searchBooks(coreQuery);
-					} catch {
-						// A retry failure must not discard the first-pass hits:
-						// they stay as the picker's manual options.
+					} catch (e) {
+						if (e instanceof ApiError && e.status === 429) throw e;
+						fallbackFailed = true;
 						retryHits = [];
 					}
-					if (supersededRun(candidate, seq)) return { rateLimited: false };
+					if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
+					recordAttempt(candidate, {
+						kind: 'title-search',
+						query: coreQuery,
+						results: retryHits.length,
+						outcome: retryHits.length > 0 ? 'matched' : fallbackFailed ? 'failed' : 'none'
+					});
 					best = bestContainedHit(coreQuery, retryHits, candidate.sourceAuthors, coreQuery, sourcePositionFromText(candidate.title));
 					if (retryHits.length > 0) {
 						// Merge the retry results into the picker list (by ID,
@@ -836,39 +1195,56 @@
 				}
 			}
 			candidate.searchResults = hits;
+			// The containment gate's outcome: a hit was accepted, or the
+			// searched records were all rejected as not close enough.
+			if (hits.length > 0) {
+				recordAttempt(candidate, {
+					kind: 'gate',
+					outcome: best ? 'matched' : 'rejected'
+				});
+			}
 			if (best) {
 				candidate.selectedBookId = best.id;
 				candidate.details = { book: null, release: null, detailLoaded: false };
+				stage = 'fetch';
+				stageQuery = undefined;
 				const book = await getBookDetail(best.id);
-				if (supersededRun(candidate, seq)) return { rateLimited: false };
+				if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
 				const release = await autoMatchRelease(candidate, book, seq);
-				if (supersededRun(candidate, seq)) return { rateLimited: false };
+				if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
 				// The title path's book is ALWAYS the canonical detail (a
 				// fetch failure throws out of autoMatch, so it is not
 				// savable): detailLoaded is true.
 				candidate.details = { book, release, detailLoaded: true };
 				candidate.selectedReleaseId = release?.id ?? null;
 				candidate.manualPick = false;
+				recordAttempt(candidate, { kind: 'fetch', outcome: 'matched' });
 				void loadEvidence(candidate);
 			}
 			// A terminal result (matched, or no confident match): the slot
 			// is free and the next queued lookup may run.
-			lookupQueue.settle(candidate.bookId);
-			return { rateLimited: false };
+			lookupQueue.settle(admission);
+			return { rateLimited: false, runSeq: seq };
 		} catch (e) {
 			// A superseded run must not pause the queue for a 429 that
-			// belongs to an older generation. Release its slot and let
+			// belongs to an older generation. Release its own slot and let
 			// the current run own the row.
-			if (supersededRun(candidate, seq)) return { rateLimited: false };
+			if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
 			const rateLimited = e instanceof ApiError && e.status === 429;
 			candidate.error = toCleanedError(e);
+			candidate.errorSeq = seq;
+			// The run stopped at the stage that was running: record it so the
+			// error line names WHERE the sequence broke (the search that
+			// could not reach the catalog, or the record fetch that could
+			// not load), not just that something failed.
+			recordAttempt(candidate, { kind: stage, query: stageQuery, outcome: 'failed' });
 			// A terminal failure releases the slot. A 429 is not terminal:
 			// startLookup's pauseFor releases it and owns the attempt count.
 			// Settling here would reset the count to zero before pauseFor
 			// increments it, so the row would retry forever instead of
 			// stopping at the attempt limit.
-			if (!rateLimited) lookupQueue.settle(candidate.bookId);
-			return { rateLimited, retryAfterMs: rateLimited ? e.retryAfterMs ?? undefined : undefined };
+			if (!rateLimited) lookupQueue.settle(admission);
+			return { rateLimited, retryAfterMs: rateLimited ? e.retryAfterMs ?? undefined : undefined, runSeq: seq };
 		} finally {
 			if (seq === candidate.seq) candidate.loading = false;
 		}
@@ -1455,9 +1831,6 @@
 			if (book) {
 				const release = candidate.details.release;
 				candidate.manualPick = manual || candidate.manualPick;
-				// The operator confirmed this record: pin its render
-				// position so the list does not jump under them.
-				pinRow(candidate.bookId);
 				// Re-picking the loaded record is still a manual confirmation:
 				// put it back in the save set. Automatic re-selections never
 				// rewrite inclusion (an explicit exclusion stands). Nothing
@@ -1479,9 +1852,26 @@
 		}
 
 		const seq = ++candidate.seq;
-		// A manual pick is a review action: pin the row's render position
-		// so the list does not jump while the operator works.
-		if (manual) pinRow(candidate.bookId);
+		// The manual pick supersedes the queued/cooldown run: clear the
+		// queue-owned state the row carried while it waited. retryPending
+		// would leave the progress count stuck ("1 lookup in progress" with
+		// nothing queued) after a successful pick, and a cooldown marker
+		// would hide the row's error block while its stale admit callback's
+		// settle becomes a no-op (the seq guard above discards it). The
+		// pick owns the row now; the wait is over.
+		candidate.retryPending = false;
+		candidate.cooldown = null;
+		// A fresh pick takes the row over, so drop the row's queue
+		// bookkeeping: a paused 429 entry must not stay in the queue until
+		// the cooldown expires, and its admission callback must not fire a
+		// stale lookup later. A Retry/Verify re-fetch (selectResult called
+		// from retryCandidate's admit callback) must NOT cancel the slot IT
+		// is admitting, so only a fresh confirmation (`include`) does this;
+		// the re-fetch always passes `include: false`. `manual` is provenance
+		// and cannot discriminate: a Verify of a manually-picked row carries
+		// manualPick true. cancel() also releases any slot the row holds and
+		// admits the next queued row, so nothing is stranded.
+		if (include) lookupQueue.cancel(candidate.bookId);
 		// A retry of the same book keeps the chosen edition if the book's
 		// releases list still contains it. An ASIN-matched row whose detail
 		// fetch failed keeps its catalog-resolved edition: retry re-fetches
@@ -1510,6 +1900,7 @@
 		};
 		candidate.loading = true;
 		candidate.error = null;
+		candidate.errorSeq = 0;
 		candidate.releaseError = null;
 		candidate.pickNotice = null;
 		candidate.releaseLoading = false;
@@ -1595,11 +1986,21 @@
 					}
 				} else {
 					candidate.error = toCleanedError(new Error('catalog record unavailable'));
+					candidate.errorSeq = seq;
 					candidate.details = { book: null, release: null, detailLoaded: false };
 				}
 			}
 		} finally {
 			if (seq === candidate.seq) candidate.loading = false;
+			// Announce the settled outcome so the live region does not stay
+			// stuck on "Retrying…" after the re-fetch finished: a
+			// screen-reader user learns whether the retry recovered the row.
+			// The notice is NOT retired here: the outcome must reach the live
+			// region first, and a later user action retires it.
+			if (seq === candidate.seq) {
+				clearRetryNoticeIf(candidate.bookId);
+				announceRetry(retryOutcomeText(candidate), candidate.bookId);
+			}
 		}
 	}
 
@@ -1666,24 +2067,55 @@
 			const selectedBookId = candidate.selectedBookId;
 			const manualPick = candidate.manualPick;
 			lookupQueue.cancel(bookId);
-			lookupQueue.onAdmit(bookId, () => {
+			// cancel() drops the queue's paused wait, but the row's own armed
+			// retry state is the page's: clear it here. A cooldown left armed
+			// would keep the "Rate limited — retrying automatically" sentence
+			// with nothing armed to fire, and its gate would hide the error
+			// block (and the Retry button) for the whole re-fetch.
+			candidate.cooldown = null;
+			// The row waits for a slot: mark it pending so a full queue or a
+			// shared cooldown cannot turn the cleared error into a false
+			// settled no-match.
+			candidate.retryPending = true;
+			// The re-fetch settles the admission's OWN token, so a superseded
+			// run (an older pick or the cancelled auto-retry) can never
+			// release the retry's slot while the re-fetch runs. The callback
+			// is the SINGLE entry point for the admitted run: requeue's
+			// drain runs it when it admits, so retryCandidate must not also
+			// run the work itself (a duplicate re-fetch would fire twice).
+			lookupQueue.onAdmit(bookId, (admission) => {
+				candidate.retryPending = false;
 				void selectResult(candidate, selectedBookId, manualPick, false).finally(() =>
-					lookupQueue.settle(bookId)
+					lookupQueue.settle(admission)
 				);
 			});
 			lookupQueue.requeue(bookId);
+			announceRetry(`Retrying ${candidate.title}.`, candidate.bookId);
 			return;
 		}
 		// A manual retry clears the row's 429 attempt count: the operator
 		// asked for another try, so the attempt limit must not strand the
-		// row after one click.
+		// row after one click. loading is set when the queue admits the row
+		// (startLookup's callback path), not before.
 		candidate.error = null;
-		candidate.loading = true;
+		candidate.errorSeq = 0;
+		// The row waits for a slot: mark it pending so a full queue or a
+		// shared cooldown cannot turn the cleared error into a false settled
+		// no-match.
+		candidate.retryPending = true;
 		// Register the callback BEFORE requeue: requeue may admit the row
 		// immediately under spare capacity, and the queue only runs a
-		// registered callback at admission.
-		lookupQueue.onAdmit(candidate.bookId, () => void startLookup(candidate));
+		// registered callback at admission. The callback is the SINGLE
+		// entry point for the admitted run: requeue's drain runs it when
+		// it admits, so retryCandidate must not also run the work itself
+		// (a second startLookup would fire a duplicate search).
+		lookupQueue.onAdmit(candidate.bookId, (admission) => {
+			candidate.retryPending = false;
+			candidate.loading = true;
+			void startLookup(candidate, admission);
+		});
 		lookupQueue.requeue(candidate.bookId);
+		announceRetry(`Retrying ${candidate.title}.`, candidate.bookId);
 	}
 
 	/** Retries every failed and no-match row through the queue (issue #599).
@@ -1693,26 +2125,46 @@
 	 *  admits rows immediately. A row already in flight keeps its slot
 	 *  (the queue never enqueues it twice); a row that settled with no close
 	 *  title match re-runs its lookup so the row can become ready once the
-	 *  operator adds the missing record. */
+	 *  operator adds the missing record. Rows already queued or in a 429
+	 *  cooldown are not retryable rows (isRetryEligibleRow excludes them), so
+	 *  the bulk action never overwrites their admission callbacks or armed
+	 *  retries; a "Choose edition" row is operator work, not a lookup retry. */
 	function retryAllLookups() {
+		let queued = 0;
 		for (const candidate of retryableRows) {
 			if (candidate.selectedBookId) {
 				// A failed row that still holds a selection re-fetches it
 				// through the queue's admission path (the same path the
 				// per-row Retry button takes), so a burst of such rows
-				// cannot bypass the queue's three-wide cap.
+				// cannot bypass the queue's three-wide cap. retryCandidate
+				// announces its own row.
 				retryCandidate(candidate);
+				queued++;
 				continue;
 			}
 			// A failed lookup or a no-match row: clear the error and route
-			// the lookup through the admission path. The callback is
-			// registered BEFORE the requeue so a row admitted under spare
-			// capacity runs its lookup immediately.
+			// the lookup through the admission path. enqueueLookup sets
+			// loading when the queue actually admits the row, so a queued
+			// row is not marked loading before its lookup starts.
 			candidate.error = null;
+			candidate.errorSeq = 0;
 			candidate.releaseError = null;
-			candidate.loading = true;
+			candidate.retryPending = true;
+			// enqueueLookup admits the row now (loading) or queues it for a
+			// free slot. EITHER way the row is queued work: keep it pending
+			// (the admission callback clears retryPending when a slot frees)
+			// and count it, so a settled no-match row does not keep reading
+			// "No catalog match" while its retry waits, and the announcement
+			// does not claim nothing was queued when every row was deferred
+			// behind a full queue.
 			enqueueLookup(candidate);
+			queued++;
 		}
+		announceRetry(
+			queued === 0
+				? 'No rows were queued; lookups are still running.'
+				: `${queued} ${queued === 1 ? 'lookup' : 'lookups'} queued.`
+		);
 	}
 
 	// ── Inline catalog search (active source) ──────────────────
@@ -2705,6 +3157,9 @@
 			candidate.inclusionRev += 1;
 		}
 		removalNotice = '';
+		// An inclusion edit supersedes a pending retry notice: the region
+		// falls back to the batch count, which now reflects the edit.
+		retireRetryNotice();
 	}
 
 	/** Inclusion is the save set; changing it re-arms the live region so a
@@ -2713,9 +3168,10 @@
 		if (removingMany || saving) return;
 		candidate.included = included;
 		candidate.inclusionRev += 1;
-		// An explicit inclusion edit is a review action: pin the row.
-		pinRow(candidate.bookId);
 		removalNotice = '';
+		// An inclusion edit supersedes a pending retry notice: the region
+		// falls back to the batch count, which now reflects the edit.
+		retireRetryNotice();
 	}
 
 	function measureDescriptionOverflow(
@@ -2854,8 +3310,55 @@
 						: 'Removal pending'
 			};
 		}
+		// A 429 cooldown with an armed automatic retry: the row is not
+		// terminally failed. This check leads — BEFORE the loading and
+		// waiting branches — so the retry fetch (which runs with the cooldown
+		// state kept) reads as one stable sentence for the whole cycle
+		// instead of flipping to "Loading record…" between attempts. The
+		// countdown is derived from the deadline on every render, so it
+		// keeps ticking down while the fetch runs. It requires the error:
+		// the error is cleared the moment the retry fetch settles (or the
+		// attempt limit is reached), and a cooldown without an error is a
+		// row that has moved on — the loading/waiting branches own it.
+		if (candidate.cooldown && candidate.error) {
+			// cooldownTick (a 1s interval while any row is in cooldown) is
+			// read so the countdown re-renders; the deadline is the source
+			// of truth, the tick only forces the read.
+			void cooldownTick;
+			const seconds = Math.max(1, Math.ceil((candidate.cooldown.deadline - Date.now()) / 1000));
+			// kind 'loading', not 'error': the queue is actively re-running
+			// the row, so this is a wait, not a failure. 'loading' makes
+			// matchStatus expose the sentence as a live status
+			// (role="status"), so assistive tech is told the automatic retry
+			// is armed. The error block stays hidden via the c.cooldown gate
+			// in the markup, independent of this kind.
+			return {
+				kind: 'loading',
+				text: `Rate limited — retrying automatically in ${seconds}s`
+			};
+		}
 		if (candidate.loading && !candidate.details.book && !candidate.error)
 			return { kind: 'loading', text: 'Loading record…' };
+		// A row waiting for its queue slot — a first lookup that has not been
+		// admitted, or a manual retry awaiting admission — is not fetching and
+		// not failed: name the wait honestly. Derived from retryPending (and
+		// the absence of a trail for a first run), never from the error being
+		// cleared, so a queued retry can never read as a settled no-match.
+		// A QUEUED retry (retryPending) still reads as a wait even while it
+		// carries its old error: retryCandidate's selected-row path leaves the
+		// error set and marks the row retryPending while the re-fetch waits for
+		// a queue slot, so the wait must not be gated on the error being
+		// cleared. The empty-trail arm (a first run with no attempts) is the
+		// one the error gates: a failed manual pick has no attempt trail and
+		// retryPending is false, so its empty trail must not read as a
+		// first-run wait (the error branch below owns the row).
+		if (
+			!candidate.details.book &&
+			!candidate.loading &&
+			!candidate.releaseError &&
+			(candidate.retryPending || (!candidate.error && !candidate.attempts?.length))
+		)
+			return { kind: 'loading', text: 'Waiting for automatic match' };
 		if (candidate.error) return { kind: 'error', text: 'Catalog lookup failed' };
 		if (candidate.releaseError) return { kind: 'error', text: 'Edition failed to load' };
 		if (!candidate.details.book) {
@@ -2872,10 +3375,80 @@
 			}
 			return { kind: 'loading', text: 'Loading edition…' };
 		}
-		if (candidate.manualPick) return { kind: 'manual', text: 'Selected manually' };
+		if (candidate.manualPick) return { kind: 'manual', text: 'Chosen manually' };
 		return candidate.asinPick
 			? { kind: 'auto', text: 'Selected by source ASIN' }
-			: { kind: 'auto', text: 'Selected by title' };
+			: { kind: 'auto', text: 'Selected by title search' };
+	}
+
+	/** Renders the attempt trail as one scannable sentence: the stages that
+	 *  ran, in order, with what each produced. The row's answer to "what was
+	 *  tried" — ASIN vs title search vs a failed lookup — without opening
+	 *  Review. A matched row collapses to its origin; an exception names the
+	 *  stage that stopped the sequence. */
+	function attemptTrailText(candidate: MatchCandidate, trail: MatchAttempt[]): string {
+		const parts: string[] = [];
+		for (const attempt of trail) {
+			if (attempt.kind === 'asin') {
+				parts.push(
+					attempt.outcome === 'matched'
+						? `source ASIN ${attempt.query} found a record`
+						: `source ASIN ${attempt.query}: no record`
+				);
+			} else if (attempt.kind === 'title-search') {
+				if (attempt.outcome === 'failed') {
+					// The search itself failed, not a search that ran and
+					// found nothing: name the failure so the trail does not
+					// read as a zero-result search.
+					parts.push(`title search “${attempt.query}” failed`);
+				} else {
+					// The count lives in the primary sentence ("Title search
+					// returned N records"); the trail only says a search ran, so
+					// the same number is not stated twice.
+					parts.push(`title search “${attempt.query}”`);
+				}
+			} else if (attempt.kind === 'gate') {
+				parts.push(
+					attempt.outcome === 'matched'
+						? 'a record passed automatic title matching'
+						: 'none passed automatic title matching'
+				);
+			} else if (attempt.kind === 'fetch') {
+				parts.push(attempt.outcome === 'failed' ? 'the record could not be loaded' : 'record loaded');
+			}
+		}
+		return parts.join(' · ');
+	}
+
+	/** The error line, made distinguishable: the cleaned sentence leads, and
+	 *  the stage that broke (from the attempt trail) names WHAT was tried when
+	 *  the sentence alone would read the same for every failure. A rate limit
+	 *  already names its cause, so it stands alone. */
+	function errorLine(candidate: MatchCandidate): string {
+		return candidate.error?.message ?? '';
+	}
+
+	/** The stage that broke, rendered as a quiet secondary line under the
+	 *  cause: what was tried when the failure hit. Empty when no stage ran
+	 *  (the failure happened before any lookup). */
+	function errorStage(candidate: MatchCandidate): string {
+		const trail = candidate.attempts ?? [];
+		const last = trail[trail.length - 1];
+		if (last?.kind === 'title-search' && last.outcome === 'failed') {
+			// A title search that FAILED (not one that ran and found
+			// nothing): the stage names the failure, not a search that ran.
+			return `Title search “${last.query}” failed`;
+		}
+		if (last?.kind === 'title-search' && last.outcome !== 'matched') {
+			return `Tried: title search “${last.query}”`;
+		}
+		if (last?.kind === 'asin' && last.outcome !== 'matched') {
+			return `Tried: source ASIN ${last.query}`;
+		}
+		if (last?.kind === 'fetch' && last.outcome === 'failed') {
+			return 'Tried: loading the record';
+		}
+		return '';
 	}
 
 	/** Shared match state for batch, focused comparison and source index. */
@@ -3338,13 +3911,14 @@
 {/snippet}
 
 {#snippet proposalStatus(c: MatchCandidate)}
-	{@const kind = statusKind(c)}
+	{@const kind = matchState(c).kind}
 	{#if kind === 'auto' || kind === 'manual'}
 		{@const report = selectedEvidence(c)}
 		{@const badge = evidenceBadge(report, c.manualPick, c.asinPick)}
 		{@const fields = badge.kind === 'conflict' ? conflictingEvidenceFields(report) : []}
 		{@const identifiers = report && (report.sourceRead.status === 'read' || report.sourceRead.status === 'partial') ? report.identifiers : []}
 		<span class="match__explanation" data-evidence-origin={badge.kind}>
+			{#if badge.origin !== badge.label}<span class="match__origin-axis">{badge.origin}</span>{/if}
 			<button type="button" class="match__origin" data-evidence-origin={badge.kind} aria-describedby="match-evidence-origin-{c.bookId}" aria-label="{badge.label} details"
 				onmouseenter={showEvidenceExplanation} onmouseleave={hideEvidenceExplanation}
 				onfocus={showEvidenceExplanation} onblur={hideEvidenceExplanation} onkeydown={dismissEvidenceExplanation} onclick={showEvidenceExplanation}>
@@ -3361,6 +3935,9 @@
 				{/if}
 			</span>
 		</span>
+		{#if c.details.book && isReady(c) && !c.included}
+			<span class="match__excluded-axis">Excluded from save</span>
+		{/if}
 	{:else}
 		{@render matchStatus(kind, statusText(c))}
 	{/if}
@@ -3546,10 +4123,7 @@
 		<div class="match__head-in">
 			<div class="match__intro">
 				<h1 class="match__title" id="match-title" tabindex="-1">Match metadata</h1>
-				<p class="match__intro-note">
-					<span class="match__intro-note--full">Compare each source with its proposed catalog record. Automatic choices compare titles; check narrator and edition. Choices are not saved until you save the batch.</span>
-					<span class="match__intro-note--compact">Compare each source with its proposed record; check narrator and edition. Choices are saved with the batch.</span>
-				</p>
+				<p class="match__intro-note">Compare each source with its proposed record; check narrator and edition.</p>
 			</div>
 			{#if candidates.length > 0}
 				<div class="match__head-actions">
@@ -3622,6 +4196,7 @@
 							{/if}
 						</span>
 					</div>
+					<p class="match__commit-note">Save includes every checked match and opens the Queue.</p>
 				</div>
 			{:else if !initialLoadComplete}
 				<div class="match__head-actions" aria-hidden="true">
@@ -3752,53 +4327,69 @@
 		<!-- ── Batch review — every source, one approval ──────── -->
 		<section class="batch" aria-label="Batch review" aria-busy={removingMany}>
 			<div class="batch__bar">
-				<label class="batch__all">
-					<input
-						type="checkbox"
-						checked={allReadyIncluded}
-						use:setIndeterminate={someIncluded && !allReadyIncluded}
-						disabled={readyCandidates.length === 0 || removingMany || saving}
-						onchange={toggleAllReady}
-					/>
-					<span>Select all ready</span>
-				</label>
-				<span class="batch__count">
-					{readyCandidates.length} ready · {includedReadyCount} of {candidates.length}
-					{candidates.length === 1 ? 'book' : 'books'} included
-				</span>
-				{#if retryableRows.length > 0}
-					<!-- Bulk retry (issue #599): one click re-runs every failed
-					     and no-match row through the queue, without firing all
-					     lookups at once. The button appears only while at
-					     least one row needs a retry, so it is absent (not
-					     disabled) when every row is ready. -->
-					<button
-						type="button"
-						class="batch__retry-all"
-						disabled={removingMany || saving}
-						onclick={retryAllLookups}
-					>
-						Retry {retryableRows.length === 1 ? '1 row' : `${retryableRows.length} rows`}
-					</button>
+				<div class="batch__bar-left">
+					<label class="batch__all">
+						<input
+							type="checkbox"
+							checked={allReadyIncluded}
+							use:setIndeterminate={someIncluded && !allReadyIncluded}
+							disabled={readyCandidates.length === 0 || removingMany || saving}
+							onchange={toggleAllReady}
+						/>
+						<span>Select all ready</span>
+					</label>
+					<span class="batch__count">
+						{readyCandidates.length} ready · {includedReadyCount} of {candidates.length}
+						{candidates.length === 1 ? 'book' : 'books'} included
+					</span>
+					<div class="batch__bar-actions">
+						<!-- These controls render UNCONDITIONALLY (disabled when
+						     there is nothing to act on) so the bar's width and
+						     height never change as lookups settle — the
+						     conditional mount/unmount was the flashing. -->
+						<label class="batch__exceptions">
+							<input type="checkbox" bind:checked={exceptionsOnly} disabled={attentionRows.length === 0 && !exceptionsOnly} />
+							<span>Exceptions only</span>
+						</label>
+						<!-- Bulk retry (issue #599): one click re-runs every failed
+						     and no-match row through the queue, without firing all
+						     lookups at once. -->
+						<button
+							type="button"
+							class="batch__retry-all"
+							disabled={retryableRows.length === 0 || removingMany || saving}
+							onclick={retryAllLookups}
+						>
+							Re-run lookups{retryableRows.length > 0 ? ` for ${retryableRows.length === 1 ? '1 row' : `${retryableRows.length} rows`}` : ''}
+						</button>
+					</div>
+				</div>
+				{#if progressCounts.inProgress > 0 || progressCounts.failed > 0}
+					<!-- One stable status line, never a pile of segments: a
+					     spinner while lookups are actually in flight (loading
+					     or waiting for a queue slot) plus ONE total count,
+					     and the failure count only as a quiet tail. The old
+					     "N loading · M pending · K failed" line re-composed
+					     on every count change — that was the flashing text.
+					     inProgress counts real queued work, not settled rows
+					     awaiting operator action, so the line never spins
+					     forever after the queue goes idle. -->
+					<p class="batch__progress" role="status">
+						{#if progressCounts.inProgress > 0}
+							<Spinner size="0.85rem" />
+						{/if}
+						{progressCounts.inProgress}
+						{progressCounts.inProgress === 1 ? 'lookup' : 'lookups'} in progress
+						{#if progressCounts.failed > 0}
+							<span class="batch__progress-failed">· {progressCounts.failed} failed</span>
+						{/if}
+					</p>
 				{/if}
 			</div>
 
-			{#if progressCounts.loading > 0 || progressCounts.pending > 0 || progressCounts.failed > 0}
-				<p class="batch__progress" role="status">
-					{#if progressCounts.loading > 0}
-						{progressCounts.loading} loading ·
-					{/if}
-					{progressCounts.pending} pending
-					{progressCounts.pending === 1 ? 'lookup' : 'lookups'} remaining
-					{#if progressCounts.failed > 0}
-						· {progressCounts.failed} failed
-					{/if}
-				</p>
-			{/if}
-
 
 			<ul class="batch__list">
-				{#each orderedRows as c (c.bookId)}
+				{#each visibleCandidates as c (c.bookId)}
 					{@const ready = isReady(c)}
 					{@const selected = c.details.book}
 					{@const rowKind = statusKind(c)}
@@ -3806,6 +4397,7 @@
 					<li
 						class="batch__row"
 						class:batch__row--excluded={ready && !c.included}
+						class:batch__row--pending={rowKind === 'loading'}
 						aria-busy={removingNow === c.bookId}
 					>
 						<div class="batch__source">
@@ -3834,11 +4426,11 @@
 									</div>
 								</div>
 							{:else}
-								{@render matchStatus(rowKind, statusText(c))}
+								{#if rowKind !== 'error' || c.cooldown}{@render matchStatus(rowKind, statusText(c))}{/if}
 								{#if rowKind === 'none' || rowKind === 'low'}<MissingReleaseNudge variant="inline" context="batch" evidence={c.sourceAsin} />{/if}
 							{/if}
-							{#if c.error}<div class="batch__error" role="alert"><p>{c.error.message}</p><button type="button" class="match__retry-icon" disabled={saving || removingMany} onclick={() => retryCandidate(c)} aria-label="Try {sourceBase(c)} again" title="Try again"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6" /></svg></button><ErrorDetail raw={c.error.raw} needsSettings={c.error.needsSettings} /></div>{/if}
-							{#if rowKind === 'none' || rowKind === 'low'}<div class="batch__nomatch"><button type="button" class="match__retry-icon" disabled={saving || removingMany} onclick={() => retryCandidate(c)} aria-label="Try {sourceBase(c)} again" title="Try again"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6" /></svg></button><span class="batch__nomatch-note">Search the catalog again after adding the record to AudiobookDB.</span></div>{/if}
+							{#if c.error && !c.cooldown && !c.retryPending}<div class="batch__error" role="alert"><div class="batch__error-stack"><Button variant="secondary" class="batch__retry" disabled={saving || removingMany} onclick={() => retryCandidate(c)} aria-label="Retry {sourceBase(c)}"><svg class="batch__retry-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6" /></svg>Retry</Button><p>{errorLine(c)}{#if c.error.settingsUrl}<a class="batch__error-settings" href={c.error.settingsUrl}>Settings</a>{/if}</p>{#if errorStage(c)}<p class="batch__error-stage">{errorStage(c)}</p>{/if}</div><ErrorDetail raw={c.error.raw} needsSettings={c.error.needsSettings} /></div>{/if}
+							{#if rowKind === 'none' || rowKind === 'low'}<div class="batch__nomatch"><span class="batch__nomatch-note">{#if rowKind === 'none'}No records found by auto match. Tried {attemptTrailText(c, c.attempts ?? [])}. Open Review to search the catalog, or add the record to AudiobookDB.{:else}Title search returned {c.searchResults.length} record{c.searchResults.length === 1 ? '' : 's'} ({attemptTrailText(c, c.attempts ?? [])}), but none was close enough to select automatically. Open Review to choose one.{/if}</span></div>{/if}
 							{#if c.releaseError}<div class="batch__error" role="alert"><p>{c.releaseError.message}</p><button type="button" class="match__text-action" disabled={saving || removingMany || c.releaseLoading} onclick={() => chooseRelease(c, c.selectedReleaseId)}>Retry edition</button><ErrorDetail raw={c.releaseError.raw} needsSettings={c.releaseError.needsSettings} /></div>{/if}
 							{#if c.pickNotice}<p class="batch__note" role="status">{c.pickNotice}</p>{/if}
 							{@render outputPreview(c)}
@@ -3883,11 +4475,6 @@
 				{/each}
 			</ul>
 
-			<p class="batch__foot">
-				Save includes every ready match checked in this batch and opens the Queue. Proposed names are
-				previews; the processor builds the final name from the ASIN and scheme and reports
-				the actual output path.
-			</p>
 			</section>
 	{:else}
 		<!-- ── Focused review — index + inspector ─────────────── -->
@@ -4013,7 +4600,7 @@
 
 					<div class="match__chosen">
 						<div class="match__sechead"><h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-5-5 5 5-5 5" /></svg> Proposed match</h2>{@render proposalStatus(c)}</div>
-						{#if c.loading && !c.details.book && !c.error}
+						{#if c.loading && !c.details.book && !c.error && !c.cooldown}
 							<div class="match__record match__record--loading">
 								<Skeleton variant="rect" width="110px" height="110px" />
 								<div class="batch__skel-block">
@@ -4022,26 +4609,46 @@
 									<Skeleton height="0.9rem" width="11rem" />
 								</div>
 							</div>
-						{:else if c.error}
-							<!-- Per-source failure — human copy, raw detail expandable -->
+						{:else if !c.details.book && !c.loading && (c.retryPending || (!c.error && !c.attempts?.length))}
+							<!-- A queued first-run row or a manual retry awaiting
+							     a queue slot: the lookup has not settled, so the
+							     settled no-match copy and its add-record offer
+							     must not render. Name the wait; the heading's
+							     "Waiting for automatic match" is the honest
+							     state. -->
+							<div class="match__nomatch">
+								<p class="match__nomatch-msg">Waiting for automatic match.</p>
+							</div>
+						{:else if c.error && !c.cooldown && !c.retryPending}
+							<!-- Per-source failure — the same hierarchy as the
+							     batch view: Retry leads, one cleaned cause, the
+							     stage that broke stays quiet, raw detail stays
+							     disclosed. One failure reads the same way in
+							     both modes. While a 429 cooldown has an armed
+							     automatic retry, or a manual retry waits for a
+							     queue slot, proposalStatus names the wait and
+							     this block stays hidden (no flash, no stale
+							     Retry control next to the wait). -->
 							{@const cleaned = c.error}
 							<div class="match__failed" role="alert">
-								<p class="match__failed-title">Catalog lookup failed</p>
-								<p class="match__failed-msg">{cleaned.message}</p>
-								<div class="match__failed-actions">
-									<Button variant="secondary" onclick={() => retryCandidate(c)}>
-										Retry
+								<div class="batch__error-stack">
+									<Button variant="secondary" class="batch__retry" disabled={saving || removingMany} onclick={() => retryCandidate(c)} aria-label="Retry {sourceBase(c)}">
+										<svg class="batch__retry-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6" /></svg>Retry
 									</Button>
-									{#if cleaned.rateLimited}
-										<a
-											href="/settings"
-											class="text-sm font-medium text-[var(--text-secondary)] underline underline-offset-2 hover:text-[var(--text)]"
-										>
-											Settings → API key
-										</a>
-									{/if}
+									<p class="match__failed-msg">{errorLine(c)}{#if cleaned.settingsUrl}<a class="batch__error-settings" href={cleaned.settingsUrl}>Settings</a>{/if}</p>
+									{#if errorStage(c)}<p class="batch__error-stage">{errorStage(c)}</p>{/if}
 								</div>
 								<ErrorDetail raw={cleaned.raw} needsSettings={cleaned.needsSettings} class="mt-3" />
+							</div>
+						{:else if c.cooldown}
+							<!-- A 429 cooldown with an armed automatic retry:
+							     the row is NOT terminally failed and has not
+							     settled, so the settled no-match copy and its
+							     add-record offer must not render. The header
+							     (proposalStatus) already names the wait; the
+							     body stays quiet. -->
+							<div class="match__nomatch">
+								<p class="match__nomatch-msg">Waiting for the automatic retry.</p>
 							</div>
 						{:else if c.details.book}
 							<!-- Selected record, in full -->
@@ -4117,14 +4724,12 @@
 						{:else}
 							<!-- No confident match -->
 							<div class="match__nomatch">
-								<p class="match__nomatch-title">No catalog match selected</p>
 								<p class="match__nomatch-msg">
-									{#if c.searchResults.length === 0 && !c.loading}
-										The catalog search found no records for “{stripExtension(c.title)}”.
+									{#if c.searchResults.length === 0}
+										No records found by auto match. Tried {attemptTrailText(c, c.attempts ?? [])}. Search the catalog below, or add it to AudiobookDB.
 									{:else}
-										No close title match was found.
+										Title search returned {c.searchResults.length} record{c.searchResults.length === 1 ? '' : 's'} ({attemptTrailText(c, c.attempts ?? [])}), but none was close enough to select automatically. Choose one below.
 									{/if}
-									Search the catalog below to choose one.
 								</p>
 								<!-- The zero-result search repeat below is the closer
 								     affordance to the search box; the gate drops the
@@ -4132,14 +4737,6 @@
 								{#if showBlockNudge({ loading: c.loading, error: !!c.error, searching, searchError: !!searchError, searched, resultCount: searchResults.length })}
 									<MissingReleaseNudge variant="block" evidence={c.sourceAsin} />
 								{/if}
-								<!-- Retry (issue #599): re-run the lookup through the
-								     queue so the row can become ready after the operator
-								     adds the missing record to AudiobookDB. A no-match row
-								     is a real state, not a failed lookup. -->
-								<div class="match__nomatch-actions">
-									<button type="button" class="match__retry-icon" disabled={saving || removingMany} onclick={() => retryCandidate(c)} aria-label="Try {sourceBase(c)} again" title="Try again"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6" /></svg></button>
-									<span class="batch__nomatch-note">Search the catalog again after adding the record to AudiobookDB.</span>
-								</div>
 							</div>
 						{/if}
 
@@ -4751,8 +5348,9 @@ aria-expanded={expanded}
 
 	.match__head-actions {
 		display: flex;
-		align-items: center;
-		gap: 12px;
+		flex-direction: column;
+		align-items: flex-end;
+		gap: 8px;
 		flex-shrink: 0;
 	}
 
@@ -4812,6 +5410,16 @@ aria-expanded={expanded}
 		flex-wrap: wrap;
 	}
 
+	/* The save-set footnote sits directly under the Save control (batch
+	   review only): it explains what the counted button does. */
+	.match__commit-note {
+		margin: 0;
+		font-size: 12.5px;
+		line-height: 1.45;
+		color: var(--m-muted);
+		text-align: right;
+	}
+
 	/* The Save control's tooltip wrapper must not change how the button
 	   sizes inside the commit row (the button keeps its own flex rules). */
 	.match__save-explanation {
@@ -4840,12 +5448,22 @@ aria-expanded={expanded}
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		gap: 12px 20px;
+		gap: 8px 20px;
 		flex-wrap: wrap;
 		padding: 14px 18px;
 		background: var(--m-surface);
 		border-bottom: 1px solid var(--m-border);
 		border-radius: var(--m-r-md) var(--m-r-md) 0 0;
+	}
+
+	/* The batch's controls sit together on the left; the lookup-progress
+	   footnote reads right. The whole group wraps as a unit. */
+	.batch__bar-left {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 4px 16px;
+		min-width: 0;
 	}
 
 
@@ -4889,13 +5507,23 @@ aria-expanded={expanded}
 		font-variant-numeric: tabular-nums;
 	}
 
+	/* The lookup-progress footnote (issue: unstyled orphan between the bar
+	   and the list): a right-aligned status inside the bar, not a floating
+	   paragraph. The bar grows one row to seat it. */
 	.batch__progress {
-		margin: 0;
-		padding: 0 4px 10px;
+		margin: 0 0 0 auto;
+		padding: 0;
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
 		font-size: 12.5px;
 		color: var(--m-muted);
 		font-variant-numeric: tabular-nums;
 	}
+
+	/* The failure count is a quiet tail, not a headline: muted, smaller,
+	   separated from the in-progress count. */
+	.batch__progress-failed { color: var(--m-muted); }
 
 	/* Bulk retry (issue #599): re-runs every failed and no-match row
 	 * through the queue. Renders only while at least one row needs a retry. */
@@ -4916,26 +5544,41 @@ aria-expanded={expanded}
 	.batch__retry-all:hover { background: var(--m-surface-hover); color: var(--m-ink); }
 	.batch__retry-all:disabled { opacity: .5; cursor: not-allowed; }
 
-	/* The no-match row's retry affordance (issue #599): a clear retry
-	 * control plus one sentence naming the recovery, not a failed lookup. */
-	.batch__nomatch, .match__nomatch-actions {
-		display: flex;
+	/* The bar's action controls (Exceptions only, Re-run lookups, Cancel
+	   waiting lookups) render as ONE stable group. The group is always
+	   present (its controls are disabled, not hidden, when there is nothing
+	   to act on) so the bar's width and height never change as lookups
+	   settle — the conditional mount/unmount was the flashing. */
+	.batch__bar-actions {
+		display: inline-flex;
 		align-items: center;
-		gap: 8px;
-		margin-top: 10px;
+		flex-wrap: wrap;
+		gap: 4px 14px;
+		min-width: 0;
 	}
-	.match__nomatch-actions { margin-top: 12px; }
-	.batch__nomatch-note { font-size: 12.5px; color: var(--m-muted); }
 
-	.batch__foot {
-		margin: 0;
-		padding: 12px 18px;
-		border-top: 1px solid var(--m-border-soft);
-		font-size: 12.5px;
-		line-height: 1.45;
-		color: var(--m-muted);
-		max-width: 72ch;
+	/* The exception-only filter: the operator's real question on a large
+	 *  batch is "which rows need me?". */
+	.batch__exceptions {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		font-size: 13px;
+		color: var(--m-ink-2);
+		cursor: pointer;
 	}
+	.batch__exceptions input { accent-color: var(--m-accent); }
+	.batch__exceptions:has(input:disabled) { cursor: not-allowed; color: var(--m-muted); }
+
+	/* The no-match row's recovery sentence (issue #599): names the state
+	   and the recovery in one quiet block, without a boxed retry control. */
+	.batch__nomatch {
+		margin-top: 10px;
+		padding: 9px 12px;
+		border-radius: var(--m-r-sm);
+		background: var(--m-surface);
+	}
+	.batch__nomatch-note { display: block; font-size: 12.5px; line-height: 1.45; color: var(--m-muted); }
 
 	.batch__list {
 		list-style: none;
@@ -4948,6 +5591,18 @@ aria-expanded={expanded}
 	.batch__row { display: grid; grid-template-columns: minmax(0, .9fr) minmax(0, 1.7fr); column-gap: 24px; padding: 20px 22px 0; border-bottom: 1px solid var(--m-border); }
 	.batch__row:last-child { border-bottom: 0; }
 	.batch__row--excluded { background: var(--m-surface); }
+
+	/* While a row's lookup is in flight (loading or queued), its proposed
+	   column is short (just the status line) and the row would grow as the
+	   lookup settles, pushing every row below it down. Reserve the settled
+	   proposed-column footprint for the duration so the row height is stable
+	   from first paint; once settled the class drops and the column takes its
+	   natural height with no visible shift. 298px is the settled no-match
+	   footprint; a row that settles shorter (an error row) keeps its natural
+	   height because the reservation is lifted the moment it settles. */
+	.batch__row--pending .batch__proposed { min-height: 298px; }
+
+
 	.batch__source { display: flex; align-items: flex-start; gap: 12px; min-width: 0; padding: 0 0 20px; }
 	.batch__source-copy { min-width: 0; }
 	.batch__thumb { width: 44px; height: 44px; flex-shrink: 0; object-fit: cover; border: 1px solid var(--m-border); border-radius: 4px; }
@@ -4955,6 +5610,14 @@ aria-expanded={expanded}
 	.batch__section-title svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 	.batch__source-name { display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; font-size: 16px; font-weight: 500; line-height: 1.5; color: var(--m-ink-2); }
 	.batch__proposed { min-width: 0; border-left: 1px solid var(--m-border); padding: 0 0 18px 24px; }
+
+	/* The row's state line (status, error) is a block so a settling lookup
+	   does not reflow it inline. */
+	.batch__proposed > .match__status,
+	.batch__proposed > .batch__error,
+	.batch__proposed > .batch__nomatch {
+		display: block;
+	}
 	.batch__record { display: flex; align-items: flex-start; gap: 14px; min-width: 0; }
 	.batch__record-body { min-width: 0; flex: 1; }
 	.batch__record-art { display: block; width: 72px; height: 72px; flex-shrink: 0; overflow: hidden; background: var(--elevated); border: 1px solid var(--m-border); border-radius: 4px; }
@@ -4971,10 +5634,36 @@ aria-expanded={expanded}
 	.batch__edition { font-style: italic; }
 	.batch__state { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-top: 9px; }
 	.batch__error { margin-top: 8px; font-size: 13px; color: var(--state-red); }
+	/* The retry sits ABOVE the error sentence: the action leads, the message
+	   follows under it. Stacked, not inline, so the message keeps its full
+	   measure on one column. */
+	.batch__error-stack { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+	.batch__error-stack p { margin: 0; }
+	/* The stage that broke reads as quiet supporting detail under the cause,
+	   not as tacked-on text at the message's weight. */
+	.batch__error-stage { font-size: 12px; color: var(--m-muted); }
+
+	/* The Settings link a recovery sentence names (5xx, rate limit). */
+	.batch__error-settings {
+		margin-left: 6px;
+		color: var(--m-ink-2);
+		text-decoration: underline;
+		text-underline-offset: 2px;
+	}
+	.batch__error-settings:hover { color: var(--m-ink); }
+	/* The retry is a compact control above the message, not a full-height
+	   button: it matches the 13px message line. The class lands on the
+	   Button component's inner element, so it is global. */
+	:global(.batch__retry) {
+		min-height: 0;
+		padding: 2px 10px;
+		font-size: 13px;
+	}
+	:global(.batch__retry-icon) { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 	.batch__note { margin: 8px 0 0; font-size: 13px; color: var(--m-ink-2); }
 	.batch__footer { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 14px; padding: 5px 0; border-top: 1px solid var(--m-border-soft); }
 	.batch__check { display: inline-flex; align-items: center; gap: 9px; min-height: 44px; font-size: 13px; color: var(--m-ink-2); cursor: pointer; }
-	.batch__check input { width: 18px; height: 18px; accent-color: var(--focus-ring); }
+	.batch__check input { width: 18px; height: 18px; flex-shrink: 0; accent-color: var(--focus-ring); }
 	.batch__check:has(input:disabled) { cursor: not-allowed; color: var(--m-muted); }
 	.batch__actions { display: flex; align-items: center; gap: 12px; }
 
@@ -5486,6 +6175,12 @@ aria-expanded={expanded}
 	.match__proposal-head { display: flex; align-items: center; flex-wrap: wrap; gap: 0.35rem 0.75rem; margin-bottom: 0.65rem; }
 	.match__proposal-head .batch__section-title { margin-bottom: 0; }
 	.match__origin { display: inline-flex; align-items: center; gap: 0.3rem; color: var(--m-muted); font-size: 12px; font-weight: 500; line-height: 1.5; }
+	/* The selection's origin is its own axis: it stays visible beside the
+	   evidence-quality badge instead of being replaced by it. */
+	.match__origin-axis { color: var(--m-ink-2); font-size: 12px; font-weight: 500; line-height: 1.5; }
+	/* The exclusion state stays visible beside the proposal badge: the same
+	   fact the source index reports, without replacing the match origin. */
+	.match__excluded-axis { color: var(--m-muted); font-size: 12px; font-weight: 500; line-height: 1.5; }
 	.match__origin, .match__field-trigger { position: relative; border: 0; padding: 0; background: transparent; font-family: inherit; cursor: help; text-align: inherit; }
 	.match__origin > span { text-decoration: underline dotted var(--m-border-strong); text-underline-offset: 3px; text-decoration-thickness: 1px; }
 	.match__origin:hover > span { text-decoration-color: var(--m-ink-2); }
@@ -6077,8 +6772,7 @@ aria-expanded={expanded}
 		padding: 24px 22px;
 	}
 
-	.match__failed-title,
-	.match__nomatch-title {
+	.match__failed-title {
 		font-size: 16px;
 		font-weight: 700;
 		color: var(--state-red);
@@ -6091,20 +6785,9 @@ aria-expanded={expanded}
 		color: var(--m-ink-2);
 	}
 
-	.match__failed-actions {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: 8px 16px;
-		margin-top: 12px;
-	}
 
 	.match__nomatch {
 		padding: 26px 22px;
-	}
-
-	.match__nomatch-title {
-		color: var(--m-ink-2);
 	}
 
 	.match__nomatch-msg {
@@ -6286,8 +6969,7 @@ aria-expanded={expanded}
 		border: 0;
 	}
 
-	.match__intro-note { max-width: 54ch; margin: 7px 0 0; font-size: 13px; line-height: 1.5; color: var(--m-muted); }
-	.match__intro-note--compact { display: none; }
+	.match__intro-note { max-width: 54ch; margin: 7px 0 0; font-size: 13px; line-height: 1.5; color: var(--m-muted); text-wrap: balance; }
 	.match__provenance { display: inline-flex; align-items: center; gap: 3px; color: var(--provenance); font-family: inherit; font-size: 12px; font-weight: 700; line-height: 1.5; text-decoration: none; white-space: nowrap; }
 	.match__provenance:hover { text-decoration: underline; text-underline-offset: 3px; }
 	.match__provenance svg, .match__more svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
@@ -6310,12 +6992,7 @@ aria-expanded={expanded}
 	.match__text-action { text-decoration: underline; text-underline-offset: 3px; }
 	.match__text-action:hover, .match__more:hover { background: var(--m-surface-hover); color: var(--m-ink); }
 	.match__text-action:disabled, .match__more:disabled { opacity: .5; cursor: not-allowed; }
-	/* The reload-style retry button (issue #599): an icon control with an
-	 * accessible name and title, replacing the plain underlined text link. */
-	.match__retry-icon { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; padding: 0; border: 1px solid var(--m-border); border-radius: var(--m-r-sm); background: transparent; color: var(--m-ink-2); cursor: pointer; }
-	.match__retry-icon svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-	.match__retry-icon:hover { background: var(--m-surface-hover); color: var(--m-ink); }
-	.match__retry-icon:disabled { opacity: .5; cursor: not-allowed; }
+
 	.match__more-popover { min-width: 180px; max-width: calc(100vw - 32px); padding: 4px; background: var(--bg-panel); border: 1px solid var(--border); border-radius: var(--radius-sm); box-shadow: 0 6px 18px rgb(0 0 0 / .12); color: var(--text); }
 	.match__more-popover button { display: block; width: 100%; min-height: 44px; padding: 8px 12px; text-align: left; background: transparent; border: 0; border-radius: 4px; color: var(--text-secondary); font-size: 14px; cursor: pointer; }
 	.match__more-popover button:hover { background: var(--surface-hover); }
@@ -6348,8 +7025,7 @@ aria-expanded={expanded}
 			padding: 12px 1rem 12px;
 		}
 
-		.match__intro-note--full { display: none; }
-		.match__intro-note--compact { display: inline; }
+
 
 		.match__head-in {
 			flex-wrap: wrap;
@@ -6487,8 +7163,16 @@ aria-expanded={expanded}
 			padding: 10px 14px;
 		}
 
+		.batch__bar-left {
+			display: flex;
+			flex-wrap: wrap;
+			align-items: center;
+			gap: 2px 12px;
+		}
+
 		.batch__count { padding-left: 4px; }
 		.batch__all { white-space: nowrap; }
+		.batch__progress { margin: 4px 0 0; }
 
 		.batch-dialog__foot {
 			flex-direction: column;
@@ -6502,6 +7186,7 @@ aria-expanded={expanded}
 		.batch__row { grid-template-columns: minmax(0, 1fr); padding: 0; background: var(--m-panel); border: 1px solid var(--m-border); border-radius: var(--m-r-md); }
 		.batch__row:last-child { border-bottom: 1px solid var(--m-border); }
 		.batch__row--excluded { background: var(--m-surface); }
+
 		.batch__row--skeleton { grid-template-columns: 20px minmax(0, 1fr); grid-template-areas: "check names" "record record" "actions actions"; padding: 16px; }
 		.batch__source { padding: 12px 16px; background: var(--m-surface); border-radius: var(--m-r-md) var(--m-r-md) 0 0; }
 		.batch__thumb, .batch__skel-thumb { display: none; }
@@ -6512,14 +7197,11 @@ aria-expanded={expanded}
 		.batch__record-art { width: 60px; height: 60px; }
 		.batch__record-title { font-size: 18px; }
 		.batch__footer { margin: 0 16px; }
+		/* The checkbox label may wrap ("Include / in save") instead of
+		   squeezing the action buttons beside it. */
+		.batch__check { min-width: 0; }
 		.batch__actions { gap: 8px; }
 		.batch__removal { padding: 12px 16px; }
-
-		.batch__foot {
-			margin-top: 16px;
-			padding: 0 2px;
-			border-top: 0;
-		}
 
 		.match__record {
 			gap: 14px;
