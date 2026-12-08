@@ -270,6 +270,54 @@ func TestBookDetailRangeKeepsNameWithoutPosition(t *testing.T) {
 	}
 }
 
+// TestBookDetailKeepsExplicitZeroPosition pins the other half of the
+// ranged fix: an explicit 0 is a parsed position (a prequel), not the
+// fallback for a range, so the proxy must emit it. Only an absent or
+// unparseable position is omitted.
+func TestBookDetailKeepsExplicitZeroPosition(t *testing.T) {
+	payload := []byte(`{
+		"id": "zeroPos",
+		"title": "Prequel",
+		"series": [
+			{
+				"ordinal": "0",
+				"position": 0,
+				"series": {"id": "s0", "title": "Prequel Series"}
+			}
+		]
+	}`)
+
+	var book Book
+	if err := json.Unmarshal(payload, &book); err != nil {
+		t.Fatalf("unmarshal book: %v", err)
+	}
+	raw, err := json.Marshal(book)
+	if err != nil {
+		t.Fatalf("marshal book: %v", err)
+	}
+	var proxied struct {
+		Series []struct {
+			Position *flexInt `json:"position"`
+			Series   *IdTitle `json:"series"`
+		} `json:"series"`
+	}
+	if err := json.Unmarshal(raw, &proxied); err != nil {
+		t.Fatalf("unmarshal proxied book: %v", err)
+	}
+	if len(proxied.Series) != 1 {
+		t.Fatalf("proxied series entries = %d; want 1", len(proxied.Series))
+	}
+	if proxied.Series[0].Position == nil {
+		t.Fatalf("proxied position = nil; want explicit 0; got %s", string(raw))
+	}
+	if got := *proxied.Series[0].Position; got != 0 {
+		t.Errorf("proxied position = %d; want 0", got)
+	}
+	if proxied.Series[0].Series == nil || proxied.Series[0].Series.Title != "Prequel Series" {
+		t.Errorf("proxied series relation = %+v; want title Prequel Series", proxied.Series[0].Series)
+	}
+}
+
 // TestReleaseDecodesExternal pins the release-scoped Audible link: the
 // relation carries the identifier in `itemId` under an `Audible` category,
 // and the book's own `external` array is empty for these records.
