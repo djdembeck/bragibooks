@@ -224,6 +224,7 @@ const releaseDetailPayload = `{
 	"releaseDate": "2024-07-11T00:00:00Z",
 	"book": {"id": "4RJ43LtxwMDW", "title": "Suburban Warlock"},
 	"publishers": [{"id": "3gjrAFjVjP6r", "name": "Royal Guard Publishing LLC", "position": 0, "creditedName": "Royal Guard Publishing LLC"}],
+	"people": [{"role": {"name": "Narrator"}, "person": {"id": "CbVxCJA8J9wg", "name": "Rozelyn Rader"}}],
 	"external": [{"id": "6nafkeHPb3NF", "itemId": "B0D98VL5S6", "category": {"title": "Audible", "url": "https://www.audible.com", "allowedOnBook": false, "allowedOnPerson": true, "allowedOnRelease": true, "allowedOnSeries": true, "allowedOnPublisher": false, "icon": "faAudible", "regex": "^(B[\\dA-Z]{9}|\\d{9}(X|\\d))$", "suffixForPerson": "author", "suffixForRelease": "pd", "suffixForSeries": "series", "itemKind": "id"}}]
 }`
 
@@ -325,8 +326,8 @@ func TestBookAndReleaseProxyOutputCarriesDetailFields(t *testing.T) {
 	if release.Book == nil || release.Book.ID != "4RJ43LtxwMDW" || release.Book.Title != "Suburban Warlock" {
 		t.Errorf("book backref = %+v; want the catalog's book", release.Book)
 	}
-	if release.Description == nil || *release.Description != "The story." || release.Disambiguation == nil || *release.Disambiguation != "unabridged" {
-		t.Errorf("description/disambiguation = %v/%v; want the catalog values", release.Description, release.Disambiguation)
+	if release.Description == nil || *release.Description != "The story." || release.Disambiguation == nil || *release.Disambiguation != "unabridged" || release.EditToken != "v1" {
+		t.Errorf("description/disambiguation/editToken = %v/%v/%q; want the catalog values", release.Description, release.Disambiguation, release.EditToken)
 	}
 	if len(release.Publishers) != 1 || release.Publishers[0].CreditedName != "Royal Guard Publishing LLC" {
 		t.Errorf("publishers = %+v; want the catalog credit", release.Publishers)
@@ -340,7 +341,22 @@ func TestBookAndReleaseProxyOutputCarriesDetailFields(t *testing.T) {
 	}
 
 	releaseJSON := proxyJSON(t, &release)
-	wantProxyKeys(t, "release", releaseJSON, "book", "description", "disambiguation")
+	wantProxyKeys(t, "release", releaseJSON, "book", "description", "disambiguation", "editToken")
 	wantProxyKeys(t, "release publishers[0]", proxyObject(t, proxyArray(t, releaseJSON["publishers"])[0]), "position", "creditedName")
 	wantProxyKeys(t, "release external[0].category", proxyObject(t, proxyObject(t, proxyArray(t, releaseJSON["external"])[0])["category"]), "allowedOnBook", "allowedOnPerson", "allowedOnRelease", "allowedOnSeries", "allowedOnPublisher", "icon", "regex", "suffixForPerson", "suffixForRelease", "suffixForSeries", "itemKind")
+
+	// An explicit empty credit list stays an empty array; a relation the
+	// payload did not include stays absent (the release person above).
+	var emptyRoles Book
+	if err := json.Unmarshal([]byte(`{"people":[{"role":{"name":"Author"},"person":{"id":"p1","name":"Ada","roles":[]}}]}`), &emptyRoles); err != nil {
+		t.Fatalf("unmarshal empty roles: %v", err)
+	}
+	emptyPersonJSON := proxyObject(t, proxyObject(t, proxyArray(t, proxyJSON(t, &emptyRoles)["people"])[0])["person"])
+	if got := string(emptyPersonJSON["roles"]); got != "[]" {
+		t.Errorf("explicit empty roles proxy value = %s; want []", got)
+	}
+	releasePersonJSON := proxyObject(t, proxyObject(t, proxyArray(t, releaseJSON["people"])[0])["person"])
+	if _, ok := releasePersonJSON["roles"]; ok {
+		t.Errorf("absent roles key was added to the release person: %s", releasePersonJSON["roles"])
+	}
 }

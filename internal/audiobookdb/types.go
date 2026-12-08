@@ -53,9 +53,11 @@ type Release struct {
 	// include asks for `book` (the proxy's default include does).
 	Book *BookRef `json:"book"`
 	// Description and Disambiguation are the release-level strings the
-	// catalog sends alongside the title.
+	// catalog sends alongside the title; EditToken is its optimistic
+	// concurrency token, as on the book.
 	Description    *string `json:"description"`
 	Disambiguation *string `json:"disambiguation"`
+	EditToken      string  `json:"editToken"`
 	// Subtitle is the release's own subtitle; it wins over the book-level
 	// value in the snapshot's subtitle capture (the engine's documented
 	// release-first precedence).
@@ -129,7 +131,9 @@ type PersonRef struct {
 	ID   string `json:"id"`
 	// Roles is the person's credit cross-reference, present on book-detail
 	// people: each entry names the role held and the book it was held on.
-	Roles []PersonCredit `json:"roles,omitempty"`
+	// An explicit empty list means no credits; an absent key means the
+	// relation was not expanded, so omitzero keeps that difference.
+	Roles []PersonCredit `json:"roles,omitzero"`
 }
 
 // PersonCredit is one entry in a person's roles cross-reference.
@@ -162,11 +166,12 @@ type IdTitle struct {
 
 // BookRef is the compact book reference the catalog embeds: id and title on
 // a release's `book` backref, plus the cover images inside a person's role
-// cross-reference.
+// cross-reference. Images is omitted when the reference carries none, but
+// an explicit empty array stays an array.
 type BookRef struct {
 	ID     string  `json:"id"`
 	Title  string  `json:"title"`
-	Images []Image `json:"images,omitempty"`
+	Images []Image `json:"images,omitzero"`
 }
 
 // ReleaseSummary is a release as a book detail's releases array carries it.
