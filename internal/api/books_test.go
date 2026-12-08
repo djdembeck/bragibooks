@@ -161,6 +161,89 @@ func TestUpdateBookMissingReturns404(t *testing.T) {
 	}
 }
 
+// TestUpdateBookStatusRefusesInFlightJob pins the bulk re-match guard: a
+// status PUT under a queued or running processing job is refused with 409 —
+// the same refusal the delete uses. Without it, a status flip (pending for a
+// re-match) would be overwritten when the worker lands its terminal status.
+// A status-omitting update (the metadata editor's path) is untouched.
+func TestUpdateBookStatusRefusesInFlightJob(t *testing.T) {
+	for _, status := range []string{jobStatusQueued, jobStatusRunning} {
+		t.Run(status, func(t *testing.T) {
+			h := newTestHandlerWithJobs(t)
+			if _, err := h.svc.DB.Exec(
+				`INSERT INTO books (id, title, status) VALUES (1, 'Busy Book', 'done')`,
+			); err != nil {
+				t.Fatalf("seed book: %v", err)
+			}
+			if _, err := h.svc.DB.Exec(
+				`INSERT INTO processing_jobs (id, book_id, status) VALUES ('job-1', 1, ?)`, status,
+			); err != nil {
+				t.Fatalf("seed job: %v", err)
+			}
+
+			newStatus := "pending"
+			ctx := chi.NewRouteContext()
+			ctx.URLParams.Keys = append(ctx.URLParams.Keys, "id")
+			ctx.URLParams.Values = append(ctx.URLParams.Values, "1")
+			reqBody, err := json.Marshal(UpdateBookRequest{Status: &newStatus})
+			if err != nil {
+				t.Fatalf("marshal request: %v", err)
+			}
+			req := httptest.NewRequest("PUT", "/api/books/1", bytes.NewReader(reqBody))
+			req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, ctx))
+			w := httptest.NewRecorder()
+			h.UpdateBook(w, req)
+			if w.Code != http.StatusConflict {
+				t.Fatalf("update status = %d; want 409 — body: %s", w.Code, w.Body.String())
+			}
+
+			// The refusal must leave the book untouched.
+			var current string
+			if err := h.svc.DB.QueryRow("SELECT status FROM books WHERE id = 1").Scan(&current); err != nil {
+				t.Fatalf("query book: %v", err)
+			}
+			if current != "done" {
+				t.Errorf("status = %q; want %q (the refused update must not land)", current, "done")
+			}
+		})
+	}
+}
+
+// TestUpdateBookStatusWithoutJobSucceeds pins the flip side: a status PUT with
+// no active job (the common re-match case) applies normally.
+func TestUpdateBookStatusWithoutJobSucceeds(t *testing.T) {
+	h := newTestHandlerWithJobs(t)
+	if _, err := h.svc.DB.Exec(
+		`INSERT INTO books (id, title, status) VALUES (1, 'Idle Book', 'done')`,
+	); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+
+	newStatus := "pending"
+	ctx := chi.NewRouteContext()
+	ctx.URLParams.Keys = append(ctx.URLParams.Keys, "id")
+	ctx.URLParams.Values = append(ctx.URLParams.Values, "1")
+	reqBody, err := json.Marshal(UpdateBookRequest{Status: &newStatus})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	req := httptest.NewRequest("PUT", "/api/books/1", bytes.NewReader(reqBody))
+	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, ctx))
+	w := httptest.NewRecorder()
+	h.UpdateBook(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("update status = %d; want 200 — body: %s", w.Code, w.Body.String())
+	}
+
+	var current string
+	if err := h.svc.DB.QueryRow("SELECT status FROM books WHERE id = 1").Scan(&current); err != nil {
+		t.Fatalf("query book: %v", err)
+	}
+	if current != "pending" {
+		t.Errorf("status = %q; want %q", current, "pending")
+	}
+}
+
 func TestUpdateBookUpstreamOverrideTriState(t *testing.T) {
 	h := newTestHandler(t)
 	if _, err := h.svc.DB.Exec(`INSERT INTO books (id, title, status) VALUES (1, 'Book', 'matched')`); err != nil {

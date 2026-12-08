@@ -105,7 +105,7 @@ The Python app's environment variables no longer apply. Mapping of what changed:
 | `LOG_LEVEL` | `PROCESSING_LOG_LEVEL` |
 | `REGION` | `PROCESSING_REGION` (`REGION` is still accepted as an alias) |
 | *(none — fixed port `8000`)* | `SERVER_PORT` (default `8000`) and `SERVER_HOST` |
-| *(none — the Python app had no AudiobookDB credential setting)* | `API_KEY_API_KEY` (optional) and `API_KEY_BASE_URL` (default `https://audiobookdb.org/api`) |
+| *(none — the Python app had no AudiobookDB credential setting)* | `AUDIOBOOKDB_API_KEY` (optional; falls back to `API_KEY_API_KEY`) and `API_KEY_BASE_URL` (default `https://audiobookdb.org/api`) |
 | *(directories came from the DB setting row)* | `DATABASE_PATH`, `M4B_MERGE_BINARY`, `DIRECTORIES_*`, `PROCESSING_NUM_CPUS`, `PROCESSING_PATH_FORMAT`, plus `LEGACY_DB_PATH` for migration only. Remote API access is no longer an env var: it is the Settings → External API key (optional `SERVER_API_ENDPOINT_ENABLED` pins the on/off flag at deployment level) |
 
 Python environment variables are not reused, except for the legacy `REGION` alias. In particular, `ALLOWED_HOSTS` is ignored: set `SERVER_ALLOWED_HOSTS` to exact hostnames and replace any wildcard. Access through `localhost`, loopback, or a literal private IP needs no change. If the old deployment used a reverse proxy, see [Reverse proxy](reverse-proxy.md) for the exact external `Host` and for `BRAGIBOOKS_TRUSTED_PROXIES` when the proxy forwards `X-Forwarded-For`.

@@ -85,7 +85,7 @@ docker run --rm -d --name bragibooks \
   ghcr.io/djdembeck/bragibooks:develop
 ```
 
-The equivalent Docker Hub image is `djdembeck/bragibooks:develop`. The container listens on port `8000` — the same port the Python image used, so an existing `-p 8000:8000` mapping keeps working — and the command above publishes it as `http://localhost:8888`. The mounted `/config` directory holds the SQLite database (by default `bragibooks.db`) and any runtime configuration; it is declared a volume in the image so the database persists across container recreation. `API_KEY_API_KEY` is optional, but setting it enables AudiobookDB requests that require an API key.
+The equivalent Docker Hub image is `djdembeck/bragibooks:develop`. The container listens on port `8000` — the same port the Python image used, so an existing `-p 8000:8000` mapping keeps working — and the command above publishes it as `http://localhost:8888`. The mounted `/config` directory holds the SQLite database (by default `bragibooks.db`) and any runtime configuration; it is declared a volume in the image so the database persists across container recreation. `AUDIOBOOKDB_API_KEY` is optional. Set it to enable AudiobookDB requests that require an API key.
 
 The repository's [production compose file](docker/docker-compose.yml) uses the locally built `bragibooks:local` image and reads `BRAGIBOOKS_INPUT_DIR` / `BRAGIBOOKS_OUTPUT_DIR` for host paths (defaults: `docker/books/input` and `docker/books/output`). Completed files default to `/input/done` inside the input volume; mount a separate host directory there if you want them stored elsewhere. Reverse proxies, host allowlisting, and forwarding-header behavior are covered in [docs/reverse-proxy.md](docs/reverse-proxy.md).
 
@@ -167,7 +167,7 @@ The key environment variables are:
 | `SERVER_PORT` | HTTP port | `8000` |
 | `DATABASE_PATH` | SQLite database path | `config/bragibooks.db` |
 | `M4B_MERGE_BINARY` | `m4b-merge` executable name or path | `m4b-merge` |
-| `API_KEY_API_KEY` | Optional AudiobookDB API key | empty |
+| `AUDIOBOOKDB_API_KEY` | Optional AudiobookDB API key. A non-empty value overrides keys saved in Settings, YAML, or the database. If empty or unset, Bragibooks checks `API_KEY_API_KEY` before using the saved key | empty |
 | `API_KEY_BASE_URL` | AudiobookDB API base URL | `https://audiobookdb.org/api` |
 | `DIRECTORIES_INPUT_DIR` | Source audiobook directory | unset |
 | `DIRECTORIES_OUTPUT_DIR` | Destination directory for processed books | unset |
@@ -180,6 +180,7 @@ The key environment variables are:
 | `PROCESSING_REGION` | Accepted for compatibility with older setups; no effect | `us` |
 | `PROCESSING_LOG_LEVEL` | Processing log level | `info` |
 | `PROCESSING_FILE_MODE` | How the finished `.m4b` relates to the source file: `copy`, `move`, `hardlink`, or `symlink`. Non-copy modes apply to single native `.m4a`/`.m4b` runs only; other runs fall back to `copy` with a job-log warning. While set, the pin wins at startup over the saved/YAML preference | `copy` |
+| `PROCESSING_COVER_RESOLUTION` | Resolution of the catalog cover embedded into the output: `original`, `detail` (1200px), `large` (768px), `medium` (384px), or `small` (192px). The cover is fetched from AudiobookDB when a book is matched; re-match to apply a new choice. While set, the pin wins over the saved/YAML preference | `original` |
 
 On Linux and macOS, symlink mode requires every source path component to be owned by root or the Bragibooks service account. If not, Bragibooks keeps the processed copy in the output directory and logs a warning. To use symlink mode, store the source under a tree owned by root or the service account.
 
@@ -202,6 +203,7 @@ processing:
   # metadata_fields: [title, authors, cover]  # omit for all supported fields
   # metadata_chapters: write                  # or: preserve
   # file_mode: copy                           # or: move, hardlink, symlink
+  # cover_resolution: original                # or: detail, large, medium, small
 ```
 
 Output-directory validation (saved output profiles and queue output-directory overrides) is platform-appropriate: the directory must be absolute, and on the Windows build `C:\...` and UNC roots are accepted alongside the `/`-prefixed paths used on Unix.
@@ -209,7 +211,7 @@ Output-directory validation (saved output profiles and queue output-directory ov
 <details>
 <summary>All configuration keys and precedence details</summary>
 
-Environment variables use the uppercase, prefixed form of the YAML path: `server.port` becomes `SERVER_PORT`, `directories.input_dir` becomes `DIRECTORIES_INPUT_DIR`, and so on. The remaining supported keys are `database.path`, `m4b_merge.binary`, `api_key.api_key`, `api_key.base_url`, `processing.log_level`, `processing.path_format`, and `processing.region` (`region` also accepts the legacy `REGION` alias).
+Most environment variables use the uppercase form of the YAML path: `server.port` becomes `SERVER_PORT` and `directories.input_dir` becomes `DIRECTORIES_INPUT_DIR`. The AudiobookDB key still uses `api_key.api_key` in YAML. The remaining supported YAML keys are `database.path`, `m4b_merge.binary`, `api_key.base_url`, `processing.log_level`, `processing.path_format`, and `processing.region` (`region` also accepts the legacy `REGION` alias).
 
 Precedence is **environment variable > YAML > default**. The configuration file is normally `config/config.yaml`; the loader also searches the working directory, `/app/data`, and `/config`. If no YAML file exists, environment variables and defaults are used.
 
@@ -263,6 +265,7 @@ The web frontend uses the HTTP API below. Responses are JSON unless noted otherw
 | `GET` | `/api/jobs/{id}` | Read job status |
 | `GET` | `/api/jobs/{id}/stream` | Stream live job output over SSE |
 | `GET` | `/api/settings` | Read runtime settings |
+| `POST` | `/api/settings/audiobookdb/quota` | Check the active AudiobookDB key and read its daily quota without using daily cost units. Includes the key’s permissions when AudiobookDB reports them. |
 | `PUT` | `/api/settings` | Update runtime settings |
 | `POST` | `/api/migrate` | Migrate a legacy database |
 | `POST` | `/api/migrate/people` | Recover people from a legacy database |

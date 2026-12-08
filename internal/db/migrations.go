@@ -471,6 +471,61 @@ UPDATE book_snapshots SET publisher = COALESCE((SELECT publisher FROM books WHER
 ALTER TABLE books ADD COLUMN upstream_override INTEGER;
 `,
 	},
+	{
+		// v27: the import-page completion lookup scans
+		// WHERE status = 'done' AND src_path IN (...). idx_books_status
+		// alone leaves every status='done' row to probe against the IN
+		// list; the composite (status, src_path) index serves that exact
+		// predicate in one seek per listed path. Single-column
+		// src_path would be wider without narrowing the status
+		// predicate, so the composite is the small, exact fit. Lands
+		// after develop's v26 (upstream override) so the two branches'
+		// migrations no longer collide.
+		version: 27,
+		sql: `
+CREATE INDEX IF NOT EXISTS idx_books_status_src_path ON books(status, src_path);
+`,
+	},
+	{
+		// v28: the catalog cover resolution. cover_resolution selects the
+		// resolution of the catalog cover embedded into the output:
+		// "original" (default) embeds the full-resolution AudiobookDB
+		// original; "detail"/"large"/"medium"/"small" embed the matching
+		// derivative. It is a capture-time property of the stored cover
+		// file, not a queue-time freeze. Lands after develop's v27
+		// (import-page completion index) so the two branches' migrations
+		// no longer collide.
+		//
+		// The completion index is created here TOO: a database that ran
+		// the previous PR revision's v27 (the cover_resolution column
+		// only) has v27 in migration_log but no idx_books_status_src_path,
+		// and RunMigrations skips v27 by name, so the index would never be
+		// created on that upgrade path (finding: the import completion
+		// lookup stayed on the slower status-only path). The statement is
+		// IF NOT EXISTS, so the v27-history path that already ran the
+		// index is unaffected and both v27 histories converge.
+		version: 28,
+		sql: `
+ALTER TABLE settings ADD COLUMN cover_resolution TEXT NOT NULL DEFAULT 'original';
+CREATE INDEX IF NOT EXISTS idx_books_status_src_path ON books(status, src_path);
+`,
+	},
+	{
+		// v29: the completion index, re-asserted for the both-logged
+		// history. A database that ran BOTH of the previous PR revision's
+		// migrations — the column-only v27 (cover_resolution) and the
+		// column-add v28 — has v27 and v28 in migration_log but no
+		// idx_books_status_src_path, and RunMigrations skips both by name,
+		// so the index would never be created on that upgrade path. This
+		// migration carries the same idempotent CREATE INDEX IF NOT EXISTS
+		// statement, so it runs even when both v27 and v28 are logged;
+		// the histories that already have the index are unaffected
+		// (IF NOT EXISTS makes the statement a no-op there).
+		version: 29,
+		sql: `
+CREATE INDEX IF NOT EXISTS idx_books_status_src_path ON books(status, src_path);
+`,
+	},
 }
 
 // RunMigrations applies all pending schema migrations in order.

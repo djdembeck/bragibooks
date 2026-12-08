@@ -113,6 +113,12 @@ type ProcessingConfig struct {
 	// (one .m4a/.m4b input); multi-input and transcoding runs fall back
 	// to copy.
 	FileMode string `mapstructure:"file_mode" yaml:"file_mode" json:"file_mode"`
+	// CoverResolution is the resolution of the catalog cover embedded
+	// into the output. "original" (default) embeds the full-resolution
+	// AudiobookDB original (sourceUrl); "detail"/"large"/"medium"/"small"
+	// embed the matching AudiobookDB derivative (1200/768/384/192px).
+	// The empty value is the documented default ("original").
+	CoverResolution string `mapstructure:"cover_resolution" yaml:"cover_resolution" json:"cover_resolution"`
 }
 
 // ConfigManager manages thread-safe config updates and persistence.
@@ -378,6 +384,28 @@ func (cm *ConfigManager) Store(cfg *Config) {
 	cm.cfg.Store(cfg)
 }
 
+// audiobookdbKeyEnv returns the effective deployment pin for the AudiobookDB
+// API key: AUDIOBOOKDB_API_KEY (preferred) wins when set to a non-empty
+// value, and the legacy API_KEY_API_KEY is the fallback. An empty string
+// means no pin. This is the single source for the pin's presence and
+// value: the load overlays (hasEnv, applyEnvPriority), APIKeyEnvManaged,
+// and the DB hydration gate in cmd/bragibooks/main.go all derive from it.
+func audiobookdbKeyEnv() string {
+	if v := os.Getenv("AUDIOBOOKDB_API_KEY"); v != "" {
+		return v
+	}
+	return os.Getenv("API_KEY_API_KEY")
+}
+
+// APIKeyEnvManaged reports whether the AudiobookDB API key is
+// deployment-managed by environment: AUDIOBOOKDB_API_KEY (preferred) or,
+// when it is empty, the legacy API_KEY_API_KEY — a non-empty value,
+// literal whitespace included, counts as a pin. When true, the key is
+// deployment-managed and settings saves cannot replace it.
+func (cm *ConfigManager) APIKeyEnvManaged() bool {
+	return audiobookdbKeyEnv() != ""
+}
+
 // APIEndpointEnvManaged reports whether the SERVER_API_ENDPOINT_ENABLED
 // env var is set (to any non-empty value). When true the enabled flag is
 // deployment-managed: the UI enable/disable endpoints must refuse and the
@@ -410,6 +438,20 @@ func (cm *ConfigManager) FileModeEnvManaged() bool {
 func ReassertFileModePin(cfg *Config) {
 	if v := os.Getenv("PROCESSING_FILE_MODE"); v != "" {
 		cfg.Processing.FileMode = strings.TrimSpace(v)
+	}
+}
+
+// CoverResolutionEnvManaged reports whether PROCESSING_COVER_RESOLUTION sets
+// the live cover resolution.
+func (cm *ConfigManager) CoverResolutionEnvManaged() bool {
+	return os.Getenv("PROCESSING_COVER_RESOLUTION") != ""
+}
+
+// ReassertCoverResolutionPin keeps PROCESSING_COVER_RESOLUTION active after a
+// settings save, mirroring ReassertFileModePin.
+func ReassertCoverResolutionPin(cfg *Config) {
+	if v := os.Getenv("PROCESSING_COVER_RESOLUTION"); v != "" {
+		cfg.Processing.CoverResolution = strings.TrimSpace(v)
 	}
 }
 
@@ -785,6 +827,9 @@ func hasEnv(key string) bool {
 	if key == "processing.region" {
 		return os.Getenv("REGION") != "" || os.Getenv("PROCESSING_REGION") != ""
 	}
+	if key == "api_key.api_key" {
+		return audiobookdbKeyEnv() != ""
+	}
 	return os.Getenv(strings.ReplaceAll(strings.ToUpper(key), ".", "_")) != ""
 }
 
@@ -858,7 +903,10 @@ func applyEnvPriority(cfg *Config) {
 	if v := envVal("m4b_merge.binary"); v != "" {
 		cfg.M4bMerge.Binary = v
 	}
-	if v := envVal("api_key.api_key"); v != "" {
+	// The AudiobookDB key pin resolves through audiobookdbKeyEnv (preferred
+	// var first, legacy fallback) so this overlay and the YAML override
+	// guard above it apply the same effective value.
+	if v := audiobookdbKeyEnv(); v != "" {
 		cfg.APIKey.APIKey = v
 	}
 	if v := envVal("api_key.base_url"); v != "" {
@@ -885,6 +933,9 @@ func applyEnvPriority(cfg *Config) {
 	}
 	if v := envVal("processing.file_mode"); v != "" {
 		cfg.Processing.FileMode = strings.TrimSpace(v)
+	}
+	if v := envVal("processing.cover_resolution"); v != "" {
+		cfg.Processing.CoverResolution = strings.TrimSpace(v)
 	}
 }
 
@@ -959,7 +1010,8 @@ func overrideKey(target, yamlOnly *Config, key string) {
 	case "m4b_merge.binary":
 		target.M4bMerge.Binary = yamlOnly.M4bMerge.Binary
 	// APIKey — the API key persists to the YAML file via settings saves,
-	// so it is honored here (env BRAGI_API_KEY_API_KEY keeps priority).
+	// so it is honored here (the deployment pin, resolved by
+	// audiobookdbKeyEnv, keeps priority via hasEnv).
 	case "api_key.api_key":
 		target.APIKey.APIKey = yamlOnly.APIKey.APIKey
 	case "api_key.base_url":
@@ -992,6 +1044,8 @@ func overrideKey(target, yamlOnly *Config, key string) {
 		target.Processing.MetadataExtraAtoms = yamlOnly.Processing.MetadataExtraAtoms
 	case "processing.file_mode":
 		target.Processing.FileMode = yamlOnly.Processing.FileMode
+	case "processing.cover_resolution":
+		target.Processing.CoverResolution = yamlOnly.Processing.CoverResolution
 	}
 }
 

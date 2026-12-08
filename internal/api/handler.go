@@ -163,6 +163,12 @@ type Handler struct {
 	// access (including the LAN path) can exhaust process/memory resources
 	// with concurrent previews, especially while the engine is slow or stuck.
 	previewSlots chan struct{}
+
+	// keyIdentityMu guards keyIdentitySeen: the last key-identity signal
+	// this handler reported on GET /api/settings, so a repeated read of an
+	// unchanged client does not re-fire the cross-tab status-change signal.
+	keyIdentityMu   sync.Mutex
+	keyIdentitySeen string
 }
 
 // enginePreviewConcurrency bounds the in-flight engine preview subprocesses.
@@ -194,6 +200,24 @@ func NewHandler(svc *Services) *Handler {
 // getAudiobookDB returns the current audiobookdb.Client from the atomic value.
 func (h *Handler) getAudiobookDB() *audiobookdb.Client {
 	return h.svc.AudiobookDB.Load().(*audiobookdb.Client)
+}
+
+// getAudiobookDBNilSafe returns the current audiobookdb.Client, or nil when
+// the atomic is unset or holds no client (the capture tests build a handler
+// without one). The cover fetch reads the client only for its trusted base
+// URL; a nil client yields an empty base URL, which trusts nothing.
+func (h *Handler) getAudiobookDBNilSafe() *audiobookdb.Client {
+	if h.svc.AudiobookDB == nil {
+		return nil
+	}
+	v := h.svc.AudiobookDB.Load()
+	if v == nil {
+		return nil
+	}
+	if c, ok := v.(*audiobookdb.Client); ok {
+		return c
+	}
+	return nil
 }
 
 // RegisterRoutes mounts all API routes on the given chi router behind the
@@ -249,6 +273,8 @@ func (h *Handler) RegisterRoutes(r chi.Router, auth func(http.Handler) http.Hand
 
 		// Settings
 		r.Get("/settings", h.GetSettings)
+		// On-demand quota check for the active AudiobookDB key.
+		r.Post("/settings/audiobookdb/quota", h.GetAudiobookdbQuota)
 		r.Put("/settings", h.UpdateSettings)
 		r.Post("/settings/api-endpoint/enable", h.EnableAPIEndpoint)
 		r.Post("/settings/api-endpoint/disable", h.DisableAPIEndpoint)

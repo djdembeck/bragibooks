@@ -71,6 +71,16 @@ export interface SourceASINEvidence {
 	count_truncated?: boolean;
 }
 
+/** Read-only edition evidence from the source, not from the selected catalog record. */
+export interface SourceReleaseHints {
+	narrators?: string[];
+	runtime_ms?: number;
+	date?: string;
+	publisher?: string;
+	language?: string;
+	volume?: number;
+}
+
 export interface BookWithPeople {
 	/** Optional Match presentation report. The pending list carries the
 	 *  source read state only; GET /api/books/:id/match-evidence fills the
@@ -82,6 +92,7 @@ export interface BookWithPeople {
 	 *  own author credits, split into distinct names. Nil/absent = no
 	 *  complete author evidence. Never the matched catalog authors. */
 	source_authors?: string[];
+	source_release_hints?: SourceReleaseHints;
 	/** Populated only by the pending-books list response: one composed
 	 *  catalog-search string built from the source's embedded title,
 	 *  author, and narrator (title first). Empty only when the book has
@@ -210,8 +221,37 @@ export interface StatusCounts {
 	};
 }
 
+export interface AudiobookDBAPIKeyStatus {
+	outcome:
+		| 'accepted'
+		| 'rejected'
+		| 'rate_limited'
+		| 'connection_error'
+		| 'service_error'
+		| 'unexpected_response'
+		| 'request_rejected'
+		| 'missing_scope';
+	timestamp: string;
+	daily_units_remaining?: number;
+}
+
+export type AudiobookDBQuotaResult =
+	| { state: 'available'; remaining: number; limit: number; reset_at: string; granted_scopes?: string[] }
+	| { state: 'unsupported' | 'rejected' | 'rate_limited' | 'unavailable' | 'no_key' };
+
 export interface Settings {
 	audiobookdb_api_key?: string;
+	audiobookdb_api_key_set?: boolean;
+	audiobookdb_api_key_env_managed?: boolean;
+	audiobookdb_api_key_status?: AudiobookDBAPIKeyStatus | null;
+	/** Non-secret key-identity signal (an opaque per-client token, never
+	 *  derived from the key). Distinct whenever a save built a new client
+	 *  with a different key or target; paired with _changed so a stale tab
+	 *  can clear its verdict. */
+	audiobookdb_api_key_id?: string;
+	/** True when this response first reports the live client's identity:
+	 *  the credential changed since the last read. */
+	audiobookdb_api_key_id_changed?: boolean;
 	audiobookdb_base_url?: string;
 	m4b_merge_binary: string;
 	input_dir: string;
@@ -240,6 +280,10 @@ export interface Settings {
 	file_mode?: string;
 	/** True while PROCESSING_FILE_MODE sets the deployment mode. */
 	file_mode_pinned?: boolean;
+	/** Catalog cover resolution: original | detail | large | medium | small. */
+	cover_resolution?: string;
+	/** True while PROCESSING_COVER_RESOLUTION sets the deployment resolution. */
+	cover_resolution_pinned?: boolean;
 	/** Stored profiles the current engine rejects (empty when clean). The
 	 *  Settings page renders this as a fixable list. */
 	invalid_output_profiles?: InvalidOutputProfile[];
@@ -255,6 +299,12 @@ export interface DirectoryEntry {
 	path: string;
 	size: number;
 	mod_time: string;
+	/** The server's classification of THIS source: a done book alone is
+	 *  not enough — the server returns false for a newer source at the
+	 *  same path (the stale book no longer covers it). Optional, so
+	 *  older responses without the flag parse as undefined; the Import
+	 *  page hides completed entries by default. */
+	completed?: boolean;
 }
 
 export interface DirectoriesResponse {
@@ -362,11 +412,13 @@ export interface AudiobookDBBook {
 	images: AudiobookDBImage[];
 	people: AudiobookDBPersonRole[];
 	releases: { id: string; title: string }[];
-	/** Upstream sends two shapes. Detail payloads carry `series` as objects
-	 *  ({seriesId, position}). Search hits re-marshal raw: `series` is the
-	 *  bare NAMES and `seriesWithId` carries the objects. A position is a
-	 *  number, a numeric string, or a {value,label} object (the same shapes
-	 *  the Go detail decoder's flexInt accepts). */
+	/** Upstream sends two shapes. Detail payloads carry series entries as
+	 *  objects with the relation nested under `series` ({id,title}) and the
+	 *  position possibly object-shaped; the Go detail decoder preserves
+	 *  both. Search hits re-marshal raw: `series` is the bare NAMES and
+	 *  `seriesWithId` carries the objects. A position is a number, a numeric
+	 *  string, or a {value,label} object (the same shapes the Go detail
+	 *  decoder's flexInt accepts). */
 	series: (
 		| string
 		| {
@@ -374,6 +426,7 @@ export interface AudiobookDBBook {
 				id?: string;
 				ordinal?: string;
 				title?: string;
+				series?: { id?: string; title?: string; name?: string };
 				position?: number | string | { value?: unknown; label?: unknown; sortKey?: unknown };
 		  }
 	)[];

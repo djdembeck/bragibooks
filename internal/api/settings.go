@@ -24,26 +24,61 @@ import (
 // test can fault it for the generateAPIKey error path.
 var cryptoRand = rand.Reader
 
+func audiobookdbKeySnapshot(client *audiobookdb.Client) (bool, *audiobookdb.APIKeyStatus) {
+	if client == nil {
+		return false, nil
+	}
+	return client.APIKeySet(), client.APIKeyStatus()
+}
+
+// audiobookdbKeyIdentityChanged reports the non-secret key-identity signal
+// for the live client (an opaque per-client token — distinct whenever a
+// save built a new client with a different key or target, identical only
+// when a save reused the previous client's observation) and whether the
+// identity changed since the last read. The token is never derived from
+// the key, so the key itself is never exposed through it.
+func (h *Handler) audiobookdbKeyIdentityChanged(client *audiobookdb.Client) (string, bool) {
+	id := client.KeyIdentity()
+	h.keyIdentityMu.Lock()
+	defer h.keyIdentityMu.Unlock()
+	changed := h.keyIdentitySeen != id
+	h.keyIdentitySeen = id
+	return id, changed
+}
+
 // GetSettings handles GET /api/settings.
 // Returns the current settings without the API key.
 func (h *Handler) GetSettings(w http.ResponseWriter, r *http.Request) {
 	cfg := h.svc.Config.Config()
+	client, _ := h.svc.AudiobookDB.Load().(*audiobookdb.Client)
+	apiKeySet, apiKeyStatus := audiobookdbKeySnapshot(client)
+	keyID, keyChanged := h.audiobookdbKeyIdentityChanged(client)
 
-	// The API key digest is never exposed by any read path.
+	// The API key itself is never exposed by any read path: the identity
+	// signal is an opaque token, not a digest of the key.
 	settings := map[string]any{
-		"m4b_merge_binary":         cfg.M4bMerge.Binary,
-		"input_dir":                cfg.Directories.InputDir,
-		"output_dir":               cfg.Directories.OutputDir,
-		"completed_dir":            cfg.Directories.CompletedDir,
-		"num_cpus":                 cfg.Processing.NumCPUs,
-		"output_scheme":            cfg.Processing.PathFormat,
-		"region":                   cfg.Processing.Region,
-		"audiobookdb_base_url":     cfg.APIKey.BaseURL,
-		"api_endpoint_enabled":     cfg.Server.APIEndpoint.Enabled,
-		"indexing_enabled":         cfg.Directories.IndexingEnabled,
-		"api_endpoint_env_managed": h.svc.Config.APIEndpointEnvManaged(),
-		"bragibooks_version":       version.Version,
-		"m4b_merge_version":        h.svc.Processor.ReadVersion(),
+		"m4b_merge_binary":                cfg.M4bMerge.Binary,
+		"input_dir":                       cfg.Directories.InputDir,
+		"output_dir":                      cfg.Directories.OutputDir,
+		"completed_dir":                   cfg.Directories.CompletedDir,
+		"num_cpus":                        cfg.Processing.NumCPUs,
+		"output_scheme":                   cfg.Processing.PathFormat,
+		"region":                          cfg.Processing.Region,
+		"audiobookdb_base_url":            cfg.APIKey.BaseURL,
+		"audiobookdb_api_key_set":         apiKeySet,
+		"audiobookdb_api_key_env_managed": h.svc.Config.APIKeyEnvManaged(),
+		"audiobookdb_api_key_status":      apiKeyStatus,
+		// The cross-tab credential-identity signal: true only when this
+		// read first reports the live client's identity (a save replaced
+		// the key or endpoint since the last read). The Settings page
+		// clears a stale quota verdict on a true signal it has not seen.
+		"audiobookdb_api_key_id":         keyID,
+		"audiobookdb_api_key_id_changed": keyChanged,
+		"api_endpoint_enabled":           cfg.Server.APIEndpoint.Enabled,
+		"indexing_enabled":               cfg.Directories.IndexingEnabled,
+		"api_endpoint_env_managed":       h.svc.Config.APIEndpointEnvManaged(),
+		"bragibooks_version":             version.Version,
+		"m4b_merge_version":              h.svc.Processor.ReadVersion(),
 		// The nil (default all) vs explicit-list distinction must reach the
 		// UI: null renders every checkbox checked (the default), [] renders
 		// none checked (write nothing).
@@ -53,10 +88,12 @@ func (h *Handler) GetSettings(w http.ResponseWriter, r *http.Request) {
 		// UI: an absent/nil value renders the checkbox CHECKED (the
 		// setting defaults on), so GET reports an EFFECTIVE boolean, not
 		// the raw column.
-		"metadata_upstream_only": effectiveUpstreamOnly(cfg.Processing.MetadataUpstreamOnly),
-		"metadata_extra_atoms":   cfg.Processing.MetadataExtraAtoms,
-		"file_mode":              normalizedFileMode(cfg.Processing.FileMode),
-		"file_mode_pinned":       h.svc.Config.FileModeEnvManaged(),
+		"metadata_upstream_only":  effectiveUpstreamOnly(cfg.Processing.MetadataUpstreamOnly),
+		"metadata_extra_atoms":    cfg.Processing.MetadataExtraAtoms,
+		"file_mode":               normalizedFileMode(cfg.Processing.FileMode),
+		"cover_resolution":        normalizedCoverResolution(cfg.Processing.CoverResolution),
+		"file_mode_pinned":        h.svc.Config.FileModeEnvManaged(),
+		"cover_resolution_pinned": h.svc.Config.CoverResolutionEnvManaged(),
 		"metadata_fields_pinned": func() bool {
 			f, _, _, _ := h.svc.Config.MetadataEnvManaged()
 			return f
@@ -164,6 +201,10 @@ func (h *Handler) persistAPIEndpointState(w http.ResponseWriter, enabled bool, k
 		writeError(w, http.StatusInternalServerError, ferr.Error())
 		return false
 	}
+	if ferr := h.freezePinnedCoverResolution(&snap); ferr != nil {
+		writeError(w, http.StatusInternalServerError, ferr.Error())
+		return false
+	}
 	snap.Server.APIEndpoint = config.APIEndpointConfig{
 		Enabled:   enabled,
 		KeyDigest: keyDigest,
@@ -194,6 +235,11 @@ func (h *Handler) persistAPIEndpointState(w http.ResponseWriter, enabled bool, k
 		}
 		if ferr := h.freezePinnedFileMode(&rbSnap); ferr != nil {
 			log.Printf("Warning: external API state file save failed and DB rollback also failed (file-mode pin freeze: %v; file error: %v)", ferr, err)
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("save external API state: %v", err))
+			return false
+		}
+		if ferr := h.freezePinnedCoverResolution(&rbSnap); ferr != nil {
+			log.Printf("Warning: external API state file save failed and DB rollback also failed (cover-resolution pin freeze: %v; file error: %v)", ferr, err)
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf("save external API state: %v", err))
 			return false
 		}
@@ -306,6 +352,10 @@ type UpdateSettingsRequest struct {
 	// FileMode is the output file mode (#523): "copy" (default), "move",
 	// "hardlink", or "symlink".
 	FileMode *string `json:"file_mode"`
+	// CoverResolution is the catalog cover resolution: "original"
+	// (default), "detail", "large", "medium", or "small". An absent field
+	// leaves the saved value untouched (partial-update semantics).
+	CoverResolution *string `json:"cover_resolution"`
 }
 
 // UpdateSettings handles PUT /api/settings.
@@ -364,6 +414,24 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// A stale client cannot re-key a deployment-pinned key: the submitted
+	// key is dropped from this save BEFORE validation (a malformed key
+	// cannot 400 unrelated settings in the same PUT), and the saved
+	// DB/YAML keys are preserved on the full-row write. GET reports the
+	// pin so the UI renders the field read-only. The pin itself
+	// (AUDIOBOOKDB_API_KEY, with the legacy API_KEY_API_KEY fallback) is
+	// re-asserted by applyEnvPriority — the same env-managed contract as
+	// the API endpoint.
+	if h.svc.Config.APIKeyEnvManaged() {
+		req.AudiobookdbAPIKey = nil
+	}
+	// A deployment pin outranks the Settings form. Ignore a stale full-form
+	// value before validation, then preserve the saved DB preference on every
+	// full-row write. SaveKeys leaves an existing YAML preference untouched.
+	fileModePinned := h.svc.Config.FileModeEnvManaged()
+	if fileModePinned {
+		req.FileMode = nil
+	}
 	// A deployment pin (PROCESSING_METADATA_FIELDS /
 	// PROCESSING_METADATA_CHAPTERS) outranks the settings stores: it stays
 	// authoritative for jobs while present (applyEnvPriority re-asserts it),
@@ -373,12 +441,8 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	// pinned key cannot 400 unrelated settings in the same PUT; GET
 	// reports the pin so the UI renders those controls read-only. Same
 	// env-managed contract as the API endpoint.
-	// A deployment pin outranks the Settings form. Ignore a stale full-form
-	// value before validation, then preserve the saved DB preference on every
-	// full-row write. SaveKeys leaves an existing YAML preference untouched.
-	fileModePinned := h.svc.Config.FileModeEnvManaged()
-	if fileModePinned {
-		req.FileMode = nil
+	if h.svc.Config.CoverResolutionEnvManaged() {
+		req.CoverResolution = nil
 	}
 	fieldsPinned, chaptersPinned, upstreamPinned, extraPinned := h.svc.Config.MetadataEnvManaged()
 	if fieldsPinned {
@@ -433,6 +497,12 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if req.CoverResolution != nil {
+		if _, verr := audio.NormalizeCoverResolution(*req.CoverResolution); verr != nil {
+			writeError(w, http.StatusBadRequest, verr.Error())
+			return
+		}
+	}
 
 	// Directories the server creates subdirectories in are probed before
 	// persisting, but only when this request CHANGES the value: the stored
@@ -480,6 +550,10 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ferr := h.freezePinnedFileMode(&snap); ferr != nil {
+		writeError(w, http.StatusInternalServerError, ferr.Error())
+		return
+	}
+	if ferr := h.freezePinnedCoverResolution(&snap); ferr != nil {
 		writeError(w, http.StatusInternalServerError, ferr.Error())
 		return
 	}
@@ -649,6 +723,11 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		snap.Processing.FileMode = strings.TrimSpace(*req.FileMode)
 		changed["processing"] = mergeChangedMap(changed, "processing", "file_mode", snap.Processing.FileMode)
 	}
+	if req.CoverResolution != nil {
+		norm, _ := audio.NormalizeCoverResolution(*req.CoverResolution)
+		snap.Processing.CoverResolution = norm
+		changed["processing"] = mergeChangedMap(changed, "processing", "cover_resolution", norm)
+	}
 
 	// 1. DB first.
 	if err := h.saveSettingsToDB(&snap); err != nil {
@@ -665,9 +744,11 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 			// re-asserted pin.
 			rbSnap := *prev
 			if ferr := h.freezePinnedMetadata(&rbSnap); ferr != nil {
-				log.Printf("Warning: settings file save failed and DB rollback also failed (pin freeze: %v)", ferr)
+				log.Printf("Warning: settings file save failed and DB rollback also failed (metadata pin freeze: %v)", ferr)
 			} else if ferr := h.freezePinnedFileMode(&rbSnap); ferr != nil {
 				log.Printf("Warning: settings file save failed and DB rollback also failed (file-mode pin freeze: %v)", ferr)
+			} else if ferr := h.freezePinnedCoverResolution(&rbSnap); ferr != nil {
+				log.Printf("Warning: settings file save failed and DB rollback also failed (cover-resolution pin freeze: %v)", ferr)
 			} else if rbErr := h.saveSettingsToDB(&rbSnap); rbErr != nil {
 				log.Printf("Warning: settings file save failed and DB rollback also failed: %v", rbErr)
 			}
@@ -701,6 +782,7 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	// saved value, not the deployment pin).
 	config.ReassertMetadataPins(&live)
 	config.ReassertFileModePin(&live)
+	config.ReassertCoverResolutionPin(&live)
 	h.svc.Config.Store(&live)
 	for _, k := range changedDottedKeys(changed) {
 		h.svc.Config.AddYAMLKeys(k)
@@ -739,7 +821,10 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		// frozen policy; new jobs pick up the complete saved state.
 		h.svc.Processor.ApplyConfigAndSelection(h.svc.Config.Config())
 	}
-	h.svc.AudiobookDB.Store(audiobookdb.NewClient(live.APIKey.APIKey, live.APIKey.BaseURL))
+	newAdbClient := audiobookdb.NewClient(live.APIKey.APIKey, live.APIKey.BaseURL)
+	previousAdbClient, _ := h.svc.AudiobookDB.Load().(*audiobookdb.Client)
+	newAdbClient.ShareStatusFrom(previousAdbClient)
+	h.svc.AudiobookDB.Store(newAdbClient)
 
 	// Scan trigger: turning the index on, or re-pointing the input root
 	// while it is on, schedules a (re)scan so the index tracks the new
@@ -761,26 +846,42 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	// stored by an overlapping update.
 	m4bMergeVersion := h.svc.Processor.UpdateVersion()
 
+	apiKeySet, apiKeyStatus := audiobookdbKeySnapshot(newAdbClient)
+	// A save always builds a new client, so this read reports whether the
+	// credential identity changed (a key or endpoint change) against the
+	// last GET: the Settings page clears a stale verdict on the signal.
+	keyID, keyChanged := h.audiobookdbKeyIdentityChanged(newAdbClient)
 	settings := map[string]any{
 		"m4b_merge_binary": live.M4bMerge.Binary,
 		// Included so the client's draft-vs-saved tracking (the index
 		// status row appears only once the preference is saved) reads the
 		// saved truth from this response, matching GET's shape.
-		"indexing_enabled":              live.Directories.IndexingEnabled,
-		"input_dir":                     live.Directories.InputDir,
-		"output_dir":                    live.Directories.OutputDir,
-		"completed_dir":                 live.Directories.CompletedDir,
-		"num_cpus":                      live.Processing.NumCPUs,
-		"output_scheme":                 live.Processing.PathFormat,
-		"region":                        live.Processing.Region,
-		"audiobookdb_base_url":          live.APIKey.BaseURL,
-		"bragibooks_version":            version.Version,
-		"m4b_merge_version":             m4bMergeVersion,
-		"metadata_fields":               live.Processing.MetadataFields,
-		"metadata_chapters":             live.Processing.MetadataChapters,
-		"metadata_upstream_only":        effectiveUpstreamOnly(live.Processing.MetadataUpstreamOnly),
-		"metadata_extra_atoms":          live.Processing.MetadataExtraAtoms,
-		"file_mode":                     normalizedFileMode(live.Processing.FileMode),
+		"indexing_enabled":                live.Directories.IndexingEnabled,
+		"input_dir":                       live.Directories.InputDir,
+		"output_dir":                      live.Directories.OutputDir,
+		"completed_dir":                   live.Directories.CompletedDir,
+		"num_cpus":                        live.Processing.NumCPUs,
+		"output_scheme":                   live.Processing.PathFormat,
+		"region":                          live.Processing.Region,
+		"audiobookdb_base_url":            live.APIKey.BaseURL,
+		"audiobookdb_api_key_set":         apiKeySet,
+		"audiobookdb_api_key_env_managed": h.svc.Config.APIKeyEnvManaged(),
+		"audiobookdb_api_key_status":      apiKeyStatus,
+		"audiobookdb_api_key_id":          keyID,
+		"audiobookdb_api_key_id_changed":  keyChanged,
+		"bragibooks_version":              version.Version,
+		"m4b_merge_version":               m4bMergeVersion,
+		"metadata_fields":                 live.Processing.MetadataFields,
+		"metadata_chapters":               live.Processing.MetadataChapters,
+		"metadata_upstream_only":          effectiveUpstreamOnly(live.Processing.MetadataUpstreamOnly),
+		"metadata_extra_atoms":            live.Processing.MetadataExtraAtoms,
+		"file_mode":                       normalizedFileMode(live.Processing.FileMode),
+		"cover_resolution":                normalizedCoverResolution(live.Processing.CoverResolution),
+		// The pin indicator the Settings page reconciles after a save: a
+		// page left open across a restart with PROCESSING_COVER_RESOLUTION
+		// set would otherwise keep showing the value it submitted in an
+		// enabled selector. GET reports it, so the PUT must too.
+		"cover_resolution_pinned":       h.svc.Config.CoverResolutionEnvManaged(),
 		"file_mode_pinned":              fileModePinned,
 		"metadata_fields_pinned":        fieldsPinned,
 		"metadata_chapters_pinned":      chaptersPinned,
@@ -859,6 +960,39 @@ func normalizedFileMode(mode string) string {
 		return "copy"
 	}
 	return mode
+}
+
+// freezePinnedCoverResolution restores the saved cover resolution when
+// PROCESSING_COVER_RESOLUTION pins it, mirroring freezePinnedFileMode: a
+// full-row write must not let a re-asserted env pin ride into the durable
+// row, so the stored preference is restored before the write.
+func (h *Handler) freezePinnedCoverResolution(snap *config.Config) error {
+	if !h.svc.Config.CoverResolutionEnvManaged() {
+		return nil
+	}
+	var stored string
+	err := h.svc.DB.QueryRow(
+		`SELECT COALESCE(cover_resolution, 'original') FROM settings WHERE id = 1`,
+	).Scan(&stored)
+	if err != nil && err != sql.ErrNoRows {
+		return fmt.Errorf("cannot save while PROCESSING_COVER_RESOLUTION is set: the saved cover resolution is unreadable: %w", err)
+	}
+	if err == sql.ErrNoRows {
+		stored = audio.CoverResolutionOriginal
+	}
+	snap.Processing.CoverResolution = normalizedCoverResolution(stored)
+	return nil
+}
+
+// normalizedCoverResolution renders the EFFECTIVE cover resolution: the empty
+// stored value is the documented default ("original"), so GET reports "original"
+// for an absent stored value and the UI binds the default option.
+func normalizedCoverResolution(resolution string) string {
+	resolution = strings.TrimSpace(resolution)
+	if resolution == "" {
+		return audio.CoverResolutionOriginal
+	}
+	return resolution
 }
 
 // effectiveUpstreamOnly renders the setting's EFFECTIVE boolean: nil (the
@@ -1175,17 +1309,32 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 	if fileModeCol == "" {
 		fileModeCol = "copy"
 	}
+	coverResolutionCol := cfg.Processing.CoverResolution
+	if coverResolutionCol == "" {
+		coverResolutionCol = audio.CoverResolutionOriginal
+	}
 	var legacyMigrated int
 	if err := h.svc.DB.QueryRow(
 		`SELECT COALESCE(legacy_token_migrated, 0) FROM settings WHERE id = 1`,
 	).Scan(&legacyMigrated); err != nil && err != sql.ErrNoRows {
 		return err
 	}
+	var storedAPIKey string
+	if h.svc.Config.APIKeyEnvManaged() {
+		err := h.svc.DB.QueryRow(`SELECT COALESCE(audiobookdb_api_key, '') FROM settings WHERE id = 1`).Scan(&storedAPIKey)
+		if err != nil && err != sql.ErrNoRows {
+			return fmt.Errorf("read saved AudiobookDB API key: %w", err)
+		}
+	}
+	apiKey := cfg.APIKey.APIKey
+	if h.svc.Config.APIKeyEnvManaged() {
+		apiKey = storedAPIKey
+	}
 	_, err := h.svc.DB.Exec(`
-		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, metadata_fields, metadata_chapters, metadata_upstream_only, metadata_extra_atoms, file_mode, updated_at)
-		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, metadata_fields, metadata_chapters, metadata_upstream_only, metadata_extra_atoms, file_mode, cover_resolution, updated_at)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
 	`,
-		cfg.APIKey.APIKey,
+		apiKey,
 		cfg.APIKey.BaseURL,
 		cfg.M4bMerge.Binary,
 		expandTilde(cfg.Directories.InputDir),
@@ -1203,6 +1352,7 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 		metadataUpstreamOnlyCol,
 		metadataExtraAtomsCol,
 		fileModeCol,
+		coverResolutionCol,
 	)
 	return err
 }
