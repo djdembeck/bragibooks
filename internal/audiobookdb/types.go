@@ -22,20 +22,40 @@ type Book struct {
 	// requested ASIN (the by-ASIN endpoint's answer to "which edition is
 	// this file"). The Match page selects it instead of the book's first
 	// release. Empty when the record carries no single release.
-	MatchedReleaseID string               `json:"matchedReleaseId"`
-	Images           []Image              `json:"images"`
-	People           []PersonRoleRelation `json:"people"`
-	Releases         []IdTitle            `json:"releases"`
-	Series           []BookInSeries       `json:"series"`
-	External         []ExternalRelation   `json:"external"`
-	Genres           []IdTitle            `json:"genres"`
-	Tags             []IdTitle            `json:"tags"`
+	MatchedReleaseID string `json:"matchedReleaseId"`
+	// CoverImage is the cover the catalog selected for the record; Images
+	// carries every image, so the proxy keeps the selection as sent.
+	CoverImage *Image `json:"coverImage"`
+	// Copyright is the record's copyright year. The counts describe the
+	// book's releases, upcoming ones included.
+	Copyright            *int                 `json:"copyright"`
+	CreatedAt            *string              `json:"createdAt"`
+	UpdatedAt            *string              `json:"updatedAt"`
+	EditToken            string               `json:"editToken"`
+	ReleaseCount         int                  `json:"releaseCount"`
+	UpcomingReleaseCount int                  `json:"upcomingReleaseCount"`
+	Images               []Image              `json:"images"`
+	People               []PersonRoleRelation `json:"people"`
+	// Releases is a full release summary per edition (date, duration,
+	// cover, language, publishers, credits), not just {id, title}.
+	Releases []ReleaseSummary   `json:"releases"`
+	Series   []BookInSeries     `json:"series"`
+	External []ExternalRelation `json:"external"`
+	Genres   []IdTitle          `json:"genres"`
+	Tags     []IdTitle          `json:"tags"`
 }
 
 // Release represents an audiobookdb release entity.
 type Release struct {
 	ID    string `json:"id"`
 	Title string `json:"title"`
+	// Book is the release's book backref; the catalog fills it when the
+	// include asks for `book` (the proxy's default include does).
+	Book *BookRef `json:"book"`
+	// Description and Disambiguation are the release-level strings the
+	// catalog sends alongside the title.
+	Description    *string `json:"description"`
+	Disambiguation *string `json:"disambiguation"`
 	// Subtitle is the release's own subtitle; it wins over the book-level
 	// value in the snapshot's subtitle capture (the engine's documented
 	// release-first precedence).
@@ -49,7 +69,7 @@ type Release struct {
 	People           []PersonRoleRelation `json:"people"`
 	// Upstream sends publisher credits as a `publishers` array ordered by
 	// position; the singular `publisher` key is always null.
-	Publishers []IdName `json:"publishers"`
+	Publishers []Publisher `json:"publishers"`
 	// Upstream sends the release language as a name-only reference
 	// ({"name":"English"}), not the {id,title} shape used by genres,
 	// tags, and series.
@@ -107,6 +127,15 @@ type RoleRef struct {
 type PersonRef struct {
 	Name string `json:"name"`
 	ID   string `json:"id"`
+	// Roles is the person's credit cross-reference, present on book-detail
+	// people: each entry names the role held and the book it was held on.
+	Roles []PersonCredit `json:"roles,omitempty"`
+}
+
+// PersonCredit is one entry in a person's roles cross-reference.
+type PersonCredit struct {
+	Role RoleRef  `json:"role"`
+	Book *BookRef `json:"book,omitempty"`
 }
 
 // Image represents a cover image or other media asset.
@@ -122,6 +151,7 @@ type Image struct {
 	Width     int    `json:"width"`
 	Height    int    `json:"height"`
 	SourceURL string `json:"sourceUrl,omitempty"`
+	Blurdata  string `json:"blurdata,omitempty"`
 }
 
 // IdTitle is a lightweight reference with an ID and title.
@@ -130,10 +160,40 @@ type IdTitle struct {
 	Title string `json:"title"`
 }
 
-// IdName is a lightweight reference with an ID and name.
-type IdName struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+// BookRef is the compact book reference the catalog embeds: id and title on
+// a release's `book` backref, plus the cover images inside a person's role
+// cross-reference.
+type BookRef struct {
+	ID     string  `json:"id"`
+	Title  string  `json:"title"`
+	Images []Image `json:"images,omitempty"`
+}
+
+// ReleaseSummary is a release as a book detail's releases array carries it.
+// The catalog sends the full release card there, not {id, title}: a consumer
+// can read the date, duration, cover, language, publishers, and credits
+// without a second fetch.
+type ReleaseSummary struct {
+	ID             string               `json:"id"`
+	Title          string               `json:"title"`
+	Subtitle       string               `json:"subtitle"`
+	Disambiguation *string              `json:"disambiguation"`
+	ReleaseDate    *string              `json:"releaseDate"`
+	Duration       string               `json:"duration"`
+	ISBN           *string              `json:"isbn"`
+	Language       NameRef              `json:"language"`
+	Publishers     []Publisher          `json:"publishers"`
+	People         []PersonRoleRelation `json:"people"`
+	Images         []Image              `json:"images"`
+}
+
+// Publisher is one publisher credit on a release. Upstream orders credits
+// by Position and repeats the display string in CreditedName.
+type Publisher struct {
+	ID           string  `json:"id"`
+	Name         string  `json:"name"`
+	Position     flexInt `json:"position"`
+	CreditedName string  `json:"creditedName"`
 }
 
 // NameRef is a name-only reference, used where upstream sends just a label
@@ -221,19 +281,34 @@ func flexIntOf(t flexText) (flexInt, bool) {
 	return flexInt(n), true
 }
 
+// ExternalCategory describes the external resource a relation points at and
+// the catalog's matching rules for identifiers attached to each entity kind.
+type ExternalCategory struct {
+	Title              string `json:"title"`
+	URL                string `json:"url"`
+	AllowedOnBook      bool   `json:"allowedOnBook"`
+	AllowedOnPerson    bool   `json:"allowedOnPerson"`
+	AllowedOnRelease   bool   `json:"allowedOnRelease"`
+	AllowedOnSeries    bool   `json:"allowedOnSeries"`
+	AllowedOnPublisher bool   `json:"allowedOnPublisher"`
+	Icon               string `json:"icon"`
+	Regex              string `json:"regex"`
+	SuffixForPerson    string `json:"suffixForPerson"`
+	SuffixForRelease   string `json:"suffixForRelease"`
+	SuffixForSeries    string `json:"suffixForSeries"`
+	ItemKind           string `json:"itemKind"`
+}
+
 // ExternalRelation links to an external resource (Goodreads, Audible, ...).
 // The identifier rides in two shapes: a flat `id` (with `type` naming the
 // resource) for the classic links, or an `itemId` under a `category` for the
 // release-scoped Audible links the catalog sends today.
 type ExternalRelation struct {
-	Type     string `json:"type"`
-	ID       string `json:"id"`
-	URL      string `json:"url"`
-	ItemID   string `json:"itemId"`
-	Category struct {
-		Title string `json:"title"`
-		URL   string `json:"url"`
-	} `json:"category"`
+	Type     string           `json:"type"`
+	ID       string           `json:"id"`
+	URL      string           `json:"url"`
+	ItemID   string           `json:"itemId"`
+	Category ExternalCategory `json:"category"`
 }
 
 // SearchResponse wraps the paginated search results.
