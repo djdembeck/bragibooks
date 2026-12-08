@@ -67,6 +67,10 @@ vi.mock('#lib/components/index.js', () => {
 		const el = document.createElement('button');
 		el.className = props.class ?? '';
 		if (props['aria-label']) el.setAttribute('aria-label', props['aria-label']);
+		// The removal band's danger button carries `data-yes`; render it so a
+		// test can locate the confirm control by the same selector the page's
+		// own focus code uses.
+		if (props['data-yes'] != null) el.setAttribute('data-yes', '');
 		// A Svelte function component runs once; `disabled`/`loading` change
 		// later, so expose them as live getters reading the props proxy.
 		Object.defineProperty(el, 'disabled', {
@@ -5057,6 +5061,74 @@ describe('match lookup queue', () => {
 		expect(component.getCandidates()[0].error).toBeNull();
 		expect(component.getCandidates()[0].selectedReleaseId).toBe('r2');
 	}, 15000);
+
+	it('a retry run of its OWN generation keeps its rate-limit error', async () => {
+		// The `errorSeq === seq` arm of staleKeptError: the first search 429s
+		// (the queue arms an automatic retry and keeps the rate-limit error),
+		// then the ADMITTED retry throws a message the cleaner classifies as
+		// rate-limited but is NOT an ApiError 429 — a plain 502 whose body
+		// trips the rate-limit classifier. The retry run records its error
+		// under its OWN runSeq, so errorSeq === seq (NOT strictly less), and
+		// staleKeptError's `candidate.errorSeq < seq` must NOT clear it: the
+		// row keeps the error and shows the error block with Retry instead of
+		// falling through to the no-match copy.
+		let searchCalls = 0;
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(1), total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				searchCalls += 1;
+				if (searchCalls === 1) {
+					// A real 429: the queue pauses admission and arms the retry.
+					throw new ApiErrorStub(429, 'rate limit', 250);
+				}
+				// The admitted retry throws a plain Error (NOT an ApiError, so
+				// autoMatch's `e instanceof ApiError && e.status === 429` is
+				// false) whose message trips the rate-limit classifier: the
+				// cleaner marks it rateLimited, but the run is a terminal
+				// failure. No ADB frame is present, so the frame's own status
+				// does NOT override the rate-limit detail (the classifier
+				// fallback is what fires).
+				throw new Error('API 502: rate limit exceeded');
+			}
+			if (path.startsWith('/search/books/')) {
+				return { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Book 1', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		// The first search 429s: the row is failed with the rate-limit message
+		// while it waits for the shared cooldown.
+		await vi.waitUntil(
+			() => component.getCandidates()[0]?.error != null,
+			{ timeout: 4000, interval: 5 }
+		);
+		expect(component.getCandidates()[0].error.rateLimited).toBe(true);
+		// The admitted retry runs and throws its own rate-limit-classified 502.
+		await vi.waitUntil(() => searchCalls === 2, { timeout: 4000, interval: 5 });
+		await settleRows();
+		const row = component.getCandidates()[0];
+		// The retry's OWN failure is kept: errorSeq === seq, so staleKeptError's
+		// strict compare must not clear it. The row stays failed (not a settled
+		// no-match) and shows the error block with a working Retry.
+		expect(row.error).not.toBeNull();
+		expect(row.error.rateLimited).toBe(true);
+		expect(row.selectedBookId).toBeNull();
+		const rowEl = [...target.querySelectorAll('.batch__row')].find((el) =>
+			el.querySelector('.batch__source-name')?.textContent?.trim() === 'book1.mp3'
+		)!;
+		const retry = rowEl.querySelector<HTMLButtonElement>('.batch__error .batch__retry');
+		expect(retry).not.toBeNull();
+		expect(retry!.disabled).toBe(false);
+	}, 15000);
 });
 
 describe('match lookup ordering', () => {
@@ -5923,6 +5995,23 @@ describe('match retry controls', () => {
 		// While checked it stays enabled even if the attention set drains, so
 		// the operator can always turn it back off.
 		expect(checkbox!.disabled).toBe(false);
+		// Resolve the last exception WITH the filter on: choose an edition, so
+		// the "Choose edition" row becomes ready. The row must still be visible
+		// (it is the one attention row) and, once ready, it drops out of the
+		// attention set — but the checked filter stays enabled so the operator
+		// can turn it back off.
+		await component.selectResult(book1, 'b1', true, true, 'r2');
+		flushSync();
+		expect(book1.selectedReleaseId).toBe('r2');
+		expect(book1.error).toBeNull();
+		// The exception is resolved: the attention set is empty, but the checked
+		// filter is still enabled (never stranded on).
+		expect(checkbox!.disabled).toBe(false);
+		// Clearing the checked filter returns the ready row to the batch list.
+		checkbox!.click();
+		flushSync();
+		expect(checkbox!.checked).toBe(false);
+		expect(target.querySelectorAll('.batch__row')).toHaveLength(1);
 	});
 
 	it('retry-all includes no-match rows and keeps progress correct after', async () => {
@@ -6483,5 +6572,358 @@ describe('match retry controls', () => {
 		expect(book1.error).toBeNull();
 		expect(book1.loading).toBe(false);
 		expect(book1.cooldown).toBeNull();
+	}, 15000);
+
+	it('a superseded run does not clear a newer generation failure', async () => {
+		// The successful-pick case above only proves a stale settle is a no-op
+		// when the newer pick left the row clean. This case makes the newer
+		// generation record a rate-LIMITED failure with an ARMED cooldown
+		// before the old run completes, then releases the stale run: its
+		// settle must PRESERVE that failure AND the armed retry. A stale
+		// settle that cleared the error (or the cooldown) would pass the
+		// clean case but erase the live generation's failure here.
+		//
+		// A cooldown is armed ONLY by startLookup's 429 path, and a pick's
+		// catch records a plain (non-rate-limited) error while selectResult
+		// clears any cooldown at its start. So the sequence below lets the
+		// OLD run's detail fetch hang, supersedes it with a manual pick of a
+		// DISTINCT book whose re-fetch FAILS (the pick's cancel frees the
+		// row's queue slot; the newest generation records a plain failure),
+		// then drops the selection so the row's Retry button takes the
+		// no-selection path: startLookup re-runs under the NEWEST generation,
+		// whose search 429s with a long Retry-After — recording the
+		// rate-limited failure under the newest generation and arming the
+		// cooldown. Only then is the old run's stale settle released.
+		let detailCalls = 0;
+		let superseding429 = false;
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		const gate = Promise.withResolvers<void>();
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(1), total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				if (superseding429) {
+					// The superseding lookup's search 429s with a LONG
+					// Retry-After: the newest generation records the
+					// rate-limited failure and the queue arms the row's
+					// automatic retry (the window stays open for the test).
+					throw new ApiErrorStub(429, 'rate limit', 5000);
+				}
+				return {
+					results: [
+						{ type: 'books', data: { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] } }
+					]
+				};
+			}
+			if (path.startsWith('/search/books/')) {
+				detailCalls += 1;
+				if (detailCalls === 1) {
+					// The OLD run's detail fetch waits for the manual pick to
+					// take over (holding the queue slot), then SUCCEEDS — but
+					// the run is superseded, so its settle is a no-op.
+					await gate.promise;
+					return { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] };
+				}
+				// The manual pick's DISTINCT record FAILS: the newest
+				// generation records the failure (no cooldown: the pick's
+				// fetch is not the queue).
+				throw new Error('API 500: detail unavailable');
+			}
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Book 1', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		// Wait for the OLD run to reach its detail fetch (call 1 pending).
+		await vi.waitUntil(() => detailCalls === 1, { timeout: 4000, interval: 5 });
+		const book1 = component.getCandidates()[0];
+		// A manual pick of a DISTINCT record supersedes the OLD run: its
+		// re-fetch FAILS, so the newest generation records a plain failure
+		// (no cooldown: the pick's fetch is not the queue) and the row errors.
+		// The pick's include=true cancel frees the row's queue slot.
+		await component.selectResult(book1, 'b2', true, true);
+		flushSync();
+		expect(book1.error).not.toBeNull();
+		expect(book1.error!.rateLimited).toBe(false);
+		const oldSeq = book1.seq;
+		// Drop the selection (the UI cannot produce this state, but it is the
+		// only way the row's Retry takes the no-selection path — the ONLY
+		// cooldown-arming path): the superseding lookup 429s, recording the
+		// rate-limited failure under the newest generation and arming the
+		// cooldown.
+		book1.selectedBookId = null;
+		flushSync();
+		superseding429 = true;
+		const retry = rowFor('book1.mp3').querySelector<HTMLButtonElement>(
+			'.batch__error .batch__retry'
+		);
+		expect(retry).not.toBeNull();
+		retry!.click();
+		flushSync();
+		// The newest generation recorded the rate-limited failure and armed
+		// its own cooldown: the row reads as an armed wait, not a settled
+		// failure.
+		await vi.waitUntil(() => book1.cooldown !== null && book1.error !== null, {
+			timeout: 4000,
+			interval: 5
+		});
+		flushSync();
+		expect(book1.error).not.toBeNull();
+		expect(book1.error!.rateLimited).toBe(true);
+		expect(book1.cooldown).not.toBeNull();
+		expect(book1.errorSeq).toBe(book1.seq);
+		expect(book1.seq).toBeGreaterThan(oldSeq);
+		const armedSeq = book1.seq;
+		// The status line names the armed wait, not a settled failure.
+		expect(rowFor('book1.mp3').querySelector('.match__status')?.textContent).toContain(
+			'retrying automatically'
+		);
+		// Release the OLD run: its detail fetch succeeds, but it is superseded
+		// (its runSeq is the OLD generation), so its settle is a no-op and must
+		// NOT clear the newer failure or the armed cooldown.
+		gate.resolve();
+		await new Promise<void>((r) => setTimeout(r, 20));
+		flushSync();
+		// The settlement preserves the newer generation's failure AND its
+		// armed retry: the error is rate-limited, the cooldown is still armed,
+		// and the generation the error belongs to is unchanged.
+		expect(book1.error).not.toBeNull();
+		expect(book1.error!.rateLimited).toBe(true);
+		expect(book1.cooldown).not.toBeNull();
+		expect(book1.errorSeq).toBe(armedSeq);
+		expect(book1.loading).toBe(false);
+	}, 15000);
+
+	it('a row with its removal confirmation open stays visible under Exceptions only', async () => {
+		// isAttentionRow returns true for a removing row BEFORE the loading
+		// check, so a removing row that starts loading (its removal confirm
+		// request in flight) does not drop out of the Exceptions-only filter
+		// with its confirmation open. The row must still be in .batch__row and
+		// its [data-yes] confirmation reachable.
+		//
+		// The fixture keeps a SECOND source whose /search? throws, so an
+		// attention row exists while the filter is toggled on. Without it the
+		// checkbox renders disabled (attentionRows is empty) and the click is
+		// a no-op: the filter stays off and the test passes whether or not
+		// isAttentionRow keeps removing rows.
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(2), total: 2, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				if (query === 'Book 2') {
+					// Book 2's lookup FAILS: a failed row is an attention row,
+					// so the Exceptions-only checkbox stays enabled.
+					throw new Error('API 500: upstream failure');
+				}
+				return {
+					results: [
+						{ type: 'books', data: { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] } }
+					]
+				};
+			}
+			if (path.startsWith('/search/books/')) {
+				return { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Book 1', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await settleRows();
+		const book1 = component.getCandidates()[0];
+		const book2 = component.getCandidates()[1];
+		expect(book1.error).toBeNull();
+		expect(book2.error).not.toBeNull();
+		// Toggle the filter ON while the attention row keeps the checkbox
+		// enabled.
+		const checkbox = target.querySelector<HTMLInputElement>('.batch__exceptions input');
+		expect(checkbox).not.toBeNull();
+		expect(checkbox!.disabled).toBe(false);
+		checkbox!.click();
+		flushSync();
+		expect(checkbox!.checked).toBe(true);
+		// Under the filter the failed attention row stays listed.
+		expect(rowFor('book2.mp3')).not.toBeNull();
+		// Now open book1's removal confirmation: the row is ready (a ready row
+		// is NOT an exception by itself) but a removing row IS, so it must not
+		// drop out of the filtered list.
+		book1.removing = true;
+		flushSync();
+		// The removing row is still in the batch list under the filter.
+		const row = rowFor('book1.mp3');
+		expect(row).not.toBeNull();
+		// Its [data-yes] confirmation is reachable.
+		const yes = row.querySelector('[data-yes]');
+		expect(yes).not.toBeNull();
+	}, 15000);
+
+	it('a failed manual pick reads as settled error, not a first-run wait', async () => {
+		// The empty-trail arm of the R1 fix: a failed manual pick leaves the
+		// row with an error and NO attempt trail (autoMatch never ran a lookup
+		// for it — the operator picked the record directly). retryPending is
+		// false, so the empty trail must NOT read as a first-run wait ("Waiting
+		// for automatic match"); the error branch owns the row. The status line
+		// names the settled failure and the progress line does not claim a
+		// lookup in progress for the settled row.
+		//
+		// The first /search? call stays OPEN so autoMatch has recorded NO
+		// attempt by the time the pick runs: only then is the row's trail
+		// empty, the state the !c.error gate arms. Running the pick after the
+		// search settled would leave a one-entry trail and the error branch
+		// would own the row anyway — the gate would never be exercised.
+		const searchGate = Promise.withResolvers<void>();
+		const detailGate = Promise.withResolvers<void>();
+		let searchStarted = false;
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(1), total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				// The first automatic search is held OPEN: no attempt is
+				// recorded while it runs.
+				searchStarted = true;
+				await searchGate.promise;
+				return { results: [] };
+			}
+			if (path.startsWith('/search/books/')) {
+				// The manual pick's detail fetch FAILS: the row errors with NO
+				// attempt trail (the pick is what failed, not a lookup).
+				await detailGate.promise;
+				throw new Error('API 500: internal server error');
+			}
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Book 1', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		// Wait until the row is actually fetching (autoMatch's search is
+		// pending on the gate).
+		await vi.waitUntil(() => searchStarted, { timeout: 4000, interval: 5 });
+		const book1 = component.getCandidates()[0];
+		// The operator picks a record while the automatic search is still
+		// open: the pick supersedes the run. Its detail fetch is held open
+		// until the trail assertion below, so the row is still loading when
+		// the pick is checked — the empty trail the R1 gate arms.
+		const pick = component.selectResult(book1, 'b1', true, true);
+		await vi.waitUntil(() => book1.loading === true, { timeout: 4000, interval: 5 });
+		// The row carries an empty trail while the pick loads: the empty-trail
+		// arm of R1 (no attempts, no error yet, retryPending false) must not
+		// read as a first-run wait.
+		expect(book1.attempts).toEqual([]);
+		expect(book1.error).toBeNull();
+		// Let the pick's detail fetch fail: the row errors with NO attempt
+		// trail recorded.
+		detailGate.resolve();
+		await pick;
+		flushSync();
+		expect(book1.error).not.toBeNull();
+		expect(book1.details.book).toBeNull();
+		expect(book1.attempts).toEqual([]);
+		// Release the held search so it settles after the pick; the
+		// superseded run must not touch the row.
+		searchGate.resolve();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		flushSync();
+		// The settled failed row does NOT read as a first-run wait: no status
+		// line says "Waiting for automatic match".
+		const statuses = [...target.querySelectorAll('.match__status')].map((el) =>
+			el.textContent?.trim()
+		);
+		expect(statuses).not.toContain('Waiting for automatic match');
+		// The progress line does not claim a lookup in progress for the settled
+		// row: with one failed row and no queued work, the in-progress count is
+		// 0 (the settled failed row is NOT work in progress) and the line names
+		// the failure.
+		const progress = target.querySelector('.batch__progress');
+		expect(progress).not.toBeNull();
+		expect(progress!.textContent).toContain('0');
+		expect(progress!.textContent).toContain('1 failed');
+		expect(progress!.textContent).not.toContain('1 lookup in progress');
+	}, 15000);
+
+	it('a failed title search names the failure, distinct from a zero-result search', async () => {
+		// The no-match fixture, but the SECOND /search? call throws: the title
+		// search FAILED (not a search that ran and found nothing). The attempt
+		// trail / error stage must contain "failed", so the row does not read as
+		// a zero-result search. The source title carries a leading ordinal
+		// ("01 …") so the first pass's containment gate fails and the run
+		// retries with the ordinal stripped — that second search is the one
+		// that throws here.
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		const ordinalBooks = [
+			{
+				id: 1,
+				title: '01 Apex Shifter',
+				src_path: '/in/01 Apex Shifter.mp3',
+				status: 'pending',
+				cover_image_url: '',
+				asin: '',
+				audiobookdb_book_id: '',
+				audiobookdb_release_id: '',
+				description: '',
+				release_date: '',
+				series: '',
+				publisher: '',
+				language: '',
+				runtime_length_minutes: 60,
+				format_type: '',
+				dest_path: '',
+				status_message: '',
+				created_at: '',
+				updated_at: ''
+			}
+		];
+		let searchCalls = 0;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: ordinalBooks, total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				searchCalls += 1;
+				if (searchCalls === 1) {
+					// The first pass finds nothing close (the containment gate
+					// rejects it), so the run retries with the stripped query.
+					return {
+						results: [
+							{ type: 'books', data: { id: 'b1x', title: 'Something Else', releases: [{ id: 'r1' }] } }
+						]
+					};
+				}
+				// The SECOND search (the stripped-ordinal retry) FAILS: the
+				// trail records a failed title search, not a zero-result one.
+				throw new Error('API 500: upstream failure');
+			}
+			if (path.startsWith('/search/books/')) {
+				return { id: 'b1', title: 'Apex Shifter', releases: [{ id: 'r1' }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Apex Shifter', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		component = mount(MatchPage, { target });
+		flushSync();
+		await settleRows();
+		const row = rowFor('01 Apex Shifter.mp3');
+		// The attempt trail names the failed title search (distinct from a
+		// zero-result search, which would read "title search …" with no failure).
+		const note = row.querySelector<HTMLElement>('.batch__nomatch-note');
+		expect(note).not.toBeNull();
+		expect(note!.textContent).toContain('failed');
 	}, 15000);
 });

@@ -150,6 +150,18 @@ export function cleanAdbError(message: string): CleanedAdbError {
 	const raw = message;
 	let working = message;
 
+	// Capture the recognized proxy frame and the upstream status BEFORE the
+	// unwrap loop and prefix stripping below can remove them. The detail text
+	// is for display only; never let it decide where the error originated.
+	const proxyFrame = /audiobookdb\s+(?:\d{3}|search|get book|get release|ASIN lookup|request failed):/i.exec(
+		raw
+	);
+	let innerStatus: number | null = null;
+	if (proxyFrame) {
+		const statusMatch = /audiobookdb\s+(\d{3})\b/i.exec(raw.slice(proxyFrame.index));
+		if (statusMatch) innerStatus = Number(statusMatch[1]);
+	}
+
 	// Nested bodies: the proxy wraps upstream text in {"error": "<text>"},
 	// and that text may itself carry a JSON:API body.
 	for (let i = 0; i < 3; i++) {
@@ -190,7 +202,14 @@ export function cleanAdbError(message: string): CleanedAdbError {
 		return { message: backend, rateLimited: false, needsSettings: true, raw };
 	}
 
-	if (isAdbRateLimited(raw)) {
+	// The upstream limiter fired: the rate-limit path owns the row. An inner
+	// 429 (captured from the frame) is the rate limit. Otherwise keep the
+	// existing behavior: a bare 5xx with no ADB frame whose body trips the
+	// rate-limit classifier (a "rate limit" detail, or an `audiobookdb 429`
+	// frame buried in the detail) is still a rate limit. The detail text only
+	// reaches this fallback when there is NO recognized ADB frame to decide
+	// from; it never overrides a frame's own status below.
+	if (innerStatus === 429 || (proxyFrame === null && isAdbRateLimited(raw))) {
 		return {
 			message:
 				'AudiobookDB rate limit reached — wait a minute and retry, or add an API key in Settings for higher limits (free account).',
@@ -198,6 +217,23 @@ export function cleanAdbError(message: string): CleanedAdbError {
 			settingsUrl: '/settings',
 			raw
 		};
+	}
+
+	// An ADB frame carries a recognized upstream status. A 404 or 410 (Gone)
+	// is a MISSING RECORD, not an unreachable service: it reads as a plain
+	// message with no outage copy and no Settings link. Any OTHER 4xx (a 401
+	// or 403 invalid/expired API key, a 400 malformed request) is NOT a
+	// missing record: the proxy wraps every upstream StatusError the same
+	// way, so labeling them "record not found" would be false copy for an
+	// auth failure and would drop the Settings recovery target. They fall
+	// through to the outage copy below, which carries the Settings link. A
+	// 5xx (or a transport failure, which carries no status) inside the frame
+	// IS an outage. The detail text is display-only; it never decides where
+	// the error originated.
+	if (proxyFrame !== null && (innerStatus === 404 || innerStatus === 410)) {
+		const body = extractJson(working);
+		const detail = body ? jsonApiMessage(body) : null;
+		return { message: detail ?? 'AudiobookDB record not found.', rateLimited: false, raw };
 	}
 
 	// The upstream itself failed (a 5xx from AudiobookDB, or a proxy that
@@ -217,7 +253,7 @@ export function cleanAdbError(message: string): CleanedAdbError {
 	// transport text reaches the operator instead of the recovery copy.
 	const adbProxyFrame =
 		/^audiobookdb (?:\d{3}|search|get book|get release|ASIN lookup|request failed):/i.test(working);
-	if (adbProxyFrame) {
+	if (proxyFrame !== null || adbProxyFrame) {
 		return {
 			message: 'AudiobookDB could not be reached — retry, or check its status in Settings.',
 			// A structured recovery target: the sentence names Settings, and

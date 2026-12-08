@@ -98,6 +98,9 @@ describe('cleanAdbError write-permission mapping', () => {
 			'API 502: {"errors":[{"detail":"Requests to /api/books exceeded the rate limit"}]}'
 		);
 		expect(cleaned.rateLimited).toBe(true);
+		// The rate-limit branch carries the API-key Settings hint, so it must
+		// link the Settings page like the outage copy does.
+		expect(cleaned.settingsUrl).toBe('/settings');
 	});
 });
 
@@ -162,6 +165,16 @@ describe('cleanAdbError outage scope', () => {
 				input: 'API 429: {"error":"audiobookdb search: audiobookdb 429: rate limit reached"}',
 				expectOutage: false,
 				expectRateLimited: true
+			},
+			{
+				// A recognized frame's OWN status wins over the detail text: the
+				// body mentions "rate limit", but the frame is a 502, so this is
+				// an outage (settingsUrl + rateLimited false), not a rate limit.
+				name: 'frame status 502 beats a rate-limit detail inside the frame',
+				input:
+					'API 502: audiobookdb search: audiobookdb 502: rate limit exceeded',
+				expectOutage: true,
+				expectRateLimited: false
 			}
 		];
 		for (const testCase of cases) {
@@ -178,5 +191,30 @@ describe('cleanAdbError outage scope', () => {
 				expect(cleaned.settingsUrl, testCase.name).toBeUndefined();
 			}
 		}
+	});
+
+	it('recovers the outage copy for a 503 with a JSON:API detail inside the frame', () => {
+		// The proxy frame and the inner 503 are stripped before the frame
+		// check runs, so only the JSON:API detail is left; the captured frame
+		// must still route the failure to the outage copy + Settings link.
+		const cleaned = cleanAdbError(
+			'API 502: audiobookdb search: audiobookdb 503: {"errors":[{"detail":"service unavailable"}]}'
+		);
+		expect(cleaned.message).toContain('could not be reached');
+		expect(cleaned.settingsUrl).toBe('/settings');
+		expect(cleaned.rateLimited).toBe(false);
+	});
+
+	it('reads a wrapped 404 as a missing record, not an outage', () => {
+		// `audiobookdb 404: record not found` matches the proxy-frame regex
+		// (any 3-digit status) and would read as an outage, but a 404 is a
+		// missing record. The inner status decides: no outage copy, no
+		// Settings link, rateLimited false.
+		const cleaned = cleanAdbError(
+			'API 502: {"error":"audiobookdb get book: audiobookdb 404: record not found"}'
+		);
+		expect(cleaned.message).not.toContain('could not be reached');
+		expect(cleaned.settingsUrl).toBeUndefined();
+		expect(cleaned.rateLimited).toBe(false);
 	});
 });

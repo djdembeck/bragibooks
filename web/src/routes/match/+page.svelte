@@ -254,7 +254,10 @@
 		// automatic retry IS work in progress: the queue re-runs it when the
 		// shared cooldown expires. Only a row that is loading, genuinely
 		// waiting for a queue slot (retryPending, or a first run with no
-		// attempts yet), or armed for its retry counts as in progress.
+		// attempts yet), or armed for its retry counts as in progress. A row
+		// carrying an error is a settled failure, not a wait: a failed manual
+		// pick has no attempt trail, and the empty trail must not read as a
+		// first-run wait (the error branch owns the row).
 		let inProgress = 0;
 		for (const c of candidates) {
 			const state = rowState(c);
@@ -262,7 +265,7 @@
 			else if (state === 'loading') loading++;
 			else if (state === 'failed') failed++;
 			else pending++;
-			if (c.loading || c.retryPending || cooldownArmed(c) || (!c.details.book && !c.attempts?.length)) inProgress++;
+			if (c.loading || c.retryPending || cooldownArmed(c) || (!c.error && !c.details.book && !c.attempts?.length)) inProgress++;
 		}
 		return { ready, loading, pending, failed, inProgress };
 	});
@@ -275,9 +278,12 @@
 	 *  count and from "Select all ready"; the attention filter includes it
 	 *  so one click after adding the missing record re-runs every row that
 	 *  needs a retry (the operator's single action). A row already loading
-	 *  or being removed is not an exception. */
+	 *  is not an exception. A row with its inline removal confirmation open
+	 *  stays visible so the operator can confirm or cancel it: the filter
+	 *  must not strand the confirmation off-screen. */
 	function isAttentionRow(c: MatchCandidate): boolean {
-		if (c.loading || c.removing) return false;
+		if (c.removing) return true;
+		if (c.loading) return false;
 		if (c.error || c.releaseError) return true;
 		if (c.cooldown !== null) return true;
 		if (!c.details.book) return true;
@@ -373,20 +379,31 @@
 		// false} with its own (stale) seq, so its settle never touches an
 		// error a newer generation recorded.
 		const seq = outcome.runSeq;
+		// A SUPERSEDED run (a newer pick or retry owns the row) must not
+		// touch the row's state or the live region: its settle settles the
+		// slot it already released (supersededRun) and nothing else. Without
+		// this, a stale run's non-429 outcome would clear the cooldown a
+		// newer generation armed and announce its own outcome ("has no close
+		// match") while the newer pick is still loading.
+		if (candidate.seq !== seq) {
+			lookupQueue.settle(candidate.bookId);
+			return;
+		}
 		if (!outcome.rateLimited) {
 			// The lookup settled (a record, a no-match, or a non-429
 			// failure): the cooldown cycle is over. Clear the armed-retry
 			// state. The error is cleared ONLY when the queue had armed an
 			// automatic retry for this row (cooldown !== null) AND the error
-			// belongs to a generation the settling run has superseded
-			// (candidate.errorSeq <= the settling run's runSeq): the cooldown
-			// proves the error is a stale rate-limit one, but a SUPERSEDED run
-			// can still return a non-429 outcome with its STALE runSeq while a
-			// newer generation recorded a rate-limit error (429) under a later
-			// generation. Clearing that newer error here would erase the live
-			// generation's failure while its cooldown is still armed. The
-			// ordinary retry cycle still clears: the retry run's runSeq is
-			// newer than the error's generation, so errorSeq <= runSeq holds.
+			// belongs to a generation STRICTLY EARLIER than the settling
+			// run's (candidate.errorSeq < the settling run's runSeq): the
+			// cooldown proves the error is a stale rate-limit one, and the
+			// strict compare keeps a retry run's OWN failure (recorded under
+			// its own runSeq, e.g. a 502 whose body says "rate limit") from
+			// being cleared the moment it lands. The ordinary retry cycle
+			// still clears: the retry run's runSeq is strictly newer than
+			// the error's generation, so errorSeq < runSeq holds. A newer
+			// generation's error (a 429 recorded under a later generation)
+			// is NOT cleared — it owns the row.
 			// A terminal failure the queue decided to keep (attempt limit:
 			// cooldown null, error kept) must stay visible even when its body
 			// says "rate limit" — a 502 whose body trips the rate-limit
@@ -395,7 +412,7 @@
 			const staleKeptError =
 				candidate.cooldown !== null &&
 				candidate.error?.rateLimited === true &&
-				candidate.errorSeq <= seq;
+				candidate.errorSeq < seq;
 			candidate.cooldown = null;
 			if (staleKeptError) {
 				candidate.error = null;
@@ -411,10 +428,6 @@
 			announceRetry(retryOutcomeText(candidate), candidate.bookId);
 			return;
 		}
-		if (candidate.seq !== seq) {
-			lookupQueue.settle(candidate.bookId);
-			return;
-		}
 		const paused = lookupQueue.pauseFor(candidate.bookId, outcome.retryAfterMs);
 		extendCatalogCooldown(lookupQueue.lastDelayMs() ?? 0);
 		if (!paused) {
@@ -422,8 +435,13 @@
 			// rate-limit message and remains retryable by hand. Clear the
 			// armed-retry state so the error block (with its Retry button)
 			// renders — a cooldown would hide it and read as "retrying
-			// automatically" when the queue will no longer retry.
+			// automatically" when the queue will no longer retry. Publish the
+			// terminal outcome like the non-429 settlement path, so the live
+			// region does not stay stuck on "Retrying…" while the row reads
+			// terminal: assistive tech learns the retry cycle ended.
 			candidate.cooldown = null;
+			clearRetryNoticeIf(candidate.bookId);
+			announceRetry(retryOutcomeText(candidate), candidate.bookId);
 			return;
 		}
 		// An automatic retry is armed: record the cooldown so the row reads
@@ -491,6 +509,17 @@
 					if (c.cooldown !== null && c.cooldown.deadline !== next) {
 						c.cooldown = { ...c.cooldown, deadline: next };
 					}
+				}
+			} else {
+				// The queue reports no shared deadline (admission open): the
+				// shared cooldown is over. Clear the page-side cooldown marker
+				// on rows that still carry one and are NOT actively loading —
+				// a stale deadline would promise a retry the queue will not
+				// run. A row the queue is admitting right now is loading (its
+				// admission callback set it), so it keeps its marker until its
+				// own outcome settles; only the abandoned wait is cleared.
+				for (const c of candidates) {
+					if (c.cooldown !== null && !c.loading) c.cooldown = null;
 				}
 			}
 			cooldownTick++;
@@ -1103,11 +1132,15 @@
 					// title, so its own ordinal read is meaningless: keep the
 					// FULL title's asserted position for the gate.
 					let retryHits: AudiobookDBBook[];
+					// The fallback search itself failed: record it as a failed
+					// attempt, not a zero-result search. A failure must not
+					// discard the first-pass hits: they stay as the picker's
+					// manual options.
+					let fallbackFailed = false;
 					try {
 						retryHits = await searchBooks(coreQuery);
 					} catch {
-						// A retry failure must not discard the first-pass hits:
-						// they stay as the picker's manual options.
+						fallbackFailed = true;
 						retryHits = [];
 					}
 					if (supersededRun(candidate, seq)) return { rateLimited: false, runSeq: seq };
@@ -1115,7 +1148,7 @@
 						kind: 'title-search',
 						query: coreQuery,
 						results: retryHits.length,
-						outcome: retryHits.length > 0 ? 'matched' : 'none'
+						outcome: retryHits.length > 0 ? 'matched' : fallbackFailed ? 'failed' : 'none'
 					});
 					best = bestContainedHit(coreQuery, retryHits, candidate.sourceAuthors, coreQuery, sourcePositionFromText(candidate.title));
 					if (retryHits.length > 0) {
@@ -1795,6 +1828,17 @@
 		// pick owns the row now; the wait is over.
 		candidate.retryPending = false;
 		candidate.cooldown = null;
+		// A fresh pick takes the row over, so drop the row's queue
+		// bookkeeping: a paused 429 entry must not stay in the queue until
+		// the cooldown expires, and its admission callback must not fire a
+		// stale lookup later. A Retry/Verify re-fetch (selectResult called
+		// from retryCandidate's admit callback) must NOT cancel the slot IT
+		// is admitting, so only a fresh confirmation (`include`) does this;
+		// the re-fetch always passes `include: false`. `manual` is provenance
+		// and cannot discriminate: a Verify of a manually-picked row carries
+		// manualPick true. cancel() also releases any slot the row holds and
+		// admits the next queued row, so nothing is stranded.
+		if (include) lookupQueue.cancel(candidate.bookId);
 		// A retry of the same book keeps the chosen edition if the book's
 		// releases list still contains it. An ASIN-matched row whose detail
 		// fetch failed keeps its catalog-resolved edition: retry re-fetches
@@ -3258,7 +3302,20 @@
 		// not failed: name the wait honestly. Derived from retryPending (and
 		// the absence of a trail for a first run), never from the error being
 		// cleared, so a queued retry can never read as a settled no-match.
-		if (!candidate.details.book && !candidate.loading && !candidate.releaseError && (candidate.retryPending || !candidate.attempts?.length))
+		// A QUEUED retry (retryPending) still reads as a wait even while it
+		// carries its old error: retryCandidate's selected-row path leaves the
+		// error set and marks the row retryPending while the re-fetch waits for
+		// a queue slot, so the wait must not be gated on the error being
+		// cleared. The empty-trail arm (a first run with no attempts) is the
+		// one the error gates: a failed manual pick has no attempt trail and
+		// retryPending is false, so its empty trail must not read as a
+		// first-run wait (the error branch below owns the row).
+		if (
+			!candidate.details.book &&
+			!candidate.loading &&
+			!candidate.releaseError &&
+			(candidate.retryPending || (!candidate.error && !candidate.attempts?.length))
+		)
 			return { kind: 'loading', text: 'Waiting for automatic match' };
 		if (candidate.error) return { kind: 'error', text: 'Catalog lookup failed' };
 		if (candidate.releaseError) return { kind: 'error', text: 'Edition failed to load' };
@@ -3297,10 +3354,17 @@
 						: `source ASIN ${attempt.query}: no record`
 				);
 			} else if (attempt.kind === 'title-search') {
-				// The count lives in the primary sentence ("Title search
-				// returned N records"); the trail only says a search ran, so
-				// the same number is not stated twice.
-				parts.push(`title search “${attempt.query}”`);
+				if (attempt.outcome === 'failed') {
+					// The search itself failed, not a search that ran and
+					// found nothing: name the failure so the trail does not
+					// read as a zero-result search.
+					parts.push(`title search “${attempt.query}” failed`);
+				} else {
+					// The count lives in the primary sentence ("Title search
+					// returned N records"); the trail only says a search ran, so
+					// the same number is not stated twice.
+					parts.push(`title search “${attempt.query}”`);
+				}
 			} else if (attempt.kind === 'gate') {
 				parts.push(
 					attempt.outcome === 'matched'
@@ -3328,6 +3392,11 @@
 	function errorStage(candidate: MatchCandidate): string {
 		const trail = candidate.attempts ?? [];
 		const last = trail[trail.length - 1];
+		if (last?.kind === 'title-search' && last.outcome === 'failed') {
+			// A title search that FAILED (not one that ran and found
+			// nothing): the stage names the failure, not a search that ran.
+			return `Title search “${last.query}” failed`;
+		}
 		if (last?.kind === 'title-search' && last.outcome !== 'matched') {
 			return `Tried: title search “${last.query}”`;
 		}
@@ -4498,7 +4567,7 @@
 									<Skeleton height="0.9rem" width="11rem" />
 								</div>
 							</div>
-						{:else if !c.details.book && !c.loading && (c.retryPending || !c.attempts?.length)}
+						{:else if !c.details.book && !c.loading && (c.retryPending || (!c.error && !c.attempts?.length))}
 							<!-- A queued first-run row or a manual retry awaiting
 							     a queue slot: the lookup has not settled, so the
 							     settled no-match copy and its add-record offer
