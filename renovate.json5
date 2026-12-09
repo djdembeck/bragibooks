@@ -30,7 +30,7 @@
       // Auto-merge patch, minor, and digest updates when CI is green
       "matchUpdateTypes": ["patch", "minor", "digest"],
       "automerge": true,
-      "automergeType": "branch"
+      "automergeType": "pr"
     }
   ]
 }
