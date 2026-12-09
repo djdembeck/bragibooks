@@ -1,11 +1,13 @@
 <script lang="ts">
 	import PathFormatBuilder from '../PathFormatBuilder.svelte';
 
-	/** Test harness: drives outputDir like a settings page would. */
-	let { value, initialOutputDir, onInit }: {
-		value: string;
+	/** Test harness: drives outputDir like a settings page would, and
+	 *  reports the builder's bound value back to the test. */
+	let { value = $bindable(''), initialOutputDir, onInit, onValue }: {
+		value?: string;
 		initialOutputDir: string;
 		onInit: (setOutputDir: (dir: string) => void) => void;
+		onValue?: (value: string) => void;
 	} = $props();
 	let outputDir = $state(initialOutputDir);
 	// Read the handler inside the effect body so the prop is tracked
@@ -15,6 +17,9 @@
 	$effect(() => {
 		onInit((dir) => (outputDir = dir));
 	});
+	$effect(() => {
+		onValue?.(value);
+	});
 </script>
 
-<PathFormatBuilder {value} {outputDir} />
+<PathFormatBuilder bind:value {outputDir} />
