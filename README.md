@@ -143,27 +143,67 @@ These screens show the current interface. The site follows your system color sch
 <details>
 <summary>All screens (desktop and mobile, light and dark)</summary>
 
-| Match: batch mode | Match: focused mode |
-| --- | --- |
-| <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/match-batch-desktop-dark.png"><img width="100%" alt="Batch match: several selected audiobooks matched against AudiobookDB results" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/match-batch-desktop.png"></picture></p> | <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/match-focused-desktop-dark.png"><img width="100%" alt="Focused match: one audiobook with a single recommended release" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/match-focused-desktop.png"></picture></p> |
+Match: batch mode
 
-| Import | Queue |
+| Light mode | Dark mode |
 | --- | --- |
-| <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/import-desktop-dark.png"><img width="100%" alt="Import screen: choosing folders of source audiobook files" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/import-desktop.png"></picture></p> | <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/queue-desktop-dark.png"><img width="100%" alt="Queue screen: matched books ready to process and live job progress" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/queue-desktop.png"></picture></p> |
+| <p align="center"><img width="100%" alt="Batch match in light mode: several selected audiobooks matched against AudiobookDB results" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/match-batch-desktop.png"></p> | <p align="center"><img width="100%" alt="Batch match in dark mode: several selected audiobooks matched against AudiobookDB results" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/match-batch-desktop-dark.png"></p> |
 
-| Books | Book detail | Settings |
-| --- | --- | --- |
-| <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/books-desktop-dark.png"><img width="55%" alt="Books list of processed audiobooks" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/books-desktop.png"></picture></p> | <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/book-detail-desktop-dark.png"><img width="55%" alt="Book detail with metadata, files, and history" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/book-detail-desktop.png"></picture></p> | <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/settings-desktop-dark.png"><img width="55%" alt="Settings page with runtime configuration" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/settings-desktop.png"></picture></p> |
+Match: focused mode
+
+| Light mode | Dark mode |
+| --- | --- |
+| <p align="center"><img width="100%" alt="Focused match in light mode: one audiobook with a single recommended release" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/match-focused-desktop.png"></p> | <p align="center"><img width="100%" alt="Focused match in dark mode: one audiobook with a single recommended release" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/match-focused-desktop-dark.png"></p> |
+
+Import
+
+| Light mode | Dark mode |
+| --- | --- |
+| <p align="center"><img width="100%" alt="Import screen in light mode: choosing folders of source audiobook files" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/import-desktop.png"></p> | <p align="center"><img width="100%" alt="Import screen in dark mode: choosing folders of source audiobook files" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/import-desktop-dark.png"></p> |
+
+Queue
+
+| Light mode | Dark mode |
+| --- | --- |
+| <p align="center"><img width="100%" alt="Queue screen in light mode: matched books ready to process and live job progress" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/queue-desktop.png"></p> | <p align="center"><img width="100%" alt="Queue screen in dark mode: matched books ready to process and live job progress" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/queue-desktop-dark.png"></p> |
+
+Books
+
+| Light mode | Dark mode |
+| --- | --- |
+| <p align="center"><img width="100%" alt="Books list in light mode with processed audiobooks" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/books-desktop.png"></p> | <p align="center"><img width="100%" alt="Books list in dark mode with processed audiobooks" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/books-desktop-dark.png"></p> |
+
+Book detail
+
+| Light mode | Dark mode |
+| --- | --- |
+| <p align="center"><img width="100%" alt="Book detail in light mode with metadata, files, and history" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/book-detail-desktop.png"></p> | <p align="center"><img width="100%" alt="Book detail in dark mode with metadata, files, and history" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/book-detail-desktop-dark.png"></p> |
+
+Settings
+
+| Light mode | Dark mode |
+| --- | --- |
+| <p align="center"><img width="100%" alt="Settings page in light mode with runtime configuration" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/settings-desktop.png"></p> | <p align="center"><img width="100%" alt="Settings page in dark mode with runtime configuration" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/settings-desktop-dark.png"></p> |
 
 Mobile (390px):
 
-| Overview (mobile) | Batch match (mobile) |
-| --- | --- |
-| <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/overview-mobile-dark.png"><img width="45%" alt="Overview screen on a 390px-wide phone layout" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/overview-mobile.png"></picture></p> | <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/match-batch-mobile-dark.png"><img width="45%" alt="Batch match screen on a 390px-wide phone layout" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/match-batch-mobile.png"></picture></p> |
+Overview (mobile)
 
-| Books (mobile) |
-| --- |
-| <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/books-mobile-dark.png"><img width="45%" alt="Books list on a 390px-wide phone layout" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/books-mobile.png"></picture></p> |
+| Light mode | Dark mode |
+| --- | --- |
+| <p align="center"><img width="45%" alt="Overview screen in light mode on a 390px-wide phone layout" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/overview-mobile.png"></p> | <p align="center"><img width="45%" alt="Overview screen in dark mode on a 390px-wide phone layout" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/overview-mobile-dark.png"></p> |
+
+Batch match (mobile)
+
+| Light mode | Dark mode |
+| --- | --- |
+| <p align="center"><img width="45%" alt="Batch match screen in light mode on a 390px-wide phone layout" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/match-batch-mobile.png"></p> | <p align="center"><img width="45%" alt="Batch match screen in dark mode on a 390px-wide phone layout" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/match-batch-mobile-dark.png"></p> |
+
+Books (mobile)
+
+| Light mode | Dark mode |
+| --- | --- |
+| <p align="center"><img width="45%" alt="Books list in light mode on a 390px-wide phone layout" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/books-mobile.png"></p> | <p align="center"><img width="45%" alt="Books list in dark mode on a 390px-wide phone layout" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/books-mobile-dark.png"></p> |
 
 </details>
 
