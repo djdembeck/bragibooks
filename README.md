@@ -112,7 +112,7 @@ The normal work is deliberately linear: **select, match, queue, finish**.
    curl http://localhost:8888/api/health
    ```
 
-2. **Intake:** browse the mounted input directory and select one or more audiobook folders or files.
+2. **Intake:** browse the mounted input directory and select one or more audiobook folders or files. Sources whose path already has a book in the pipeline (pending, matched, or processing) are dimmed and marked "Already in queue", and they stay out of the selection.
 3. **Match:** let Bragibooks search AudiobookDB, then confirm or correct the book, release, author, and narrator metadata. Custom search is available when the first match is wrong.
 4. **Queue:** select the matched books and, optionally, a **saved output profile** — a named preset (output directory and/or path format) created under Settings — then submit the batch. The effective destination (output directory, path format, and completed directory) is snapshotted into each job at queue time — for profile, override, and plain global jobs alike — so later profile or Settings changes do not move, re-format, or redirect already-queued work. Bragibooks invokes `m4b-merge` to merge, convert, clean, tag, and repackage the source files.
 5. **Finish:** follow live processing output in the browser, then review completed books and any errors. Jobs can take from seconds to hours depending on the number and type of files.

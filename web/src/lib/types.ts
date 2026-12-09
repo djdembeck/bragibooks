@@ -305,6 +305,12 @@ export interface DirectoryEntry {
 	 *  older responses without the flag parse as undefined; the Import
 	 *  page hides completed entries by default. */
 	completed?: boolean;
+	/** The server's classification of THIS source as in the pipeline: a
+	 *  book at this path is already pending, matched, or processing.
+	 *  Optional, so older responses without the flag parse as
+	 *  undefined; the Import page grays in-queue entries out and
+	 *  excludes them from selection. */
+	in_queue?: boolean;
 }
 
 export interface DirectoriesResponse {
