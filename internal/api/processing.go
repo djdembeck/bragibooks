@@ -418,8 +418,16 @@ func (s *ProcessingService) pump(ctx context.Context) {
 		if job == nil {
 			return
 		}
-		s.markDispatched(job.ID)
+		// Atomic admission: the final target check, the dispatching insertion,
+		// and the activeWorkers increment all happen under one lock, so a
+		// ResizeWorkers lowering the target during the query above cannot
+		// admit a job past the new limit.
 		s.mu.Lock()
+		if s.activeWorkers >= s.workers {
+			s.mu.Unlock()
+			return
+		}
+		s.dispatching[job.ID] = struct{}{}
 		s.activeWorkers++
 		s.mu.Unlock()
 		s.wg.Add(1)

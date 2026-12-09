@@ -786,6 +786,19 @@ describe('settings save result at the save bar', () => {
 		);
 	});
 
+	it('blocks save when max_concurrent is less than 1', async () => {
+		await mountPage();
+		const input = target.querySelector<HTMLInputElement>('#max_concurrent');
+		if (!input) throw new Error('max_concurrent not rendered');
+		input.value = '0';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		await clickSave();
+		expect(putMock).not.toHaveBeenCalled();
+		expect(status().textContent).toContain(
+			'Settings not saved. Fix the highlighted fields above.'
+		);
+	});
+
 	it('restarts the success countdown on a second save', async () => {
 		putMock.mockResolvedValue(settingsFixture());
 		await mountPage();

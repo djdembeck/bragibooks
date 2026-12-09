@@ -4705,9 +4705,15 @@ func TestProcessJobFileModeWarningInOutput(t *testing.T) {
 func TestResizeWorkersEnforcesLimitUnderBacklog(t *testing.T) {
 	h, svc := newTestJobsHandler(t)
 
-	// Block jobs on a test-controlled channel so they stay in flight.
+	// Record job starts and block jobs on a test-controlled channel so they
+	// stay in flight.
+	var startedMu sync.Mutex
+	var started []string
 	release := make(chan struct{})
-	svc.runJobHook = func(_ context.Context, _ string, jf audio.JobFile, opts audio.JobRunOptions) (*audio.JobRunResult, error) {
+	svc.runJobHook = func(_ context.Context, jobID string, jf audio.JobFile, opts audio.JobRunOptions) (*audio.JobRunResult, error) {
+		startedMu.Lock()
+		started = append(started, jobID)
+		startedMu.Unlock()
 		<-release // block until released
 		return &audio.JobRunResult{PrimaryOutput: jf.OutputRoot + "/fake.m4b"}, nil
 	}
@@ -4761,13 +4767,28 @@ func TestResizeWorkersEnforcesLimitUnderBacklog(t *testing.T) {
 	}
 
 	// Resize back to 1: no NEW job should start; in-flight jobs finish.
+	// Record the started set before the shrink, then verify no additional
+	// jobs start after the shrink while the pool is still above the target.
+	startedMu.Lock()
+	startedBefore := append([]string(nil), started...)
+	startedMu.Unlock()
+
 	svc.ResizeWorkers(1)
-	time.Sleep(50 * time.Millisecond)
+	time.Sleep(100 * time.Millisecond) // give the dispatcher time to try admitting more
 	svc.mu.RLock()
 	target = svc.workers
 	svc.mu.RUnlock()
 	if target != 1 {
 		t.Fatalf("workers target after shrink = %d, want 1", target)
+	}
+
+	// Verify no NEW job started after the shrink.
+	startedMu.Lock()
+	startedAfter := append([]string(nil), started...)
+	startedMu.Unlock()
+	if len(startedAfter) != len(startedBefore) {
+		t.Fatalf("shrink admitted new job: started went from %d to %d (new: %v)",
+			len(startedBefore), len(startedAfter), startedAfter[len(startedBefore):])
 	}
 
 	// Release all jobs so they can finish.
