@@ -1099,7 +1099,8 @@
 				     renders (a centered count floats in a tall block); on the
 				     single-line Global-settings state it centers on the row. -->
 				<p class="w-full text-sm text-[var(--text)] sm:w-auto sm:mr-auto {profileSummaryVisible ? '' : 'sm:self-center'}">
-					<span class="font-mono font-semibold">{selectedCount}</span> books selected
+					<span class="font-mono font-semibold">{selectedCount}</span>
+					{selectedCount === 1 ? 'book' : 'books'} selected
 					{#if selection.truncated}
 						<span class="text-xs text-[var(--state-amber)]"
 							>({selectedCount} of {selection.total} matching — server cap 1,000)</span
@@ -1372,6 +1373,9 @@
 	.book-row:hover,
 	.book-row:hover .book-row__link {
 		background: var(--surface-hover);
+	}
+	.book-row--selected {
+		--text-muted: var(--text-secondary);
 	}
 	.book-row--selected,
 	.book-row--selected:hover,

@@ -204,3 +204,30 @@ Mode: Operate. Scope: Queue processing when output indexing finds media that may
 **FORM:** Local extension of the adopted Queue workspace; seed: none (pinned), "The feature inherits the existing Record workspace and neutral/gold design system." Reuse the native modal and established controls. Keep existing bytes recoverable until the new artifact is validated and published; a changed candidate or unsupported filesystem operation fails closed.
 
 **FINISH:** Exercise renamed same-ASIN editions, differing catalog IDs, title-only suggestions, exact-path conflicts, incomplete/stale scans, keep-both, replacement, retirement, cancellation, and recovery. Inspect the rendered modal on desktop and phone. Review the implemented experience independently; record only observed verification and remaining limits.
+
+## Dark appearance (current)
+
+Mode: Operate. The user asked for a dark theme because the light page hurt their eyes. This extends the Record workspace with a token re-point and a header appearance control; no route, copy, workflow, or data behavior changes.
+
+**Direction contract additions.** At night the page is warm graphite (`#171713`), panels sit a tone above it (`#1f1f1a`), and the header keeps the brand's yellow at lower luminance (`#d9b85e`) with dark `#302609` links, a `#c9a84a` hover, and a cream `#fff8e6` active chip. The original black stacked-books mark stays black. Gold stays the action and selection signal: primary buttons keep the exact `#ffe08a` fill, the selection wash deepens to `#4a3d18`, linked actions and checked faces use brass `#e8c873`, and page focus lightens to `#f2c96d`. Header focus uses dark ink `#302609` because the light ring disappears on gold. The appearance menu after Settings offers System, Light, and Dark; System follows the device live, and the preference persists under `bragi.theme`. The resolver writes `data-theme` and `color-scheme` before first paint.
+
+**Verified.** Dark captured at 1440×900 across Overview, Match (matched row, no-match rows, a selected row, the counted gold save, and the removal dialog), Books with done/error/processing/matched/pending chips, Queue, Import, Settings, and book detail. Dark also captured at 390×844 on Overview and Match, with the appearance menu at 200% root text. Light captured at 1440×900 on Overview, Match, and Settings, and at 390×844 on Overview and Match. System followed an emulated device change from dark to light and back; a pinned Dark choice survived reload with `data-theme="dark"` and `color-scheme: dark`; the menu opened on Enter, walked with Tab, closed on Escape, and returned focus to the trigger; no page errors were logged. Palette contrast: body 15.1:1, muted 6.6:1, placeholder 5.0:1, strong border 3.65:1, state washes 6.75–8.96:1, gold ink 11.6:1. At 200% root text on a 390px viewport, the appearance menu measured 358×285 and stayed inside the viewport. Frontend check: 0 errors, one pre-existing `PFBProbe` warning; all 726 tests passed; production build passed; rendered detector returned no findings.
+
+## Post-critique dark-mode fixes (current)
+
+The user accepted every recommended critique fix except F2, where they chose to keep the icon-only mobile appearance control. The critique scored the surface 35/40; this pass fixed the remaining findings.
+
+- **F1:** `app.html` catches the storage read separately from `matchMedia`. With `Storage.prototype.getItem` forced to throw and the device set to dark, the first paint resolved `data-theme="dark"`, `color-scheme: dark`, and `theme-color="#d9b85e"`.
+- **F3:** Disabled buttons use 0.7 opacity in dark, and disabled primary labels use secondary ink. The Book Detail Re-process label and the removal commit stay readable.
+- **F4:** Selected Books and Queue rows override `--text-muted` to `--text-secondary`. The author line measures 6.38:1 on `#4a3d18`.
+- **F5:** Match empty covers use `--m-border` as the second gradient stop. The computed dark split is `#2e2e27` to `#45453a`.
+- **F6:** `#manual-metadata` waits 120 ms after the native hash scroll, then aligns the opened disclosure under the nav. Measured top 85 at 1440 (nav bottom 69) and 122 at 390 (nav bottom 106).
+- **F7:** Dark hairlines lift to `#45453a` and subtle dividers to `#35352c`; panel outlines and dividers read on dim displays.
+- **F8:** The Books bulk bar pluralizes: "1 book selected".
+- **F9:** `.settings-help` caps at 60ch. The 1440 URL scan no longer reports line-length.
+- **F10:** The output-format example uses a shorter lead and `text-wrap: pretty`; the straggler finding is gone.
+- **F11:** A done record with a missing author or narrator adds "Processing is complete. Metadata is still incomplete." A missing catalog link alone does not add it.
+- **F12:** The Settings save bar is sticky at the viewport bottom with panel fill and a top border. Measured top 831 in a 900px viewport and 723 in 844.
+- **F2:** Closed by the user's choice to keep the crescent icon.
+
+Verified after the last edit: `bun run check` 0 errors and the pre-existing `PFBProbe` warning; 726 tests passed; production build passed; `impeccable detect --json --changed` returned no findings; `--scope type` and `--scope layout` returned no findings; the Settings URL scan at 1440 reports only the known `nested-cards` false positive on the Chapters fieldset. Captures live at `.impeccable/review/fix-*.png`.

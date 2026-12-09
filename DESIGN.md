@@ -136,6 +136,7 @@ The earlier dark tape-editor world (Merge Bench, station rail, splice meters) is
 
 **Key Characteristics:**
 - Neutral white/graphite work surfaces; gold reserved for the header, primary actions, and selection wash
+- The same workspace at night: warm graphite surfaces and a dimmed gold header, with gold still carrying action and selection
 - Pale-gold selection (#fff4d3); dark gold/graphite (#705413) for secondary actions and focus, not blue
 - Public Sans 700 (self-hosted, OFL-licensed) headings; system sans body; mono for paths, IDs, output
 - Flat panels: 4–12px radii by role, 1px hairlines; shadows reserved for their roles (button seat, picker, modal)
@@ -174,6 +175,33 @@ Neutral stone ground with one gold accent and a four-state guard.
 
 **The Dark-Gold Focus Rule.** Keyboard focus and secondary actions draw from the dark gold/graphite family (`#705413`). Blue and cobalt are not focus or selection colors in this system.
 
+### Dark appearance
+
+Dark re-points the same token names; it is not a second component system. Every route inherits it because route CSS reads the shared tokens. The resolved theme is carried on `<html data-theme="dark">`, and `color-scheme: dark` hands native controls and menus the same answer.
+
+| Role | Light | Dark |
+|---|---|---|
+| Page ground | `#f5f5f4` | `#171713` |
+| Panel | `#ffffff` | `#1f1f1a` |
+| Surface / hover / pressed | `#f8f8f6` / `#efefec` / `#e7e7e2` | `#24241e` / `#2b2b24` / `#34342c` |
+| Skeleton fill | `#eeeee9` | `#2e2e27` |
+| Hairline / subtle / strong | `#d7d7d0` / `#e3e3dc` / `#92928a` | `#45453a` / `#35352c` / `#77776a` |
+| Ink / secondary / muted / placeholder | `#292923` / `#4c4c43` / `#65655a` / `#727267` | `#ecece3` / `#c9c9bd` / `#a5a597` / `#929286` |
+| Header | `#ffe08a` | `#d9b85e` |
+| Header link / hover / active | `#302609` / `#f3cf73` / `#ffffff` | `#302609` / `#c9a84a` / `#fff8e6` |
+| Action and focus | `#705413` | `#e8c873` / focus `#f2c96d` |
+| Selection wash | `#fff4d3` | `#4a3d18` |
+| Gold wash ink | `#302609` | `#ffe6a3` |
+| Provenance | `#8a286d` on `#f8edf5` | `#f0a6d6` on `#34212d` |
+| State red | `#b3261e` on `#fdecea` | `#f2938c` on `#3a1e1c` |
+| State amber | `#80530b` on `#fff4d6` | `#f0c879` on `#352913` |
+| State green | `#286442` on `#eaf3eb` | `#9bd5ae` on `#1b2d21` |
+| State blue-grey | `#4c5155` on `#f0f1ef` | `#c6cbc4` on `#262a25` |
+
+At night the header keeps the brand's gold at lower luminance: `#d9b85e` with dark `#302609` links, a `#c9a84a` hover, and a cream `#fff8e6` active chip. The original black stacked-books mark stays black. Header focus uses `#302609` because the page focus ring `#f2c96d` disappears on gold. Primary buttons keep the exact brand-gold fill and `#302609` ink; the checked control face becomes brass with dark ink, and the checked radio keeps a dark face with a brass ring and dot.
+
+The state washes are dark surfaces with light ink, never a tinted light panel. Every wash keeps its word and glyph, so the color remains a second signal. Selected rows lift muted metadata to secondary ink (`#c9c9bd`); the muted `#a5a597` measures 4.27:1 on the amber wash and is not reused there.
+
 ## Typography
 
 **Display Font:** Public Sans 700 — Latin subset, self-hosted at `/fonts/public-sans-latin-700.woff2`, SIL OFL 1.1 (license travels at `/fonts/PublicSans-LICENSE.txt`; no hosted CSS or font requests at runtime).
@@ -210,6 +238,8 @@ Panels are flat at rest: white cards on the `#f5f5f4` ground, `#f8f8f6` toolbars
 ### Named Rules
 **The Flat-Panel Rule.** Surfaces are flat at rest; depth arrives as tone, hairline, and state — shadow only for its named roles above.
 
+Dark re-points the named shadows rather than inventing new ones: the button seat becomes `0 1px 2px rgb(0 0 0 / 0.6)`, the picker `0 6px 20px rgb(0 0 0 / 0.5)`, the menu `0 10px 28px rgb(0 0 0 / 0.55)`, and the popover and tooltip take the same black family. The modal backdrop is its own token, not the text color: `rgb(41 41 35 / 0.5)` in light and `rgb(0 0 0 / 0.66)` in dark.
+
 ## Shapes
 
 Rounding runs on four steps by role: 6px (`sm`) for buttons, inputs, checkboxes, badges, alerts, and provenance chips; 10px (`md`) for cards, panels, dialogs, and cover art; 12px (`lg`) available for enclosure rounding. A 4px corner (literal value, no token) appears only on Match's route-local elements: the review-mode segment, small row chips, compact buttons, and its dense source/catalog/picker/dialog art. The workspace writes containment with 1px hairlines. Dots are fully round. No hard offset shadows.
@@ -222,14 +252,16 @@ Rounding runs on four steps by role: 6px (`sm`) for buttons, inputs, checkboxes,
 - **Secondary:** `#f8f8f6` fill, `#d7d7d0` border; hover darkens the fill and strengthens the border to `#92928a`.
 - **Ghost:** transparent, secondary ink; surface fill on hover.
 - **Danger:** red-wash fill, red ink, 2px red border.
-- **Disabled:** every variant drops to 0.55 opacity with a not-allowed cursor; the primary additionally takes the neutral surface, muted text, and border so it cannot be mistaken for an enabled secondary. Labels stay visible.
+- **Disabled:** every variant drops to 0.55 opacity in light and 0.7 in dark with a not-allowed cursor; the primary additionally takes the neutral surface, muted text, and border so it cannot be mistaken for an enabled secondary. In dark the primary label uses secondary ink. Labels stay visible.
 - **Focus:** 3px `#705413` outline, 3px offset; loading swaps in a spinner with `aria-busy`, label stays visible.
 
 ### Navigation
-- **Style:** gold bar (`#ffe08a`) with a 1px `#d7b85f` bottom edge; brand is the stacked-books mark (44px wide; 32px under 900px) plus a 20px 700 −0.025em wordmark in ink.
-- **Links:** 14px 600 `#302609` on gold; hover `#f3cf73`.
-- **Active:** white chip with a 1px `#705413` border and `#292923` ink (`aria-current="page"`); Settings sits right-aligned in the same grammar.
-- **Mobile:** destinations move to a horizontally scrollable second row; targets stay ≥44px. The header height is content-driven and the live `--nav-height` follows it, so sticky offsets stay correct when labels wrap at large text. Nav labels keep their width and scroll inside the gold bar rather than widening the page; the active destination is centered in that row.
+- **Style:** gold bar (`#ffe08a`) with a 1px `#d7b85f` bottom edge; brand is the stacked-books mark (44px wide; 32px under 900px) plus a 20px 700 −0.025em wordmark in ink. In dark the bar is a dimmed gold `#d9b85e` with a `#b2923f` edge; links stay dark ink and the original black mark stays black.
+- **Links:** 14px 600 `#302609` on gold; hover `#f3cf73`. Dark: `#302609`; hover `#c9a84a` with `#241d08` ink.
+- **Active:** white chip with a 1px `#705413` border and `#292923` ink (`aria-current="page"`); Settings sits right-aligned in the same grammar. Dark uses a cream `#fff8e6` chip with `#292923` ink and a `#7a5f1f` border.
+- **Focus:** dark ink `#302609` on the gold header; the page's `#f2c96d` ring stays on graphite surfaces.
+- **Appearance menu:** the moon/sun/monitor control after Settings opens a top-layer popover with System, Light, and Dark. System follows `prefers-color-scheme` live; the icon and visible label reflect the stored preference. The choice is stored under `bragi.theme`, and `app.html` applies the resolved theme before first paint so a stored dark session never flashes light. A switch suppresses color transitions for one frame, so a panel cannot fade through a pale midpoint on its way to dark. The menu seats under its trigger, closes on outside click or Escape, and returns focus to the trigger after a choice.
+- **Mobile:** destinations move to a horizontally scrollable second row; targets stay ≥44px. The header height is content-driven and the live `--nav-height` follows it, so sticky offsets stay correct when labels wrap at large text. Nav labels keep their width and scroll inside the gold bar rather than widening the page; the active destination is centered in that row. The appearance label collapses to its icon below 900px.
 
 ### Page Header
 Title in the display face with an optional 15px secondary description (65ch) above a 1px `#d7d7d0` rule; 1.5rem below the rule. Match's head is sticky on desktop with the mode controls and one commit row on the right: the secondary **Remove…** action and the gold counted **Save N → Queue**, in the same positions in both review modes; on phones the head scrolls with the list and the two actions share a full-width row; the intro also shortens to the record-check-and-save reminder while desktop keeps the full copy. At 200% text the commit row wraps and the Save action takes a full line instead of forcing horizontal page scroll.
@@ -255,7 +287,7 @@ The per-book override layer lives in a bordered record card under a 17px/700 sec
 - **Mobile:** One column; labels above full-width controls; the series/year row stacks; the **Tag removal** disclosure moves with the output preview into normal flow below the sticky commit row and opens to a two-column checkbox grid; chapter rows become three lines with the action group on the last; the sticky status/commit bar stays under the fixed nav while the output preview and tag removal scroll.
 
 ### Status Badge
-11px 600, 0.05em uppercase, 1.5px border, 6px corner (`rounded-sm`), 12px icon + word, never color alone: pending (graphite) · processing (amber) · done (green) · error (red) · ready (gold wash + strong border). A job row carries exactly one chip: the status.
+11px 600, 0.05em uppercase, 1.5px border, 6px corner (`rounded-sm`), 12px icon + word, never color alone: pending (graphite) · processing (amber) · done (green) · error (red) · ready (gold wash + strong border). A job row carries exactly one chip: the status. A done record whose author or narrator is still missing adds the secondary line **Processing is complete. Metadata is still incomplete.** The badge names the job outcome; the line names the remaining gap. A missing catalog link alone is provenance, not incomplete credit metadata, and does not add the line.
 
 ### Activity Label
 Sentence case, 12px 600, `--text-secondary`, no fill, border, or uppercase. It names what happened (`M4B merge`, `Metadata update`, `Import`) beside the status chip, which names the outcome; the two are one wrapping unit, so a long book title never separates operation from state. Unknown stored actions read "Unknown action" rather than being guessed as merges. Use the shared `JobActionLabel` component; never restyle it per route.
@@ -293,14 +325,19 @@ The row checkbox only means "include in this save" and never authorizes a delete
 When an active source has no usable catalog record, Match offers a quiet handoff instead of a dead end: **Missing from AudiobookDB?** It links to `https://audiobookdb.org/add`, prefilled with the source ASIN only when the source metadata pass was complete and exactly one valid ASIN was detected. The block sits under the no-match message, separated by a 1px hairline, and uses the primary 14px/44px action. Batch no-match/low rows use a compact 13px inline link with a 24px desktop / 32px phone target; the focused search repeat and wrong-match footer use a 13.5px action with a 32px desktop / 44px phone target. The focused search repeat and the wrong-match footer use the short visible label “Add to AudiobookDB”; the batch no-match rows carry the sentence label “add it to AudiobookDB”; the block carries the full “Add this audiobook…” phrase, the ASIN, and its provenance. The wrong-match footer describes the source audiobook, never an edition of the selected record. The ASIN is mono and paired with its provenance ("from the file's tags" / "from the source name"). With no ASIN, several ASINs, an incomplete pass, or unknown evidence, the link opens the bare add page and the copy says why; no identifier is guessed. The action is a real anchor with `target="_blank"`/`rel="noopener noreferrer"`, the shared dark-gold link color and focus ring, and a visible new-tab/sign-in note. The source ASIN is read-only and distinct from `books.asin`, the matched catalog ASIN used by processing. Copy asks whether the release is missing; it never asserts absence from a failed title search. The external page remains the authority on duplicates and moderation.
 
 ### Cover Art
-Square always: 3rem row thumbnails (6px corner) and the 16rem record-page hero (10px). The placeholder spine stands in for missing art — never a stretched image. Match's dense rows keep a route-local compact grammar instead: 32–56px source, catalog, picker, and dialog art with the 4px route-local corner, and the diagonal split placeholder.
+Square always: 3rem row thumbnails (6px corner) and the 16rem record-page hero (10px). The placeholder spine stands in for missing art — never a stretched image. Match's dense rows keep a route-local compact grammar instead: 32–56px source, catalog, picker, and dialog art with the 4px route-local corner, and the diagonal split placeholder. The split needs two distinct tones in both appearances; in dark it uses `--elevated` against `--border`, never two values that resolve to the same gray.
+
+### Settings commit bar
+The Settings form ends with a sticky commit bar at the viewport bottom: panel fill, 1px top border, 0.75rem/1.25rem padding, and the primary **Save settings** plus its live result region. It stays reachable while the long form scrolls. Helper copy is capped at 60ch; the output-format preview label uses `text-wrap: pretty` and a short lead sentence so a single word cannot be stranded on its own line.
 
 ## Do's and Don'ts
 
 ### Do:
-- **Do** keep the chrome gold: top bar and primary actions on `#ffe08a` with `#302609` ink; selection in the pale wash `#fff4d3`.
-- **Do** draw secondary actions and keyboard focus from the dark gold/graphite family (`#705413`, 3px outline, 3px offset).
-- **Do** build work surfaces neutral: `#ffffff` panels on the `#f5f5f4` ground, 1px `#d7d7d0` hairlines, radii within the 4–12px scale by role.
+- **Do** keep the chrome gold: the light top bar and primary actions on `#ffe08a` with `#302609` ink, and selection in the pale wash `#fff4d3`. At night the bar becomes dimmed gold `#d9b85e` and the wash `#4a3d18`, while primary actions keep the brand-gold fill.
+- **Do** keep both appearances on the same token names and control geometry; only the values change.
+- **Do** keep System live to `prefers-color-scheme` and apply the stored appearance before first paint.
+- **Do** draw secondary actions and page focus from the gold/graphite family: `#705413` in light, `#e8c873` with a `#f2c96d` ring on graphite in dark, always at 3px outline and 3px offset. On the gold header, focus uses dark ink `#302609`.
+- **Do** build work surfaces neutral: `#ffffff` panels on the `#f5f5f4` ground in light, `#1f1f1a` panels on `#171713` in dark, with 1px hairlines and radii within the 4–12px scale by role.
 - **Do** render StatusBadge as glyph + word + color (never color alone), and label absent state plainly ("No catalog match", "details unavailable") — never hidden.
 - **Do** collapse all animation under `prefers-reduced-motion` (shimmer, transitions, chase).
 - **Do** keep the original develop branding: the stacked-books mark at `/images/logo-small-black.svg`, `favicon.ico`, and the Public Sans OFL license living beside the font file.
@@ -316,6 +353,8 @@ Square always: 3rem row thumbnails (6px corner) and the 16rem record-page hero (
 - **Do** disable the removal dialog's close control while deletes run — no visible control may be dead.
 
 ### Don't:
+- **Don't** hardcode a light surface, ink, border, or shadow in a route style; route CSS reads the shared tokens so both appearances inherit it.
+- **Don't** use the text color as a modal scrim or a shadow tint; the scrim and named shadows have their own theme tokens.
 - **Don't** reintroduce tape-editor framing — no station rail, equipment, meters, tape strips, or kickers/eyebrows; the Merge Bench vocabulary is retired.
 - **Don't** style focus, selection, or secondary state blue or cobalt.
 - **Don't** use shadow for decorative depth — it has named roles (button seat, picker, modal, inset selection outline); and keep radii to the 4-step scale.

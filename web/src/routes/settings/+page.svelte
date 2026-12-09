@@ -2571,6 +2571,7 @@
 
 	.settings-help {
 		margin-top: 0.35rem;
+		max-width: 60ch;
 		font-size: 0.75rem;
 		color: var(--text-muted);
 		line-height: 1.45;
@@ -2658,11 +2659,17 @@
 	   not depend on the saving state: the action sits first and the live status
 	   region is always mounted beside it, so the button never relocates. */
 	.settings-save {
+		position: sticky;
+		bottom: 0;
+		z-index: 5;
 		display: flex;
 		align-items: center;
 		justify-content: flex-start;
 		gap: 0.75rem;
 		flex-wrap: wrap;
+		padding: 0.75rem 1.25rem;
+		background: var(--bg-panel);
+		border-top: 1px solid var(--border);
 	}
 
 	/* Always rendered (empty when idle) so the live region exists before the
