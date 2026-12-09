@@ -25,6 +25,12 @@
       // the vite build. Allow TS 6.x until the toolchain moves on.
       "matchPackageNames": ["typescript"],
       "allowedVersions": "< 7.0.0"
+    },
+    {
+      // Auto-merge patch, minor, and digest updates when CI is green
+      "matchUpdateTypes": ["patch", "minor", "digest"],
+      "automerge": true,
+      "automergeType": "pr"
     }
   ]
 }
