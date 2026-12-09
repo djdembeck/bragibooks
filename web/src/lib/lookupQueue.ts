@@ -33,25 +33,41 @@ export interface LookupQueueOptions {
 	now?: () => number;
 }
 
+/** The token one admission holds. An admission is identified by its token,
+ *  never by the row id alone: a superseded run releases ONLY the admission
+ *  it was admitted under, so a re-admitted row's new admission survives. */
+export type LookupAdmission = symbol;
+
 export interface LookupQueue {
 	/** The row's current 429 attempt count (0 = first attempt). */
 	attemptsOf(id: number): number;
 	/** A row is in flight: the queue holds its slot. Returns false when
-	 *  the id is unknown or already counted. */
-	track(id: number): boolean;
+	 *  the id is unknown or already counted. The admission's ownership
+	 *  token comes back with it: the caller holds it and passes it to the
+	 *  release paths, so a superseded run can release only its own
+	 *  admission. */
+	track(id: number): LookupAdmission | null;
 	/** Registers the callback the queue runs when a QUEUED row is finally
 	 *  admitted (the page's lookup for that row). The callback is stored
-	 *  per id and runs at admission, not at track time. */
-	onAdmit(id: number, start: () => void): void;
+	 *  per id and runs at admission, not at track time. The callback is
+	 *  handed the admission's ownership token, so the run it starts can
+	 *  release exactly that admission. */
+	onAdmit(id: number, start: (admission: LookupAdmission) => void): void;
 	/** A 429 landed: pause admission and retry the row after the delay.
-	 *  Returns false once the row's attempt limit is reached (the row
-	 *  stays failed and retryable by hand). */
-	pauseFor(id: number, retryAfterMs?: number): boolean;
-	/** The row completed (success or a non-429 failure): release its slot
-	 *  and admit the next queued row. */
-	settle(id: number): void;
-	/** A retry (manual or the page's requeue) re-admits the row. */
-	requeue(id: number): boolean;
+	 *  The row's own admission token (the run that recorded the 429) is
+	 *  released; the paused wait keeps the row's attempt count. Returns
+	 *  false once the row's attempt limit is reached (the row stays failed
+	 *  and retryable by hand). */
+	pauseFor(id: number, admission: LookupAdmission, retryAfterMs?: number): boolean;
+	/** The row completed (success or a non-429 failure): release the slot
+	 *  the given admission holds and admit the next queued row. A token
+	 *  that no longer holds its admission (a superseded run, a re-admitted
+	 *  row) releases nothing: the newer admission's slot survives. */
+	settle(admission: LookupAdmission): void;
+	/** A retry (manual or the page's requeue) re-admits the row. Returns
+	 *  the new admission's ownership token, or null when the row is already
+	 *  in flight (its existing admission keeps the slot). */
+	requeue(id: number): LookupAdmission | null;
 	/** The row left the queue entirely: its slot, its paused wait, its
 	 *  waiting entry, and its registered start callback are all dropped,
 	 *  and the freed slot admits the next queued row. Unlike `settle` (a
@@ -73,6 +89,12 @@ export interface LookupQueue {
 	queued(): number;
 	/** The shared delay the last 429 produced, for the UI and tests. */
 	lastDelayMs(): number | null;
+	/** The shared cooldown deadline in `now()` clock units, or null while
+	 *  admission is open. A row's countdown must use this, not its own
+	 *  response delay: a later 429 can extend the shared window past the
+	 *  deadline this row's own delay computed, and the row must not promise
+	 *  an imminent retry the queue cannot yet admit. */
+	cooldownDeadlineMs(): number | null;
 	/** Drop all state (a page reload rebuilds the queue). */
 	reset(): void;
 }
@@ -84,28 +106,6 @@ const BACKOFF_CAP_MS = 8_000;
 /** The bounded exponential backoff: 500 ms doubled per attempt, capped. */
 export function defaultBackoffMs(attempt: number): number {
 	return Math.min(500 * 2 ** attempt, BACKOFF_CAP_MS);
-}
-
-/**
- * The render order for a list of rows: ready rows first, then loading,
- * then pending, then failed, each group keeping its input order. The
- * underlying list is never reordered; the caller renders a derived copy.
- * A row's state predicate decides its group (the page passes its row
- * state classifier), so the view and the progress counts stay in step.
- */
-export function orderRows<T>(rows: readonly T[], stateOf: (row: T) => string): T[] {
-	const rank: Record<string, number> = { ready: 0, loading: 1, pending: 2, failed: 3 };
-	// Decorate-sort-undecorate: the comparator stays O(1) and the
-	// within-group order is exactly the input order.
-	return [...rows]
-		.map((row, i) => ({ row, i }))
-		.sort((a, b) => {
-			const ra = rank[stateOf(a.row)] ?? 4;
-			const rb = rank[stateOf(b.row)] ?? 4;
-			if (ra !== rb) return ra - rb;
-			return a.i - b.i;
-		})
-		.map((entry) => entry.row);
 }
 
 /**
@@ -121,12 +121,14 @@ export function createLookupQueue(
 	const now = options.now ?? (() => performance.now());
 	const backoffMs = options.backoffMs;
 	const sleep = options.sleep;
-	/** Rows in flight (one entry per admitted run). */
-	const inFlight = new Set<number>();
+	/** Rows in flight, keyed by the admitted run's ownership token: one
+	 *  entry per admitted run, so a superseded run releases only its own
+	 *  admission (a re-admitted row's new token holds its own slot). */
+	const inFlight = new Map<LookupAdmission, number>();
 	/** Rows waiting for a free slot, in admission order. */
 	const waiting: number[] = [];
 	/** The page's lookup callback per queued row, run at admission. */
-	const starts = new Map<number, () => void>();
+	const starts = new Map<number, (admission: LookupAdmission) => void>();
 	/** Rows paused by a 429, waiting for the shared cooldown. */
 	const paused: number[] = [];
 	/** The shared cooldown deadline, or null while admission is open. */
@@ -143,8 +145,18 @@ export function createLookupQueue(
 		return Math.round(base - jittered + Math.random() * jittered * 2);
 	}
 
-	function releaseSlot(id: number) {
-		inFlight.delete(id);
+	/** Release the slot one admission holds. A token that no longer holds
+	 *  its admission releases nothing. */
+	function releaseAdmission(admission: LookupAdmission) {
+		inFlight.delete(admission);
+	}
+
+	/** The admission a row holds right now, or undefined when it holds none. */
+	function admittedFor(id: number): LookupAdmission | undefined {
+		for (const [admission, rowId] of inFlight) {
+			if (rowId === id) return admission;
+		}
+		return undefined;
 	}
 
 	/** Admit queued (and cooldown-expired) rows while a slot is free. An
@@ -168,18 +180,20 @@ export function createLookupQueue(
 			cooldownUntil = null;
 			while (paused.length > 0 && inFlight.size < concurrency) {
 				const id = paused.shift()!;
-				inFlight.add(id);
+				const admission = Symbol(id);
+				inFlight.set(admission, id);
 				const start = starts.get(id);
 				starts.delete(id);
-				start?.();
+				start?.(admission);
 			}
 		}
 		while (waiting.length > 0 && inFlight.size < concurrency) {
 			const id = waiting.shift()!;
-			inFlight.add(id);
+			const admission = Symbol(id);
+			inFlight.set(admission, id);
 			const start = starts.get(id);
 			starts.delete(id);
-			start?.();
+			start?.(admission);
 		}
 	}
 
@@ -187,33 +201,36 @@ export function createLookupQueue(
 		attemptsOf(id: number): number {
 			return attempts.get(id) ?? 0;
 		},
-		track(id: number): boolean {
+		track(id: number): LookupAdmission | null {
 			// A row already in flight (or waiting) is never counted twice.
 			// A row PAUSED by a 429 keeps its paused slot: the retry
 			// re-entry must not take a second slot while the row waits.
-			if (inFlight.has(id) || waiting.includes(id) || paused.includes(id)) return false;
+			if (admittedFor(id) !== undefined || waiting.includes(id) || paused.includes(id)) {
+				return null;
+			}
 			// Admission is open only when no cooldown runs: a 429 pauses
 			// ALL admission until the shared window expires, so a row
 			// tracked mid-cooldown waits with the rest instead of
 			// starting immediately and keeping the upstream burst going.
 			if (cooldownUntil !== null && now() < cooldownUntil) {
 				waiting.push(id);
-				return false;
+				return null;
 			}
 			if (inFlight.size < concurrency) {
-				inFlight.add(id);
-				return true;
+				const admission = Symbol(id);
+				inFlight.set(admission, id);
+				return admission;
 			}
 			waiting.push(id);
-			return false;
+			return null;
 		},
-		onAdmit(id: number, start: () => void): void {
+		onAdmit(id: number, start: (admission: LookupAdmission) => void): void {
 			// The callback belongs to the CURRENT queued entry only: a
 			// row that left the queue (settled, forgotten, or re-queued)
 			// must not fire a stale start.
 			starts.set(id, start);
 		},
-		pauseFor(id: number, retryAfterMs?: number): boolean {
+		pauseFor(id: number, admission: LookupAdmission, retryAfterMs?: number): boolean {
 			const current = attempts.get(id) ?? 0;
 			if (current >= LOOKUP_MAX_ATTEMPTS - 1) {
 				// The attempt limit is reached: the row stays failed with
@@ -236,7 +253,7 @@ export function createLookupQueue(
 						if (cooldownUntil === deadline) drain();
 					});
 				}
-				releaseSlot(id);
+				releaseAdmission(admission);
 				drain();
 				return false;
 			}
@@ -260,32 +277,46 @@ export function createLookupQueue(
 				});
 			}
 			if (!paused.includes(id)) paused.push(id);
-			releaseSlot(id);
+			releaseAdmission(admission);
 			drain();
 			return true;
 		},
-		settle(id: number): void {
-			// A row paused by a 429 is NOT in flight: its slot is already
-			// released and its attempt count must survive until the retry
-			// (or the manual retry) resets it. A stale settle from a
-			// superseded run must not clear the wait's count.
-			if (paused.includes(id)) return;
+		settle(admission: LookupAdmission): void {
+			// Release ONLY the admission the token holds. A superseded run
+			// (its token no longer in the map) releases nothing, so a
+			// re-admitted row's newer admission keeps its slot; a settled
+			// row's token is gone too, so a later settle is a no-op. The
+			// row's attempt count resets when its own admission settles —
+			// a stale settle never touches it.
+			const id = inFlight.get(admission);
+			if (id === undefined) return;
+			inFlight.delete(admission);
 			attempts.set(id, 0);
-			if (!inFlight.has(id)) return;
-			releaseSlot(id);
 			drain();
 		},
-		requeue(id: number): boolean {
-			attempts.set(id, 0);
-			if (inFlight.has(id)) return false;
+		requeue(id: number): LookupAdmission | null {
+			if (admittedFor(id) !== undefined) return null;
 			// A manual retry replaces the row's paused auto-retry: leave
 			// the paused queue first, or the cooldown drain would admit
-			// the same row twice.
+			// the same row twice. A manual retry clears the row's 429
+			// attempt count (the page contract: "A manual retry clears the
+			// row's 429 attempt count"), so the operator's click always
+			// restarts the attempt cycle — whether the row is admitted
+			// now (spare capacity) or QUEUES behind a full cap / an open
+			// cooldown. Gating the reset on admission would leave a
+			// queued manual retry at the limit, making its first 429
+			// terminal and contradicting the page's manual-retry contract.
 			const pi = paused.indexOf(id);
 			if (pi >= 0) paused.splice(pi, 1);
 			if (!waiting.includes(id)) waiting.push(id);
+			attempts.set(id, 0);
 			drain();
-			return true;
+			// The row was admitted inside this call's drain (spare
+			// capacity): hand the caller the admission's token so the
+			// re-fetch releases exactly that admission. When it queued
+			// (cap full or cooldown open), the token arrives with the
+			// admission callback instead.
+			return admittedFor(id) ?? null;
 		},
 		cancel(id: number): void {
 			// A cancelled row leaves every collection AND its start
@@ -296,7 +327,9 @@ export function createLookupQueue(
 			// is admitted.
 			attempts.delete(id);
 			starts.delete(id);
-			inFlight.delete(id);
+			for (const [admission, rowId] of inFlight) {
+				if (rowId === id) inFlight.delete(admission);
+			}
 			const wi = waiting.indexOf(id);
 			if (wi >= 0) waiting.splice(wi, 1);
 			const pi = paused.indexOf(id);
@@ -306,7 +339,9 @@ export function createLookupQueue(
 		forget(id: number): void {
 			attempts.delete(id);
 			starts.delete(id);
-			inFlight.delete(id);
+			for (const [admission, rowId] of inFlight) {
+				if (rowId === id) inFlight.delete(admission);
+			}
 			const wi = waiting.indexOf(id);
 			if (wi >= 0) waiting.splice(wi, 1);
 			const pi = paused.indexOf(id);
@@ -320,6 +355,9 @@ export function createLookupQueue(
 		},
 		lastDelayMs(): number | null {
 			return lastDelay;
+		},
+		cooldownDeadlineMs(): number | null {
+			return cooldownUntil;
 		},
 		reset(): void {
 			inFlight.clear();

@@ -45,7 +45,8 @@ vi.mock('@lucide/svelte', () => ({
 	FileAudio: () => null,
 	File: () => null,
 	Copy: () => null,
-	Check: () => null
+	Check: () => null,
+	CheckCircle: () => null
 }));
 
 import ImportPage from './+page.svelte';
@@ -1369,5 +1370,240 @@ describe('import ASIN pre-import catalog check', () => {
 		expect(body).toEqual({
 			books: [{ src_path: '/in/dup-a' }, { src_path: '/in/dup-b' }]
 		});
+	});
+});
+
+describe('import in-queue exclusion', () => {
+	let target: HTMLElement;
+	let component: Record<string, any>;
+
+	beforeEach(() => {
+		vi.useFakeTimers();
+		getMock.mockReset();
+		putMock.mockReset();
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return settingsFixture();
+			if (path.startsWith('/directories'))
+				return {
+					path: '/in',
+					entries: [
+						{ name: 'queued', type: 'dir', path: '/in/queued', in_queue: true, size: 0, mod_time: '' },
+						{ name: 'fresh', type: 'dir', path: '/in/fresh', size: 0, mod_time: '' }
+					]
+				};
+			return {};
+		});
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		try {
+			unmount(component);
+		} catch {
+			// not mounted (an earlier step failed)
+		}
+		target.remove();
+		vi.useRealTimers();
+	});
+
+	async function mountPage() {
+		component = mount(ImportPage, { target });
+		flushSync();
+		// Settle the mount-time load chain: settings -> directory listing.
+		await vi.advanceTimersByTimeAsync(0);
+	}
+
+	function rowCheckbox(name: string): HTMLInputElement {
+		const cb = target.querySelector<HTMLInputElement>(
+			`input[type="checkbox"][aria-label*="${name}"]`
+		);
+		if (!cb) throw new Error(`checkbox for ${name} not rendered`);
+		return cb;
+	}
+
+	function footerCount(): string | undefined {
+		const footer = [...target.querySelectorAll('p')].find((p) =>
+			/for match/.test(p.textContent || '')
+		);
+		return footer?.querySelector('span')?.textContent;
+	}
+
+	it('grays out an in-queue entry and disables its checkbox', async () => {
+		await mountPage();
+
+		const queued = rowCheckbox('queued');
+		const fresh = rowCheckbox('fresh');
+		expect(queued.disabled).toBe(true);
+		expect(fresh.disabled).toBe(false);
+		// The state is stated in words, not color alone.
+		expect(target.textContent).toContain('Already in queue');
+	});
+
+	it('excludes an in-queue entry from selection and the import payload', async () => {
+		await mountPage();
+
+		// Clicking the disabled checkbox is a no-op; the footer count
+		// stays zero.
+		rowCheckbox('queued').click();
+		flushSync();
+		expect(footerCount()).toBe('0');
+
+		// A fresh entry selects normally.
+		rowCheckbox('fresh').click();
+		flushSync();
+		expect(footerCount()).toBe('1');
+	});
+
+	it('keeps an in-queue selection out of the payload across navigation', async () => {
+		// Two directories: /in (queued entry) and /in/sub (fresh entry).
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return settingsFixture();
+			if (path.startsWith('/directories?path=%2Fin%2Fsub'))
+				return {
+					path: '/in/sub',
+					entries: [
+						{ name: 'a.mp3', type: 'file', path: '/in/sub/a.mp3', size: 1, mod_time: '' }
+					]
+				};
+			if (path.startsWith('/directories'))
+				return {
+					path: '/in',
+					entries: [
+						{ name: 'queued', type: 'dir', path: '/in/queued', in_queue: true, size: 0, mod_time: '' },
+						{ name: 'sub', type: 'dir', path: '/in/sub', size: 0, mod_time: '' }
+					]
+				};
+			return {};
+		});
+		await mountPage();
+
+		// Select the queued entry while it is visible...
+		rowCheckbox('queued').click();
+		flushSync();
+		// ...then navigate into a subdirectory: the selection persists by
+		// design, but the payload filter must keep dropping the in-queue
+		// path (the retention set is cross-directory).
+		const navSub = [...target.querySelectorAll<HTMLButtonElement>('button.import-entry__name')].find(
+			(b) => b.textContent?.trim() === 'sub'
+		);
+		if (!navSub) throw new Error('sub directory navigation button not rendered');
+		navSub.click();
+		flushSync();
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(footerCount()).toBe('0');
+	});
+
+	it('select-all skips in-queue entries', async () => {
+		await mountPage();
+
+		const selectAll = target.querySelector<HTMLInputElement>(
+			'input[aria-label="Select all visible"]'
+		);
+		if (!selectAll) throw new Error('select-all checkbox not rendered');
+		selectAll.click();
+		flushSync();
+
+		// Only the fresh entry is selected: the footer reads 1.
+		expect(footerCount()).toBe('1');
+		expect(rowCheckbox('queued').disabled).toBe(true);
+	});
+
+	it('hides the select-all state when every entry is in queue', async () => {
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return settingsFixture();
+			if (path.startsWith('/directories'))
+				return {
+					path: '/in',
+					entries: [
+						{ name: 'queued', type: 'dir', path: '/in/queued', in_queue: true, size: 0, mod_time: '' }
+					]
+				};
+			return {};
+		});
+		await mountPage();
+
+		const selectAll = target.querySelector<HTMLInputElement>(
+			'input[aria-label="Select all visible"]'
+		);
+		if (!selectAll) throw new Error('select-all checkbox not rendered');
+		// An empty selectable set must not read as "everything is
+		// selected": the checkbox stays unchecked and disabled.
+		expect(selectAll.checked).toBe(false);
+		expect(selectAll.disabled).toBe(true);
+	});
+
+	it('renders the in-queue word on file rows too', async () => {
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return settingsFixture();
+			if (path.startsWith('/directories'))
+				return {
+					path: '/in',
+					entries: [
+						{ name: 'loose.m4b', type: 'file', path: '/in/loose.m4b', in_queue: true, size: 123, mod_time: '' },
+						{ name: 'plain.m4b', type: 'file', path: '/in/plain.m4b', size: 123, mod_time: '' }
+					]
+				};
+			return {};
+		});
+		await mountPage();
+
+		expect(rowCheckbox('loose.m4b').disabled).toBe(true);
+		expect(rowCheckbox('plain.m4b').disabled).toBe(false);
+		expect(target.textContent).toContain('Already in queue');
+	});
+
+	it('drops a stale selection when a re-list marks the path in queue', async () => {
+		// The path starts importable (no book yet), the user selects it,
+		// then a re-list reports a book at that path: the row must not
+		// stay checked-while-disabled, and the footer must not count it.
+		// The re-list is driven by navigating into the directory and back
+		// (the page has no manual refresh control of its own).
+		let inQueue = false;
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return settingsFixture();
+			if (path.startsWith('/directories?path=%2Fin%2Fsoon'))
+				return {
+					path: '/in/soon',
+					entries: []
+				};
+			if (path.startsWith('/directories'))
+				return {
+					path: '/in',
+					entries: [
+						{ name: 'soon', type: 'dir', path: '/in/soon', in_queue: inQueue, size: 0, mod_time: '' }
+					]
+				};
+			return {};
+		});
+		await mountPage();
+
+		rowCheckbox('soon').click();
+		flushSync();
+		expect(footerCount()).toBe('1');
+
+		// A re-list now reports the book: the selection is dropped.
+		inQueue = true;
+		const navSoon = [...target.querySelectorAll<HTMLButtonElement>('button.import-entry__name')].find(
+			(b) => b.textContent?.trim() === 'soon'
+		);
+		if (!navSoon) throw new Error('soon directory navigation button not rendered');
+		navSoon.click();
+		flushSync();
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		// The navigation actually reached the child directory.
+		expect(target.textContent).toContain('/in/soon');
+		const parentBtn = [...target.querySelectorAll('button')].find(
+			(b) => b.textContent?.trim() === 'Parent'
+		);
+		expect(parentBtn).toBeTruthy();
+		parentBtn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+
+		expect(rowCheckbox('soon').checked).toBe(false);
+		expect(footerCount()).toBe('0');
 	});
 });

@@ -25,6 +25,10 @@ export interface MissingReleaseInline {
 	lead: string;
 	linkText: string;
 	tail: string;
+	/** A short visible qualifier naming the ASIN situation, so the batch
+	 *  scan can tell "an ASIN was found and will be prefilled" from "no
+	 *  source ASIN found" without opening the block. */
+	qualifier?: string;
 }
 
 /** Normalize the API projection into the four states the nudge can speak to.
@@ -115,10 +119,22 @@ export function missingReleaseInline(
 	context: MissingReleaseContext
 ): MissingReleaseInline {
 	if (context === 'batch') {
+		const qualifier =
+			view.state === 'present' && view.asin
+				? `ASIN ${view.asin} found; it will be prefilled.`
+				: view.state === 'ambiguous'
+					? 'Multiple source ASINs found; none prefilled.'
+					: view.state === 'missing'
+						? 'No source ASIN found.'
+						: undefined;
 		return {
 			lead: 'Choose one in Review, or ',
 			linkText: 'add it to AudiobookDB',
-			tail: '.'
+			// The handoff is an external detour: say what comes back. The
+			// link opens in a new tab (the batch keeps its place), and the
+			// record becomes searchable once the lookup queue has cleared.
+			tail: ' (new tab). Once it is in the catalog, retry the lookup or search again.',
+			qualifier
 		};
 	}
 	if (context === 'editor') {
