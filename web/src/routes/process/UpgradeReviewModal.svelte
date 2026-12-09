@@ -879,7 +879,7 @@
 		border-radius: var(--radius-sm);
 		background: var(--bg-panel);
 		color: var(--text);
-		box-shadow: 0 5px 16px color-mix(in srgb, var(--enamel) 20%, transparent);
+		box-shadow: var(--shadow-tooltip);
 		font-size: 0.8125rem;
 		line-height: 1.35;
 	}

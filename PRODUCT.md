@@ -43,6 +43,7 @@ Success means a reliable, low-friction batch workflow where users trust the stat
 - Queue matched books for batch processing via `m4b-merge`.
 - Monitor active processing jobs with live output logs (SSE).
 - Browse, filter, and paginate the completed book library.
+- Choose a System, Light, or Dark appearance from the header; the choice is remembered.
 - Configure directories, processing options, and API settings.
 
 **Constraints:**

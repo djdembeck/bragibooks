@@ -332,7 +332,7 @@
 		<p class="pbf-errors" role="alert">{errors.join(' ')}</p>
 	{/if}
 	<p class="pbf-preview-label">
-		Example — engine preview of this format with sample values{allowEmpty && isEmpty ? ' — leaving this empty uses the global path format' : errors.length > 0 ? ' — format is invalid, not applied' : exampleError ? ' — preview unavailable' : exampleLoading ? ' — resolving…' : outputDir ? '' : ' — output folder not set'}:
+		Example: engine preview with sample values{allowEmpty && isEmpty ? ' — leaving this empty uses the global path format' : errors.length > 0 ? ' — format is invalid, not applied' : exampleError ? ' — preview unavailable' : exampleLoading ? ' — resolving…' : outputDir ? '' : ' — output folder not set'}:
 	</p>
 	<code class="pbf-preview">{example || (exampleError ? 'preview unavailable' : '—')}</code>
 </div>
@@ -373,7 +373,7 @@
 
 	.pbf-chip--token {
 		background: var(--accent-wash);
-		color: var(--accent-text);
+		color: var(--accent-wash-ink);
 	}
 
 	.pbf-strip {
@@ -443,7 +443,7 @@
 	.pbf-token {
 		background: var(--accent-wash);
 		border: 1px solid var(--border);
-		color: var(--accent-text);
+		color: var(--accent-wash-ink);
 	}
 
 	.pbf-sep {
@@ -573,6 +573,7 @@
 	.pbf-preview-label {
 		font-size: 12px;
 		color: var(--text-muted);
+		text-wrap: pretty;
 	}
 
 	.pbf-preview {

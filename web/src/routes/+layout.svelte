@@ -3,6 +3,11 @@
 	import '../app.css';
 	import { Nav, IndexStatusBanner } from '#lib/components/index.js';
 	import { engineCapabilitiesLoaded, loadEngineCapabilities } from '#lib/engineCapabilities.svelte.js';
+	import { initTheme } from '#lib/theme.svelte.js';
+
+	// app.html resolved the stored appearance before paint; this makes the
+	// reactive store agree with it and subscribes to live device changes.
+	initTheme();
 
 	let { children }: { children: Snippet } = $props();
 
@@ -84,7 +89,7 @@
 	.caps-retry {
 		padding: 0.4rem 0.9rem;
 		font-size: 0.85rem;
-		color: var(--text-primary);
+		color: var(--text);
 		background: var(--bg-panel);
 		border: 1px solid var(--border);
 		border-radius: 0.375rem;

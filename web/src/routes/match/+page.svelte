@@ -5296,6 +5296,8 @@ aria-expanded={expanded}
 		--m-ink: var(--text);
 		--m-ink-2: var(--text-secondary);
 		--m-muted: var(--text-muted);
+		--m-amber: var(--state-amber);
+		--m-accent: var(--accent);
 		--m-selected: var(--workspace-selected);
 		--m-r-sm: var(--radius-sm);
 		--m-r-md: var(--radius-md);
@@ -5847,7 +5849,7 @@ aria-expanded={expanded}
 	}
 
 	.match__thumb--empty {
-		background: linear-gradient(135deg, var(--elevated) 50%, var(--m-border-soft) 50%);
+		background: linear-gradient(135deg, var(--elevated) 50%, var(--m-border) 50%);
 	}
 
 	.match__src-body {
@@ -6001,7 +6003,7 @@ aria-expanded={expanded}
 	}
 
 	.match__source-cover--empty {
-		background: linear-gradient(135deg, var(--elevated) 50%, var(--m-border-soft) 50%);
+		background: linear-gradient(135deg, var(--elevated) 50%, var(--m-border) 50%);
 	}
 
 	.match__source-copy {
@@ -6192,7 +6194,7 @@ aria-expanded={expanded}
 	.match__origin svg, .match__field-mark svg { display: block; width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
 	.match__explanation { position: relative; display: inline-flex; vertical-align: middle; }
 	.match__origin:focus-visible, .match__field-trigger:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 3px; border-radius: 3px; }
-	.match__explanation-popover { position: fixed; inset: auto; z-index: 1000; width: min(22rem, calc(100vw - 2rem)); max-height: min(18rem, calc(100vh - 1rem)); overflow-y: auto; margin: 0; padding: 11px 13px; border: 1px solid var(--m-border); border-radius: 7px; background: var(--m-panel); box-shadow: 0 8px 24px rgb(0 0 0 / 18%); color: var(--m-ink-2); font-size: 12px; font-weight: 400; line-height: 1.5; white-space: normal; overflow-wrap: anywhere; }
+	.match__explanation-popover { position: fixed; inset: auto; z-index: 1000; width: min(22rem, calc(100vw - 2rem)); max-height: min(18rem, calc(100vh - 1rem)); overflow-y: auto; margin: 0; padding: 11px 13px; border: 1px solid var(--m-border); border-radius: 7px; background: var(--m-panel); box-shadow: var(--shadow-menu); color: var(--m-ink-2); font-size: 12px; font-weight: 400; line-height: 1.5; white-space: normal; overflow-wrap: anywhere; }
 	.match__explanation-popover > strong { display: block; }
 	.match__explanation-line { display: block; margin-top: 5px; }
 	.match__comparison-values { display: grid; grid-template-columns: 4.5em minmax(0, 1fr); align-items: baseline; gap: 3px 8px; margin-top: 7px; }
@@ -6490,7 +6492,7 @@ aria-expanded={expanded}
 		background: var(--m-panel);
 		border: 1px solid var(--m-border-strong);
 		border-radius: var(--m-r-sm);
-		box-shadow: 0 4px 14px rgb(41 41 35 / 0.1);
+		box-shadow: var(--shadow-picker);
 	}
 
 	.match-picker::-webkit-scrollbar {
@@ -6902,7 +6904,7 @@ aria-expanded={expanded}
 	}
 
 	.batch-dialog__thumb--empty {
-		background: linear-gradient(135deg, var(--elevated) 50%, var(--m-border-soft) 50%);
+		background: linear-gradient(135deg, var(--elevated) 50%, var(--m-border) 50%);
 	}
 
 	.batch-dialog__pick-body {
@@ -6993,7 +6995,7 @@ aria-expanded={expanded}
 	.match__text-action:hover, .match__more:hover { background: var(--m-surface-hover); color: var(--m-ink); }
 	.match__text-action:disabled, .match__more:disabled { opacity: .5; cursor: not-allowed; }
 
-	.match__more-popover { min-width: 180px; max-width: calc(100vw - 32px); padding: 4px; background: var(--bg-panel); border: 1px solid var(--border); border-radius: var(--radius-sm); box-shadow: 0 6px 18px rgb(0 0 0 / .12); color: var(--text); }
+	.match__more-popover { min-width: 180px; max-width: calc(100vw - 32px); padding: 4px; background: var(--bg-panel); border: 1px solid var(--border); border-radius: var(--radius-sm); box-shadow: var(--shadow-popover); color: var(--text); }
 	.match__more-popover button { display: block; width: 100%; min-height: 44px; padding: 8px 12px; text-align: left; background: transparent; border: 0; border-radius: 4px; color: var(--text-secondary); font-size: 14px; cursor: pointer; }
 	.match__more-popover button:hover { background: var(--surface-hover); }
 	@supports (position-area: bottom) {

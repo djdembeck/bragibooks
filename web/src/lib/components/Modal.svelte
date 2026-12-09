@@ -140,7 +140,7 @@
 <dialog
 	bind:this={dialog}
 	aria-labelledby={title ? titleId : undefined}
-	class={`w-[calc(100%-2rem)] ${wide ? 'max-w-5xl' : 'max-w-lg'} rounded-[var(--radius-md)] border border-[var(--border-strong)] bg-[var(--bg-panel)] p-0 text-[var(--text)] shadow-2xl backdrop:bg-[var(--enamel)]/50`}
+	class={`w-[calc(100%-2rem)] ${wide ? 'max-w-5xl' : 'max-w-lg'} rounded-[var(--radius-md)] border border-[var(--border-strong)] bg-[var(--bg-panel)] p-0 text-[var(--text)] shadow-2xl backdrop:bg-[var(--scrim)]`}
 	onclose={closeDialog}
 	onkeydown={onKeydown}
 	oncancel={onCancel}

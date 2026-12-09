@@ -66,8 +66,16 @@
 	 * states the hint, it never blocks editing. */
 	let globalPathFormat = $state<string | null>(null);
 	let manualMetadataOpen = $state(false);
+	let manualMetadataShell = $state<HTMLDetailsElement>();
 	$effect(() => {
-		if (window.location.hash === '#manual-metadata') manualMetadataOpen = true;
+		if (window.location.hash !== '#manual-metadata') return;
+		manualMetadataOpen = true;
+		const shell = manualMetadataShell;
+		if (!shell) return;
+		// The browser's hash scroll lands on the collapsed panel first. Wait
+		// for that pass, then align the opened disclosure under the nav.
+		const timer = window.setTimeout(() => shell.scrollIntoView({ block: 'start' }), 120);
+		return () => window.clearTimeout(timer);
 	});
 	$effect(() => {
 		if (!book) return;
@@ -82,6 +90,9 @@
 	const abdBookId = $derived(normStr(book?.audiobookdb_book_id));
 	const abdHref = $derived(abdBookId ? `https://audiobookdb.org/books/${abdBookId}` : null);
 	const asinStr = $derived(normStr(book?.asin));
+	const metadataIncomplete = $derived(
+		!!book && book.status === 'done' && (!authorNames || !narratorNames)
+	);
 
 	/* ── Recorded activity ───────────────────────────────────────
 	 * Newest-first from the queue API, filtered server-side by book_id.
@@ -761,6 +772,9 @@
 						{book.status_message}
 					</p>
 				{/if}
+				{#if metadataIncomplete}
+					<p class="detail__status-note">Processing is complete. Metadata is still incomplete.</p>
+				{/if}
 			</div>
 		</div>
 
@@ -941,6 +955,7 @@
 	<details
 		class="card record-section meditor-shell"
 		id="manual-metadata"
+		bind:this={manualMetadataShell}
 		bind:open={manualMetadataOpen}
 	>
 		<summary class="meditor-shell__summary">
@@ -1399,6 +1414,13 @@
 
 	.detail__status-message--error {
 		color: var(--state-red);
+	}
+
+	.detail__status-note {
+		margin: 0.35rem 0 0;
+		font-size: 0.8rem;
+		line-height: 1.45;
+		color: var(--text-secondary);
 	}
 
 	/* The record side */
