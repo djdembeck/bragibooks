@@ -1085,7 +1085,7 @@ describe('import ASIN pre-import catalog check', () => {
 		await vi.advanceTimersByTimeAsync(0);
 
 		// The list is collapsed by default: the toggle reads "Show …".
-		const list = target.querySelector('ul[aria-label="ASINs not in the catalog"]');
+		const list = target.querySelector('ul[aria-label="ASINs not confirmed in AudiobookDB"]');
 		expect(list).toBeTruthy();
 		expect(list!.classList.contains('asincheck-list-hidden')).toBe(true);
 
@@ -1219,6 +1219,13 @@ describe('import ASIN pre-import catalog check', () => {
 		});
 		postMock.mockResolvedValue({});
 		await mountPage();
+
+		// Select book-a so the importableCount reflects the selection.
+		const bookACheckbox = target.querySelector('input[aria-label="Select directory book-a"]') as HTMLInputElement;
+		bookACheckbox.checked = true;
+		bookACheckbox.dispatchEvent(new Event('change', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+
 		const box = asinCheckbox();
 		box.checked = true;
 		box.dispatchEvent(new Event('change', { bubbles: true }));
@@ -1312,6 +1319,16 @@ describe('import ASIN pre-import catalog check', () => {
 		});
 		postMock.mockResolvedValue({});
 		await mountPage();
+
+		// Select dup-a and dup-b so the importableCount reflects the selection.
+		const dupACheckbox = target.querySelector('input[aria-label="Select directory dup-a"]') as HTMLInputElement;
+		dupACheckbox.checked = true;
+		dupACheckbox.dispatchEvent(new Event('change', { bubbles: true }));
+		const dupBCheckbox = target.querySelector('input[aria-label="Select directory dup-b"]') as HTMLInputElement;
+		dupBCheckbox.checked = true;
+		dupBCheckbox.dispatchEvent(new Event('change', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+
 		const box = asinCheckbox();
 		box.checked = true;
 		box.dispatchEvent(new Event('change', { bubbles: true }));
@@ -1340,7 +1357,7 @@ describe('import ASIN pre-import catalog check', () => {
 
 		// Import should carry BOTH source paths.
 		const importBtn = [...target.querySelectorAll('button')].find(
-			(b) => b.textContent?.trim() === 'Import 1 existing'
+			(b) => b.textContent?.trim() === 'Import 2 existing'
 		);
 		expect(importBtn).toBeTruthy();
 		importBtn!.click();

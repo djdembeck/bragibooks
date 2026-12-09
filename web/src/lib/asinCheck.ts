@@ -150,8 +150,6 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 	const now = options.now ?? (() => performance.now());
 	const concurrency = Math.max(1, options.concurrency);
 
-	/** The rows the run covers, in input order. */
-	let rows: AsinCheckRow[] = [];
 	/** The live row state by id, so a re-run can clear outcomes. */
 	const states = new Map<string, AsinCheckRow>();
 	/** Rows awaiting admission (pending), in admission order. */
@@ -168,6 +166,10 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 	let lastDelay: number | null = null;
 	/** Set when cancel() is called: no further state commits. */
 	let cancelled = false;
+	/** Per-run generation token: incremented on every start(). Old in-flight
+	 *  lookups from a previous run capture their token and refuse to commit
+	 *  state once a new run has begun. */
+	let runId = 0;
 	/** Subscribers, notified synchronously on every state change. */
 	const subscribers = new Set<() => void>();
 
@@ -212,6 +214,9 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 	async function runLookup(id: string): Promise<void> {
 		const row = states.get(id);
 		if (!row || row.asin === null) return;
+		// Capture the current run token: a lookup from a previous run must
+		// not commit state once a new run has begun.
+		const myRunId = runId;
 		// The row is admitted: it is in flight.
 		row.state = 'checking';
 		notify();
@@ -219,9 +224,10 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 		try {
 			outcome = await lookup(row.asin);
 		} catch (e) {
-			// A cancelled run must not commit any error or retry state: the
-			// fetch rejection from an aborted run is not a real failure.
-			if (cancelled) return;
+			// A cancelled run or a superseded run must not commit any error
+			// or retry state: the fetch rejection from an aborted run is not
+			// a real failure.
+			if (cancelled || myRunId !== runId) return;
 			// A 429-classified error opens the shared cooldown and retries.
 			const rateError = asRateLimitError(e);
 			if (rateError) {
@@ -232,7 +238,7 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 					// the rate-limit message and the operator retries by hand.
 					const delay =
 						retryAfterMs != null && retryAfterMs > 0
-							? Math.min(retryAfterMs, MAX_RETRY_AFTER_MS)
+							? retryAfterMs
 							: delayFor(attemptCount);
 					lastDelay = delay;
 					if (cooldownUntil === null || delay > cooldownUntil - now()) {
@@ -253,7 +259,7 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 				attempts.set(id, attemptCount + 1);
 				const delay =
 					retryAfterMs != null && retryAfterMs > 0
-						? Math.min(retryAfterMs, MAX_RETRY_AFTER_MS)
+						? retryAfterMs
 						: delayFor(attemptCount);
 				lastDelay = delay;
 				if (cooldownUntil === null || delay > cooldownUntil - now()) {
@@ -280,8 +286,8 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 			drain();
 			return;
 		}
-		// A cancelled run must not commit state.
-		if (cancelled) return;
+		// A cancelled run or a superseded run must not commit state.
+		if (cancelled || myRunId !== runId) return;
 		if (outcome.exists) {
 			row.state = 'exists';
 			row.catalogTitle = outcome.title;
@@ -327,9 +333,10 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 		start(rowsToCheck: AsinCheckRow[]): void {
 			// Idempotent: re-calling with the same ids clears their outcomes
 			// and restarts (a second run). A new run supersedes any in-flight
-			// run.
+			// run. Bump the generation token first so old in-flight lookups
+			// from the previous run refuse to commit state.
+			runId++;
 			cancelled = false;
-			rows = rowsToCheck;
 			states.clear();
 			waiting.length = 0;
 			inFlight.clear();
@@ -383,7 +390,6 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 		},
 		reset(): void {
 			cancelled = false;
-			rows = [];
 			states.clear();
 			waiting.length = 0;
 			inFlight.clear();

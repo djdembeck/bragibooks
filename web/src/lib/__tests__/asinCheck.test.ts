@@ -192,7 +192,7 @@ describe('asinCheck', () => {
 		const result = runner.result();
 		// The first row may have settled or be mid-flight; the second
 		// should still be pending (admission stopped).
-		expect(result.summary.pending).toBeGreaterThanOrEqual(0);
+		expect(result.rows[1].state).toBe('pending');
 		// No further lookups should be admitted after cancel.
 		const callCountBefore = lookup.mock.calls.length;
 		await vi.advanceTimersByTimeAsync(100);

@@ -72,6 +72,11 @@
 	// The rows captured at confirm time: the check keeps them even if the
 	// filtered listing changes while the dialog is open.
 	let checkRows = $state<AsinCheckRow[]>([]);
+	// Double-click guard: prevents re-entering importExistingAsins while
+	// the POST is in flight.
+	let checkImporting = $state(false);
+	// The last delay the runner produced (for the cooldown message in the dialog).
+	let checkLastDelay = $state<number | null>(null);
 
 	const asinCheckSleep = (ms: number) => {
 		const { promise, resolve } = Promise.withResolvers<void>();
@@ -626,6 +631,7 @@
 		// the result and flips to done when every row settles.
 		runner.subscribe(() => {
 			checkResult = runner.result();
+			checkLastDelay = runner.lastDelayMs();
 			if (runner.isDone()) {
 				checkPhase = 'done';
 			}
@@ -641,21 +647,50 @@
 		asinCheckOpen = false;
 	}
 
-	/** Import the existing rows and navigate to Match. */
-	async function importExistingAsins() {
-		if (!checkResult) return;
-		const existingRows = checkResult.rows.filter((r) => r.state === 'exists');
-		if (existingRows.length === 0) return;
+	/**
+	 * Count of srcPaths from existing rows that the user actually selected.
+	 * This is the count the dialog's "Import {n} existing" button shows and
+	 * the count that importExistingAsins() would actually import.
+	 */
+	const importableCount = $derived(
+		checkResult
+			? checkResult.rows
+					.filter((r) => r.state === 'exists')
+					.flatMap((r) => r.srcPaths)
+					.filter((p) => selectedPaths.has(p)).length
+			: 0
+	);
 
-		const sourcePaths = existingRows.flatMap((r) => r.srcPaths);
+	/** Import the existing rows and navigate to Match.
+	 *  TODO: The precheck result could be reused by Match to avoid re-lookup
+	 *  of the books it just confirmed. This would require cross-page state
+	 *  sharing (sessionStorage, query param, or a shared store).
+	 */
+	async function importExistingAsins() {
+		if (checkImporting) return;
+		checkImporting = true;
 		try {
-			await post<CreateBooksResponse>('/books', {
-				books: sourcePaths.map((src_path) => ({ src_path }))
-			});
-			await goto('/match');
-		} catch (e) {
-			// Keep the dialog open; show the error so the user can retry.
-			checkError = toCleanedError(e).message;
+			if (!checkResult) return;
+			const existingRows = checkResult.rows.filter((r) => r.state === 'exists');
+			if (existingRows.length === 0) return;
+
+			// Only import paths the user actually selected; the check covers
+			// the whole filtered listing, but the import honors the selection.
+			const sourcePaths = existingRows
+				.flatMap((r) => r.srcPaths)
+				.filter((p) => selectedPaths.has(p));
+			if (sourcePaths.length === 0) return;
+			try {
+				await post<CreateBooksResponse>('/books', {
+					books: sourcePaths.map((src_path) => ({ src_path }))
+				});
+				await goto('/match');
+			} catch (e) {
+				// Keep the dialog open; show the error so the user can retry.
+				checkError = toCleanedError(e).message;
+			}
+		} finally {
+			checkImporting = false;
 		}
 	}
 
@@ -1068,7 +1103,9 @@
 		phase={checkPhase}
 		rows={checkResult?.rows ?? checkRows}
 		summary={checkResult?.summary ?? { total: checkRows.length, checked: 0, pending: checkRows.length, exists: 0, missing: 0, failed: 0, skipped: checkRows.filter(r => r.state === 'skipped').length }}
+		importableCount={importableCount}
 		error={checkError}
+		lastDelayMs={checkLastDelay}
 		onconfirm={runAsinCheck}
 		oncancel={cancelAsinCheck}
 		onimport={importExistingAsins}

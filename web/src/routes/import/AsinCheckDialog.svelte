@@ -24,7 +24,9 @@
 		phase,
 		rows,
 		summary,
+		importableCount = 0,
 		error = null,
+		lastDelayMs = null,
 		onconfirm,
 		oncancel,
 		onimport,
@@ -34,8 +36,12 @@
 		phase: 'confirm' | 'running' | 'done';
 		rows: AsinCheckRow[];
 		summary: AsinCheckSummary;
+		/** Count of existing srcPaths that would actually be imported (filtered by selection). */
+		importableCount?: number;
 		/** Fatal run error (transport/config) shown in the dialog. */
 		error?: string | null;
+		/** The last delay the runner produced (for the cooldown message). */
+		lastDelayMs?: number | null;
 		onconfirm: () => void;
 		oncancel: () => void;
 		onimport: () => void;
@@ -45,7 +51,11 @@
 	// The lookup count: every row the check covers, excluding skipped rows
 	// (ambiguous rows are counted but never looked up).
 	const checkedCount = $derived(rows.length - summary.skipped);
-	const existsCount = $derived(summary.exists);
+	// The import count: the number of existing srcPaths the user actually
+	// selected. The page computes this (filtered by selectedPaths) and passes
+	// it here, so the button label matches what importExistingAsins() would
+	// actually import.
+	const existsCount = $derived(importableCount ?? 0);
 
 	// Rows that could not be resolved or are not in the catalog: the done
 	// phase lists them so the user sees what the check could not clear.
@@ -132,6 +142,11 @@
 				Checking {summary.checked} of {summary.pending + summary.checked}…
 			</span>
 		</div>
+		{#if lastDelayMs != null}
+			<p class="mt-1 text-sm text-[var(--state-amber)]" aria-live="polite">
+				Rate limited — retrying in {Math.ceil(lastDelayMs / 1000)}s…
+			</p>
+		{/if}
 		<p class="mt-2 text-sm text-[var(--text-muted)]" aria-live="polite">
 			{summary.exists} found · {summary.missing} missing · {summary.failed} failed
 		</p>
@@ -172,7 +187,7 @@
 			<ul
 				class="mt-2 max-h-64 overflow-y-auto rounded-sm border border-[var(--border-subtle)]"
 				class:asincheck-list-hidden={!listExpanded}
-				aria-label="ASINs not in the catalog"
+				aria-label="ASINs not confirmed in AudiobookDB"
 			>
 				{#each notFoundRows as row (row.id)}
 					<li class="border-b border-[var(--border-subtle)] px-3 py-2 last:border-b-0">
