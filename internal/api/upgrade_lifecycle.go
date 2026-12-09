@@ -483,7 +483,13 @@ func restoreUpgradeBackups(backups []*mediaRecoveryBackup) []string {
 // the root handle instead of re-resolving absolute paths that a renamed
 // ancestor could redirect outside the tree (D21). An empty root refuses the
 // operation instead of guessing (C23).
-func preserveProducedOutput(path, recoveryPath, root string) (string, error) {
+//
+// published is the job's publication evidence for the opened recovery source:
+// the stat identity captured at publication. The opened file MUST match it
+// before the move, so a relocation never moves a file the job did not
+// publish (finding 4849278887). A nil or mismatched identity refuses the
+// operation; the caller without publication evidence cannot preserve.
+func preserveProducedOutput(path, recoveryPath, root string, published *OutputFileIdentity) (string, error) {
 	if path == "" {
 		return "", nil
 	}
@@ -492,6 +498,9 @@ func preserveProducedOutput(path, recoveryPath, root string) (string, error) {
 	}
 	if root == "" {
 		return "", fmt.Errorf("produced output %s has no authorized output root anchor", path)
+	}
+	if published == nil {
+		return "", fmt.Errorf("produced output %s has no publication evidence; refusing to relocate it", path)
 	}
 	// The produced output is opened through the ROOTED handle with the rooted
 	// nonblocking no-follow open (openVerifiedInput): the descriptor binds the
@@ -575,6 +584,19 @@ func preserveProducedOutput(path, recoveryPath, root string) (string, error) {
 		}
 		return "", fmt.Errorf("produced output %s is not a regular file", path)
 	}
+	// The opened file must match the job's publication evidence: the helper
+	// verifies the entry at srcName is STILL the file the open descriptor
+	// refers to, but that only proves the descriptor and the name agree — it
+	// does NOT prove the file is the one this job published. Require the
+	// publication identity to match the opened descriptor before the move, so
+	// a relocation never moves a file the job did not publish (finding
+	// 4849278887).
+	if !sameOutputIdentity(outputFileIdentity(srcInfo), *published) {
+		if created {
+			_ = rootedRemove(rootHandle, dir)
+		}
+		return "", fmt.Errorf("produced output %s does not match the job's publication evidence; refusing to relocate it", path)
+	}
 	// The rename re-resolves the source basename, so immediately before the
 	// move re-verify that the entry at srcName is STILL the file the open
 	// descriptor refers to. A concurrent writer that swapped the entry after
@@ -657,9 +679,8 @@ func persistPublicationEvidence(db *sql.DB, jobID string, argsJSON []byte) error
 func rollbackUpgradeLifecycleWithEvidence(exact *mediaRecoveryBackup, retire []*mediaRecoveryBackup, destination, published string, publishedIdentity *OutputFileIdentity) error {
 	failures := restoreUpgradeBackups(retire)
 	if exact != nil {
-		preservedPath := ""
 		if published != "" && sameUpgradePath(destination, published) && rollbackOccupantVerified(destination, publishedIdentity) {
-			if preserved, err := preserveProducedOutput(destination, filepath.Join(exact.Dir, "new-output"), exact.Root); err != nil {
+			if preserved, err := preserveProducedOutput(destination, filepath.Join(exact.Dir, "new-output"), exact.Root, publishedIdentity); err != nil {
 				failures = append(failures, err.Error())
 			} else if preserved != "" {
 				// Report the ACTUAL artifact location after the rollback:
@@ -667,7 +688,6 @@ func rollbackUpgradeLifecycleWithEvidence(exact *mediaRecoveryBackup, retire []*
 				// recovery path, so saying it "remains at PublishedOutput"
 				// would name a path the job's output no longer occupies
 				// (finding 4849278865).
-				preservedPath = preserved
 				failures = append(failures, "new output retained at "+preserved)
 			}
 		} else if info, err := os.Lstat(destination); err == nil && info.Mode().IsRegular() {
@@ -676,12 +696,12 @@ func rollbackUpgradeLifecycleWithEvidence(exact *mediaRecoveryBackup, retire []*
 		if err := exact.restore(); err != nil {
 			failures = append(failures, err.Error())
 		}
-		if preservedPath != "" {
-			// The new output was relocated to its recovery path; report where
-			// it actually is instead of claiming it remains at the published
-			// destination.
-			failures = append(failures, fmt.Sprintf("the published output was moved to %s", preservedPath))
-		}
+		// No second recovery-path message here: the "new output retained at
+		// <path>" line above already names where the relocated output
+		// actually is. Appending a second message (and the persistence-
+		// failure caller still saying the output "remains at PublishedOutput")
+		// would report the OLD publication path after a successful relocation
+		// (finding 4849278865).
 	}
 	if len(failures) == 0 {
 		return nil

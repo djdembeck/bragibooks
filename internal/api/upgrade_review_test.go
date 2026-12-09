@@ -1328,7 +1328,12 @@ func TestOutputOnlyUpgradeRecoveryIsRecordedOnRestart(t *testing.T) {
 	if err := os.WriteFile(unexpected, []byte("unexpected processed output"), 0o644); err != nil {
 		t.Fatalf("write unexpected output: %v", err)
 	}
-	recovery, err := preserveProducedOutput(unexpected, args.Upgrade.OutputRecoveryPath, fx.index.outputRootForPath(fx.exact))
+	unexpectedInfo, err := os.Lstat(unexpected)
+	if err != nil {
+		t.Fatalf("stat unexpected output: %v", err)
+	}
+	unexpectedIdentity := outputFileIdentity(unexpectedInfo)
+	recovery, err := preserveProducedOutput(unexpected, args.Upgrade.OutputRecoveryPath, fx.index.outputRootForPath(fx.exact), &unexpectedIdentity)
 	if err != nil || recovery != args.Upgrade.OutputRecoveryPath {
 		t.Fatalf("move unexpected output to recovery = %q, %v", recovery, err)
 	}

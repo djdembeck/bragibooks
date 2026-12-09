@@ -2277,14 +2277,29 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 			// restore the prior audiobook instead of leaving the job's output
 			// as an unverified occupant. The database error stays the cause;
 			// any recovery path or rollback error is reported separately.
+			//
+			// The abort message must name where the output ACTUALLY is after
+			// the rollback, not where it was published: a successful evidence-
+			// bound relocation moves the published file out of PublishedOutput,
+			// so saying it "remains at PublishedOutput" would report the OLD
+			// path (finding 4849278865). The rollback's own failure lines name
+			// the retained artifact location; this message only claims the
+			// published path remains when the rollback did NOT relocate it.
 			var rollbackErr error
+			relocated := false
 			if exactBackup != nil || len(args.Upgrade.Retire) > 0 {
 				if rerr := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade), publishedIdentity(args.Upgrade)); rerr != nil {
 					rollbackErr = rerr
+					relocated = strings.Contains(rerr.Error(), "new output retained at ")
 				}
 			}
 			requestUpgradeScan()
-			abortErr := fmt.Errorf("%w; the job aborted before completion and the published output remains at %s; restart recovery cannot relocate it without the recorded evidence", err, args.Upgrade.PublishedOutput)
+			abortErr := err
+			if relocated {
+				abortErr = fmt.Errorf("%w; the job aborted before completion and the published output was relocated during media recovery; see the recovery report above for its location", err)
+			} else {
+				abortErr = fmt.Errorf("%w; the job aborted before completion and the published output remains at %s; restart recovery cannot relocate it without the recorded evidence", err, args.Upgrade.PublishedOutput)
+			}
 			if rollbackErr != nil {
 				abortErr = fmt.Errorf("%w; media recovery: %v", abortErr, rollbackErr)
 			}
@@ -2310,7 +2325,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		if !gateHeld && indexSvc != nil && indexSvc.Enabled() {
 			releaseExceptionalGate = indexSvc.BeginMediaAction()
 		}
-		recovery, recoveryErr := preserveProducedOutput(outputFile, args.Upgrade.OutputRecoveryPath, recoveryRoot)
+		recovery, recoveryErr := preserveProducedOutput(outputFile, args.Upgrade.OutputRecoveryPath, recoveryRoot, publishedIdentity(args.Upgrade))
 		pathErr := fmt.Errorf("engine published %s instead of the confirmed destination %s", outputFile, args.Upgrade.DestinationPath)
 		if recoveryErr != nil {
 			pathErr = fmt.Errorf("%w; output recovery: %v", pathErr, recoveryErr)

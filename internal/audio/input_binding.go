@@ -6,14 +6,22 @@ import (
 	"os"
 )
 
-// nativeIdentityKey renders a native FileIdentity in the same string form the
+// NativeFileIDKey renders a native FileIdentity in the same string form the
 // worker's outputFileID produces from the platform stat, so the review's
 // captured FileID string can be compared against the identity read at the
 // point of opening. On Unix FileIdentity carries {Low: Ino, High: Dev} and
 // outputFileID renders "dev:<Dev>:ino:<Ino>" = "dev:<High>:ino:<Low>". On
 // Windows FileIdentity carries the 128-bit FILE_ID {High, Low} plus the
 // volume serial, and outputFileID renders "file-index:<High>:<Low>".
-func nativeIdentityKey(id FileIdentity) string {
+//
+// The review capture (api.captureSourceIdentities) and the worker's
+// point-of-opening check (verifyInputIdentities) BOTH render through this
+// function, so the two sides compare the SAME native representation on every
+// platform. On Windows the basic stat (Win32FileAttributeData) carries no
+// FileIndexHigh/Low, so a stat-derived FileID would be empty while the
+// handle-derived FileIdentityFor is nonempty (finding 4849598235); routing
+// both sides through FileIdentityFor + NativeFileIDKey keeps them consistent.
+func NativeFileIDKey(id FileIdentity) string {
 	if id.Volume != 0 {
 		return fmt.Sprintf("file-index:%d:%d", id.High, id.Low)
 	}
@@ -50,6 +58,14 @@ type InputBinding struct {
 // caught, not just a changed path. An empty binding list is a no-op: jobs
 // without a reviewed identity (legacy rows, non-upgrade jobs) keep the
 // existing behavior.
+//
+// Residual (finding 4849598247): this check and cmd.Start are two separate
+// syscalls, so a concurrent writer with write access to an input directory
+// can still swap a name's target between this verification and the engine
+// child's own open. The engine opens its inputs by pathname, so binding at
+// launch — immediately before cmd.Start — is the strongest enforcement the
+// platform allows for an external subprocess; there is no handle-relative
+// open the child could inherit. The window is documented, not closed.
 func verifyInputIdentities(bindings []InputBinding) error {
 	for _, binding := range bindings {
 		if binding.Path == "" {
@@ -71,7 +87,7 @@ func verifyInputIdentities(bindings []InputBinding) error {
 		}
 		if info.Size() != binding.Identity.Size ||
 			info.ModTime().UTC().Format("2006-01-02T15:04:05.000000000Z") != binding.Identity.ModTime ||
-			nativeIdentityKey(native) != binding.Identity.FileID {
+			NativeFileIDKey(native) != binding.Identity.FileID {
 			return fmt.Errorf("input %q changed after review; start a new review to process the updated files", binding.Path)
 		}
 	}

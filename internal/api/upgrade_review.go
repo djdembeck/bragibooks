@@ -1764,12 +1764,39 @@ func reviewBookIDs(state *upgradeReviewState) map[int64]bool {
 	return ids
 }
 
+// sourceFileIdentity builds the stat identity of one engine input, binding
+// the native FileID through the platform's handle-based identity function
+// (audio.FileIdentityFor) rather than the basic stat. On Windows the basic
+// stat (Win32FileAttributeData) carries no FileIndexHigh/Low, so a stat-
+// derived FileID would be empty while the worker's point-of-opening check
+// reads a nonempty handle-derived key — an unchanged input would then fail
+// the check (finding 4849598235). Reading the native ID through
+// FileIdentityFor and rendering it with NativeFileIDKey makes the review's
+// captured FileID the SAME string the worker compares against, on every
+// platform. Size and ModTime still come from the no-follow stat (fi) so the
+// identity stays bound to the regular file the caller validated. ok is false
+// when the native identity is unavailable (the caller refuses the binding).
+func sourceFileIdentity(path string, fi os.FileInfo) (OutputFileIdentity, bool) {
+	native, ok := audio.FileIdentityFor(path, fi)
+	if !ok {
+		return OutputFileIdentity{}, false
+	}
+	return OutputFileIdentity{
+		Size:    fi.Size(),
+		ModTime: fi.ModTime().UTC().Format("2006-01-02T15:04:05.000000000Z"),
+		FileID:  audio.NativeFileIDKey(native),
+	}, true
+}
+
 // captureSourceIdentities records the stat identity of each source file at
 // the paths the review is binding to. A same-path replacement after review
 // changes the identity even when the path string is unchanged, so the
-// confirmation can re-stat and detect it. ok is false when any path cannot
-// be stat'd as a regular file (the review then carries no identity binding
-// for that book, and the confirmation skips the check for it).
+// confirmation can re-stat and detect it. The native FileID is read through
+// the platform's handle-based identity (sourceFileIdentity) so the captured
+// key matches the worker's point-of-opening check on every platform. ok is
+// false when any path cannot be stat'd as a regular file or bound to a
+// native identity (the review then carries no identity binding for that
+// book, and the confirmation skips the check for it).
 func captureSourceIdentities(paths []string) ([]OutputFileIdentity, bool) {
 	if len(paths) == 0 {
 		return nil, false
@@ -1780,7 +1807,11 @@ func captureSourceIdentities(paths []string) ([]OutputFileIdentity, bool) {
 		if err != nil || !info.Mode().IsRegular() {
 			return nil, false
 		}
-		identities = append(identities, outputFileIdentity(info))
+		identity, ok := sourceFileIdentity(path, info)
+		if !ok {
+			return nil, false
+		}
+		identities = append(identities, identity)
 	}
 	return identities, true
 }
@@ -1801,7 +1832,11 @@ func sameSourceIdentities(state *upgradeReviewState, current []queueBatchItem) b
 		}
 		for i, path := range item.SrcPaths {
 			info, err := os.Lstat(path)
-			if err != nil || !info.Mode().IsRegular() || !sameOutputIdentity(outputFileIdentity(info), captured[i]) {
+			if err != nil || !info.Mode().IsRegular() {
+				return false
+			}
+			current, ok := sourceFileIdentity(path, info)
+			if !ok || !sameOutputIdentity(current, captured[i]) {
 				return false
 			}
 		}
@@ -1820,7 +1855,11 @@ func verifySourceIdentitiesBeforeRun(action *upgradeJobAction, srcPaths []string
 	}
 	for i, path := range srcPaths {
 		info, err := os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() || !sameOutputIdentity(outputFileIdentity(info), action.SourceIdentities[i]) {
+		if err != nil || !info.Mode().IsRegular() {
+			return fmt.Errorf("source file %q changed after review; start a new review to process the updated files", path)
+		}
+		current, ok := sourceFileIdentity(path, info)
+		if !ok || !sameOutputIdentity(current, action.SourceIdentities[i]) {
 			return fmt.Errorf("source file %q changed after review; start a new review to process the updated files", path)
 		}
 	}
