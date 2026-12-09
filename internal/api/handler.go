@@ -148,6 +148,9 @@ type Services struct {
 	// Empty disables source metadata extraction (ffprobe is not installed).
 	FFprobe string
 
+	// OutputIndexSvc is the opt-in read-only finished-media index used to
+	// find likely existing outputs for Queue review.
+	OutputIndexSvc *OutputIndexService
 	// IndexSvc is the opt-in input-directory index (pre-extracted source
 	// evidence served by the Import page). Always wired; its Enabled() gate
 	// reads the live config flag, so a disabled deployment never touches it.
@@ -157,7 +160,15 @@ type Services struct {
 // Handler wraps services and registers routes.
 type Handler struct {
 	svc *Services
-	// previewSlots bounds concurrent engine PREVIEW subprocesses. The preview
+	// upgradeReviews contains short-lived, single-confirmation Queue review
+	// sessions. The token binds the operator's response to the validated
+	// sources, destination profile, and candidate identities.
+	upgradeReviewsMu sync.Mutex
+	upgradeReviews   map[string]*upgradeReviewState
+	// previewSlotsMu supports handlers built directly in tests as well as
+	// NewHandler without racing lazy initialization of the preview cap.
+	previewSlotsMu sync.Mutex
+	// previewSlots bounds concurrent engine PREVIEW subprocesses.
 	// endpoint is outside the processing worker limit, and each request can
 	// launch an engine process immediately: without a cap a caller with API
 	// access (including the LAN path) can exhaust process/memory resources
@@ -169,6 +180,15 @@ type Handler struct {
 	// unchanged client does not re-fire the cross-tab status-change signal.
 	keyIdentityMu   sync.Mutex
 	keyIdentitySeen string
+}
+
+func (h *Handler) previewSemaphore() chan struct{} {
+	h.previewSlotsMu.Lock()
+	defer h.previewSlotsMu.Unlock()
+	if h.previewSlots == nil {
+		h.previewSlots = make(chan struct{}, enginePreviewConcurrency)
+	}
+	return h.previewSlots
 }
 
 // enginePreviewConcurrency bounds the in-flight engine preview subprocesses.
@@ -191,10 +211,14 @@ var enginePreviewDeadline = 30 * time.Second
 
 // NewHandler creates a new Handler with the given services.
 func NewHandler(svc *Services) *Handler {
-	return &Handler{
+	h := &Handler{
 		svc:          svc,
 		previewSlots: make(chan struct{}, enginePreviewConcurrency),
 	}
+	if svc != nil && svc.ProcessingSvc != nil && svc.OutputIndexSvc != nil {
+		svc.ProcessingSvc.setOutputIndexService(svc.OutputIndexSvc)
+	}
+	return h
 }
 
 // getAudiobookDB returns the current audiobookdb.Client from the atomic value.
@@ -284,6 +308,10 @@ func (h *Handler) RegisterRoutes(r chi.Router, auth func(http.Handler) http.Hand
 		r.Get("/directories", h.ListDirectories)
 		r.Get("/directories/stream", h.StreamDirectories)
 		r.Get("/directories/tree", h.GetDirectoryTree)
+
+		// Output-media index for Queue's existing-output review.
+		r.Get("/output-index", h.GetOutputIndexStatus)
+		r.Post("/output-index/refresh", h.RefreshOutputIndex)
 
 		// Input-directory index
 		r.Get("/index", h.GetIndexStatus)

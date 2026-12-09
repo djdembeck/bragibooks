@@ -5,7 +5,7 @@
 	import { PageHeader, Button, Alert, ErrorDetail, Skeleton, Spinner, DirPicker, Modal, PathFormatBuilder } from '#lib/components/index.js';
 	import { parseParts, validateScheme, trimSegment } from '#lib/scheme.js';
 	import { getEngineCapabilities, refreshEngineCapabilities } from '#lib/engineCapabilities.svelte.js';
-	import type { AudiobookDBAPIKeyStatus, AudiobookDBQuotaResult, Settings, OutputProfile, IndexStatus, IndexState } from '#lib/types.js';
+	import type { AudiobookDBAPIKeyStatus, AudiobookDBQuotaResult, Settings, OutputProfile, IndexStatus, IndexState, OutputIndexStatus } from '#lib/types.js';
 	import { delayedLoad, type DelayedLoadState } from '#lib/delayedLoad.svelte.js';
 	import { toCleanedError, type CleanedAdbError } from '#lib/adbError.js';
 	import { Save, FolderOpen, Check, Copy, Plus } from '@lucide/svelte';
@@ -63,6 +63,33 @@
 	// Save lands, the server index is still off, so its live controls must
 	// not be presented as operational.
 	let indexingSaved = $state<boolean | null>(null);
+	let outputIndexStatus = $state<OutputIndexStatus | null>(null);
+	let outputIndexRefreshing = $state(false);
+	let outputIndexRefreshError = $state<string | null>(null);
+	let outputIndexSaved = $state<boolean | null>(null);
+	// True when the operator toggled the output-indexing checkbox since the
+	// last save/load. The echoed effective value (G4) is a DISPLAY value
+	// only: save() strips it from the PUT body unless this is true, so an
+	// unrelated save cannot submit the pin's effective true as an explicit
+	// change the backend would persist (finding 4848470624).
+	let outputIndexToggled = $state(false);
+	// Generation counter for output-index status requests (C25). Every
+	// consumer that applies a status response tags its dispatch with this
+	// counter and applies the response only while its tag is still the
+	// latest dispatched. An older response — a save-triggered read resolving
+	// after a newer Refresh or effect read — must not clobber the
+	// queued/running state the newer request owns, which would strand
+	// outputIndexRefreshing true and leave Refresh disabled. Plain (not
+	// $state): reading it must not re-run the $effects that use it.
+	let outputIndexRequestGen = 0;
+	// Refresh ownership (D17) is tracked separately from the status-read
+	// generation: the generation guard orders STATUS READS, but a refresh's
+	// state must survive a status read that supersedes its dispatch and
+	// then fails. outputIndexRefreshOwned marks that a refresh POST owns the
+	// current refreshing state; the owner clears it when its POST resolves
+	// (success or failure), and a failed superseding status read recovers the
+	// refresh state instead of stranding it true. Plain (not $state).
+	let outputIndexRefreshOwned = false;
 
 	const pickerTitles: Record<PathField, string> = {
 		input_dir: 'Choose input directory',
@@ -172,6 +199,7 @@
 		await dl.run(async () => {
 			settings = await get<Settings>('/settings', {});
 			indexingSaved = settings.indexing_enabled === true;
+			outputIndexSaved = settings.output_indexing_enabled === true;
 			// Seed the swap-detection baseline from the server's confirmed
 			// value (see serverConfirmedBinary below).
 			serverConfirmedBinary = settings.m4b_merge_binary;
@@ -256,6 +284,69 @@
 		};
 	});
 
+	// Read output-index coverage only after the preference is saved. Queue
+	// needs a fresh scan state before it can trust a missing candidate.
+	// The read is tagged with the request generation (C25): a response that
+	// resolves AFTER a newer Refresh or save read started is older than the
+	// in-flight request, and applying it would overwrite the queued/running
+	// state with a pre-refresh terminal — stranding outputIndexRefreshing
+	// true and leaving Refresh disabled. A read that FAILS while it owns the
+	// generation recovers the refresh state (D17): the generation guard must
+	// not discard a refresh's successful POST response and leave the flag
+	// stuck true with no poller.
+	$effect(() => {
+		if (!settings?.output_indexing_enabled || outputIndexSaved !== true) return;
+		let cancelled = false;
+		const gen = ++outputIndexRequestGen;
+		void get<OutputIndexStatus>('/output-index')
+			.then((status) => {
+				if (cancelled || gen !== outputIndexRequestGen) return;
+				if (!outputIndexRefreshing) outputIndexStatus = status;
+			})
+			.catch(() => {
+				// A failed read must not strand a refresh it superseded
+				// (D17): when this read owned the generation and a refresh
+				// POST is still in flight, recover the refresh state so the
+				// owner's response applies when it lands.
+				if (!cancelled && gen === outputIndexRequestGen && outputIndexRefreshOwned) {
+					outputIndexRefreshing = true;
+				}
+			});
+		return () => {
+			cancelled = true;
+		};
+	});
+
+	$effect(() => {
+		const status = outputIndexStatus;
+		if (!status || !['queued', 'running'].includes(status.status)) return;
+		let cancelled = false;
+		const generation = status.generation;
+		const tick = async () => {
+			while (!cancelled) {
+				await new Promise((resolve) => setTimeout(resolve, 1000));
+				if (cancelled) return;
+				try {
+					const current = await get<OutputIndexStatus>('/output-index');
+					if (cancelled) return;
+					if (current.generation >= generation) {
+						outputIndexStatus = current;
+						if (!['queued', 'running'].includes(current.status)) {
+							outputIndexRefreshing = false;
+							return;
+						}
+					}
+				} catch {
+					// Keep polling through a transient status-read failure.
+				}
+			}
+		};
+		void tick();
+		return () => {
+			cancelled = true;
+		};
+	});
+
 	async function refreshIndex() {
 		if (!settings || settings.indexing_enabled !== true) return;
 		indexRefreshError = null;
@@ -268,6 +359,102 @@
 		} catch (e) {
 			indexRefreshError = toCleanedError(e).message;
 		}
+	}
+
+	// Fetch the output-index coverage state and apply it only while this
+	// request is still the latest dispatched generation. The save-triggered
+	// read uses this: an older response (resolving after a newer Refresh or
+	// effect read) must not clobber the queued/running state the newer
+	// request owns, which would strand outputIndexRefreshing true and leave
+	// Refresh disabled (C25). A failed read while a refresh POST owns the
+	// state recovers the refresh flag (D17) instead of stranding it.
+	async function requestOutputIndexStatus() {
+		const gen = ++outputIndexRequestGen;
+		try {
+			const status = await get<OutputIndexStatus>('/output-index');
+			if (gen !== outputIndexRequestGen) return;
+			// A successful read applies the busy flag only for a terminal
+			// status (G2): an active (queued/running) response must not
+			// clear outputIndexRefreshing while a refresh owns it.
+			outputIndexStatus = status;
+			if (!['queued', 'running'].includes(status.status)) outputIndexRefreshing = false;
+		} catch {
+			// A failed read leaves the last known state; when a refresh POST
+			// owns the refreshing state, recover it so the owner's response
+			// applies when it lands (D17).
+			if (gen === outputIndexRequestGen && outputIndexRefreshOwned) {
+				outputIndexRefreshing = true;
+			}
+		}
+	}
+
+	async function refreshOutputIndex() {
+		if (!settings?.output_indexing_enabled || outputIndexSaved !== true) return;
+		outputIndexRefreshError = null;
+		outputIndexRefreshing = true;
+		// Tag the refresh FIRST: the POST bumps the server generation, so
+		// the guard must reject any status response dispatched before this
+		// click from applying over it. The refresh owns the refreshing state
+		// (D17) independently of the status-read generation: a status read
+		// that supersedes this dispatch and then fails must not strand the
+		// flag, and this owner's response always applies when it lands.
+		const gen = ++outputIndexRequestGen;
+		outputIndexRefreshOwned = true;
+		try {
+			const status = await post<OutputIndexStatus>('/output-index/refresh', {});
+			outputIndexRefreshOwned = false;
+			// G3: reconcile generations — an older POST response must not
+			// overwrite a newer status the page already applied. A status
+			// read dispatched after this POST (a newer generation) owns the
+			// state; this response only applies while it is still latest.
+			if (gen === outputIndexRequestGen && status) {
+				outputIndexStatus = status;
+				if (!['queued', 'running'].includes(status.status)) outputIndexRefreshing = false;
+			} else if (!status) {
+				outputIndexRefreshing = false;
+			}
+		} catch (error) {
+			outputIndexRefreshOwned = false;
+			outputIndexRefreshError = toCleanedError(error).message;
+			outputIndexRefreshing = false;
+		}
+	}
+
+	function outputIndexStatusLabel(): string {
+		const status = outputIndexStatus;
+		if (!settings?.output_indexing_enabled) return '';
+		if (!status) return 'Status is not available. Use Refresh now to check.';
+		if (status.status === 'queued') return 'Index queued. Starting soon.';
+		if (status.status === 'running') return 'Scanning output folders.';
+		const detail =
+			status.detail ||
+			status.roots.find((root) => root.status === status.status && root.detail)?.detail ||
+			status.roots.find((root) => root.status !== 'complete' && root.detail)?.detail ||
+			'';
+		if (status.status === 'failed') {
+			return detail ? `Last scan failed. ${detail} Refresh to retry.` : 'Last scan failed. Refresh to retry.';
+		}
+		if (status.status === 'incomplete') {
+			return detail
+				? `Last scan is incomplete. ${detail} Refresh to try again.`
+				: 'Last scan is incomplete. Refresh to try again.';
+		}
+		if (status.status === 'stale') {
+			return detail
+				? `${detail} Refresh to update the index.`
+				: 'The last complete scan is more than 24 hours old. Refresh to update the index.';
+		}
+		if (status.status === 'disabled') return 'Output indexing is off.';
+		const entries = status.roots.reduce((total, root) => total + root.entries, 0);
+		const runTimes = status.roots
+			.map((root) => root.last_run_at ?? '')
+			.filter(Boolean)
+			.sort();
+		const latest = runTimes[runTimes.length - 1];
+		const ago = latest ? relativeAgo(latest) : '';
+		return ago
+			? `${entries.toLocaleString()} audio files indexed. Last checked ${ago}.`
+			: `${entries.toLocaleString()} audio files indexed.`;
 	}
 
 	function indexStatusLabel(): string {
@@ -494,7 +681,15 @@
 		}
 		saving = true;
 		try {
-			const updated = await put<Settings>('/settings', settings);
+			// The echoed effective value (G4) lives in settings.output_indexing_enabled
+			// for display. Submit it ONLY when the operator toggled the checkbox:
+			// an unrelated save (e.g. a region-only change) under the pin would
+			// otherwise send output_indexing_enabled: true as an explicit change
+			// the backend persists (finding 4848470624).
+			const body: Settings = outputIndexToggled
+				? settings
+				: { ...settings, output_indexing_enabled: undefined };
+			const updated = await put<Settings>('/settings', body);
 			if (updated) {
 				if (updated.audiobookdb_api_key_set !== settings.audiobookdb_api_key_set ||
 					updated.audiobookdb_api_key_env_managed !== settings.audiobookdb_api_key_env_managed ||
@@ -528,6 +723,25 @@
 			}
 			// The server's response is the saved truth, not the draft.
 			indexingSaved = (updated ?? settings).indexing_enabled === true;
+			outputIndexSaved = (updated ?? settings).output_indexing_enabled === true;
+			// G4: reconcile the checkbox with the confirmed effective value.
+			// A DIRECTORIES_OUTPUT_INDEXING_ENABLED=true pin makes the server
+			// return output_indexing_enabled: true even when the draft
+			// submitted false; without this the checkbox still reads the false
+			// draft and the status controls disappear. The echoed true is a
+			// DISPLAY value only: save() strips it from the PUT body unless
+			// the operator toggled the checkbox (see outputIndexToggled), so
+			// an unrelated save cannot submit the pin's effective true as an
+			// explicit change the backend would persist.
+			settings.output_indexing_enabled = outputIndexSaved;
+			outputIndexToggled = false;
+			if (outputIndexSaved) {
+				// Under the request-generation guard (C25): this read can
+				// resolve after a newer Refresh started, and the guard
+				// rejects the stale response instead of clobbering the
+				// queued/running state the newer request owns.
+				void requestOutputIndexStatus();
+			}
 			const binary = (updated ?? settings).m4b_merge_binary;
 			// A swap is detectable only against the last SERVER-CONFIRMED
 			// binary: the draft was already mutated by the input before
@@ -1124,6 +1338,54 @@
 							</div>
 							{#if indexRefreshError}
 								<p class="settings-field-error" role="alert">{indexRefreshError}</p>
+							{/if}
+						{/if}
+					{/if}
+				</div>
+			</div>
+		</section>
+
+		<!-- Output media index -->
+		<section class="settings-section" aria-labelledby="settings-output-index">
+			<h2 class="settings-section__title" id="settings-output-index">Output media index</h2>
+			<div class="settings-grid">
+				<div class="settings-field col-span-2">
+					<label class="settings-checkbox-row" for="output_indexing_enabled">
+						<input
+							id="output_indexing_enabled"
+							type="checkbox"
+							checked={settings.output_indexing_enabled === true}
+							aria-describedby="output_indexing_enabled_desc"
+							onchange={(event) => {
+								if (!settings) return;
+								settings.output_indexing_enabled = event.currentTarget.checked;
+								outputIndexToggled = true;
+							}}
+						/>
+						<span>Index finished audio</span>
+					</label>
+					<p id="output_indexing_enabled_desc" class="settings-help">
+						Scans the output directory and saved profile folders so Queue can find possible existing
+						audiobooks before processing. It reads supported audio files only and never replaces or removes them.
+					</p>
+					{#if settings.output_indexing_enabled === true}
+						{#if outputIndexSaved === false}
+							<p class="settings-help">Enable takes effect after you save settings.</p>
+						{:else}
+							<div class="settings-index-status">
+								<span class="text-xs text-[var(--text-muted)]" role="status" aria-live="polite">{outputIndexStatusLabel()}</span>
+								<Button
+									variant="secondary"
+									class="shrink-0"
+									disabled={outputIndexRefreshing}
+									loading={outputIndexRefreshing}
+									onclick={refreshOutputIndex}
+								>
+									Refresh now
+								</Button>
+							</div>
+							{#if outputIndexRefreshError}
+								<p class="settings-field-error" role="alert">{outputIndexRefreshError}</p>
 							{/if}
 						{/if}
 					{/if}

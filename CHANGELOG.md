@@ -91,6 +91,17 @@ All notable changes to this project will be documented in this file. See [standa
   capability gate now also requires the engine to advertise the
   `{metadata_id}` token, and the pinned Docker image moves to m4b-merge
   v2.3.1, which carries the resolver-3 empty-segment fix (#511).
+- Existing-media review before processing: an opt-in output index scans
+  finished audio and records path identity, codec, bitrate, runtime, and
+  size. Queue and reprocess resolve the exact destination through the
+  engine before a job starts. When media already exists there, the operator
+  compares the incoming book with each candidate and chooses Replace, Keep
+  both, or Skip. Replace keeps the prior file in job-scoped recovery until
+  the new output is published and restores it if the run fails. Keep both
+  accepts a chosen folder and filename, and a stale or incomplete scan
+  cannot authorize removal. Queued jobs request BragiBooks processing
+  stamps when the engine advertises them, so the comparison can show how
+  a file was produced.
 
 ### Fixed
 
@@ -99,6 +110,12 @@ All notable changes to this project will be documented in this file. See [standa
   engine's documented `", "` join. `{author}` and `{narrator}` preview one
   person instead of the whole joined author/narrator list, while `{authors}`
   and `{narrators}` still preview the plural sample (#585).
+- Reprocessing a book now checks its computed destination before queueing.
+  When media already exists there, the book record shows the same Replace /
+  Keep both / Skip review as the queue, instead of starting a job that the
+  engine refuses with an overwrite error. Confirming Replace moves the prior
+  file into job-scoped recovery before the engine starts, and restores it if
+  the run fails.
 - The Settings save result now renders beside the Save button. A confirmed
   save shows "Settings saved." in green. A server failure shows "Settings not
   saved." in red, with the message and technical detail directly below the

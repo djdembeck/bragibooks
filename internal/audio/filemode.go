@@ -310,15 +310,38 @@ func openOutputParent(root *os.Root, rootPath, relative string, expected os.File
 	return parent, dir, resolved, nil
 }
 
-func fileIdentityFromRoot(root *os.Root, rootPath, relative string, parentInfo os.FileInfo) (fileID, bool, error) {
+func fileIdentityFromRoot(root *os.Root, rootPath, relative string, parentInfo os.FileInfo) (fileID, os.FileInfo, bool, error) {
 	parent, dir, _, err := openOutputParent(root, rootPath, relative, parentInfo)
 	if err != nil {
-		return fileID{}, false, err
+		return fileID{}, nil, false, err
 	}
 	defer parent.Close()
 	defer dir.Close()
-	id, ok := fileIdentityAt(dir, filepath.Base(relative))
-	return id, ok, nil
+	name := filepath.Base(relative)
+	// ONE observation for both the identity check and the evidence: open the
+	// entry through the anchored directory handle and read its identity from
+	// the OPENED descriptor (fstat — no second pathname lookup); the
+	// descriptor's own stat is the evidence, so both describe the same file
+	// object (finding 4849278887). When the open cannot complete (on Unix a
+	// published symlink, where O_NOFOLLOW refuses the link itself), the
+	// identity falls back to the anchored fstatat and the evidence stays
+	// UNSET — never a second observation of a possibly different entry.
+	if f, openErr := openReadFileAt(dir, name); openErr == nil {
+		id, idOK := fileIdentityOfHandle(f)
+		info, statErr := f.Stat()
+		_ = f.Close()
+		if idOK && statErr == nil {
+			return id, info, true, nil
+		}
+		if idOK {
+			return id, nil, true, nil
+		}
+	}
+	id, ok := fileIdentityAt(dir, name)
+	if !ok {
+		return id, nil, false, nil
+	}
+	return id, nil, ok, nil
 }
 
 func newFileModeTempName(root *os.Root, suffix string) (string, error) {

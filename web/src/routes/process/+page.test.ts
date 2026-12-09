@@ -2181,3 +2181,435 @@ describe('queue page bulk bar', () => {
 		);
 	});
 });
+
+describe('queue upgrade review', () => {
+	let target: HTMLElement;
+	let component: Record<string, any> | null;
+
+	function configureApi(
+		review: unknown,
+		selectedBookCount = 1,
+		queuedJobs: { id: string; book_id: number }[] = [{ id: 'job-upgrade', book_id: 1 }]
+	) {
+		const books = Array.from({ length: selectedBookCount }, (_, index) => ({
+			...bookFixture(index + 1),
+			title: index === 0 ? 'The Hunger Games' : `Book ${index + 1}`,
+			status: 'matched'
+		}));
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?status=matched')) return { books, total: books.length, page: 0, limit: 100 };
+			if (path.startsWith('/books?status=pending')) return { books: [], total: 0, page: 0, limit: 100 };
+			if (path.startsWith('/output-profiles')) return { profiles: [] };
+			if (path.startsWith('/directories?')) {
+				const folder = new URLSearchParams(path.split('?')[1]).get('path');
+				return { path: folder, entries: folder === '/output' ? [{ name: 'New editions', path: '/output/New editions', type: 'dir' }] : [] };
+			}
+			if (path.startsWith('/jobs/')) {
+				const id = path.split('/').pop() || 'job-upgrade';
+				const bookId = id.endsWith('-2') ? 2 : 1;
+				return { ...jobFixture(id, bookId, bookId, 'batch-upgrade'), status: 'queued', started_at: null, completed_at: null };
+			}
+			if (path.startsWith('/jobs')) return { jobs: [], batch: null };
+			if (path.startsWith('/books/')) return books[0];
+			return {};
+		});
+		postMock.mockResolvedValueOnce({ jobs: [], upgrade_review: review });
+		postMock.mockResolvedValueOnce({
+			jobs: queuedJobs,
+			batch_id: 'batch-upgrade',
+			output_dir: '/output',
+			output_scheme: '{title}'
+		});
+	}
+
+	async function beginReview(
+		review: unknown,
+		selectedBookCount = 1,
+		queuedJobs?: { id: string; book_id: number }[]
+	): Promise<HTMLDialogElement> {
+		configureApi(review, selectedBookCount, queuedJobs);
+		component = mount(ProcessPage, { target });
+		flushSync();
+		await vi.waitFor(() => expect(target.querySelector('.queue-check input')).not.toBeNull(), { timeout: 4000 });
+		for (const input of Array.from(target.querySelectorAll('.queue-check input')).slice(0, selectedBookCount)) {
+			(input as HTMLInputElement).click();
+		}
+		flushSync();
+		const start = Array.from(target.querySelectorAll('button')).find((button) => button.textContent?.includes('Start processing'));
+		expect(start).toBeDefined();
+		start!.click();
+		flushSync();
+		await vi.waitFor(() => expect(target.querySelector('dialog')?.open).toBe(true), { timeout: 4000 });
+		return target.querySelector('dialog') as HTMLDialogElement;
+	}
+
+	beforeEach(() => {
+		getMock.mockReset();
+		postMock.mockReset();
+		streamEventsMock.mockClear();
+		sseHandlers.clear();
+		sessionStorage.clear();
+		localStorage.clear();
+		component = null;
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		if (component) unmount(component);
+		target.remove();
+	});
+
+	it('confirms exact replacement and optional retirement before queueing', async () => {
+		const review = {
+			token: 'review-token',
+			queueable_book_ids: [1],
+			coverage: { complete: true, state: 'complete' },
+			books: [{
+				book_id: 1,
+				title: 'The Hunger Games',
+				source: { title: 'The Hunger Games', authors: ['Suzanne Collins'], narrators: ['Tatiana Maslany'], codec: 'AAC', audio_bitrate_bps: 64000, duration_seconds: 38100, size_bytes: 180000000, quality_partial: true },
+				destination_path: '/output/The Hunger Games.m4b',
+				candidates: [
+					{ id: 'exact-output', path: '/output/The Hunger Games.m4b', exact_destination: true, evidence: ['ASIN match'], title: 'The Hunger Games: Special Edition', authors: ['Suzanne Collins'], narrators: ['Tatiana Maslany'], codec: 'AAC', audio_bitrate_bps: 256000, duration_seconds: 38100, size_bytes: 720000000 },
+					{ id: 'separate-copy', path: '/output/legacy-copy.m4b', exact_destination: false, evidence: ['Title-only suggestion'], title: 'The Hunger Games', authors: ['Suzanne Collins'], codec: 'AAC', audio_bitrate_bps: 128000, duration_seconds: 38100, size_bytes: 360000000 }
+				]
+			}]
+		};
+		const dialog = await beginReview(review);
+		expect(dialog.textContent).toContain('Review possible audiobook upgrades');
+		const changes = dialog.querySelector('[aria-label="Audio changes"]');
+		const bitrateChart = changes?.querySelector('[aria-label="Bitrate"]');
+		const sizeChart = changes?.querySelector('[aria-label="File size"]');
+		expect(Array.from(bitrateChart!.querySelectorAll('dd'), (row) => row.textContent?.trim())).toEqual(['256.0 kb/s', '64.0 kb/s']);
+		expect(Array.from(sizeChart!.querySelectorAll('dd'), (row) => row.textContent?.trim())).toEqual(['720.0 MB', '180.0 MB']);
+		expect(sizeChart?.textContent).toContain('−540.0 MB');
+		expect(changes?.textContent).toContain('No change');
+		const fileDetails = Array.from(dialog.querySelectorAll('details')).find((details) => details.textContent?.includes('256.0 kb/s'))!;
+		expect(fileDetails.textContent).toContain('The Hunger Games: Special Edition');
+		expect(fileDetails.open).toBe(false);
+		fileDetails.open = true;
+		expect(fileDetails.textContent).toContain('Some audio details are incomplete');
+		const radios = dialog.querySelectorAll<HTMLInputElement>('input[type="radio"]');
+		const retire = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]');
+		const skip = Array.from(radios).find((radio) => radio.labels?.[0].textContent?.trim() === 'Skip processing')!;
+		expect(skip.checked).toBe(true);
+		expect(retire?.getAttribute('aria-label')).toContain('legacy-copy.m4b');
+		expect(retire?.disabled).toBe(true);
+		radios[0].click();
+		flushSync();
+		expect(radios[0].checked).toBe(true);
+		expect(retire?.disabled).toBe(false);
+		retire?.click();
+		flushSync();
+		expect(retire?.closest('label')?.textContent).toContain('Will remove after processing');
+		skip.click();
+		flushSync();
+		expect(retire?.checked).toBe(false);
+		expect(retire?.disabled).toBe(true);
+		radios[0].click();
+		flushSync();
+		retire?.click();
+		flushSync();
+		const queue = Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent?.includes('Queue 1 book'));
+		expect(queue).toBeDefined();
+		queue!.click();
+		flushSync();
+		await vi.waitFor(() => expect(postMock).toHaveBeenCalledTimes(2), { timeout: 4000 });
+		const submitted = postMock.mock.calls[1][1] as Record<string, any>;
+		expect(submitted.upgrade_review_token).toBe('review-token');
+		expect(submitted.upgrade_decisions).toEqual([{
+			book_id: 1,
+			queue: true,
+			replace_candidate_id: 'exact-output',
+			retire_candidate_ids: ['separate-copy']
+		}]);
+	});
+
+	it('keeps both files at an exact collision without replacing or retiring media', async () => {
+		const alternatePath = '/output/The Hunger Games (new).m4b';
+		const dialog = await beginReview({
+			token: 'keep-both-token',
+			queueable_book_ids: [1],
+			coverage: { complete: true, state: 'complete' },
+			books: [{
+				book_id: 1,
+				title: 'The Hunger Games',
+				source: { title: 'The Hunger Games' },
+				destination_path: '/output/The Hunger Games.m4b',
+				keep_both_destination_path: alternatePath,
+				candidates: [
+					{ id: 'exact', path: '/output/The Hunger Games.m4b', exact_destination: true, evidence: ['ASIN match'] },
+					{ id: 'other', path: '/output/legacy.m4b', exact_destination: false, evidence: ['ASIN match'] }
+				]
+			}]
+		});
+		const options = Array.from(dialog.querySelectorAll<HTMLInputElement>('input[type="radio"]'));
+		const option = (name: string) => options.find((radio) => radio.labels?.[0].textContent?.trim() === name)!;
+		const removal = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+		option('Replace file').click();
+		flushSync();
+		removal.click();
+		flushSync();
+		expect(removal.checked).toBe(true);
+		option('Keep both').click();
+		flushSync();
+		const nameDialog = Array.from(target.querySelectorAll('dialog')).find((item) => item !== dialog)!;
+		expect(nameDialog.open).toBe(true);
+		Array.from(nameDialog.querySelectorAll('button')).find((button) => button.textContent?.trim() === 'Cancel')!.click();
+		flushSync();
+		expect(option('Replace file').checked).toBe(true);
+		expect(removal.checked).toBe(true);
+
+		option('Keep both').click();
+		flushSync();
+		const nameInput = nameDialog.querySelector('input')!;
+		expect(nameInput.value).toBe('The Hunger Games (new).m4b');
+		const changeName = (name: string) => {
+			nameInput.value = name;
+			nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+			flushSync();
+		};
+		const save = nameDialog.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+		changeName('  ');
+		expect(save.disabled).toBe(true);
+		changeName('The Hunger Games.m4b');
+		expect(save.disabled).toBe(true);
+		changeName('../Elsewhere.m4b');
+		expect(save.disabled).toBe(true);
+		changeName('The Hunger Games.m4b');
+		Array.from(nameDialog.querySelectorAll('button')).find((button) => button.textContent?.trim() === 'Browse')!.click();
+		flushSync();
+		const picker = Array.from(target.querySelectorAll('dialog')).find((item) => item.textContent?.includes('Choose output folder'))!;
+		const pick = (label: string) => Array.from(picker.querySelectorAll('button')).find((button) => button.textContent?.trim().includes(label));
+		await vi.waitFor(() => expect(pick('New editions')).toBeDefined());
+		pick('New editions')!.click();
+		flushSync();
+		await vi.waitFor(() => expect(getMock).toHaveBeenCalledWith('/directories?path=%2Foutput%2FNew%20editions'));
+		pick('Select this folder')!.click();
+		flushSync();
+		expect(nameInput.value).toBe('The Hunger Games.m4b');
+		expect(save.disabled).toBe(false);
+		save.click();
+		flushSync();
+		expect(nameDialog.open).toBe(false);
+		expect(removal.checked).toBe(false);
+		expect(removal.disabled).toBe(true);
+		const comparison = dialog.querySelector('details')!;
+		comparison.open = true;
+		expect(comparison.textContent).toContain('/output/New editions/The Hunger Games.m4b');
+		Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent?.trim() === 'Queue 1 book')!.click();
+		flushSync();
+		await vi.waitFor(() => expect(postMock).toHaveBeenCalledTimes(2), { timeout: 4000 });
+		expect(postMock.mock.calls[1][1].upgrade_decisions).toEqual([
+			{ book_id: 1, queue: true, keep_both: true, keep_both_name: 'The Hunger Games.m4b', keep_both_directory: '/output/New editions', retire_candidate_ids: [] }
+		]);
+	});
+
+	it('does not allow retiring suggestions when the output scan is incomplete', async () => {
+		const review = {
+			token: 'incomplete-token',
+			queueable_book_ids: [1],
+			coverage: { complete: false, state: 'partial', message: 'One output folder could not be scanned.' },
+			books: [{
+				book_id: 1,
+				title: 'The Hunger Games',
+				source: { title: 'The Hunger Games', authors: ['Suzanne Collins'] },
+				destination_path: '/output/The Hunger Games.m4b',
+				candidates: [{ id: 'suggestion', path: '/output/possible-copy.m4b', exact_destination: false, evidence: ['Title-only suggestion'], title: 'The Hunger Games', authors: ['Suzanne Collins'] }]
+			}]
+		};
+		const dialog = await beginReview(review);
+		expect(dialog.textContent).toContain('The output scan is incomplete.');
+		expect(dialog.querySelector('[aria-label="Audio changes"]')?.textContent).toContain('Not recorded');
+		expect(dialog.textContent).toContain('Optional file removal (1)');
+		expect(dialog.textContent).toContain('possible-copy.m4b');
+		const choiceNames = Array.from(dialog.querySelectorAll<HTMLInputElement>('input[type="radio"]'), (radio) => radio.labels?.[0].textContent?.trim());
+		expect(choiceNames).toEqual(['Process new file', 'Skip processing']);
+		const bitrate = Array.from(dialog.querySelectorAll('.metric-table tbody tr')).find((row) => row.querySelector('th')?.textContent === 'Bitrate');
+		expect(bitrate?.querySelector('td')?.textContent).toBe('Not recorded');
+		expect(bitrate?.querySelector('td:nth-of-type(2)')?.textContent).toContain('Not comparable');
+		const retire = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]');
+		expect(retire?.disabled).toBe(true);
+		const queue = Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent?.includes('Queue 1 book'));
+		expect(queue).toBeDefined();
+		queue!.click();
+		flushSync();
+		await vi.waitFor(() => expect(postMock).toHaveBeenCalledTimes(2), { timeout: 4000 });
+		const submitted = postMock.mock.calls[1][1] as Record<string, any>;
+		expect(submitted.upgrade_decisions).toEqual([{ book_id: 1, queue: true, retire_candidate_ids: [] }]);
+	});
+
+	it('can skip a separate-path match without skipping the rest of the batch', async () => {
+		const dialog = await beginReview({
+			token: 'separate-match-token',
+			queueable_book_ids: [1, 2],
+			coverage: { complete: true, state: 'complete' },
+			books: [{
+				book_id: 1,
+				title: 'Catching Fire',
+				source: { title: 'Catching Fire' },
+				destination_path: '/output/Catching Fire.m4b',
+				candidates: [{ id: 'separate', path: '/output/Catching Fire: Collector Edition.m4b', exact_destination: false, evidence: ['Title/narrator suggestion'] }]
+			}]
+		}, 2, [{ id: 'job-upgrade-2', book_id: 2 }]);
+		const choices = Array.from(dialog.querySelectorAll<HTMLInputElement>('input[type="radio"]'));
+		expect(choices.find((radio) => radio.checked)?.labels?.[0].textContent?.trim()).toBe('Process new file');
+		choices.find((radio) => radio.labels?.[0].textContent?.trim() === 'Skip processing')!.click();
+		flushSync();
+		expect(dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')?.disabled).toBe(true);
+		Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent?.trim() === 'Queue 1 book')!.click();
+		flushSync();
+		await vi.waitFor(() => expect(postMock).toHaveBeenCalledTimes(2), { timeout: 4000 });
+		expect(postMock.mock.calls[1][1].upgrade_decisions).toEqual([{ book_id: 1, queue: false, retire_candidate_ids: [] }]);
+	});
+
+	it('counts only queueable books when source-less selections are in the batch', async () => {
+		const review = {
+			token: 'source-less-token',
+			queueable_book_ids: [1, 2],
+			coverage: { complete: true, state: 'complete' },
+			books: [1, 2].map((bookId) => ({
+				book_id: bookId,
+				title: `Book ${bookId}`,
+				source: { title: `Book ${bookId}` },
+				destination_path: `/output/Book ${bookId}.m4b`,
+				candidates: [{ id: `exact-${bookId}`, path: `/output/Book ${bookId}.m4b`, exact_destination: true, evidence: ['ASIN match'], title: `Book ${bookId}` }]
+			}))
+		};
+		const dialog = await beginReview(review, 3, [{ id: 'job-upgrade-2', book_id: 2 }]);
+		const replaceSecond = Array.from(dialog.querySelectorAll<HTMLInputElement>('fieldset[aria-label="Processing choice for Book 2"] input')).find(
+			(radio) => radio.labels?.[0].textContent?.trim() === 'Replace file'
+		)!;
+		replaceSecond.click();
+		flushSync();
+		const queue = Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent?.includes('Queue 1 book'));
+		expect(queue).toBeDefined();
+		expect(Array.from(dialog.querySelectorAll('button')).some((button) => button.textContent?.includes('Queue 2 books'))).toBe(false);
+		queue!.click();
+		flushSync();
+		await vi.waitFor(() => expect(postMock).toHaveBeenCalledTimes(2), { timeout: 4000 });
+		const submitted = postMock.mock.calls[1][1] as Record<string, any>;
+		expect(submitted.upgrade_decisions).toHaveLength(2);
+		expect(submitted.upgrade_decisions).toEqual(expect.arrayContaining([
+			expect.objectContaining({ book_id: 1, queue: false, retire_candidate_ids: [] }),
+			expect.objectContaining({ book_id: 2, queue: true, replace_candidate_id: 'exact-2', retire_candidate_ids: [] })
+		]));
+	});
+
+	it('shows codec, bitrate, precise runtime, and file size for both editions', async () => {
+		const review = {
+			token: 'metrics-token',
+			queueable_book_ids: [1],
+			coverage: { complete: true, state: 'complete' },
+			books: [{
+				book_id: 1,
+				title: 'The Hunger Games',
+				source: { title: 'The Hunger Games', authors: ['Suzanne Collins'], narrators: ['Tatiana Maslany'], codec: 'aac', audio_bitrate_bps: 125600, duration_seconds: 38134.060, size_bytes: 605496400 },
+				destination_path: '/output/The Hunger Games.m4b',
+				candidates: [{ id: 'special-edition', path: '/output/special-edition.m4b', exact_destination: false, evidence: ['Title/author suggestion'], title: 'The Hunger Games: Special Edition', authors: ['Suzanne Collins'], narrators: ['Tatiana Maslany'], codec: 'aac', audio_bitrate_bps: 62800, duration_seconds: 38133.714, size_bytes: 305982915 }]
+			}]
+		};
+		const dialog = await beginReview(review);
+		const changes = dialog.querySelector('[aria-label="Audio changes"]');
+		expect(changes?.querySelector('[aria-label="File size"]')?.textContent).toContain('+299.5 MB');
+		expect(changes?.textContent).toContain('+0.3s');
+		const table = dialog.querySelector<HTMLTableElement>('.metric-table')!;
+		const pairedTitle = table.querySelector('.comparison-identity tr');
+		expect(Array.from(pairedTitle!.querySelectorAll('td'), (cell) => cell.textContent)).toEqual([
+			'The Hunger Games: Special Edition', 'The Hunger Games'
+		]);
+		expect(Array.from(table.querySelectorAll('tbody:last-child code'), (path) => path.textContent)).toEqual([
+			'/output/special-edition.m4b', '/output/The Hunger Games.m4b'
+		]);
+		const rows = Array.from(table.querySelectorAll('.comparison-audio tr'), (row) => [
+			row.querySelector('th')?.textContent,
+			row.querySelector('td')?.textContent,
+			row.querySelector('td:nth-of-type(2) > span:first-child')?.textContent,
+			row.querySelector('td:nth-of-type(2) > span:last-child')?.textContent?.replace(/^Change:\s*/, '')
+		]);
+		expect(rows).toEqual([
+			['Codec', 'aac', 'aac', 'Same codec'],
+			['Bitrate', '62.8 kb/s', '125.6 kb/s', '+62.8 kb/s'],
+			['Runtime', '10h 35m 33.7s', '10h 35m 34.1s', '+0.3s'],
+			['File size', '306.0 MB', '605.5 MB', '+299.5 MB']
+		]);
+	});
+
+	it('compares recorded processing history without guessing for unstamped files', async () => {
+		const dialog = await beginReview({
+			token: 'processing-history',
+			queueable_book_ids: [1, 2],
+			coverage: { complete: true, state: 'complete' },
+			books: [{
+				book_id: 1, title: 'Stamped book', destination_path: '/output/stamped.m4b', source: {},
+				candidates: [{ id: 'stamped', path: '/output/stamped.m4b', exact_destination: true, evidence: [],
+					processing_evidence: { bragibooks: true, audio_action: 'transcode' } }]
+			}, {
+				book_id: 2, title: 'Copied book', destination_path: '/output/copied.m4b',
+				source: { processing_evidence: { audio_action: 'stream_copy' } },
+				candidates: [{ id: 'copy', path: '/output/copied.m4b', exact_destination: true, evidence: [] }]
+			}]
+		});
+		for (const summary of dialog.querySelectorAll('summary')) {
+			if (summary.textContent === 'Full comparison') summary.click();
+		}
+		const rows = [...dialog.querySelectorAll('tr')].filter((row) => row.querySelector('th')?.getAttribute('aria-label') === 'Processing history');
+		const first = rows[0].querySelectorAll('td');
+		expect(first[0].textContent).toContain('Audio re-encoded');
+		expect(first[0].textContent).toContain('Processed by BragiBooks');
+		expect(first[1].textContent?.trim()).toBe('Not recorded');
+		const second = rows[1].querySelectorAll('td');
+		expect(second[0].textContent?.trim()).toBe('Not recorded');
+		expect(second[1].textContent?.trim()).toBe('Audio copied');
+	});
+
+	it('confirms a skip when every reviewed book is skipped', async () => {
+		const review = {
+			token: 'skip-token',
+			queueable_book_ids: [1],
+			coverage: { complete: true, state: 'complete' },
+			books: [{
+				book_id: 1,
+				title: 'The Hunger Games',
+				source: { title: 'The Hunger Games' },
+				destination_path: '/output/The Hunger Games.m4b',
+				candidates: [{ id: 'exact-output', path: '/output/The Hunger Games.m4b', exact_destination: true, evidence: ['ASIN match'], title: 'The Hunger Games', authors: ['Suzanne Collins'] }]
+			}]
+		};
+		const dialog = await beginReview(review, 1, []);
+		const confirm = Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent?.includes('Confirm skips'));
+		expect(confirm).toBeDefined();
+		expect((confirm as HTMLButtonElement).disabled).toBe(false);
+		confirm!.click();
+		flushSync();
+		await vi.waitFor(() => expect(postMock).toHaveBeenCalledTimes(2), { timeout: 4000 });
+		const submitted = postMock.mock.calls[1][1] as Record<string, any>;
+		expect(submitted.upgrade_decisions).toEqual([{ book_id: 1, queue: false, retire_candidate_ids: [] }]);
+		await vi.waitFor(() => expect(target.querySelector('dialog')).toBeNull(), { timeout: 4000 });
+	});
+
+	it('queues candidate-free books when every reviewed book is skipped', async () => {
+		const review = {
+			token: 'mixed-skip-token',
+			queueable_book_ids: [1, 2],
+			coverage: { complete: true, state: 'complete' },
+			books: [{
+				book_id: 1,
+				title: 'The Hunger Games',
+				source: { title: 'The Hunger Games' },
+				destination_path: '/output/The Hunger Games.m4b',
+				candidates: [{ id: 'exact-output', path: '/output/The Hunger Games.m4b', exact_destination: true, evidence: ['ASIN match'], title: 'The Hunger Games', authors: ['Suzanne Collins'] }]
+			}]
+		};
+		const dialog = await beginReview(review, 2, [{ id: 'job-upgrade-2', book_id: 2 }]);
+		const queue = Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent?.includes('Queue 1 book'));
+		expect(queue).toBeDefined();
+		expect((queue as HTMLButtonElement).disabled).toBe(false);
+		queue!.click();
+		flushSync();
+		await vi.waitFor(() => expect(postMock).toHaveBeenCalledTimes(2), { timeout: 4000 });
+		const submitted = postMock.mock.calls[1][1] as Record<string, any>;
+		expect(submitted.upgrade_decisions).toEqual([{ book_id: 1, queue: false, retire_candidate_ids: [] }]);
+	});
+});

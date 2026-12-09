@@ -2,6 +2,7 @@ package audio
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -970,6 +971,39 @@ func TestFoldProbeTagsResolvesCollisionsDeterministically(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSourceMetadataLegacySnapshotWithoutQualityFields(t *testing.T) {
+	var snapshot SourceMetadata
+	legacy := `{"schema":2,"files_total":1,"files_probed":1,"files":[{"file":"legacy.m4b","duration_seconds":12.5}]}`
+	if err := json.Unmarshal([]byte(legacy), &snapshot); err != nil {
+		t.Fatalf("unmarshal legacy snapshot: %v", err)
+	}
+	if !snapshot.Complete() {
+		t.Fatalf("legacy snapshot without quality fields is incomplete: %+v", snapshot)
+	}
+	file := snapshot.Files[0]
+	if file.SizeBytes != 0 || file.Codec != "" || file.AudioBitrateBPS != 0 {
+		t.Fatalf("legacy quality fields = size %d, codec %q, bitrate %d; want unavailable values", file.SizeBytes, file.Codec, file.AudioBitrateBPS)
+	}
+}
+
+func TestExtractSourceMetadataIncludesOptionalAudioQuality(t *testing.T) {
+	respDir := t.TempDir()
+	ffprobe := stubFFprobe(t, respDir, filepath.Join(t.TempDir(), "probe.log"))
+	srcPath := filepath.Join(t.TempDir(), "quality.m4b")
+	if err := os.WriteFile(srcPath, []byte("audio"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeProbeResponse(t, respDir, "quality", `{"format":{"duration":"12.5","tags":{"title":"Quality"}},"streams":[{"codec_type":"audio","codec_name":"aac","bit_rate":"125588","tags":{}}]}`)
+
+	snap := runExtraction(t, ffprobe, srcPath)
+	if !snap.Complete() {
+		t.Fatalf("snapshot incomplete: %+v", snap)
+	}
+	if got := snap.Files[0]; got.Codec != "aac" || got.AudioBitrateBPS != 125588 || got.DurationSeconds != 12.5 || got.SizeBytes != int64(len("audio")) {
+		t.Fatalf("quality = codec %q, bitrate %d, duration %v, size %d; want aac, 125588, 12.5, 5", got.Codec, got.AudioBitrateBPS, got.DurationSeconds, got.SizeBytes)
 	}
 }
 

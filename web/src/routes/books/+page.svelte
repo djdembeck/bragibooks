@@ -4,6 +4,8 @@
 	import { page as pageStore } from '$app/state';
 	import type { BooksListResponse, BookWithPeople, JobsListResponse, OutputProfile, OutputProfilesResponse, ProcessingResponse } from '#lib/types.js';
 	import { PageHeader, StatusBadge, Skeleton, EmptyState, Alert, ErrorDetail, Button, CoverArt, OutputProfileSelector, RemoveBooksDialog, Modal } from '#lib/components/index.js';
+	import UpgradeReviewModal from '../process/UpgradeReviewModal.svelte';
+	import type { ComponentProps } from 'svelte';
 	import { formatRuntime } from '#lib/types.js';
 	import { delayedLoad, type DelayedLoadState } from '#lib/delayedLoad.svelte.js';
 	import { toCleanedError, type CleanedAdbError } from '#lib/adbError.js';
@@ -95,6 +97,83 @@
 	let profilesError = $state<string | null>(null);
 	// null = "Global settings"; set only when the user picks a saved profile.
 	let selectedProfileId = $state<number | null>(null);
+
+	// Existing-media review for a bulk requeue: a collision response carries
+	// the review instead of jobs, so the batch must open the same Replace /
+	// Keep both / Skip dialog the queue page uses (C09).
+	type UpgradeReviewModel = NonNullable<ComponentProps<typeof UpgradeReviewModal>['review']>;
+	type UpgradeReviewDecision = NonNullable<ComponentProps<typeof UpgradeReviewModal>['decisions']>[number];
+	let upgradeReviewOpen = $state(false);
+	let upgradeReview = $state<UpgradeReviewModel | null>(null);
+	let upgradeReviewDecisions = $state<UpgradeReviewDecision[]>([]);
+	let upgradeReviewRequest = $state<{ payload: Record<string, unknown> } | null>(null);
+	let upgradeReviewError = $state<string | null>(null);
+	const upgradeReviewUnreviewedCount = $derived.by(() => {
+		if (!upgradeReview) return 0;
+		const reviewed = new Set(upgradeReview.books.map((entry) => entry.book_id));
+		return upgradeReview.queueable_book_ids.filter((id) => !reviewed.has(id)).length;
+	});
+
+	function openUpgradeReview(review: UpgradeReviewModel, payload: Record<string, unknown>, error: string | null = null) {
+		upgradeReview = review;
+		upgradeReviewRequest = { payload };
+		upgradeReviewDecisions = review.books.map((entry) => ({
+			book_id: entry.book_id,
+			queue: !entry.candidates.some((candidate) => candidate.exact_destination),
+			retire_candidate_ids: []
+		}));
+		upgradeReviewError = error;
+		upgradeReviewOpen = true;
+	}
+
+	function clearUpgradeReview() {
+		upgradeReviewOpen = false;
+		upgradeReview = null;
+		upgradeReviewRequest = null;
+		upgradeReviewDecisions = [];
+		upgradeReviewError = null;
+	}
+
+	// The modal's Cancel: closing without queuing discards the review token,
+	// so the batch is simply not queued (bulkRequeue can re-run it).
+	function cancelUpgradeReview() {
+		clearUpgradeReview();
+	}
+
+	async function confirmUpgradeReview(decisions: UpgradeReviewDecision[]) {
+		const request = upgradeReviewRequest;
+		const review = upgradeReview;
+		if (!request || !review) return;
+		// Keep the modal busy for the whole confirmation POST so Cancel stays
+		// disabled while the server commits the batch, matching the record
+		// page's pattern (N04). bulkRequeue's finally clears bulkActing before
+		// this runs, so the busy state must be set here for the POST duration.
+		bulkActing = 'requeue';
+		upgradeReviewError = null;
+		try {
+			const response = await post<ProcessingResponse & { upgrade_review?: UpgradeReviewModel }>('/process', {
+				...request.payload,
+				upgrade_review_token: review.token,
+				upgrade_decisions: decisions
+			});
+			if (response.upgrade_review) {
+				openUpgradeReview(
+					response.upgrade_review,
+					request.payload,
+					'Existing media changed during review. Check the updated details before continuing.'
+				);
+				return;
+			}
+			recordQueuedJobs(response.jobs.map((job) => job.id));
+			clearUpgradeReview();
+			selectedProfileId = null;
+			await goto('/process');
+		} catch (e) {
+			upgradeReviewError = toCleanedError(e).message;
+		} finally {
+			bulkActing = null;
+		}
+	}
 
 	async function loadProfiles() {
 		// Independent of the catalog load: a profile-list failure must not
@@ -356,7 +435,14 @@
 				src_dirs: books.map((b) => b.src_path),
 			};
 			if (profileId !== null) payload.output_profile_id = profileId;
-			const response = await post<ProcessingResponse>('/process', payload);
+			const response = await post<ProcessingResponse & { upgrade_review?: UpgradeReviewModel }>('/process', payload);
+			// With indexing enabled a collision returns the review instead
+			// of jobs: open it instead of dropping the token and navigating
+			// away (C09).
+			if (response.upgrade_review) {
+				openUpgradeReview(response.upgrade_review, payload);
+				return;
+			}
 			// This tab session queued the batch: the queue page's banner
 			// may announce its result once the run finishes.
 			recordQueuedJobs(response.jobs.map((job) => job.id));
@@ -1139,6 +1225,18 @@
 		</div>
 	{/snippet}
 </Modal>
+
+<!-- ── Existing-media review (bulk requeue collision) ───────── -->
+<UpgradeReviewModal
+	bind:open={upgradeReviewOpen}
+	review={upgradeReview}
+	bind:decisions={upgradeReviewDecisions}
+	busy={bulkActing === 'requeue'}
+	error={upgradeReviewError}
+	unreviewedCount={upgradeReviewUnreviewedCount}
+	onConfirm={confirmUpgradeReview}
+	onCancel={cancelUpgradeReview}
+/>
 
 <!-- ── Catalog list ──────────────────────────────────────────── -->
 {#if response && !dl.showSkeleton}

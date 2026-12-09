@@ -1,6 +1,6 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AudiobookDBQuotaResult, IndexState, IndexStatus, InvalidOutputProfile, OutputProfile, Settings } from '#lib/types.js';
+import type { AudiobookDBQuotaResult, IndexState, IndexStatus, InvalidOutputProfile, OutputIndexStatus, OutputProfile, Settings } from '#lib/types.js';
 // vi.mock hoists above these, so the factory can name them directly.
 import RefreshButtonStub from './RefreshButtonStub.svelte';
 
@@ -90,6 +90,7 @@ function settingsFixture(): Settings {
 		output_scheme: '{author}/{title}',
 		region: 'us',
 		indexing_enabled: true,
+		output_indexing_enabled: false,
 		file_mode: 'copy',
 		audiobookdb_api_key_set: false,
 		audiobookdb_api_key_env_managed: false,
@@ -108,6 +109,23 @@ function indexState(status: IndexState['status'], generation: number): IndexStat
 			detail: '',
 			generation
 		}
+	};
+}
+
+function outputIndexStatus(status: OutputIndexStatus['status'], generation: number): OutputIndexStatus {
+	return {
+		enabled: true,
+		status,
+		generation,
+		roots: [
+			{
+				root: '/out',
+				status,
+				entries: 7,
+				last_run_at: '2026-11-30T00:00:00Z',
+				generation
+			}
+		]
 	};
 }
 
@@ -277,6 +295,67 @@ describe('settings index in-flight poll', () => {
 		expect(target.textContent).toContain('Last index was interrupted');
 		expect(target.textContent).toContain('Use Refresh to finish');
 		expect(target.textContent).not.toContain('Not indexed yet');
+	});
+});
+
+describe('settings output media index', () => {
+	let target: HTMLElement;
+	let component: Record<string, any>;
+
+	beforeEach(() => {
+		vi.useFakeTimers();
+		getMock.mockReset();
+		postMock.mockReset();
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings')
+				return { ...settingsFixture(), indexing_enabled: false, output_indexing_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/output-index') return outputIndexStatus('complete', 3);
+			return {};
+		});
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		unmount(component);
+		target.remove();
+		vi.useRealTimers();
+	});
+
+	async function mountPage() {
+		component = mount(SettingsPage, { target });
+		flushSync();
+		await vi.advanceTimersByTimeAsync(250);
+	}
+
+	it('shows complete output-index coverage and queues a manual refresh', async () => {
+		await mountPage();
+		const section = target.querySelector<HTMLElement>('[aria-labelledby="settings-output-index"]');
+		if (!section) throw new Error('output media index section not rendered');
+		expect(section.textContent).toContain('7 audio files indexed');
+		expect(section.textContent).toContain('Refresh now');
+
+		postMock.mockResolvedValue(outputIndexStatus('queued', 4));
+		const refresh = section.querySelector<HTMLButtonElement>('button');
+		if (!refresh) throw new Error('output index Refresh now button not rendered');
+		refresh.click();
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+
+		expect(postMock).toHaveBeenCalledWith('/output-index/refresh', {});
+		expect(section.textContent).toContain('Index queued. Starting soon.');
+		expect(refresh.disabled).toBe(true);
+	});
+
+	it('does not read output index status when the preference is off', async () => {
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return settingsFixture();
+			if (path === '/output-profiles') return { profiles: [] };
+			return {};
+		});
+		await mountPage();
+		expect(getMock.mock.calls.some((call) => call[0] === '/output-index')).toBe(false);
 	});
 });
 

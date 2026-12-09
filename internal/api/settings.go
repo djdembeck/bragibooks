@@ -76,6 +76,7 @@ func (h *Handler) GetSettings(w http.ResponseWriter, r *http.Request) {
 		"audiobookdb_api_key_id_changed": keyChanged,
 		"api_endpoint_enabled":           cfg.Server.APIEndpoint.Enabled,
 		"indexing_enabled":               cfg.Directories.IndexingEnabled,
+		"output_indexing_enabled":        cfg.Directories.OutputIndexingEnabled,
 		"api_endpoint_env_managed":       h.svc.Config.APIEndpointEnvManaged(),
 		"bragibooks_version":             version.Version,
 		"m4b_merge_version":              h.svc.Processor.ReadVersion(),
@@ -205,6 +206,14 @@ func (h *Handler) persistAPIEndpointState(w http.ResponseWriter, enabled bool, k
 		writeError(w, http.StatusInternalServerError, ferr.Error())
 		return false
 	}
+	// F1: the external-API state flow is a full-row write that never
+	// changes output_indexing_enabled, so the output-indexing pin freeze
+	// always applies here — the re-asserted live true must not ride into
+	// the durable row.
+	if ferr := h.freezePinnedOutputIndexing(&snap); ferr != nil {
+		writeError(w, http.StatusInternalServerError, ferr.Error())
+		return false
+	}
 	snap.Server.APIEndpoint = config.APIEndpointConfig{
 		Enabled:   enabled,
 		KeyDigest: keyDigest,
@@ -240,6 +249,11 @@ func (h *Handler) persistAPIEndpointState(w http.ResponseWriter, enabled bool, k
 		}
 		if ferr := h.freezePinnedCoverResolution(&rbSnap); ferr != nil {
 			log.Printf("Warning: external API state file save failed and DB rollback also failed (cover-resolution pin freeze: %v; file error: %v)", ferr, err)
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("save external API state: %v", err))
+			return false
+		}
+		if ferr := h.freezePinnedOutputIndexing(&rbSnap); ferr != nil {
+			log.Printf("Warning: external API state file save failed and DB rollback also failed (output-indexing pin freeze: %v; file error: %v)", ferr, err)
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf("save external API state: %v", err))
 			return false
 		}
@@ -318,16 +332,17 @@ func (h *Handler) RegenerateAPIEndpoint(w http.ResponseWriter, r *http.Request) 
 
 // UpdateSettingsRequest is the JSON body accepted by PUT /api/settings.
 type UpdateSettingsRequest struct {
-	AudiobookdbAPIKey  *string `json:"audiobookdb_api_key"`
-	AudiobookdbBaseURL *string `json:"audiobookdb_base_url"`
-	M4bMergeBinary     *string `json:"m4b_merge_binary"`
-	InputDir           *string `json:"input_dir"`
-	OutputDir          *string `json:"output_dir"`
-	CompletedDir       *string `json:"completed_dir"`
-	NumCPUs            *int    `json:"num_cpus"`
-	OutputScheme       *string `json:"output_scheme"`
-	Region             *string `json:"region"`
-	IndexingEnabled    *bool   `json:"indexing_enabled"`
+	AudiobookdbAPIKey     *string `json:"audiobookdb_api_key"`
+	AudiobookdbBaseURL    *string `json:"audiobookdb_base_url"`
+	M4bMergeBinary        *string `json:"m4b_merge_binary"`
+	InputDir              *string `json:"input_dir"`
+	OutputDir             *string `json:"output_dir"`
+	CompletedDir          *string `json:"completed_dir"`
+	NumCPUs               *int    `json:"num_cpus"`
+	OutputScheme          *string `json:"output_scheme"`
+	Region                *string `json:"region"`
+	IndexingEnabled       *bool   `json:"indexing_enabled"`
+	OutputIndexingEnabled *bool   `json:"output_indexing_enabled"`
 	// MetadataFields is the per-field embedded-metadata write selection
 	// (#518): a present array (possibly empty = write nothing) is the
 	// explicit selection; an ABSENT field leaves the saved selection
@@ -557,6 +572,18 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, ferr.Error())
 		return
 	}
+	// F1: keep the output-indexing pin out of an UNRELATED save. When the
+	// exact DIRECTORIES_OUTPUT_INDEXING_ENABLED=true pin is set and this
+	// request does NOT explicitly change output_indexing_enabled, restore
+	// the saved preference so the re-asserted live true does not ride into
+	// the durable row (it would leak into saved settings once the operator
+	// removes the pin and restarts). An explicit change is applied below.
+	if req.OutputIndexingEnabled == nil {
+		if ferr := h.freezePinnedOutputIndexing(&snap); ferr != nil {
+			writeError(w, http.StatusInternalServerError, ferr.Error())
+			return
+		}
+	}
 	// Token-vocabulary validation for this request's output scheme runs
 	// HERE, under the lock: the lock-free precheck above covered only the
 	// engine-independent structure, and only the in-lock comparison
@@ -699,6 +726,28 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		snap.Directories.IndexingEnabled = *req.IndexingEnabled
 		changed["directories"] = mergeChangedMap(changed, "directories", "indexing_enabled", *req.IndexingEnabled)
 	}
+	if req.OutputIndexingEnabled != nil {
+		snap.Directories.OutputIndexingEnabled = *req.OutputIndexingEnabled
+		changed["directories"] = mergeChangedMap(changed, "directories", "output_indexing_enabled", *req.OutputIndexingEnabled)
+	}
+	// The rollback must restore the PREVIOUS DURABLE value, not the live
+	// config's effective value: prev carries the re-asserted
+	// DIRECTORIES_OUTPUT_INDEXING_ENABLED pin (the live config is exactly
+	// the contaminated copy). With a stored false and the pin set, a
+	// rollback built from prev would write the pin's true into the DB.
+	// Capture the durable value from the settings row under the settings
+	// lock, BEFORE the DB write.
+	var prevOutputIndexing bool
+	{
+		var stored int
+		if err := h.svc.DB.QueryRow(
+			`SELECT COALESCE(output_indexing_enabled, 0) FROM settings WHERE id = 1`,
+		).Scan(&stored); err != nil && err != sql.ErrNoRows {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("read saved output-indexing preference: %v", err))
+			return
+		}
+		prevOutputIndexing = stored != 0
+	}
 	if req.MetadataFields != nil {
 		// Store the normalized (trimmed, de-duplicated) list; nil would
 		// mean "reset to default" but a present array always yields a
@@ -749,8 +798,23 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 				log.Printf("Warning: settings file save failed and DB rollback also failed (file-mode pin freeze: %v)", ferr)
 			} else if ferr := h.freezePinnedCoverResolution(&rbSnap); ferr != nil {
 				log.Printf("Warning: settings file save failed and DB rollback also failed (cover-resolution pin freeze: %v)", ferr)
-			} else if rbErr := h.saveSettingsToDB(&rbSnap); rbErr != nil {
-				log.Printf("Warning: settings file save failed and DB rollback also failed: %v", rbErr)
+			} else if req.OutputIndexingEnabled == nil {
+				if ferr := h.freezePinnedOutputIndexing(&rbSnap); ferr != nil {
+					log.Printf("Warning: settings file save failed and DB rollback also failed (output-indexing pin freeze: %v)", ferr)
+				} else if rbErr := h.saveSettingsToDB(&rbSnap); rbErr != nil {
+					log.Printf("Warning: settings file save failed and DB rollback also failed: %v", rbErr)
+				}
+			} else {
+				// An explicit output_indexing_enabled change: the request's
+				// own value was applied to the row above, so the rollback
+				// must restore the PREVIOUS DURABLE value (captured before
+				// the write), not the live config's effective value — the
+				// effective value carries the re-asserted pin and would
+				// write the pin's value into the DB.
+				rbSnap.Directories.OutputIndexingEnabled = prevOutputIndexing
+				if rbErr := h.saveSettingsToDB(&rbSnap); rbErr != nil {
+					log.Printf("Warning: settings file save failed and DB rollback also failed: %v", rbErr)
+				}
 			}
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf("save config: %v", err))
 			return
@@ -783,6 +847,7 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	config.ReassertMetadataPins(&live)
 	config.ReassertFileModePin(&live)
 	config.ReassertCoverResolutionPin(&live)
+	config.ReassertOutputIndexingPin(&live)
 	h.svc.Config.Store(&live)
 	for _, k := range changedDottedKeys(changed) {
 		h.svc.Config.AddYAMLKeys(k)
@@ -841,6 +906,24 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if h.svc.OutputIndexSvc != nil {
+		// The trigger must read the EFFECTIVE live flag, not the submitted
+		// snapshot value: a DIRECTORIES_OUTPUT_INDEXING_ENABLED=true pin
+		// re-asserts output indexing on the live config above even when this
+		// save submits output_indexing_enabled:false. Comparing against the
+		// snapshot would read the pin-restored root move as "indexing off"
+		// and skip the rescan, leaving the index stale on the new root.
+		// An unpinned request that disables indexing still reads false here
+		// (the pin is absent), so it schedules nothing, unchanged.
+		effective := live.Directories.OutputIndexingEnabled
+		enabledOn := !prev.Directories.OutputIndexingEnabled && effective
+		rootMoved := effective &&
+			canonicalRoot(prev.Directories.OutputDir) != canonicalRoot(live.Directories.OutputDir)
+		if enabledOn || rootMoved {
+			h.svc.OutputIndexSvc.RequestScan()
+		}
+	}
+
 	// Re-snapshot the m4b-merge version and pair its result with the live
 	// binary in the response: a second read here could observe the value
 	// stored by an overlapping update.
@@ -857,6 +940,7 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		// status row appears only once the preference is saved) reads the
 		// saved truth from this response, matching GET's shape.
 		"indexing_enabled":                live.Directories.IndexingEnabled,
+		"output_indexing_enabled":         live.Directories.OutputIndexingEnabled,
 		"input_dir":                       live.Directories.InputDir,
 		"output_dir":                      live.Directories.OutputDir,
 		"completed_dir":                   live.Directories.CompletedDir,
@@ -981,6 +1065,35 @@ func (h *Handler) freezePinnedCoverResolution(snap *config.Config) error {
 		stored = audio.CoverResolutionOriginal
 	}
 	snap.Processing.CoverResolution = normalizedCoverResolution(stored)
+	return nil
+}
+
+// freezePinnedOutputIndexing restores the saved output-indexing preference
+// when the exact DIRECTORIES_OUTPUT_INDEXING_ENABLED=true pin force-enables
+// it, mirroring freezePinnedCoverResolution (F1): a full-row write must not
+// let the re-asserted pin ride into the durable row. The leak this prevents:
+// a saved preference of false, YAML that omits the key, and the pin set —
+// a PUT that only changes an unrelated field (e.g. region) would otherwise
+// copy the live re-asserted true into the full settings row; after the
+// operator removes the pin and restarts, that saved true leaks into the
+// settings as if it were a user selection. Only an EXPLICIT output_indexing_enabled
+// change in the request (handled by the caller before this freeze) may
+// override the saved preference.
+func (h *Handler) freezePinnedOutputIndexing(snap *config.Config) error {
+	if !h.svc.Config.OutputIndexingEnvManaged() {
+		return nil
+	}
+	var stored int
+	err := h.svc.DB.QueryRow(
+		`SELECT COALESCE(output_indexing_enabled, 0) FROM settings WHERE id = 1`,
+	).Scan(&stored)
+	if err != nil && err != sql.ErrNoRows {
+		return fmt.Errorf("cannot save while DIRECTORIES_OUTPUT_INDEXING_ENABLED is set: the saved output-indexing preference is unreadable: %w", err)
+	}
+	if err == sql.ErrNoRows {
+		stored = 0
+	}
+	snap.Directories.OutputIndexingEnabled = stored != 0
 	return nil
 }
 
@@ -1269,17 +1382,12 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 	if cfg.Directories.IndexingEnabled {
 		indexingEnabled = 1
 	}
-	// The whole row is replaced, so every column NOT written by this
-	// config must be carried through: the legacy-token one-shot marker
-	// (schema v6) — dropping it to 0 would let the startup migration
-	// re-seed the digest after a user later disabled the API (finding:
-	// legacy token cutover) — and indexing_enabled, whose DEFAULT 0
-	// would silently disable the index on the next settings save
-	// (finding: settings writers reset indexing_enabled).
-	// The write selection (#518) round-trips as a JSON array; the EMPTY
-	// string means "not set" (default all-supported-available) — the same
-	// nil-vs-explicit distinction the Go config uses, so the column's
-	// NOT NULL DEFAULT '' matches the zero config value.
+	outputIndexingEnabled := 0
+	if cfg.Directories.OutputIndexingEnabled {
+		outputIndexingEnabled = 1
+	}
+	// settings update must preserve: the legacy-token one-shot marker, both
+	// independent index opt-ins, and metadata/write-policy selections.
 	metadataFieldsCol := ""
 	if cfg.Processing.MetadataFields != nil {
 		if b, err := json.Marshal(*cfg.Processing.MetadataFields); err == nil {
@@ -1331,8 +1439,8 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 		apiKey = storedAPIKey
 	}
 	_, err := h.svc.DB.Exec(`
-		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, metadata_fields, metadata_chapters, metadata_upstream_only, metadata_extra_atoms, file_mode, cover_resolution, updated_at)
-		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, output_indexing_enabled, metadata_fields, metadata_chapters, metadata_upstream_only, metadata_extra_atoms, file_mode, cover_resolution, updated_at)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
 	`,
 		apiKey,
 		cfg.APIKey.BaseURL,
@@ -1347,6 +1455,7 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 		cfg.Server.APIEndpoint.KeyDigest,
 		legacyMigrated,
 		indexingEnabled,
+		outputIndexingEnabled,
 		metadataFieldsCol,
 		metadataChaptersCol,
 		metadataUpstreamOnlyCol,

@@ -388,6 +388,33 @@ func TestLoadYAMLIndexingEnabledPrecedence(t *testing.T) {
 	}
 }
 
+// TestLoadYAMLOutputIndexingEnabledPrecedence keeps the output-media index
+// opt-in independent and on-only: only an exact "true" env value can
+// override its YAML or default value.
+func TestLoadYAMLOutputIndexingEnabledPrecedence(t *testing.T) {
+	tests := []struct {
+		name string
+		seed string
+		env  string
+		want bool
+	}{
+		{"yaml-enabled", "directories:\n  output_indexing_enabled: true\n", "", true},
+		{"yaml-disabled", "directories:\n  output_indexing_enabled: false\n", "", false},
+		{"exact-env-enables", "directories:\n  output_indexing_enabled: false\n", "true", true},
+		{"non-exact-env-keeps-yaml", "directories:\n  output_indexing_enabled: true\n", "false", true},
+		{"default-off", "", "on", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("DIRECTORIES_OUTPUT_INDEXING_ENABLED", tc.env)
+			m, _ := newTestManager(t, tc.seed)
+			if got := m.Config().Directories.OutputIndexingEnabled; got != tc.want {
+				t.Fatalf("OutputIndexingEnabled = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestMetadataFieldsEmptyListSurvivesFileReload pins the #518 none-selected
 // distinction across the YAML round trip: an explicit empty list in the file
 // (the operator's "write nothing" selection) must reload as a non-nil empty

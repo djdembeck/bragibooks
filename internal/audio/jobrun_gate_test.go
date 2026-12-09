@@ -2,6 +2,7 @@ package audio
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -31,6 +32,10 @@ if "--version" in sys.argv:
     print("m4b-merge 2.3.1")
     sys.exit(0)
 if "--capabilities" in sys.argv:
+    override = os.environ.get("BRAGI_TEST_CAPABILITIES_JSON")
+    if override:
+        print(override)
+        sys.exit(0)
     print(json.dumps({"schema_version": 1, "resolver_version": "` + resolverVersion + `",
         "default_path_format": "{author}/{title}",
         "path_tokens": [{"name": "metadata_id", "value": "m", "example": "M"},
@@ -56,6 +61,10 @@ if record:
         f.write(" ".join(sys.argv[1:]))
 with open(job) as f:
     jf = json.load(f)
+record_job = os.environ.get("BRAGI_TEST_JOB")
+if record_job:
+    with open(record_job, "w") as f:
+        json.dump(jf, f)
 root = jf["output_root"]
 rel = "Author/Title.m4b"
 os.makedirs(os.path.join(root, "Author"), exist_ok=True)
@@ -113,6 +122,105 @@ func jobFileForRunTest() JobFile {
 		OutputRoot:    "/tmp/unused", // overridden by opts.OutputRoot
 		PathFormat:    "{author}/{title}",
 		Policies:      AllSupportedWritePolicyFor(SuppliedMetadata{Title: "Title", Authors: []string{"Author"}}),
+	}
+}
+
+func TestRunJobRequestsSupportedProcessingStamps(t *testing.T) {
+	baseCaps := `{"schema_version":1,"resolver_version":"3","default_path_format":"{author}/{title}",` +
+		`"path_tokens":[{"name":"metadata_id","value":"m","example":"M"},{"name":"book_id","value":"b","example":"B"},{"name":"authors","value":"a","example":"A"},{"name":"narrators","value":"n","example":"N"},{"name":"asin","value":"s","example":"S"},{"name":"release_id","value":"r","example":"R"},{"name":"title","value":"t","example":"T"}],` +
+		`"field_policies":{"values":["write","preserve","clear"],"scalar_fields":["title","subtitle","authors","narrators","series","description","genres","year","publisher"]},` +
+		`"cover_policies":{"constraint":"str","variants":["write_url","preserve","clear"]},` +
+		`"chapter_policies":{"constraint":"str","variants":["write","preserve","clear"]},` +
+		`"extra_atom_policies":{"constraint":"str","variants":["preserve","clear"]}`
+
+	tests := []struct {
+		name       string
+		capability string
+		fileMode   string
+		inputs     []string
+		srcReal    bool
+		wantEngine bool
+		wantCustom bool
+		wantPreset bool
+	}{
+		{name: "legacy report omits all new fields"},
+		{name: "custom stamps and engine stamp", capability: `,"engine_stamp":true,"custom_stamps":true,"processing_stamps":["bragibooks_v1"]`, wantEngine: true, wantCustom: true},
+		{name: "engine stamp without custom capability", capability: `,"engine_stamp":true`, wantEngine: true},
+		{name: "custom stamp without engine capability", capability: `,"custom_stamps":true`, wantCustom: true},
+		{name: "preset fallback without custom capability", capability: `,"processing_stamps":["bragibooks_v1"]`, wantPreset: true},
+		{name: "native source replacement still sends stamps", capability: `,"engine_stamp":true,"custom_stamps":true`, fileMode: "hardlink", srcReal: true, wantEngine: true, wantCustom: true},
+		{name: "non-native file-mode fallback retains stamps", capability: `,"engine_stamp":true,"custom_stamps":true`, fileMode: "hardlink", wantEngine: true, wantCustom: true, inputs: []string{"/tmp/a.mp3"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("BRAGI_TEST_CAPABILITIES_JSON", "")
+			dir := t.TempDir()
+			bin := writeJobProtocolBinary(t, dir, "3")
+			if tt.capability != "" {
+				caps := baseCaps + tt.capability + `}`
+				t.Setenv("BRAGI_TEST_CAPABILITIES_JSON", caps)
+			}
+			proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info", tt.fileMode)
+			envelope := filepath.Join(dir, "job.json")
+			t.Setenv("BRAGI_TEST_JOB", envelope)
+			jf := jobFileForRunTest()
+			if tt.inputs != nil {
+				jf.Inputs = tt.inputs
+			}
+			sourceRoots := []string{}
+			if tt.srcReal {
+				// A real, capturable single native-copy input under an
+				// authorized root. The file mode is expected to replace the
+				// engine output with the source bytes, but the stamps are
+				// still requested in the job file: a replacement that falls
+				// back keeps the engine output WITH its stamps (C10).
+				srcDir := t.TempDir()
+				src := filepath.Join(srcDir, "a.m4b")
+				if err := os.WriteFile(src, []byte("source-bytes"), 0o644); err != nil {
+					t.Fatalf("write source: %v", err)
+				}
+				jf.Inputs = []string{src}
+				sourceRoots = []string{srcDir}
+			}
+			root := t.TempDir()
+			jf.OutputRoot = root
+			if _, err := proc.RunJob(context.Background(), "stamps", jf, JobRunOptions{
+				OutputRoot:  root,
+				Identity:    EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+				SourceRoots: sourceRoots,
+			}); err != nil {
+				t.Fatalf("RunJob: %v", err)
+			}
+			data, err := os.ReadFile(envelope)
+			if err != nil {
+				t.Fatalf("read captured job envelope: %v", err)
+			}
+			var got map[string]json.RawMessage
+			if err := json.Unmarshal(data, &got); err != nil {
+				t.Fatalf("decode captured job envelope: %v", err)
+			}
+			for field, want := range map[string]bool{"engine_stamp": tt.wantEngine, "custom_stamps": tt.wantCustom, "processing_stamp": tt.wantPreset} {
+				_, present := got[field]
+				if present != want {
+					t.Errorf("job field %q present = %v, want %v", field, present, want)
+				}
+			}
+			if tt.wantCustom {
+				var stamps []CustomStamp
+				if err := json.Unmarshal(got["custom_stamps"], &stamps); err != nil {
+					t.Fatalf("decode custom stamps: %v", err)
+				}
+				if len(stamps) != 1 || stamps[0] != (CustomStamp{Namespace: "com.bragibooks", Name: "BRAGIBOOKS_CALLER", Value: "BragiBooks"}) {
+					t.Errorf("custom_stamps = %#v, want BragiBooks caller stamp", stamps)
+				}
+			}
+			if tt.wantPreset && string(got["processing_stamp"]) != `"bragibooks_v1"` {
+				t.Errorf("processing_stamp = %s, want \"bragibooks_v1\"", got["processing_stamp"])
+			}
+			if jf.EngineStamp || len(jf.CustomStamps) != 0 || jf.ProcessingStamp != "" {
+				t.Error("RunJob mutated the caller's queued job input")
+			}
+		})
 	}
 }
 

@@ -1,5 +1,7 @@
 <script lang="ts">
+	import type { ComponentProps } from 'svelte';
 	import { get, post, put, del, streamEvents } from '#lib/api.js';
+	import UpgradeReviewModal from './UpgradeReviewModal.svelte';
 	import type { BatchAggregate, BookWithPeople, BooksListResponse, ProcessingResponse, ProcessingJob, JobsListResponse, OutputProfile, OutputProfilesResponse } from '#lib/types.js';
 	import { Button, Alert, ErrorDetail, Skeleton, EmptyState, StatusBadge, CoverArt, OutputProfileSelector, JobActionLabel, RemoveBooksDialog } from '#lib/components/index.js';
 	import { delayedLoad, type DelayedLoadState } from '#lib/delayedLoad.svelte.js';
@@ -11,6 +13,11 @@
 	import { summarizeLegacyRun, summarizeRun, type BatchSummary, type LegacyJob } from '#lib/jobBatch.js';
 	import { recordQueuedJobs, runQueuedThisSession } from '#lib/queueSession.js';
 	import { CheckCircle, Clock, ArrowRight, FileText, X, Undo2, Trash } from '@lucide/svelte';
+
+	type UpgradeReviewModel = NonNullable<ComponentProps<typeof UpgradeReviewModal>['review']>;
+	type UpgradeReviewDecision = NonNullable<ComponentProps<typeof UpgradeReviewModal>['decisions']>[number];
+	type QueuePayload = { book_ids: number[]; src_dirs: string[]; output_profile_id?: number };
+	type QueueResponse = ProcessingResponse & { upgrade_review?: UpgradeReviewModel };
 
 	interface JobItem {
 		id: string;
@@ -63,6 +70,16 @@
 	let profilesError = $state<string | null>(null);
 	// null = "Global settings"; set only when the user picks a saved profile.
 	let selectedProfileId = $state<number | null>(null);
+	let upgradeReviewOpen = $state(false);
+	let upgradeReview = $state<UpgradeReviewModel | null>(null);
+	let upgradeReviewDecisions = $state<UpgradeReviewDecision[]>([]);
+	let upgradeReviewRequest = $state<{ payload: QueuePayload; selected: BookWithPeople[] } | null>(null);
+	let upgradeReviewError = $state<string | null>(null);
+	const upgradeReviewUnreviewedCount = $derived.by(() => {
+		if (!upgradeReview) return 0;
+		const reviewedBookIds = new Set(upgradeReview.books.map((book) => book.book_id));
+		return upgradeReview.queueable_book_ids.filter((bookId) => !reviewedBookIds.has(bookId)).length;
+	});
 	let selectAllControl = $state<HTMLInputElement>();
 
 	// Per-row actions on the ready list. "Unqueue" bounces a book back to
@@ -833,54 +850,130 @@
 		starting || unqueueingId !== null || bulkUnqueueing || removing
 	);
 
+	function openUpgradeReview(
+		review: UpgradeReviewModel,
+		payload: QueuePayload,
+		selected: BookWithPeople[],
+		error: string | null = null
+	) {
+		upgradeReview = review;
+		upgradeReviewRequest = { payload, selected };
+		upgradeReviewDecisions = review.books.map((book) => ({
+			book_id: book.book_id,
+			queue: !book.candidates.some((candidate) => candidate.exact_destination),
+			retire_candidate_ids: []
+		}));
+		upgradeReviewError = error;
+		upgradeReviewOpen = true;
+	}
+
+	function clearUpgradeReview() {
+		upgradeReviewOpen = false;
+		upgradeReview = null;
+		upgradeReviewRequest = null;
+		upgradeReviewDecisions = [];
+		upgradeReviewError = null;
+	}
+
+	$effect(() => {
+		if (!upgradeReviewOpen && upgradeReview) clearUpgradeReview();
+	});
+
+	async function acceptQueuedJobs(response: ProcessingResponse, selected: BookWithPeople[]) {
+		// This session queued these jobs: the completion banner may
+		// announce their run after a reload or a navigation away.
+		recordQueuedJobs(response.jobs.map((job) => job.id));
+		for (const job of response.jobs) {
+			const selectedBook = selected.find((book) => book.id === job.book_id);
+			const item = $state<JobItem>({
+				id: job.id,
+				bookId: job.book_id,
+				bookTitle: selectedBook?.title,
+				coverUrl: selectedBook?.cover_image_url,
+				authorNames: selectedBook ? authorLabel(selectedBook) : undefined,
+				status: 'queued',
+				action: 'merge',
+				detail: null,
+				output: '',
+				outputOffset: null,
+				outputFile: null,
+				error: null,
+				startedAt: null,
+				completedAt: null,
+				createdAt: null,
+				queueOrder: ++queueSequence,
+				batchId: response.batch_id ?? null,
+				cancelRequested: false,
+				outputDir: job.output_dir ?? response.output_dir,
+				outputScheme: job.output_scheme ?? response.output_scheme,
+			});
+			jobs = [item, ...jobs];
+			connectSSE(item);
+			void pollJob(item);
+		}
+		// The previous run's terminal aggregate must not keep its
+		// "Batch complete" banner up for the new run: the new batch
+		// owns the banner, and its own terminal rows will re-fetch
+		// the aggregate via refreshAfterTerminal.
+		batchAggregate = null;
+		selectedIds = new Set();
+		selectedProfileId = null; // Batch queued with this choice; back to Global settings.
+		await loadBooks();
+	}
+
+	async function confirmUpgradeReview(decisions: UpgradeReviewDecision[]) {
+		const request = upgradeReviewRequest;
+		const review = upgradeReview;
+		if (!request || !review || starting) return;
+		starting = true;
+		upgradeReviewError = null;
+		try {
+			const response = await post<QueueResponse>('/process', {
+				...request.payload,
+				upgrade_review_token: review.token,
+				upgrade_decisions: decisions,
+			});
+			if (response.upgrade_review) {
+				openUpgradeReview(
+					response.upgrade_review,
+					request.payload,
+					request.selected,
+					'Existing media changed during review. Check the updated details before continuing.'
+				);
+				return;
+			}
+			// Same cleanup as the immediate queue path: a queued batch
+			// supersedes a failed row action (its targets may be inside the
+			// batch, and a queued job rejects a re-PUT), so the stale Retry
+			// must not point at them.
+			rowActionError = null;
+			rowErrorTargets = [];
+			rowErrorAction = 'unqueue';
+			await acceptQueuedJobs(response, request.selected);
+			clearUpgradeReview();
+		} catch (e) {
+			upgradeReviewError = toCleanedError(e).message;
+		} finally {
+			starting = false;
+		}
+	}
+
 	async function start() {
 		if (selectedReadyCount === 0 || queueBusy) return;
 		starting = true;
 		dl.setError(null);
 		try {
 			const selected = matchedBooks.filter((b) => selectedIds.has(b.id));
-			const payload: { book_ids: number[]; src_dirs: string[]; output_profile_id?: number } = {
+			const payload: QueuePayload = {
 				book_ids: selected.map((b) => b.id),
 				src_dirs: selected.map((b) => b.src_path),
 			};
 			if (selectedProfileId !== null) payload.output_profile_id = selectedProfileId;
-			const response = await post<ProcessingResponse>('/process', payload);
-			// This session queued these jobs: the completion banner may
-			// announce their run after a reload or a navigation away.
-			recordQueuedJobs(response.jobs.map((job) => job.id));
-			for (const job of response.jobs) {
-				const selectedBook = selected.find((book) => book.id === job.book_id);
-				const item = $state<JobItem>({
-					id: job.id,
-					bookId: job.book_id,
-					bookTitle: selectedBook?.title,
-					coverUrl: selectedBook?.cover_image_url,
-					authorNames: selectedBook ? authorLabel(selectedBook) : undefined,
-					status: 'queued',
-					action: 'merge',
-					detail: null,
-					output: '',
-					outputOffset: null,
-					outputFile: null,
-					error: null,
-					startedAt: null,
-					completedAt: null,
-					createdAt: null,
-					queueOrder: ++queueSequence,
-					batchId: response.batch_id ?? null,
-					cancelRequested: false,
-					outputDir: response.output_dir,
-					outputScheme: response.output_scheme,
-				});
-				jobs = [item, ...jobs];
-				connectSSE(item);
-				void pollJob(item);
+			const response = await post<QueueResponse>('/process', payload);
+			if (response.upgrade_review) {
+				openUpgradeReview(response.upgrade_review, payload, selected);
+				return;
 			}
-			// The previous run's terminal aggregate must not keep its
-			// "Batch complete" banner up for the new run: the new batch
-			// owns the banner, and its own terminal rows will re-fetch
-			// the aggregate via refreshAfterTerminal.
-			batchAggregate = null;
 			// A queued batch supersedes a failed row action: its targets may
 			// be inside the batch (queued jobs reject a re-PUT), so a stale
 			// error must not linger with its Retry pointing at them. Clear
@@ -888,9 +981,7 @@
 			rowActionError = null;
 			rowErrorTargets = [];
 			rowErrorAction = 'unqueue';
-			selectedIds = new Set();
-			selectedProfileId = null; // Batch queued with this choice; back to Global settings.
-			await loadBooks();
+			await acceptQueuedJobs(response, selected);
 		} catch (e) {
 			dl.setError(toCleanedError(e));
 		} finally {
@@ -1471,6 +1562,17 @@
 	error={removeDialogOpen && rowErrorAction === 'remove' ? rowActionError?.message : null}
 	note="To restore a removed book, re-import its source and match its metadata again."
 	onconfirm={confirmRemove}
+/>
+
+<UpgradeReviewModal
+	bind:open={upgradeReviewOpen}
+	review={upgradeReview}
+	bind:decisions={upgradeReviewDecisions}
+	busy={starting}
+	error={upgradeReviewError}
+	unreviewedCount={upgradeReviewUnreviewedCount}
+	onConfirm={confirmUpgradeReview}
+	onCancel={clearUpgradeReview}
 />
 
 {#snippet batchActions()}

@@ -176,6 +176,10 @@ func ValidateRelativePathStructure(template string) error {
 // accepted that the new one rejects must refuse the save, not start failing
 // jobs at run time.
 func ValidatePathFormatForRegistry(template string, reg map[string]struct{}) error {
+	return validatePathFormat(template, reg, true)
+}
+
+func validatePathFormat(template string, reg map[string]struct{}, requireToken bool) error {
 	// E0: brace-delimited tokens the engine does not know are rejected by
 	// the engine's parser (PathResolutionError::UnknownToken), so a stored
 	// format containing one must fail validation HERE, before save — the
@@ -239,6 +243,10 @@ func ValidatePathFormatForRegistry(template string, reg map[string]struct{}) err
 		}
 	}
 
+	if !requireToken {
+		return nil
+	}
+
 	// E4: at least one placeholder from the engine's substitution token
 	// set. Tokens only exist in the exact "{key}" spelling, so a raw scan
 	// is equivalent to scanning parsed parts.
@@ -250,88 +258,16 @@ func ValidatePathFormatForRegistry(template string, reg map[string]struct{}) err
 	return fmt.Errorf("format must include at least one placeholder such as {title}")
 }
 
-// ValidatePathFormat checks a m4b-merge -p template against the
-// Linux+Windows character union (output roots are commonly foreign-OS
-// mounts). Mirrors the web scheme rules so live UI feedback and saved
-// 400s agree.
+// ValidatePathFormat checks a configured template with the live token registry.
 func ValidatePathFormat(template string) error {
-	// One registry snapshot for the whole validation: a concurrent binary
-	// re-point republishes the registry atomically, and mixing snapshots
-	// between the E0 scan and the parse would make the two disagree.
-	reg := pathTokenSet()
-	// E0: brace-delimited tokens the engine does not know are rejected by the
-	// engine's parser (PathResolutionError::UnknownToken), so a stored format
-	// containing one must fail validation HERE, before save — the legacy
-	// literal pass-through applied only to an UNCLOSED brace, which a closing
-	// brace is not. An engine-version capability gap (registry empty) is not
-	// a user typo: the boot gate already refused to start in that state.
-	if len(reg) > 0 {
-		for i := 0; i < len(template); i++ {
-			if template[i] != '{' {
-				continue
-			}
-			if end := strings.IndexByte(template[i+1:], '}'); end >= 0 {
-				name := template[i+1 : i+1+end]
-				if !isPathFormatToken(reg, name) {
-					return fmt.Errorf("path format contains unsupported token {%s}", name)
-				}
-				i += end
-			}
-		}
-	}
+	return validatePathFormat(template, pathTokenSet(), true)
+}
 
-	segs := parsePathFormatFor(template, reg)
-
-	plainSegs := make([]string, 0, len(segs))
-	anyElement := false
-	for _, s := range segs {
-		trimmed := strings.TrimSpace(s.text)
-		if trimmed != "" || s.hasToken {
-			anyElement = true
-		}
-		if !s.hasToken && trimmed != "" {
-			plainSegs = append(plainSegs, trimmed)
-		}
+// ValidateRelativeOutputOverride permits a literal, engine-previewed filename
+// in a single job without loosening validation of saved naming templates.
+func ValidateRelativeOutputOverride(format string) error {
+	if err := ValidateRelativePathStructure(format); err != nil {
+		return err
 	}
-	// E1: no path elements after trimming.
-	if !anyElement {
-		return fmt.Errorf("format produces no path elements")
-	}
-
-	// E2: forbidden characters in literal text (first offender wins).
-	for _, s := range segs {
-		for _, c := range s.text {
-			if c < 0x20 || c == 0x7f {
-				return fmt.Errorf("path text cannot contain U+%04X", c)
-			}
-			if strings.ContainsRune(pathFormatIllegalChars, c) {
-				return fmt.Errorf("path text cannot contain %q", string(c))
-			}
-		}
-	}
-
-	// E3: reserved Windows device name as a static (token-free) segment.
-	// plainSegs entries are already trimmed, so the base name matches the
-	// client's trimmed rule (parity: a "con .txt" segment is reserved on
-	// both sides).
-	for _, seg := range plainSegs {
-		base := seg
-		if dot := strings.IndexByte(seg, '.'); dot >= 0 {
-			base = strings.TrimSpace(seg[:dot])
-		}
-		if _, ok := pathFormatReservedNames[strings.ToLower(base)]; ok {
-			return fmt.Errorf("segment %q is a reserved device name on Windows", strings.ToLower(base))
-		}
-	}
-
-	// E4: at least one placeholder from the engine's substitution token
-	// set. Tokens only exist in the exact "{key}" spelling, so a raw scan
-	// is equivalent to scanning parsed parts. (The engine's set is
-	// capability-driven; it no longer includes the legacy {asin} token.)
-	for t := range reg {
-		if strings.Contains(template, "{"+t+"}") {
-			return nil
-		}
-	}
-	return fmt.Errorf("format must include at least one placeholder such as {title}")
+	return validatePathFormat(format, pathTokenSet(), false)
 }

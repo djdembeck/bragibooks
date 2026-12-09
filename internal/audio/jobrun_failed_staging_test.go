@@ -248,7 +248,7 @@ func TestRunJobCancelledFailurePreservesStaging(t *testing.T) {
 			Groups:          []mGroup{{Group: "main", Outcome: "failed"}},
 		},
 		JobRunOptions{Identity: EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"}},
-		canonicalRoot, outputRoot, 4242, true, map[string]bool{}, true, "", nil, "", true,
+		canonicalRoot, outputRoot, 4242, true, map[string]bool{}, true, "", nil, "", true, false,
 	)
 	if runErr == nil {
 		t.Fatal("finishJobRun = nil error; want the failure outcome")

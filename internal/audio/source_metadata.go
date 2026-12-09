@@ -72,7 +72,12 @@ type SourceField struct {
 type SourceFile struct {
 	File            string  `json:"file"` // basename
 	DurationSeconds float64 `json:"duration_seconds"`
+	SizeBytes       int64   `json:"size_bytes,omitempty"`
 	Error           string  `json:"error,omitempty"`
+	// Optional measurements are additive: older snapshots without them
+	// remain valid and consumers can render the values as unavailable.
+	Codec           string `json:"codec,omitempty"`
+	AudioBitrateBPS int64  `json:"audio_bitrate_bps,omitempty"`
 }
 
 // SourceFileTags is one probed file's scope-aware normalized tag map
@@ -475,18 +480,27 @@ func probeFiles(ctx context.Context, ffprobe string, paths, probePaths []string,
 			probedErrs++
 			continue
 		}
-		snap.FilesProbed++
 		var fd *os.File
 		if len(probeFds) == len(paths) {
 			fd = probeFds[i]
 		}
-		tags, duration, probeErr := probeOne(ctx, ffprobe, probePath, fd)
+		if fd != nil {
+			if info, err := fd.Stat(); err == nil {
+				snap.Files[len(snap.Files)-1].SizeBytes = info.Size()
+			}
+		} else if info, err := os.Stat(path); err == nil {
+			snap.Files[len(snap.Files)-1].SizeBytes = info.Size()
+		}
+		snap.FilesProbed++
+		tags, duration, quality, probeErr := probeOne(ctx, ffprobe, probePath, fd)
 		if probeErr != "" {
 			snap.Files[len(snap.Files)-1].Error = probeErr
 			probedErrs++
 			continue
 		}
 		snap.Files[len(snap.Files)-1].DurationSeconds = duration
+		snap.Files[len(snap.Files)-1].Codec = quality.Codec
+		snap.Files[len(snap.Files)-1].AudioBitrateBPS = quality.AudioBitrateBPS
 		snap.DurationSeconds += duration
 
 		// Retention cap: stop adding raw entries, keep merged values.
@@ -554,16 +568,28 @@ func addValue(merged map[string][]string, seen map[string]map[string]bool, trunc
 	merged[field] = append(merged[field], value)
 }
 
+// probeQuality contains optional measurements from the first audio stream.
+// A missing or invalid ffprobe field stays at its zero value and is not an
+// extraction failure.
+type probeQuality struct {
+	Codec           string
+	AudioBitrateBPS int64
+}
+
+type probeStream struct {
+	CodecType string            `json:"codec_type"`
+	CodecName string            `json:"codec_name"`
+	BitRate   string            `json:"bit_rate"`
+	Tags      map[string]string `json:"tags"`
+}
+
 // probeOne runs a single bounded ffprobe and returns the scope-aware
-// normalized tag map (format tags overlaid by the first audio stream's
-// tags, case-folded with stream scope winning same-lowercase-key
-// collisions — the same map mergeDoc projects from), the parsed
-// duration, and an error message ("" on success). f is the verified
-// open descriptor for path (nil: probe by name); on darwin/BSD it is
-// handed to the child via cmd.ExtraFiles so the child probes
-// /dev/fd/3, the inherited descriptor, instead of reopening the
-// mutable name.
-func probeOne(ctx context.Context, ffprobe, path string, f *os.File) (map[string]string, float64, string) {
+// normalized tag map, parsed duration, optional audio quality, and an error
+// message ("" on success). f is the verified open descriptor for path
+// (nil: probe by name); on darwin/BSD it is handed to the child via
+// cmd.ExtraFiles so the child probes /dev/fd/3, the inherited descriptor,
+// instead of reopening the mutable name.
+func probeOne(ctx context.Context, ffprobe, path string, f *os.File) (map[string]string, float64, probeQuality, string) {
 	probePath, extra := bindProbe(path, f)
 	// ffprobe infers the format from file content, so a crafted playlist
 	// or container can reference remote resources; restrict it to local
@@ -584,7 +610,7 @@ func probeOne(ctx context.Context, ffprobe, path string, f *os.File) (map[string
 	cmd.Stderr = stderr
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, 0, fmt.Sprintf("probe pipe: %v", err)
+		return nil, 0, probeQuality{}, fmt.Sprintf("probe pipe: %v", err)
 	}
 	// The whole tree: a deadline-cancelled probe must kill the ffprobe
 	// wrapper AND everything it spawned (the process-tree pattern the
@@ -593,7 +619,7 @@ func probeOne(ctx context.Context, ffprobe, path string, f *os.File) (map[string
 	// pipe read past the deadline, pinning the shared slot.
 	tree, terr := newProcessTree(cmd)
 	if terr != nil {
-		return nil, 0, fmt.Sprintf("process tree: %v", terr)
+		return nil, 0, probeQuality{}, fmt.Sprintf("process tree: %v", terr)
 	}
 	cmd.Cancel = func() error { return tree.kill() }
 	// Guard against any writer we could not kill: force Wait to return
@@ -601,7 +627,7 @@ func probeOne(ctx context.Context, ffprobe, path string, f *os.File) (map[string
 	cmd.WaitDelay = 5 * time.Second
 	if err := cmd.Start(); err != nil {
 		tree.finish()
-		return nil, 0, fmt.Sprintf("start probe: %v", err)
+		return nil, 0, probeQuality{}, fmt.Sprintf("start probe: %v", err)
 	}
 	// Constrain the child to the tree NOW, before it can spawn descendants
 	// that would escape a cancel-time assignment.
@@ -609,7 +635,7 @@ func probeOne(ctx context.Context, ffprobe, path string, f *os.File) (map[string
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		tree.finish()
-		return nil, 0, fmt.Sprintf("start probe: %v", serr)
+		return nil, 0, probeQuality{}, fmt.Sprintf("start probe: %v", serr)
 	}
 
 	// reap kills the child and reaps it after closing stdout, so an early
@@ -630,20 +656,20 @@ func probeOne(ctx context.Context, ffprobe, path string, f *os.File) (map[string
 		}
 		if len(out) > maxProbeOutputBytes {
 			reap()
-			return nil, 0, "probe output exceeds 1 MiB"
+			return nil, 0, probeQuality{}, "probe output exceeds 1 MiB"
 		}
 		if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
 			break
 		}
 		if rerr != nil {
 			reap()
-			return nil, 0, fmt.Sprintf("read probe output: %v; stderr: %s", rerr, string(stderr.b))
+			return nil, 0, probeQuality{}, fmt.Sprintf("read probe output: %v; stderr: %s", rerr, string(stderr.b))
 		}
 	}
 	runErr := cmd.Wait()
 	tree.finish()
 	if runErr != nil {
-		return nil, 0, fmt.Sprintf("ffprobe: %v; stderr: %s", runErr, string(stderr.b))
+		return nil, 0, probeQuality{}, fmt.Sprintf("ffprobe: %v; stderr: %s", runErr, string(stderr.b))
 	}
 
 	var doc struct {
@@ -651,37 +677,41 @@ func probeOne(ctx context.Context, ffprobe, path string, f *os.File) (map[string
 			Duration string            `json:"duration"`
 			Tags     map[string]string `json:"tags"`
 		} `json:"format"`
-		Streams []struct {
-			CodecType string            `json:"codec_type"`
-			Tags      map[string]string `json:"tags"`
-		} `json:"streams"`
+		Streams []probeStream `json:"streams"`
 	}
 	if err := json.NewDecoder(bytes.NewReader(out)).Decode(&doc); err != nil {
-		return nil, 0, fmt.Sprintf("parse probe output: %v", err)
+		return nil, 0, probeQuality{}, fmt.Sprintf("parse probe output: %v", err)
 	}
 
-	// The normalized tag map is the scope-aware fold of format + first
-	// audio stream: stream scope wins same-lowercase-key collisions, and
-	// it is the exact map the standalone single-file path projects fields
-	// from — so a folder pass's stored per-file tags feed
-	// FileSnapshotFromFolder identically.
 	tags := foldProbeTags(doc.Format.Tags, firstAudioStreamTags(doc.Streams))
+	quality := firstAudioStreamQuality(doc.Streams)
 
 	duration, _ := strconv.ParseFloat(doc.Format.Duration, 64)
-	return tags, duration, ""
+	return tags, duration, quality, ""
 }
 
 // firstAudioStreamTags returns the tags of the first audio stream, or nil.
-func firstAudioStreamTags(streams []struct {
-	CodecType string            `json:"codec_type"`
-	Tags      map[string]string `json:"tags"`
-}) map[string]string {
+func firstAudioStreamTags(streams []probeStream) map[string]string {
 	for _, s := range streams {
 		if s.CodecType == "audio" {
 			return s.Tags
 		}
 	}
 	return nil
+}
+
+func firstAudioStreamQuality(streams []probeStream) probeQuality {
+	for _, s := range streams {
+		if s.CodecType != "audio" {
+			continue
+		}
+		quality := probeQuality{Codec: strings.TrimSpace(s.CodecName)}
+		if bitrate, err := strconv.ParseInt(s.BitRate, 10, 64); err == nil && bitrate > 0 {
+			quality.AudioBitrateBPS = bitrate
+		}
+		return quality
+	}
+	return probeQuality{}
 }
 
 // foldProbeTags case-folds the format/stream tag overlay into a lowercase
@@ -903,6 +933,9 @@ func FileSnapshotFromFolder(folder *SourceMetadata, filePath string) *SourceMeta
 	for _, f := range folder.Files {
 		if f.File == base {
 			snap.Files[0].DurationSeconds = f.DurationSeconds
+			snap.Files[0].SizeBytes = f.SizeBytes
+			snap.Files[0].Codec = f.Codec
+			snap.Files[0].AudioBitrateBPS = f.AudioBitrateBPS
 			snap.DurationSeconds = f.DurationSeconds
 			break
 		}
