@@ -132,6 +132,15 @@ These screens show the current interface. The site follows your system color sch
 </p>
 
 <details>
+<summary>Dark mode screens</summary>
+
+| Light mode | Dark mode |
+| --- | --- |
+| <p align="center"><img width="100%" alt="Bragibooks overview in light mode: pipeline status, next action, and recent books" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/overview-desktop.png"></p> | <p align="center"><img width="100%" alt="Bragibooks overview in dark mode: pipeline status, next action, and recent books" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/overview-desktop-dark.png"></p> |
+
+</details>
+
+<details>
 <summary>All screens (desktop and mobile, light and dark)</summary>
 
 | Match: batch mode | Match: focused mode |
