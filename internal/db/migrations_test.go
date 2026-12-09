@@ -95,6 +95,9 @@ func TestRunMigrationsRealShape(t *testing.T) {
 	if !hasColumn(t, db, "book_snapshots", "asin") {
 		t.Error("book_snapshots.asin missing (v22)")
 	}
+	if !hasColumn(t, db, "settings", "max_concurrent") {
+		t.Error("settings.max_concurrent missing (v31)")
+	}
 	// Re-applying is a no-op (columns are idempotently skipped).
 	if err := RunMigrations(db); err != nil {
 		t.Fatalf("RunMigrations re-apply: %v", err)
@@ -1038,4 +1041,58 @@ func TestRunMigrationsV27V28Converge(t *testing.T) {
 			t.Fatalf("RunMigrations re-apply: %v", err)
 		}
 	})
+}
+
+// TestMigrationV31MaxConcurrentDefault pins the concurrent processing count
+// column (#464): a fresh-DB settings row defaults to 1, and a pre-v31 row
+// (no max_concurrent column) is backfilled to 1 on upgrade.
+func TestMigrationV31MaxConcurrentDefault(t *testing.T) {
+	// v30 shape: apply the production migrations up to (excluding) v31.
+	old := migrations
+	migrations = migrations[:30]
+	defer func() { migrations = old }()
+
+	db := openTestDB(t)
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations to v30: %v", err)
+	}
+	if hasColumn(t, db, "settings", "max_concurrent") {
+		t.Fatal("v30 fixture already has the max_concurrent column")
+	}
+	// A settings row captured before the column existed.
+	if _, err := db.Exec(`INSERT INTO settings (id) VALUES (1)`); err != nil {
+		t.Fatalf("seed settings row: %v", err)
+	}
+
+	// Upgrade: restore the full list; only v31 is pending.
+	migrations = old
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations v30->v31: %v", err)
+	}
+	if !hasColumn(t, db, "settings", "max_concurrent") {
+		t.Fatal("max_concurrent missing after v31")
+	}
+	var mc int
+	if err := db.QueryRow(`SELECT max_concurrent FROM settings WHERE id = 1`).Scan(&mc); err != nil {
+		t.Fatalf("read settings max_concurrent: %v", err)
+	}
+	if mc != 1 {
+		t.Errorf("upgraded row max_concurrent = %d, want 1", mc)
+	}
+
+	// Fresh DB: a brand-new row (inserted after all migrations) carries
+	// the column's DEFAULT.
+	fresh := openTestDB(t)
+	if err := RunMigrations(fresh); err != nil {
+		t.Fatalf("RunMigrations fresh: %v", err)
+	}
+	if _, err := fresh.Exec(`INSERT INTO settings (id) VALUES (1)`); err != nil {
+		t.Fatalf("seed fresh settings row: %v", err)
+	}
+	if err := fresh.QueryRow(`SELECT max_concurrent FROM settings WHERE id = 1`).Scan(&mc); err != nil {
+		t.Fatalf("read fresh max_concurrent: %v", err)
+	}
+	if mc != 1 {
+		t.Errorf("fresh row max_concurrent = %d, want 1", mc)
+	}
 }

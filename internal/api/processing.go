@@ -28,7 +28,9 @@ type ProcessingService struct {
 	db             *sql.DB
 	proc           *audio.Processor
 	outputIndexSvc *OutputIndexService
-	workers        int
+	workers        int             // live target: max jobs in flight (set by RunWorkers/ResizeWorkers)
+	activeWorkers  int             // jobs dispatched and still running (incremented on dispatch, decremented on completion)
+	workerCtx      context.Context // RunWorkers root context; nil until RunWorkers starts the dispatcher
 	jobs           map[string]*jobState
 	mu             sync.RWMutex
 	workerCh       chan *models.ProcessingJob
@@ -145,14 +147,13 @@ type jobState struct {
 }
 
 // NewProcessingService creates a ProcessingService backed by the given database
-// and audio processor, with the specified number of concurrent workers.
+// and audio processor.
 // On startup it sweeps jobs left active by a previous run: they are marked
 // error and their books reset to 'pending' so they can be re-queued.
-func NewProcessingService(db *sql.DB, proc *audio.Processor, numWorkers int) *ProcessingService {
+func NewProcessingService(db *sql.DB, proc *audio.Processor) *ProcessingService {
 	s := &ProcessingService{
 		db:             db,
 		proc:           proc,
-		workers:        numWorkers,
 		jobs:           make(map[string]*jobState),
 		workerCh:       make(chan *models.ProcessingJob, 100),
 		dispatching:    make(map[string]struct{}),
@@ -327,13 +328,11 @@ func (s *ProcessingService) sweepOrphans() {
 	}
 }
 
-// RunWorkers starts the dispatcher and the worker goroutines. The dispatcher
-// is the SOLE producer of workerCh (finding: F7): it pulls 'queued' jobs from
-// the durable DB queue in queue_seq order and hands each to a free worker, so
-// QueueJob never blocks on a full channel and a large bulk action enqueues
-// instantly. numWorkers < 1 (the "use all cores" convention for m4b-merge)
-// would otherwise spawn no workers and leave every job queued forever, so it
-// is clamped to at least one.
+// RunWorkers starts the dispatcher and records the root context and target.
+// The dispatcher spawns one goroutine per dispatched job, admitting jobs only
+// while fewer than `workers` jobs are in flight. numWorkers < 1 is clamped to
+// at least one. This is a demand-driven model: nothing is allocated until work
+// exists, and ResizeWorkers can lower the live target at runtime.
 func (s *ProcessingService) RunWorkers(ctx context.Context, numWorkers int) {
 	if numWorkers < 1 {
 		numWorkers = 1
@@ -348,40 +347,33 @@ func (s *ProcessingService) RunWorkers(ctx context.Context, numWorkers int) {
 		}()
 	})
 
-	for range numWorkers {
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
-			for {
-				select {
-				case job, ok := <-s.workerCh:
-					if !ok {
-						return
-					}
-					// Skip jobs cancelled while still queued: the per-job
-					// context is already done and the cancel request set the
-					// terminal status in the DB. Finalize so any open stream
-					// closes, then drop the in-memory state (terminal jobs are
-					// readable from the DB).
-					if st := s.GetJob(job.ID); st != nil && st.jobCtx != nil && st.jobCtx.Err() != nil {
-						st.finalize(cancelledProgressMsg, nil)
-						s.forgetJob(job.ID)
-						s.signalDispatcher()
-						continue
-					}
-					if s.workerStartHook != nil {
-						s.workerStartHook(job.ID)
-					}
-					s.processJob(ctx, job)
-					// The job is terminal: forgetJob cleared the in-flight
-					// set; wake the dispatcher to pull the next job (if any).
-					s.signalDispatcher()
-				case <-ctx.Done():
-					return
-				}
-			}
-		}()
+	s.mu.Lock()
+	s.workerCtx = ctx
+	s.workers = numWorkers
+	s.mu.Unlock()
+	// Kick the dispatcher so jobs queued before RunWorkers start are placed.
+	s.signalDispatcher()
+}
+
+// ResizeWorkers sets the live target of concurrently-running jobs. The
+// dispatcher admits a new job only while activeWorkers < target, so a
+// lowered target stops new admissions immediately and lets in-flight jobs
+// finish (they are never preempted). It is a no-op until RunWorkers has
+// stored the worker context, so a settings save before the pool starts is
+// harmless (the next RunWorkers reads the config).
+func (s *ProcessingService) ResizeWorkers(target int) {
+	if target < 1 {
+		target = 1
 	}
+	s.mu.Lock()
+	ctx := s.workerCtx
+	s.workers = target
+	s.mu.Unlock()
+	if ctx == nil {
+		return
+	}
+	// Waking the dispatcher lets a raised target place queued work now.
+	s.signalDispatcher()
 }
 
 // dispatch is the worker-refill loop (finding: F7). It is the only code that
@@ -403,10 +395,10 @@ func (s *ProcessingService) dispatch(ctx context.Context) {
 	}
 }
 
-// pump moves as many queued DB jobs onto workerCh as there are free slots,
-// oldest (queue_seq) first. It blocks on the channel send only when every
-// worker is busy — the normal, expected case — and re-scans on each delivery
-// so a burst of free slots drains the backlog in order.
+// pump is the demand-driven admission point. It dispatches a job only while
+// activeWorkers < workers; each dispatched job gets its own goroutine that runs
+// processJob and decrements activeWorkers on completion. The blocking workerCh
+// send and the persistent-worker loop are gone.
 func (s *ProcessingService) pump(ctx context.Context) {
 	for {
 		select {
@@ -414,17 +406,45 @@ func (s *ProcessingService) pump(ctx context.Context) {
 			return
 		default:
 		}
+		// Admission gate: dispatch only while fewer than `workers` jobs are
+		// running. A lowered target stops new admissions immediately.
+		s.mu.RLock()
+		full := s.activeWorkers >= s.workers
+		s.mu.RUnlock()
+		if full {
+			return
+		}
 		job := s.nextQueuedJob()
 		if job == nil {
 			return
 		}
 		s.markDispatched(job.ID)
-		select {
-		case s.workerCh <- job:
-		case <-ctx.Done():
-			s.markUndispatched(job.ID)
-			return
-		}
+		s.mu.Lock()
+		s.activeWorkers++
+		s.mu.Unlock()
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			defer func() {
+				s.mu.Lock()
+				s.activeWorkers--
+				s.mu.Unlock()
+				// Wake the dispatcher so the slot just freed can take the
+				// next queued job.
+				s.signalDispatcher()
+			}()
+			// Skip jobs cancelled while still queued: the per-job context is
+			// already done and the cancel request set the terminal status.
+			if st := s.GetJob(job.ID); st != nil && st.jobCtx != nil && st.jobCtx.Err() != nil {
+				st.finalize(cancelledProgressMsg, nil)
+				s.forgetJob(job.ID)
+				return
+			}
+			if s.workerStartHook != nil {
+				s.workerStartHook(job.ID)
+			}
+			s.processJob(ctx, job)
+		}()
 	}
 }
 

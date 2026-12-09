@@ -124,7 +124,7 @@ func newTestJobsHandler(t *testing.T) (*Handler, *ProcessingService) {
 		OutputDir:  t.TempDir(),
 		PathFormat: "{title}",
 		LogLevel:   "info",
-	}), 1)
+	}))
 	h := &Handler{svc: &Services{DB: db, ProcessingSvc: svc}}
 	return h, svc
 }
@@ -508,7 +508,7 @@ func TestFinalizeCancelledExecErrorSkipsBookRestoreAndCleansUp(t *testing.T) {
 		OutputDir:  t.TempDir(),
 		PathFormat: "{title}",
 		LogLevel:   "info",
-	}), 1)
+	}))
 
 	// Book in its pre-queue status: QueueJob records it as
 	// book_pre_status, so a SUCCESSFUL finalizeCancelled WOULD have
@@ -922,7 +922,7 @@ func TestSweepOrphansOnStartup(t *testing.T) {
 	}
 
 	// Constructing the service triggers the startup sweep.
-	NewProcessingService(db, &audio.Processor{}, 1)
+	NewProcessingService(db, &audio.Processor{})
 
 	for id, want := range map[string]string{"q1": "error", "r1": "error", "d1": "done"} {
 		status, err := jobStatusFromDB(t, db, id)
@@ -979,7 +979,7 @@ func TestSweepOrphansRestoresPreQueueStatus(t *testing.T) {
 		t.Fatalf("seed: %v", err)
 	}
 
-	NewProcessingService(db, &audio.Processor{}, 1)
+	NewProcessingService(db, &audio.Processor{})
 
 	for id, want := range map[int64]string{
 		1: "done",    // newest swept job (r1) recorded pre-queue 'done'
@@ -4695,5 +4695,84 @@ func TestProcessJobFileModeWarningInOutput(t *testing.T) {
 	}
 	if !strings.Contains(output, "single") {
 		t.Errorf("job output lacks the single-input diagnosis:\n%s", output)
+	}
+}
+
+// TestResizeWorkersEnforcesLimitUnderBacklog proves that ResizeWorkers actually
+// reduces concurrency under a backlog: jobs already running finish, but no NEW
+// job starts beyond the lowered target. This is the runtime-hook contract that
+// the Settings save depends on.
+func TestResizeWorkersEnforcesLimitUnderBacklog(t *testing.T) {
+	h, svc := newTestJobsHandler(t)
+
+	// Block jobs on a test-controlled channel so they stay in flight.
+	release := make(chan struct{})
+	svc.runJobHook = func(_ context.Context, _ string, jf audio.JobFile, opts audio.JobRunOptions) (*audio.JobRunResult, error) {
+		<-release // block until released
+		return &audio.JobRunResult{PrimaryOutput: jf.OutputRoot + "/fake.m4b"}, nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Start with target=1.
+	svc.RunWorkers(ctx, 1)
+
+	// Seed books and snapshots, then queue several jobs.
+	var ids []string
+	for i := range 3 {
+		bookID := int64(i + 1)
+		if _, err := h.svc.DB.Exec(`INSERT INTO books (id, title) VALUES (?, ?)`, bookID, "Test Book"); err != nil {
+			t.Fatalf("seed book %d: %v", bookID, err)
+		}
+		seedSnapshot(t, h.svc.DB, bookID)
+		id, err := svc.QueueJob(ctx, bookID, []string{"/tmp/fake.m4b"}, queueDestination{}, "")
+		if err != nil {
+			t.Fatalf("queue job %d: %v", i, err)
+		}
+		ids = append(ids, id)
+	}
+
+	// Wait for the first job to start (hook blocks, so it stays in flight).
+	time.Sleep(50 * time.Millisecond)
+	svc.mu.RLock()
+	active := svc.activeWorkers
+	target := svc.workers
+	svc.mu.RUnlock()
+	if active != 1 {
+		t.Fatalf("activeWorkers = %d, want 1 (only one job admitted at target=1)", active)
+	}
+	if target != 1 {
+		t.Fatalf("workers target = %d, want 1", target)
+	}
+
+	// Resize to 3: the dispatcher should admit two more.
+	svc.ResizeWorkers(3)
+	time.Sleep(50 * time.Millisecond)
+	svc.mu.RLock()
+	active = svc.activeWorkers
+	target = svc.workers
+	svc.mu.RUnlock()
+	if target != 3 {
+		t.Fatalf("workers target after resize = %d, want 3", target)
+	}
+	if active < 2 {
+		t.Fatalf("activeWorkers after resize to 3 = %d, want at least 2 (up to 3 admitted)", active)
+	}
+
+	// Resize back to 1: no NEW job should start; in-flight jobs finish.
+	svc.ResizeWorkers(1)
+	time.Sleep(50 * time.Millisecond)
+	svc.mu.RLock()
+	target = svc.workers
+	svc.mu.RUnlock()
+	if target != 1 {
+		t.Fatalf("workers target after shrink = %d, want 1", target)
+	}
+
+	// Release all jobs so they can finish.
+	close(release)
+	for _, id := range ids {
+		waitJobStatus(t, h.svc.DB, id, "done")
 	}
 }

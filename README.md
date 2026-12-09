@@ -175,7 +175,8 @@ The key environment variables are:
 | `DIRECTORIES_OUTPUT_DIR` | Destination directory for processed books | unset |
 | `DIRECTORIES_COMPLETED_DIR` | Directory for completed source files | unset |
 | `DIRECTORIES_INDEXING_ENABLED` | Force the input directory pre-index on at boot (exact `"true"` value only — unlike `SERVER_API_ENDPOINT_ENABLED`, any other value such as `false`, `1`, `yes`, or `TRUE` is ignored and the saved/YAML preference stays in effect; disabling stays to the Settings toggle) | `false` |
-| `PROCESSING_NUM_CPUS` | Number of processing workers | `1` |
+| `PROCESSING_NUM_CPUS` | Encoder threads per book passed to m4b-merge (`--num-cpus`); 0 uses all available cores | `1` |
+| `PROCESSING_MAX_CONCURRENT` | How many books are merged at the same time; independent of the per-book encoder threads | `1` |
 | `PROCESSING_PATH_FORMAT` | Output path format | `{author}/{title}` |
 | `PROCESSING_METADATA_FIELDS` | Comma-separated embedded-metadata fields processing may write (`title`, `subtitle`, `authors`, `narrators`, `series`, `description`, `genres`, `year`, `cover`). While set, the pin stays authoritative for processing jobs: the Settings UI renders the selection read-only, saves of it are ignored (unrelated settings in the same save still apply), and the pin never reaches the durable stores — it stops applying the moment it is removed | empty (all supported fields) |
 | `PROCESSING_METADATA_CHAPTERS` | Chapter write policy: `write` or `preserve`. While set, the pin stays authoritative for processing jobs: the Settings UI renders the policy read-only, saves of it are ignored (unrelated settings in the same save still apply), and the pin never reaches the durable stores — it stops applying the moment it is removed | `write` |
@@ -200,6 +201,7 @@ directories:
 
 processing:
   num_cpus: 1
+  max_concurrent: 1
   path_format: "{author}/{title}"
   region: us
   # metadata_fields: [title, authors, cover]  # omit for all supported fields

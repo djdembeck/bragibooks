@@ -1118,7 +1118,7 @@ func TestUpgradeReplacementRecoversAfterServiceRestart(t *testing.T) {
 	} else if _, updateErr := fx.h.svc.DB.Exec("UPDATE processing_jobs SET m4b_merge_args = ? WHERE id = ?", string(reSerialized), response.Jobs[0].ID); updateErr != nil {
 		t.Fatalf("persist publication evidence: %v", updateErr)
 	}
-	NewProcessingService(fx.h.svc.DB, fx.jobs.proc, 1)
+	NewProcessingService(fx.h.svc.DB, fx.jobs.proc)
 	if got, err := os.ReadFile(fx.exact); err != nil || !bytes.Equal(got, before) {
 		t.Fatalf("prior output after restart = %q, %v; want %q", got, err, before)
 	}
@@ -1179,7 +1179,7 @@ func TestUpgradeRestartRecoveryRefusesSymlinkEscapedRoot(t *testing.T) {
 	if _, err := os.Lstat(recoveryCopy); err != nil {
 		t.Fatalf("recovery copy unreachable after symlink move: %v", err)
 	}
-	NewProcessingService(fx.h.svc.DB, fx.jobs.proc, 1)
+	NewProcessingService(fx.h.svc.DB, fx.jobs.proc)
 	// The restore must be refused: the prior media is NOT moved back over the
 	// destination, and the recovery copy is left untouched at its location.
 	if _, err := os.Lstat(recoveryCopy); err != nil {
@@ -1233,7 +1233,7 @@ func TestUpgradeRestartRecoveryRefusesRelocatingNonPublishedOccupant(t *testing.
 	} else if _, updateErr := fx.h.svc.DB.Exec("UPDATE processing_jobs SET m4b_merge_args = ? WHERE id = ?", string(reSerialized), response.Jobs[0].ID); updateErr != nil {
 		t.Fatalf("persist publication evidence: %v", updateErr)
 	}
-	NewProcessingService(fx.h.svc.DB, fx.jobs.proc, 1)
+	NewProcessingService(fx.h.svc.DB, fx.jobs.proc)
 	if got, err := os.ReadFile(fx.exact); err != nil || !bytes.Equal(got, []byte("later occupant")) {
 		t.Fatalf("later occupant after restart = %q, %v; want it left in place", got, err)
 	}
@@ -1292,7 +1292,7 @@ func TestUpgradeRestartRecoveryRelocatesMatchingPublishedOccupant(t *testing.T) 
 	} else if _, updateErr := fx.h.svc.DB.Exec("UPDATE processing_jobs SET m4b_merge_args = ? WHERE id = ?", string(reSerialized), response.Jobs[0].ID); updateErr != nil {
 		t.Fatalf("persist publication evidence: %v", updateErr)
 	}
-	NewProcessingService(fx.h.svc.DB, fx.jobs.proc, 1)
+	NewProcessingService(fx.h.svc.DB, fx.jobs.proc)
 	if got, err := os.ReadFile(fx.exact); err != nil || !bytes.Equal(got, before) {
 		t.Fatalf("prior output after restart = %q, %v; want %q", got, err, before)
 	}
@@ -1341,7 +1341,7 @@ func TestOutputOnlyUpgradeRecoveryIsRecordedOnRestart(t *testing.T) {
 		t.Fatalf("unexpected output remained at its final path (stat error %v)", err)
 	}
 
-	NewProcessingService(fx.h.svc.DB, fx.jobs.proc, 1)
+	NewProcessingService(fx.h.svc.DB, fx.jobs.proc)
 	if got, err := os.ReadFile(args.Upgrade.OutputRecoveryPath); err != nil || string(got) != "unexpected processed output" {
 		t.Fatalf("output recovery artifact after restart = %q, %v", got, err)
 	}
@@ -1780,7 +1780,7 @@ func TestUpgradeWorkerCrashRestartRefusesUnpublishedOccupant(t *testing.T) {
 	} else if _, updateErr := fx.h.svc.DB.Exec("UPDATE processing_jobs SET m4b_merge_args = ? WHERE id = ?", string(reSerialized), response.Jobs[0].ID); updateErr != nil {
 		t.Fatalf("persist un-evidenced row: %v", updateErr)
 	}
-	NewProcessingService(fx.h.svc.DB, fx.jobs.proc, 1)
+	NewProcessingService(fx.h.svc.DB, fx.jobs.proc)
 	// The occupant is left in place and the recovery copy stays put: without
 	// affirmative evidence the restart refuses to relocate (D22).
 	if got, err := os.ReadFile(fx.exact); err != nil || string(got) != "published before crash" {

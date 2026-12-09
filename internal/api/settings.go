@@ -62,6 +62,7 @@ func (h *Handler) GetSettings(w http.ResponseWriter, r *http.Request) {
 		"output_dir":                      cfg.Directories.OutputDir,
 		"completed_dir":                   cfg.Directories.CompletedDir,
 		"num_cpus":                        cfg.Processing.NumCPUs,
+		"max_concurrent":                  cfg.Processing.MaxConcurrent,
 		"output_scheme":                   cfg.Processing.PathFormat,
 		"region":                          cfg.Processing.Region,
 		"audiobookdb_base_url":            cfg.APIKey.BaseURL,
@@ -332,13 +333,16 @@ func (h *Handler) RegenerateAPIEndpoint(w http.ResponseWriter, r *http.Request) 
 
 // UpdateSettingsRequest is the JSON body accepted by PUT /api/settings.
 type UpdateSettingsRequest struct {
-	AudiobookdbAPIKey     *string `json:"audiobookdb_api_key"`
-	AudiobookdbBaseURL    *string `json:"audiobookdb_base_url"`
-	M4bMergeBinary        *string `json:"m4b_merge_binary"`
-	InputDir              *string `json:"input_dir"`
-	OutputDir             *string `json:"output_dir"`
-	CompletedDir          *string `json:"completed_dir"`
-	NumCPUs               *int    `json:"num_cpus"`
+	AudiobookdbAPIKey  *string `json:"audiobookdb_api_key"`
+	AudiobookdbBaseURL *string `json:"audiobookdb_base_url"`
+	M4bMergeBinary     *string `json:"m4b_merge_binary"`
+	InputDir           *string `json:"input_dir"`
+	OutputDir          *string `json:"output_dir"`
+	CompletedDir       *string `json:"completed_dir"`
+	NumCPUs            *int    `json:"num_cpus"`
+	// MaxConcurrent is how many books are processed (merged) at the same time,
+	// independent of NumCPUs (per-book encoder threads). Must be >= 1.
+	MaxConcurrent         *int    `json:"max_concurrent"`
 	OutputScheme          *string `json:"output_scheme"`
 	Region                *string `json:"region"`
 	IndexingEnabled       *bool   `json:"indexing_enabled"`
@@ -403,6 +407,10 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.NumCPUs != nil && *req.NumCPUs < 0 {
 		writeError(w, http.StatusBadRequest, "CPU count must be zero or greater")
+		return
+	}
+	if req.MaxConcurrent != nil && *req.MaxConcurrent < 1 {
+		writeError(w, http.StatusBadRequest, "concurrent processing count must be at least 1")
 		return
 	}
 	if req.OutputScheme != nil {
@@ -714,6 +722,10 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		snap.Processing.NumCPUs = *req.NumCPUs
 		changed["processing"] = mergeChangedMap(changed, "processing", "num_cpus", *req.NumCPUs)
 	}
+	if req.MaxConcurrent != nil {
+		snap.Processing.MaxConcurrent = *req.MaxConcurrent
+		changed["processing"] = mergeChangedMap(changed, "processing", "max_concurrent", *req.MaxConcurrent)
+	}
 	if req.OutputScheme != nil {
 		snap.Processing.PathFormat = *req.OutputScheme
 		changed["processing"] = mergeChangedMap(changed, "processing", "path_format", *req.OutputScheme)
@@ -886,6 +898,14 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		// frozen policy; new jobs pick up the complete saved state.
 		h.svc.Processor.ApplyConfigAndSelection(h.svc.Config.Config())
 	}
+	// Resize the worker pool to the new max_concurrent. This is unconditional
+	// and idempotent: when the request did not change max_concurrent, live.MaxConcurrent
+	// equals the current target and ResizeWorkers is a no-op. It runs under
+	// settingsMu (already held); ResizeWorkers only takes the service's own mu
+	// briefly, so no lock-order issue.
+	if h.svc.ProcessingSvc != nil {
+		h.svc.ProcessingSvc.ResizeWorkers(live.Processing.MaxConcurrent)
+	}
 	newAdbClient := audiobookdb.NewClient(live.APIKey.APIKey, live.APIKey.BaseURL)
 	previousAdbClient, _ := h.svc.AudiobookDB.Load().(*audiobookdb.Client)
 	newAdbClient.ShareStatusFrom(previousAdbClient)
@@ -945,6 +965,7 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		"output_dir":                      live.Directories.OutputDir,
 		"completed_dir":                   live.Directories.CompletedDir,
 		"num_cpus":                        live.Processing.NumCPUs,
+		"max_concurrent":                  live.Processing.MaxConcurrent,
 		"output_scheme":                   live.Processing.PathFormat,
 		"region":                          live.Processing.Region,
 		"audiobookdb_base_url":            live.APIKey.BaseURL,
@@ -1439,8 +1460,8 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 		apiKey = storedAPIKey
 	}
 	_, err := h.svc.DB.Exec(`
-		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, output_indexing_enabled, metadata_fields, metadata_chapters, metadata_upstream_only, metadata_extra_atoms, file_mode, cover_resolution, updated_at)
-		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, max_concurrent, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, output_indexing_enabled, metadata_fields, metadata_chapters, metadata_upstream_only, metadata_extra_atoms, file_mode, cover_resolution, updated_at)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
 	`,
 		apiKey,
 		cfg.APIKey.BaseURL,
@@ -1449,6 +1470,7 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 		expandTilde(cfg.Directories.OutputDir),
 		expandTilde(cfg.Directories.CompletedDir),
 		cfg.Processing.NumCPUs,
+		cfg.Processing.MaxConcurrent,
 		cfg.Processing.PathFormat,
 		cfg.Processing.Region,
 		apiEnabled,

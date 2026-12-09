@@ -49,6 +49,7 @@ func newSettingsTestDB(t *testing.T) *sql.DB {
 			output_dir TEXT DEFAULT '',
 			completed_dir TEXT DEFAULT '',
 			num_cpus INTEGER DEFAULT 1,
+			max_concurrent INTEGER NOT NULL DEFAULT 1,
 			output_scheme TEXT DEFAULT '{author}/{title}',
 			region TEXT DEFAULT 'us',
 			api_enabled BOOLEAN NOT NULL DEFAULT 0,
@@ -824,6 +825,36 @@ func TestUpdateSettingsFileModeInvalid(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "file mode must be") {
 		t.Fatalf("PUT response %q lacks the file-mode diagnosis", rec.Body.String())
+	}
+}
+
+func TestUpdateSettingsMaxConcurrent(t *testing.T) {
+	h := newTestSettingsHandler(t)
+	rec := doPutSettings(t, h, `{"max_concurrent":3}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT max_concurrent=3: status = %d, want 200 (body %s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"max_concurrent":3`) {
+		t.Fatalf("PUT response %q lacks max_concurrent=3", rec.Body.String())
+	}
+	// DB persistence (saveSettingsToDB).
+	var stored int
+	if err := h.svc.DB.QueryRow("SELECT max_concurrent FROM settings WHERE id = 1").Scan(&stored); err != nil {
+		t.Fatalf("read settings max_concurrent: %v", err)
+	}
+	if stored != 3 {
+		t.Errorf("stored max_concurrent = %d, want 3", stored)
+	}
+}
+
+func TestUpdateSettingsMaxConcurrentInvalid(t *testing.T) {
+	h := newTestSettingsHandler(t)
+	rec := doPutSettings(t, h, `{"max_concurrent":0}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("PUT max_concurrent=0: status = %d, want 400 (body %s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "at least 1") {
+		t.Fatalf("PUT response %q lacks the min-count diagnosis", rec.Body.String())
 	}
 }
 

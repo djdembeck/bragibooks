@@ -258,6 +258,7 @@ export interface Settings {
 	output_dir: string;
 	completed_dir: string;
 	num_cpus: number;
+	max_concurrent: number;
 	output_scheme: string;
 	region: string;
 	api_endpoint_enabled?: boolean;

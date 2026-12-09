@@ -559,6 +559,17 @@ CREATE TABLE IF NOT EXISTS output_index_state (
 );
 `,
 	},
+	{
+		// v31: concurrent processing count (#464). max_concurrent is how many
+		// books are merged at the same time, independent of num_cpus (the
+		// per-book encoder thread count). Minimum 1; a zero-sized pool would
+		// queue every job forever. Existing rows are backfilled to the default 1
+		// by the ALTER's DEFAULT.
+		version: 31,
+		sql: `
+ALTER TABLE settings ADD COLUMN max_concurrent INTEGER NOT NULL DEFAULT 1;
+`,
+	},
 }
 
 // RunMigrations applies all pending schema migrations in order.

@@ -179,6 +179,7 @@ type Settings struct {
 	OutputDir          string `db:"output_dir" json:"output_dir"`
 	CompletedDir       string `db:"completed_dir" json:"completed_dir"`
 	NumCPUs            int    `db:"num_cpus" json:"num_cpus"`
+	MaxConcurrent      int    `db:"max_concurrent" json:"max_concurrent"`
 	OutputScheme       string `db:"output_scheme" json:"output_scheme"`
 	Region             string `db:"region" json:"region"`
 	APIEndpointEnabled bool   `db:"api_enabled" json:"-"`

@@ -234,10 +234,10 @@ func main() {
 	audiobookDBVal := &atomic.Value{}
 	audiobookDBVal.Store(audiobookDBClient)
 
-	processingSvc := api.NewProcessingService(database, processor, cfg.Processing.NumCPUs)
+	processingSvc := api.NewProcessingService(database, processor)
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
-	go processingSvc.RunWorkers(ctx, cfg.Processing.NumCPUs)
+	processingSvc.RunWorkers(ctx, cfg.Processing.MaxConcurrent)
 
 	// Input-directory index: one background scanner, opt-in via the
 	// settings flag. A cold index (fresh DB, new root) would be useless on
@@ -440,7 +440,7 @@ func migrateLegacyAdminToken(database *sql.DB) (bool, string, error) {
 	// is discarded by the seed's INSERT OR REPLACE (same carry-through
 	// rule as migrateSettings). No row yet → the seed creates it.
 	var m4bBinary, inputDir, outputDir, completedDir, outputScheme, region, apiKey, baseURL string
-	var numCPUs int
+	var numCPUs, maxConcurrent int
 	var apiEnabled int
 	var digest string
 	var markerVal int
@@ -448,12 +448,12 @@ func migrateLegacyAdminToken(database *sql.DB) (bool, string, error) {
 	var metadataFields, metadataChapters, fileMode string
 	var metadataUpstreamOnly, metadataExtraAtoms, coverResolution string
 	err := database.QueryRow(`
-		SELECT m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, audiobookdb_api_key, audiobookdb_base_url,
+		SELECT m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, COALESCE(max_concurrent, 1), output_scheme, region, audiobookdb_api_key, audiobookdb_base_url,
 		       api_enabled, api_key_digest, COALESCE(legacy_token_migrated, 0), COALESCE(indexing_enabled, 0), COALESCE(output_indexing_enabled, 0),
 		       COALESCE(metadata_fields, ''), COALESCE(metadata_chapters, 'write'), COALESCE(file_mode, 'copy'),
 		       COALESCE(metadata_upstream_only, ''), COALESCE(metadata_extra_atoms, 'preserve'), COALESCE(cover_resolution, 'original')
 		FROM settings WHERE id = 1
-	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &apiEnabled, &digest, &markerVal, &indexingEnabled, &outputIndexingEnabled, &metadataFields, &metadataChapters, &fileMode, &metadataUpstreamOnly, &metadataExtraAtoms, &coverResolution)
+	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &maxConcurrent, &outputScheme, &region, &apiKey, &baseURL, &apiEnabled, &digest, &markerVal, &indexingEnabled, &outputIndexingEnabled, &metadataFields, &metadataChapters, &fileMode, &metadataUpstreamOnly, &metadataExtraAtoms, &coverResolution)
 	if err == sql.ErrNoRows {
 		// A new database with no settings row yet: nothing to migrate.
 		return false, "", nil
@@ -486,8 +486,8 @@ func migrateLegacyAdminToken(database *sql.DB) (bool, string, error) {
 	sum := sha256.Sum256([]byte(legacyToken))
 	migratedDigest := hex.EncodeToString(sum[:])
 	if _, err := database.Exec(`
-		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, output_indexing_enabled, metadata_fields, metadata_chapters, file_mode, metadata_upstream_only, metadata_extra_atoms, cover_resolution, updated_at)
-		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, max_concurrent, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, output_indexing_enabled, metadata_fields, metadata_chapters, file_mode, metadata_upstream_only, metadata_extra_atoms, cover_resolution, updated_at)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
 	`,
 		apiKey,
 		baseURL,
@@ -496,6 +496,7 @@ func migrateLegacyAdminToken(database *sql.DB) (bool, string, error) {
 		outputDir,
 		completedDir,
 		numCPUs,
+		maxConcurrent,
 		outputScheme,
 		region,
 		migratedDigest,
@@ -533,26 +534,26 @@ func migrateLegacyAdminToken(database *sql.DB) (bool, string, error) {
 // every boot — do not rewrite the row and do not reset updated_at.
 func consumeLegacyTokenMarkerOnObservation(database *sql.DB, reason string) error {
 	var m4bBinary, inputDir, outputDir, completedDir, outputScheme, region, apiKey, baseURL, created string
-	var numCPUs, apiEnabled int
+	var numCPUs, maxConcurrent, apiEnabled int
 	var digest string
 	var marker, indexingEnabled, outputIndexingEnabled int
 	var metadataFields, metadataChapters, fileMode string
 	var metadataUpstreamOnly, metadataExtraAtoms, coverResolution string
 	if err := database.QueryRow(`
-		SELECT m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, audiobookdb_api_key, audiobookdb_base_url,
+		SELECT m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, COALESCE(max_concurrent, 1), output_scheme, region, audiobookdb_api_key, audiobookdb_base_url,
 		       api_enabled, api_key_digest, COALESCE(legacy_token_migrated, 0), COALESCE(indexing_enabled, 0), COALESCE(output_indexing_enabled, 0), created_at,
 		       COALESCE(metadata_fields, ''), COALESCE(metadata_chapters, 'write'), COALESCE(file_mode, 'copy'),
 		       COALESCE(metadata_upstream_only, ''), COALESCE(metadata_extra_atoms, 'preserve'), COALESCE(cover_resolution, 'original')
 		FROM settings WHERE id = 1
-	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &apiEnabled, &digest, &marker, &indexingEnabled, &outputIndexingEnabled, &created, &metadataFields, &metadataChapters, &fileMode, &metadataUpstreamOnly, &metadataExtraAtoms, &coverResolution); err != nil {
+	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &maxConcurrent, &outputScheme, &region, &apiKey, &baseURL, &apiEnabled, &digest, &marker, &indexingEnabled, &outputIndexingEnabled, &created, &metadataFields, &metadataChapters, &fileMode, &metadataUpstreamOnly, &metadataExtraAtoms, &coverResolution); err != nil {
 		return err
 	}
 	if marker != 0 {
 		return nil // already consumed: no write, no timestamp churn
 	}
 	_, err := database.Exec(`
-		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, output_indexing_enabled, created_at, updated_at, metadata_fields, metadata_chapters, file_mode, metadata_upstream_only, metadata_extra_atoms, cover_resolution)
-		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?)
+		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, max_concurrent, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, output_indexing_enabled, created_at, updated_at, metadata_fields, metadata_chapters, file_mode, metadata_upstream_only, metadata_extra_atoms, cover_resolution)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?)
 	`,
 		apiKey,
 		baseURL,
@@ -561,6 +562,7 @@ func consumeLegacyTokenMarkerOnObservation(database *sql.DB, reason string) erro
 		outputDir,
 		completedDir,
 		numCPUs,
+		maxConcurrent,
 		outputScheme,
 		region,
 		apiEnabled,
@@ -721,17 +723,17 @@ func loadSettingsFromDB(database *sql.DB, cfgMgr *config.ConfigManager) {
 	yamlKeys := cfgMgr.YAMLKeys()
 
 	var m4bBinary, inputDir, outputDir, completedDir, outputScheme, region, apiKey, baseURL, endpointKeyDigest string
-	var numCPUs int
+	var numCPUs, maxConcurrent int
 	var endpointEnabled int
 	var indexingEnabled, outputIndexingEnabled int
 	var metadataFields, metadataChapters, fileMode, metadataUpstreamOnly, metadataExtraAtoms, coverResolution string
 
 	err := database.QueryRow(`
-		SELECT m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, audiobookdb_api_key, audiobookdb_base_url, api_enabled, api_key_digest, indexing_enabled, COALESCE(output_indexing_enabled, 0),
+		SELECT m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, COALESCE(max_concurrent, 1), output_scheme, region, audiobookdb_api_key, audiobookdb_base_url, api_enabled, api_key_digest, indexing_enabled, COALESCE(output_indexing_enabled, 0),
 		       COALESCE(metadata_fields, ''), COALESCE(metadata_chapters, 'write'), COALESCE(file_mode, 'copy'),
 		       COALESCE(metadata_upstream_only, ''), COALESCE(metadata_extra_atoms, ''), COALESCE(cover_resolution, 'original')
 		FROM settings WHERE id = 1
-	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &endpointEnabled, &endpointKeyDigest, &indexingEnabled, &outputIndexingEnabled, &metadataFields, &metadataChapters, &fileMode, &metadataUpstreamOnly, &metadataExtraAtoms, &coverResolution)
+	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &maxConcurrent, &outputScheme, &region, &apiKey, &baseURL, &endpointEnabled, &endpointKeyDigest, &indexingEnabled, &outputIndexingEnabled, &metadataFields, &metadataChapters, &fileMode, &metadataUpstreamOnly, &metadataExtraAtoms, &coverResolution)
 	if err != nil {
 		log.Printf("Warning: could not load settings from DB: %v", err)
 		return
@@ -739,6 +741,9 @@ func loadSettingsFromDB(database *sql.DB, cfgMgr *config.ConfigManager) {
 
 	// For each field: use DB value unless YAML explicitly set it or env var is set
 	// (YAML takes precedence, then env vars, then DB, then defaults)
+	if maxConcurrent < 1 {
+		maxConcurrent = 1
+	}
 	if !yamlKeys["directories.input_dir"] && os.Getenv("DIRECTORIES_INPUT_DIR") == "" {
 		cfg.Directories.InputDir = inputDir
 	}
@@ -750,6 +755,9 @@ func loadSettingsFromDB(database *sql.DB, cfgMgr *config.ConfigManager) {
 	}
 	if !yamlKeys["processing.num_cpus"] && os.Getenv("PROCESSING_NUM_CPUS") == "" {
 		cfg.Processing.NumCPUs = numCPUs
+	}
+	if !yamlKeys["processing.max_concurrent"] && os.Getenv("PROCESSING_MAX_CONCURRENT") == "" {
+		cfg.Processing.MaxConcurrent = maxConcurrent
 	}
 	if !yamlKeys["processing.path_format"] && os.Getenv("PROCESSING_PATH_FORMAT") == "" {
 		cfg.Processing.PathFormat = outputScheme

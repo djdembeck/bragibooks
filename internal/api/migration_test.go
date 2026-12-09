@@ -113,6 +113,7 @@ func setupNewSchema(db *sql.DB) error {
 			output_dir TEXT DEFAULT '',
 			completed_dir TEXT DEFAULT '',
 			num_cpus INTEGER DEFAULT 1,
+			max_concurrent INTEGER NOT NULL DEFAULT 1,
 			output_scheme TEXT DEFAULT '{author}/{title}',
 			region TEXT DEFAULT 'us',
 			api_enabled BOOLEAN NOT NULL DEFAULT 0,
@@ -472,10 +473,10 @@ func TestMigrateSettings(t *testing.T) {
 
 	var id int
 	var inputDir, outputDir, completedDir, outputScheme string
-	var numCPUs int
+	var numCPUs, maxConcurrent int
 
-	row := newDB.QueryRow("SELECT id, input_dir, output_dir, completed_dir, num_cpus, output_scheme FROM settings WHERE id = 1")
-	if err := row.Scan(&id, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme); err != nil {
+	row := newDB.QueryRow("SELECT id, input_dir, output_dir, completed_dir, num_cpus, max_concurrent, output_scheme FROM settings WHERE id = 1")
+	if err := row.Scan(&id, &inputDir, &outputDir, &completedDir, &numCPUs, &maxConcurrent, &outputScheme); err != nil {
 		t.Fatal(err)
 	}
 
@@ -493,6 +494,9 @@ func TestMigrateSettings(t *testing.T) {
 	}
 	if numCPUs != 4 {
 		t.Errorf("num_cpus = %d, want 4", numCPUs)
+	}
+	if maxConcurrent != 1 {
+		t.Errorf("max_concurrent = %d, want 1 (carry-through default)", maxConcurrent)
 	}
 	if outputScheme != "{author}/{title}" {
 		t.Errorf("output_scheme = %q, want %q", outputScheme, "{author}/{title}")

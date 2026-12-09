@@ -550,7 +550,7 @@ func TestCreateBooksCoverAfterDelete(t *testing.T) {
 		DB:            db,
 		CoversDir:     coversDir,
 		FFmpeg:        stubFFmpegForCovers(t, filepath.Join(t.TempDir(), "args")),
-		ProcessingSvc: NewProcessingService(db, &audio.Processor{}, 1),
+		ProcessingSvc: NewProcessingService(db, &audio.Processor{}),
 	}}
 
 	// The book is deleted BEFORE its probe publishes the cover: the
@@ -626,7 +626,7 @@ func TestDeleteBookRemovesExtractedCover(t *testing.T) {
 	// DeleteBook sweeps the cover under the per-book lock (lockBookCover),
 	// so the handler needs a ProcessingSvc sharing the same DB, like
 	// newTestHandlerWithJobs.
-	h := &Handler{svc: &Services{DB: db, CoversDir: coversDir, ProcessingSvc: NewProcessingService(db, &audio.Processor{}, 1)}}
+	h := &Handler{svc: &Services{DB: db, CoversDir: coversDir, ProcessingSvc: NewProcessingService(db, &audio.Processor{})}}
 
 	res, err := h.svc.DB.Exec("INSERT INTO books (title, status) VALUES ('Delete Me', 'pending')")
 	if err != nil {
@@ -1247,7 +1247,7 @@ func TestCreateBooksStrandedRowsProbed(t *testing.T) {
 		CoversDir:     coversDir,
 		FFmpeg:        stubFFmpegForCovers(t, filepath.Join(t.TempDir(), "args")),
 		FFprobe:       "ffprobe-missing",
-		ProcessingSvc: NewProcessingService(db, &audio.Processor{}, 1),
+		ProcessingSvc: NewProcessingService(db, &audio.Processor{}),
 	}}
 
 	reqBody, err := json.Marshal(CreateBooksRequest{Books: []CreateBookEntry{
@@ -1449,7 +1449,7 @@ func TestCreateBooksConcurrentProbesBounded(t *testing.T) {
 		CoversDir:     coversDir,
 		FFmpeg:        stubFFmpegForCovers(t, filepath.Join(t.TempDir(), "args")),
 		FFprobe:       "ffprobe-missing",
-		ProcessingSvc: NewProcessingService(db, &audio.Processor{}, 1),
+		ProcessingSvc: NewProcessingService(db, &audio.Processor{}),
 	}}
 	// The test pins the shared semaphore's bound: shrink it to ONE slot
 	// so the second request's probe MUST wait for the first to release.
@@ -1567,7 +1567,7 @@ func TestCreateBooksReAddWaitsForProbe(t *testing.T) {
 	h := &Handler{svc: &Services{
 		DB:            db,
 		FFprobe:       "ffprobe-missing",
-		ProcessingSvc: NewProcessingService(db, &audio.Processor{}, 1),
+		ProcessingSvc: NewProcessingService(db, &audio.Processor{}),
 	}}
 
 	probeEntered := make(chan struct{})
@@ -1642,7 +1642,7 @@ func TestCreateBooksUnrelatedImportDuringProbe(t *testing.T) {
 	h := &Handler{svc: &Services{
 		DB:            db,
 		FFprobe:       "ffprobe-missing",
-		ProcessingSvc: NewProcessingService(db, &audio.Processor{}, 1),
+		ProcessingSvc: NewProcessingService(db, &audio.Processor{}),
 	}}
 
 	probeEntered := make(chan struct{})
@@ -1822,7 +1822,7 @@ func TestCreateBooksProbeResultsDiscardedOnRewrite(t *testing.T) {
 		CoversDir:     coversDir,
 		FFmpeg:        stubFFmpegForCovers(t, filepath.Join(t.TempDir(), "args")),
 		FFprobe:       "ffprobe-missing",
-		ProcessingSvc: NewProcessingService(db, &audio.Processor{}, 1),
+		ProcessingSvc: NewProcessingService(db, &audio.Processor{}),
 	}}
 
 	// Rewrite the row's src_path while its probe holds (before the
@@ -1878,7 +1878,7 @@ func TestCreateBooksProbeResultsDiscardedWhenRewrittenAfterPrecheck(t *testing.T
 		CoversDir:     coversDir,
 		FFmpeg:        stubFFmpegForCovers(t, filepath.Join(t.TempDir(), "args")),
 		FFprobe:       "ffprobe-missing",
-		ProcessingSvc: NewProcessingService(db, &audio.Processor{}, 1),
+		ProcessingSvc: NewProcessingService(db, &audio.Processor{}),
 	}}
 
 	// The rewrite lands WHILE the cover pass is held: CoverStarted fires
@@ -1943,7 +1943,7 @@ func TestCreateBooksProbeResultsRewrittenToSymlink(t *testing.T) {
 		CoversDir:     coversDir,
 		FFmpeg:        stubFFmpegForCovers(t, filepath.Join(t.TempDir(), "args")),
 		FFprobe:       "ffprobe-missing",
-		ProcessingSvc: NewProcessingService(db, &audio.Processor{}, 1),
+		ProcessingSvc: NewProcessingService(db, &audio.Processor{}),
 	}}
 
 	// The probe is held at the cover pass; the row's src_path is rewritten
@@ -1998,7 +1998,7 @@ func TestCreateBooksProbeResultsPublishedWhenUnchanged(t *testing.T) {
 		CoversDir:     coversDir,
 		FFmpeg:        stubFFmpegForCovers(t, filepath.Join(t.TempDir(), "args")),
 		FFprobe:       "ffprobe-missing",
-		ProcessingSvc: NewProcessingService(db, &audio.Processor{}, 1),
+		ProcessingSvc: NewProcessingService(db, &audio.Processor{}),
 	}}
 
 	book := postBook(t, h, src)
@@ -2029,7 +2029,7 @@ func TestCreateBooksBatchReAddWaitsForInsertedProbe(t *testing.T) {
 	h := &Handler{svc: &Services{
 		DB:            db,
 		FFprobe:       "ffprobe-missing",
-		ProcessingSvc: NewProcessingService(db, &audio.Processor{}, 1),
+		ProcessingSvc: NewProcessingService(db, &audio.Processor{}),
 	}}
 
 	// A's probe holds; B's re-add (the second entry, same path) must wait
@@ -2265,7 +2265,7 @@ func TestCreateBooksExpiredProbeSkipsSlot(t *testing.T) {
 	h := &Handler{svc: &Services{
 		DB:            db,
 		FFprobe:       "ffprobe-missing",
-		ProcessingSvc: NewProcessingService(db, &audio.Processor{}, 1),
+		ProcessingSvc: NewProcessingService(db, &audio.Processor{}),
 	}}
 	// A single-slot semaphore, permanently occupied: an expired probe
 	// must still complete (the slot wait is skipped), while a NON-expired
@@ -2521,7 +2521,7 @@ func TestDeriveTitleStripsExtensionsAndASINBrackets(t *testing.T) {
 func newTestHandlerWithJobs(t *testing.T) *Handler {
 	t.Helper()
 	db := newTestDB(t)
-	return &Handler{svc: &Services{DB: db, ProcessingSvc: NewProcessingService(db, &audio.Processor{}, 1)}}
+	return &Handler{svc: &Services{DB: db, ProcessingSvc: NewProcessingService(db, &audio.Processor{})}}
 }
 
 func TestCreateBooksRecordsImportAuditRow(t *testing.T) {
@@ -2965,7 +2965,7 @@ func TestDeleteBookCascadesSourceMetadata(t *testing.T) {
 	// DeleteBook sweeps under the per-book lock, so the handler needs a
 	// ProcessingSvc sharing the DB (the delete reaches the lock, not an
 	// early 409/500).
-	h := &Handler{svc: &Services{DB: db, FFprobe: ffprobe, ProcessingSvc: NewProcessingService(db, &audio.Processor{}, 1)}}
+	h := &Handler{svc: &Services{DB: db, FFprobe: ffprobe, ProcessingSvc: NewProcessingService(db, &audio.Processor{})}}
 	book := postBook(t, h, srcDir)
 	if _, err := h.svc.DB.Exec("SELECT 1 FROM book_source_metadata WHERE book_id = ?", book.ID); err != nil {
 		t.Fatalf("row missing before delete: %v", err)
@@ -3125,7 +3125,7 @@ func TestDeleteBookNeverSeededIDIsNoOp(t *testing.T) {
 	db := newTestDB(t)
 	// The no-op delete still runs the cover sweep under the per-book lock,
 	// so the handler needs a ProcessingSvc sharing the DB.
-	h := &Handler{svc: &Services{DB: db, CoversDir: coversDir, ProcessingSvc: NewProcessingService(db, &audio.Processor{}, 1)}}
+	h := &Handler{svc: &Services{DB: db, CoversDir: coversDir, ProcessingSvc: NewProcessingService(db, &audio.Processor{})}}
 	coverPath := filepath.Join(coversDir, fmt.Sprintf("%d.jpg", coverID))
 	if err := os.WriteFile(coverPath, []byte("art"), 0o644); err != nil {
 		t.Fatalf("seed cover: %v", err)
