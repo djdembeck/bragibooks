@@ -3,6 +3,9 @@
 	import { get, post, put } from '#lib/api.js';
 	import { goto } from '$app/navigation';
 	import { AUDIO_FILE_EXTS } from '#lib/types.js';
+	import type { AudiobookDBBook } from '#lib/types.js';
+	import { createAsinCheck, defaultBackoffMs, type AsinCheck, type AsinCheckResult, type AsinCheckRow } from '#lib/asinCheck.js';
+	import AsinCheckDialog from './AsinCheckDialog.svelte';
 	import type {
 		DirectoryEntry, DirectoriesResponse, Settings, CreateBooksResponse,
 		IndexedDirectoryEntry, IndexedDirectoriesResponse, IndexEvidence,
@@ -64,10 +67,38 @@
 	// ASIN) or ambiguous (multiple detected). missing/unknown/absent are
 	// "without an ASIN detected" and drop out when this is on.
 	let asinOnly = $state(false);
+
+	// ASIN pre-import catalog check state. The dialog is owned by the page;
+	// the runner is created on open and reset on close. `checkAbortController`
+	// aborts in-flight fetches on cancel/close/unmount.
+	let asinCheckOpen = $state(false);
+	let checkRunner: AsinCheck | null = null;
+	let checkResult = $state<AsinCheckResult | null>(null);
+	let checkPhase = $state<'confirm' | 'running' | 'done'>('confirm');
+	let checkError = $state<string | null>(null);
+	let checkAbortController: AbortController | null = null;
+	// The rows captured at confirm time: the check keeps them even if the
+	// filtered listing changes while the dialog is open.
+	let checkRows = $state<AsinCheckRow[]>([]);
+	// Double-click guard: prevents re-entering importExistingAsins while
+	// the POST is in flight.
+	let checkImporting = $state(false);
+	// The last delay the runner produced (for the cooldown message in the dialog).
+	let checkLastDelay = $state<number | null>(null);
+
+	const asinCheckSleep = (ms: number) => {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		setTimeout(resolve, ms);
+		return promise;
+	};
+
 	let sortBy = $state<'name' | 'date' | 'size'>('name');
 	let sortDir = $state<'asc' | 'desc'>('asc');
 	onDestroy(() => {
 		refreshCancelled = true;
+		// Cancel any in-flight ASIN check run on unmount.
+		checkRunner?.cancel();
+		checkAbortController?.abort();
 	});
 
 	// Start in the loading state: initPath() awaits /settings before any
@@ -543,6 +574,202 @@
 		}
 	}
 
+	// --- ASIN pre-import catalog check ---
+
+	/**
+	 * Build the check rows from the CURRENT filtered listing. One row per
+	 * entry whose ASIN evidence is 'present' (single value); ambiguous rows
+	 * become skipped rows. Dedupe by ASIN, keeping every source path: the
+	 * FIRST entry in listing order is the row, but other entries sharing
+	 * that ASIN are appended to the row's srcPaths list.
+	 */
+	function openAsinCheck() {
+		const rows: AsinCheckRow[] = [];
+		const asinToRows = new Map<string, AsinCheckRow>();
+
+		for (const entry of filtered) {
+			const evidence = entry.evidence;
+			if (!evidence?.asin) continue;
+			const asinInfo = evidence.asin;
+			if (asinInfo.status === 'ambiguous') {
+				// Ambiguous rows are skipped and counted, never guessed.
+				rows.push({
+					id: entry.path,
+					asin: null,
+					name: entry.name,
+					srcPath: entry.path,
+					srcPaths: [],
+					state: 'skipped'
+				});
+				continue;
+			}
+			if (asinInfo.status !== 'present' || !asinInfo.value) continue;
+			const asin = asinInfo.value;
+			const existing = asinToRows.get(asin);
+			if (existing) {
+				// Duplicate ASIN: append this path to the existing row.
+				existing.srcPaths.push(entry.path);
+				continue;
+			}
+			const row: AsinCheckRow = {
+				id: entry.path,
+				asin,
+				name: entry.name,
+				srcPath: entry.path,
+				srcPaths: [entry.path],
+				state: 'pending'
+			};
+			asinToRows.set(asin, row);
+			rows.push(row);
+		}
+
+		checkRows = rows;
+		checkResult = null;
+		checkPhase = 'confirm';
+		checkError = null;
+		asinCheckOpen = true;
+	}
+
+	/**
+	 * The catalog lookup for one ASIN. A 404 rejects as "not in the
+	 * catalog" (the runner maps it to `missing`); any other ApiError
+	 * rejects with the cleaned message; a 429 rejects with retryAfterMs
+	 * preserved so the runner's cooldown honors it.
+	 */
+	async function asinLookup(asin: string): Promise<{ exists: boolean; title?: string }> {
+		try {
+			const book = await get<AudiobookDBBook>(
+				`/search/by-asin/${encodeURIComponent(asin)}`,
+				{ signal: checkAbortController?.signal }
+			);
+			return { exists: true, title: book.title };
+		} catch (e) {
+			// Classify the error for the runner. ApiError carries status and
+			// retryAfterMs; narrow without inline-casting a fabricated shape.
+			const status = e && typeof e === 'object' && 'status' in e ? (e as { status: unknown }).status : undefined;
+			const message = e instanceof Error ? e.message : 'Lookup failed.';
+			const retryAfterMs = e && typeof e === 'object' && 'retryAfterMs' in e
+				? (e as { retryAfterMs: unknown }).retryAfterMs
+				: null;
+			if (status === 404) {
+				// 404 → not in catalog: resolve as missing (the runner maps
+				// {exists: false} to 'missing').
+				return { exists: false };
+			}
+			// Re-throw with the shape the runner expects (status + retryAfterMs).
+			const enriched = new Error(message);
+			(enriched as any).status = status;
+			(enriched as any).retryAfterMs = retryAfterMs;
+			throw enriched;
+		}
+	}
+
+	/** Start the check run. */
+	function runAsinCheck() {
+		// A run with nothing to check (no present ASINs) would never settle:
+		// isDone() stays false with zero rows. Guard against it.
+		if (checkRows.length === 0) return;
+		checkPhase = 'running';
+		checkError = null;
+		checkAbortController = new AbortController();
+
+		const runner = createAsinCheck({
+			concurrency: 3,
+			lookup: asinLookup,
+			backoffMs: defaultBackoffMs,
+			sleep: asinCheckSleep
+		});
+		checkRunner = runner;
+
+		// Subscribe FIRST, then start: the notification handler re-reads
+		// the result and flips to done when every row settles.
+		runner.subscribe(() => {
+			checkResult = runner.result();
+			checkLastDelay = runner.lastDelayMs();
+			if (runner.isDone()) {
+				checkPhase = 'done';
+			}
+		});
+
+		runner.start(checkRows);
+	}
+
+	/** Cancel the check run and close the dialog. */
+	function cancelAsinCheck() {
+		checkRunner?.cancel();
+		checkAbortController?.abort();
+		asinCheckOpen = false;
+	}
+
+	/**
+	 * Count of srcPaths from existing rows that the user actually selected.
+	 * This is the count the dialog's "Import {n} existing" button shows and
+	 * the count that importExistingAsins() would actually import.
+	 */
+	const importableCount = $derived(
+		checkResult
+			? checkResult.rows
+					.filter((r) => r.state === 'exists')
+					.flatMap((r) => r.srcPaths)
+					.filter((p) => selectedPaths.has(p)).length
+			: 0
+	);
+
+	/** Import the existing rows and navigate to Match.
+	 *  TODO: The precheck result could be reused by Match to avoid re-lookup
+	 *  of the books it just confirmed. This would require cross-page state
+	 *  sharing (sessionStorage, query param, or a shared store).
+	 */
+	async function importExistingAsins() {
+		if (checkImporting) return;
+		checkImporting = true;
+		try {
+			if (!checkResult) return;
+			const existingRows = checkResult.rows.filter((r) => r.state === 'exists');
+			if (existingRows.length === 0) return;
+
+			// Only import paths the user actually selected; the check covers
+			// the whole filtered listing, but the import honors the selection.
+			const sourcePaths = existingRows
+				.flatMap((r) => r.srcPaths)
+				.filter((p) => selectedPaths.has(p));
+			if (sourcePaths.length === 0) return;
+			try {
+				await post<CreateBooksResponse>('/books', {
+					books: sourcePaths.map((src_path) => ({ src_path }))
+				});
+				await goto('/match');
+			} catch (e) {
+				// Keep the dialog open; show the error so the user can retry.
+				checkError = toCleanedError(e).message;
+			}
+		} finally {
+			checkImporting = false;
+		}
+	}
+
+	/** Close the dialog and reset the runner. */
+	function closeAsinCheck() {
+		checkRunner?.reset();
+		checkRunner = null;
+		checkAbortController?.abort();
+		asinCheckOpen = false;
+	}
+
+	// Cleanup when the dialog flag flips to false: covers every dismissal
+	// path (footer buttons, Escape, backdrop, X) with one code path.
+	$effect(() => {
+		if (!asinCheckOpen) {
+			checkRunner?.reset();
+			checkRunner = null;
+			checkAbortController?.abort();
+			checkResult = null;
+			checkPhase = 'confirm';
+			checkError = null;
+			checkRows = [];
+		}
+	});
+
 	// Read the dismissal once on load so a dismissed prompt stays gone across
 	// visits; a failed read just leaves the prompt for this page.
 	$effect(() => {
@@ -703,6 +930,9 @@
 						/>
 						{asinOnly ? 'Show all' : 'ASIN only'}
 					</label>
+					{#if asinOnly}
+						<Button variant="secondary" onclick={openAsinCheck}>Check ASINs</Button>
+					{/if}
 				{/if}
 				<label class="inline-flex min-h-[44px] cursor-pointer select-none items-center gap-2 text-sm text-[var(--text-secondary)]">
 					<input type="checkbox" class="h-4 w-4" bind:checked={showCompleted} aria-label="Show completed" />
@@ -934,6 +1164,22 @@
 		</div>
 	{/if}
 </div>
+{/if}
+
+{#if asinCheckOpen}
+	<AsinCheckDialog
+		bind:open={asinCheckOpen}
+		phase={checkPhase}
+		rows={checkResult?.rows ?? checkRows}
+		summary={checkResult?.summary ?? { total: checkRows.length, checked: 0, pending: checkRows.length, exists: 0, missing: 0, failed: 0, skipped: checkRows.filter(r => r.state === 'skipped').length }}
+		importableCount={importableCount}
+		error={checkError}
+		lastDelayMs={checkLastDelay}
+		onconfirm={runAsinCheck}
+		oncancel={cancelAsinCheck}
+		onimport={importExistingAsins}
+		onclose={closeAsinCheck}
+	/>
 {/if}
 
 <style>

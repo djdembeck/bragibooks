@@ -3,31 +3,40 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // vi.mock hoists above these, so the factory can name them directly.
 import ProbeAlert from './ProbeAlert.svelte';
 import ProbeButton from './ProbeButton.svelte';
+import ProbeModal from './ProbeModal.svelte';
 
-const { getMock, putMock } = vi.hoisted(() => ({
+const { getMock, putMock, postMock, gotoMock } = vi.hoisted(() => ({
 	getMock: vi.fn(),
-	putMock: vi.fn()
+	putMock: vi.fn(),
+	postMock: vi.fn(),
+	gotoMock: vi.fn()
 }));
 
 vi.mock('#lib/api.js', () => ({
 	get: getMock,
-	post: vi.fn(),
+	post: postMock,
 	put: putMock,
 	del: vi.fn(),
 	ApiError: class ApiError extends Error {}
 }));
 
+vi.mock('$app/navigation', () => ({ goto: gotoMock }));
+
 // The enable-retry contract under test lives in the script, so the
 // page's presentational imports stub out. Alert and Button render just
 // enough (the children + actions snippets, a clickable button that
-// respects `loading`) to drive the flow.
+// respects `loading`) to drive the flow. Modal and Spinner are null
+// stubs (the dialog's contracts are asserted through the page, not the
+// real Modal).
 vi.mock('#lib/components/index.js', () => ({
 	PageHeader: () => null,
 	Alert: ProbeAlert,
 	ErrorDetail: () => null,
 	Button: ProbeButton,
 	Skeleton: () => null,
-	EmptyState: () => null
+	EmptyState: () => null,
+	Modal: ProbeModal,
+	Spinner: () => null
 }));
 vi.mock('@lucide/svelte', () => ({
 	ChevronUp: () => null,
@@ -35,6 +44,8 @@ vi.mock('@lucide/svelte', () => ({
 	Folder: () => null,
 	FileAudio: () => null,
 	File: () => null,
+	Copy: () => null,
+	Check: () => null,
 	CheckCircle: () => null
 }));
 
@@ -785,6 +796,580 @@ describe('import ASIN-detected filter', () => {
 		expect(rowNames()).toEqual([]);
 		expect(target.textContent).toContain('No entries match your filter.');
 		expect(target.textContent).not.toContain('No entries with an ASIN');
+	});
+});
+
+describe('import ASIN pre-import catalog check', () => {
+	let target: HTMLElement;
+	let component: Record<string, any>;
+
+	// The fixture: book-a (present B0AAAA0001), book-b (ambiguous), book-c
+	// (missing), book-d (no ASIN evidence), loose.m4b (no ASIN evidence).
+	function asinCheckFixture() {
+		return {
+			path: '/in',
+			entries: [
+				{
+					name: 'book-a',
+					type: 'dir',
+					path: '/in/book-a',
+					size: 0,
+					mod_time: '2026-01-02T03:04:05Z',
+					evidence: { asin: { status: 'present', value: 'B0AAAA0001' }, title: 'Book A' }
+				},
+				{
+					name: 'book-b',
+					type: 'dir',
+					path: '/in/book-b',
+					size: 0,
+					mod_time: '2026-01-02T03:04:05Z',
+					evidence: { asin: { status: 'ambiguous', count: 3 }, title: 'Book B' }
+				},
+				{
+					name: 'book-c',
+					type: 'dir',
+					path: '/in/book-c',
+					size: 0,
+					mod_time: '2026-01-02T03:04:05Z',
+					evidence: { asin: { status: 'missing' } }
+				},
+				{
+					name: 'book-d',
+					type: 'dir',
+					path: '/in/book-d',
+					size: 0,
+					mod_time: '2026-01-02T03:04:05Z',
+					evidence: { title: 'Book D' }
+				},
+				{
+					name: 'loose.m4b',
+					type: 'file',
+					path: '/in/loose.m4b',
+					size: 123,
+					mod_time: '2026-01-03T03:04:05Z',
+					evidence: { title: 'Loose' }
+				}
+			],
+			index: {
+				root: '/in',
+				entries: 5,
+				last_run_at: '2026-11-10T12:00:00Z',
+				status: 'done',
+				detail: '',
+				generation: 7
+			}
+		};
+	}
+
+	beforeEach(() => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date('2026-11-10T12:00:10Z'));
+		getMock.mockReset();
+		putMock.mockReset();
+		postMock.mockReset();
+		gotoMock.mockReset();
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), indexing_enabled: true };
+			if (path.startsWith('/directories')) return asinCheckFixture();
+			return {};
+		});
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		try {
+			unmount(component);
+		} catch {
+			// not mounted
+		}
+		target.remove();
+		vi.useRealTimers();
+	});
+
+	async function mountPage() {
+		component = mount(ImportPage, { target });
+		flushSync();
+		await vi.advanceTimersByTimeAsync(0);
+	}
+
+	function asinCheckbox(): HTMLInputElement {
+		const checkbox = target.querySelector(
+			'input[type="checkbox"][aria-label="ASIN only: filter to entries with a detected ASIN"], input[type="checkbox"][aria-label="Show all entries"]'
+		) as HTMLInputElement | null;
+		if (!checkbox) throw new Error('ASIN checkbox not rendered');
+		return checkbox;
+	}
+
+	function checkAsinsButton(): HTMLButtonElement | undefined {
+		return [...target.querySelectorAll('button')].find(
+			(b) => b.textContent?.trim() === 'Check ASINs'
+		) as HTMLButtonElement | undefined;
+	}
+
+	function dialogText(): string {
+		// The dialog is rendered by the page; find its text content.
+		return target.textContent ?? '';
+	}
+
+	it('shows the Check ASINs button only when the ASIN filter is checked', async () => {
+		await mountPage();
+		// Unchecked: no Check ASINs button.
+		expect(checkAsinsButton()).toBeUndefined();
+
+		const box = asinCheckbox();
+		box.checked = true;
+		box.dispatchEvent(new Event('change', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+
+		// Checked: the button appears.
+		expect(checkAsinsButton()).toBeTruthy();
+
+		// Uncheck again: the button disappears.
+		box.checked = false;
+		box.dispatchEvent(new Event('change', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(checkAsinsButton()).toBeUndefined();
+	});
+
+	it('hides the Check ASINs button on a filesystem-fallback listing', async () => {
+		// Indexing is on, but the listing is a filesystem fallback (no
+		// evidence projection): the filter and the button must not appear.
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), indexing_enabled: true };
+			if (path.startsWith('/directories')) {
+				return {
+					path: '/in',
+					entries: [
+						{ name: 'book-a', type: 'dir', path: '/in/book-a', size: 0, mod_time: '2026-01-02T03:04:05Z' }
+					]
+				};
+			}
+			return {};
+		});
+		await mountPage();
+		// No ASIN checkbox (no evidence projection), so no Check ASINs button.
+		expect(
+			target.querySelector(
+				'input[type="checkbox"][aria-label="ASIN only: filter to entries with a detected ASIN"], input[type="checkbox"][aria-label="Show all entries"]'
+			)
+		).toBeNull();
+		expect(checkAsinsButton()).toBeUndefined();
+	});
+
+	it('opens the dialog in confirm phase with the count and API warning', async () => {
+		await mountPage();
+		const box = asinCheckbox();
+		box.checked = true;
+		box.dispatchEvent(new Event('change', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+
+		const btn = checkAsinsButton();
+		expect(btn).toBeTruthy();
+		btn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		// The dialog should be open in confirm phase. The page renders the
+		// dialog when asinCheckOpen is true. Assert the confirm copy.
+		const text = dialogText();
+		// The count: 1 present ASIN (book-a), 1 ambiguous (book-b) skipped.
+		expect(text).toContain('Check 1 ASIN');
+		expect(text).toContain('1 API call');
+		expect(text).toContain('audiobookdb.org');
+		expect(text).toContain('1 row is skipped');
+	});
+
+	it('runs the check and shows the done phase with the summary', async () => {
+		// Mock the catalog lookup: book-a's ASIN exists.
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), indexing_enabled: true };
+			if (path.startsWith('/directories')) return asinCheckFixture();
+			if (path.startsWith('/search/by-asin/')) {
+				return { id: '1', title: 'Book A Found', description: null, subtitle: null, disambiguation: null, images: [], people: [], releases: [], series: [], external: [], genres: [], tags: [] };
+			}
+			return {};
+		});
+		await mountPage();
+		const box = asinCheckbox();
+		box.checked = true;
+		box.dispatchEvent(new Event('change', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+
+		const btn = checkAsinsButton();
+		btn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		// Click "Check 1" to start the run.
+		const checkBtn = [...target.querySelectorAll('button')].find(
+			(b) => b.textContent?.trim() === 'Check 1'
+		);
+		expect(checkBtn).toBeTruthy();
+		checkBtn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(0);
+
+		// The done phase should show the summary.
+		const text = dialogText();
+		expect(text).toContain('1 of 1 ASINs exist in the catalog.');
+	});
+
+	it('marks a 404 row as missing and disables the import action', async () => {
+		// Mock the catalog lookup: 404 (not in catalog).
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), indexing_enabled: true };
+			if (path.startsWith('/directories')) return asinCheckFixture();
+			if (path.startsWith('/search/by-asin/')) {
+				const err = new Error('not in catalog') as Error & { status: number };
+				err.status = 404;
+				throw err;
+			}
+			return {};
+		});
+		await mountPage();
+		const box = asinCheckbox();
+		box.checked = true;
+		box.dispatchEvent(new Event('change', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+
+		const btn = checkAsinsButton();
+		btn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		const checkBtn = [...target.querySelectorAll('button')].find(
+			(b) => b.textContent?.trim() === 'Check 1'
+		);
+		checkBtn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(0);
+
+		// The done phase: 0 exist, so the import button is disabled.
+		const text = dialogText();
+		expect(text).toContain('0 of 1 ASINs exist in the catalog.');
+		// The not-found list should render the missing row.
+		expect(text).toContain('book-a');
+		expect(text).toContain('B0AAAA0001');
+		// The import button should be disabled (0 existing).
+		const importBtn = [...target.querySelectorAll('button')].find(
+			(b) => b.textContent?.trim() === 'Nothing to import' || b.textContent?.trim().startsWith('Import ')
+		);
+		expect(importBtn).toBeTruthy();
+		expect(importBtn!.disabled).toBe(true);
+	});
+
+	it('toggles the missing-ASIN list under the summary', async () => {
+		// Mock the catalog lookup: 404 (not in catalog) so the list has content.
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), indexing_enabled: true };
+			if (path.startsWith('/directories')) return asinCheckFixture();
+			if (path.startsWith('/search/by-asin/')) {
+				const err = new Error('not in catalog') as Error & { status: number };
+				err.status = 404;
+				throw err;
+			}
+			return {};
+		});
+		await mountPage();
+		const box = asinCheckbox();
+		box.checked = true;
+		box.dispatchEvent(new Event('change', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+
+		const btn = checkAsinsButton();
+		btn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		const checkBtn = [...target.querySelectorAll('button')].find(
+			(b) => b.textContent?.trim() === 'Check 1'
+		);
+		checkBtn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(0);
+
+		// The list is collapsed by default: the toggle reads "Show …".
+		const list = target.querySelector('ul[aria-label="ASINs not confirmed in AudiobookDB"]');
+		expect(list).toBeTruthy();
+		expect(list!.classList.contains('asincheck-list-hidden')).toBe(true);
+
+		const toggle = [...target.querySelectorAll('button')].find(
+			(b) => /Show ASINs not confirmed in AudiobookDB/.test(b.textContent?.trim() ?? '')
+		);
+		expect(toggle).toBeTruthy();
+		toggle!.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		// After the toggle the list is revealed and the label flips to "Hide".
+		expect(list!.classList.contains('asincheck-list-hidden')).toBe(false);
+		const hide = [...target.querySelectorAll('button')].find(
+			(b) => /Hide ASINs not confirmed in AudiobookDB/.test(b.textContent?.trim() ?? '')
+		);
+		expect(hide).toBeTruthy();
+	});
+
+	it('labels a failed row unresolved, not missing', async () => {
+		// Mock the catalog lookup: a non-404 failure (transport error) so the
+		// row is failed, not a confirmed miss.
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), indexing_enabled: true };
+			if (path.startsWith('/directories')) return asinCheckFixture();
+			if (path.startsWith('/search/by-asin/')) {
+				throw new Error('connection refused');
+			}
+			return {};
+		});
+		await mountPage();
+		const box = asinCheckbox();
+		box.checked = true;
+		box.dispatchEvent(new Event('change', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+
+		const btn = checkAsinsButton();
+		btn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		const checkBtn = [...target.querySelectorAll('button')].find(
+			(b) => b.textContent?.trim() === 'Check 1'
+		);
+		checkBtn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(0);
+
+		// Expand the list so the row is rendered.
+		const toggle = [...target.querySelectorAll('button')].find(
+			(b) => /Show ASINs not confirmed in AudiobookDB/.test(b.textContent?.trim() ?? '')
+		);
+		toggle!.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		// The failed row is labeled "unresolved" with the error hue, never
+		// "missing".
+		const label = target.querySelector('.asincheck-failed-label');
+		expect(label).toBeTruthy();
+		expect(label!.textContent?.trim()).toBe('unresolved');
+		expect(target.querySelector('.asincheck-missing-label')).toBeNull();
+	});
+
+	it('copies the missing ASINs one per line to the clipboard', async () => {
+		const writeText = vi.fn().mockResolvedValue(undefined);
+		Object.defineProperty(navigator, 'clipboard', {
+			value: { writeText },
+			configurable: true
+		});
+		// Mock the catalog lookup: 404 (not in catalog) so the copy has content.
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), indexing_enabled: true };
+			if (path.startsWith('/directories')) return asinCheckFixture();
+			if (path.startsWith('/search/by-asin/')) {
+				const err = new Error('not in catalog') as Error & { status: number };
+				err.status = 404;
+				throw err;
+			}
+			return {};
+		});
+		await mountPage();
+		const box = asinCheckbox();
+		box.checked = true;
+		box.dispatchEvent(new Event('change', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+
+		const btn = checkAsinsButton();
+		btn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		const checkBtn = [...target.querySelectorAll('button')].find(
+			(b) => b.textContent?.trim() === 'Check 1'
+		);
+		checkBtn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(0);
+
+		// The copy button is hidden until the list is expanded.
+		expect(
+			[...target.querySelectorAll('button')].find((b) =>
+				/Copy all ASINs/.test(b.textContent?.trim() ?? '')
+			)
+		).toBeUndefined();
+
+		// Expand the list, then the copy button appears.
+		const toggle = [...target.querySelectorAll('button')].find(
+			(b) => /Show ASINs not confirmed in AudiobookDB/.test(b.textContent?.trim() ?? '')
+		);
+		expect(toggle).toBeTruthy();
+		toggle!.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		const copyBtn = [...target.querySelectorAll('button')].find(
+			(b) => /Copy all ASINs/.test(b.textContent?.trim() ?? '')
+		);
+		expect(copyBtn).toBeTruthy();
+		copyBtn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		// The clipboard receives the ASINs, one per line, ASIN only.
+		expect(writeText).toHaveBeenCalledWith('B0AAAA0001');
+	});
+
+	it('imports existing rows and navigates to match', async () => {
+		// Mock the catalog lookup: exists.
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), indexing_enabled: true };
+			if (path.startsWith('/directories')) return asinCheckFixture();
+			if (path.startsWith('/search/by-asin/')) {
+				return { id: '1', title: 'Book A Found', description: null, subtitle: null, disambiguation: null, images: [], people: [], releases: [], series: [], external: [], genres: [], tags: [] };
+			}
+			return {};
+		});
+		postMock.mockResolvedValue({});
+		await mountPage();
+
+		// Select book-a so the importableCount reflects the selection.
+		const bookACheckbox = target.querySelector('input[aria-label="Select directory book-a"]') as HTMLInputElement;
+		bookACheckbox.checked = true;
+		bookACheckbox.dispatchEvent(new Event('change', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+
+		const box = asinCheckbox();
+		box.checked = true;
+		box.dispatchEvent(new Event('change', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+
+		const btn = checkAsinsButton();
+		btn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		const checkBtn = [...target.querySelectorAll('button')].find(
+			(b) => b.textContent?.trim() === 'Check 1'
+		);
+		checkBtn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(0);
+
+		// Click "Import 1 existing".
+		const importBtn = [...target.querySelectorAll('button')].find(
+			(b) => b.textContent?.trim() === 'Import 1 existing'
+		);
+		expect(importBtn).toBeTruthy();
+		importBtn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		// The POST should carry the existing row's source path.
+		const postCalls = postMock.mock.calls.filter((c) => c[0] === '/books');
+		expect(postCalls.length).toBe(1);
+		const body = postCalls[0][1];
+		expect(body).toEqual({ books: [{ src_path: '/in/book-a' }] });
+
+		// goto('/match') should have been called.
+		expect(gotoMock).toHaveBeenCalledWith('/match');
+	});
+
+	it('skips ambiguous rows and counts them in the confirm copy', async () => {
+		await mountPage();
+		const box = asinCheckbox();
+		box.checked = true;
+		box.dispatchEvent(new Event('change', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+
+		const btn = checkAsinsButton();
+		btn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		// The fixture has book-b (ambiguous): the confirm copy names 1 skipped.
+		const text = dialogText();
+		expect(text).toContain('1 row is skipped');
+		expect(text).toContain('multiple ASINs');
+	});
+
+	it('dedupes duplicate ASINs to one lookup and carries both paths on import', async () => {
+		// Two entries with the same ASIN.
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), indexing_enabled: true };
+			if (path.startsWith('/directories')) {
+				return {
+					path: '/in',
+					entries: [
+						{
+							name: 'dup-a',
+							type: 'dir',
+							path: '/in/dup-a',
+							size: 0,
+							mod_time: '2026-01-02T03:04:05Z',
+							evidence: { asin: { status: 'present', value: 'B0DUP00001' }, title: 'Dup A' }
+						},
+						{
+							name: 'dup-b',
+							type: 'dir',
+							path: '/in/dup-b',
+							size: 0,
+							mod_time: '2026-01-02T03:04:05Z',
+							evidence: { asin: { status: 'present', value: 'B0DUP00001' }, title: 'Dup B' }
+						}
+					],
+					index: {
+						root: '/in',
+						entries: 2,
+						last_run_at: '2026-11-10T12:00:00Z',
+						status: 'done',
+						detail: '',
+						generation: 7
+					}
+				};
+			}
+			if (path.startsWith('/search/by-asin/')) {
+				return { id: '1', title: 'Dup Found', description: null, subtitle: null, disambiguation: null, images: [], people: [], releases: [], series: [], external: [], genres: [], tags: [] };
+			}
+			return {};
+		});
+		postMock.mockResolvedValue({});
+		await mountPage();
+
+		// Select dup-a and dup-b so the importableCount reflects the selection.
+		const dupACheckbox = target.querySelector('input[aria-label="Select directory dup-a"]') as HTMLInputElement;
+		dupACheckbox.checked = true;
+		dupACheckbox.dispatchEvent(new Event('change', { bubbles: true }));
+		const dupBCheckbox = target.querySelector('input[aria-label="Select directory dup-b"]') as HTMLInputElement;
+		dupBCheckbox.checked = true;
+		dupBCheckbox.dispatchEvent(new Event('change', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+
+		const box = asinCheckbox();
+		box.checked = true;
+		box.dispatchEvent(new Event('change', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+
+		const btn = checkAsinsButton();
+		btn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		// The confirm copy should show 1 ASIN (deduped), not 2.
+		const text = dialogText();
+		expect(text).toContain('Check 1 ASIN');
+
+		const checkBtn = [...target.querySelectorAll('button')].find(
+			(b) => b.textContent?.trim() === 'Check 1'
+		);
+		checkBtn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(0);
+
+		// Only one lookup should have been made (deduped).
+		const lookupCalls = getMock.mock.calls.filter((c) =>
+			typeof c[0] === 'string' && c[0].startsWith('/search/by-asin/')
+		);
+		expect(lookupCalls.length).toBe(1);
+
+		// Import should carry BOTH source paths.
+		const importBtn = [...target.querySelectorAll('button')].find(
+			(b) => b.textContent?.trim() === 'Import 2 existing'
+		);
+		expect(importBtn).toBeTruthy();
+		importBtn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		const postCalls = postMock.mock.calls.filter((c) => c[0] === '/books');
+		expect(postCalls.length).toBe(1);
+		const body = postCalls[0][1];
+		expect(body).toEqual({
+			books: [{ src_path: '/in/dup-a' }, { src_path: '/in/dup-b' }]
+		});
 	});
 });
 

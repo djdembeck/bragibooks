@@ -4,14 +4,16 @@
 	let {
 		children,
 		loading = false,
+		disabled = false,
 		onclick
 	}: {
 		children?: Snippet;
 		loading?: boolean;
+		disabled?: boolean;
 		onclick?: (event: MouseEvent) => void;
 	} = $props();
 </script>
 
-<button type="button" disabled={loading} onclick={onclick}>
+<button type="button" disabled={loading || disabled} onclick={onclick}>
 	{#if children}{@render children()}{/if}
 </button>
