@@ -123,22 +123,9 @@ In **Full comparison**, **History** shows whether the file was processed by Brag
 
 These screens show the current interface. The site follows your system color scheme by default. Use the appearance control in the header to choose System, Light, or Dark. The browser remembers your choice.
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/overview-desktop-dark.png">
-    <img width="100%" alt="Bragibooks overview: pipeline status, the next action, and recent books"
-         src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/overview-desktop.png">
-  </picture>
-</p>
-
-<details>
-<summary>Dark mode screens</summary>
-
 | Light mode | Dark mode |
 | --- | --- |
 | <p align="center"><img width="100%" alt="Bragibooks overview in light mode: pipeline status, next action, and recent books" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/overview-desktop.png"></p> | <p align="center"><img width="100%" alt="Bragibooks overview in dark mode: pipeline status, next action, and recent books" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/overview-desktop-dark.png"></p> |
-
-</details>
 
 <details>
 <summary>All screens (desktop and mobile, light and dark)</summary>
