@@ -2,7 +2,7 @@
 
 ## Stack and scope
 
-Go web app driving the `m4b-merge` CLI. For settings, security, or migration changes, read README "Configuration", "Security", and "Migrating from the Python (Django) app", plus `docs/migration-from-python.md`.
+Go web app driving the `m4b-merge` CLI. For settings, security, or migration changes, read README "Configuration" and "Security", plus `docs/security.md`, `docs/upgrading.md`, and `docs/migration-from-python.md`.
 
 ## Audio changes
 
