@@ -595,7 +595,16 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 			if resolved, rerr := filepath.EvalSymlinks(stalePath); rerr == nil {
 				probedPath = resolved
 			}
-			pendingProbe = &probeTarget{id: bookID, srcPath: stalePath, probedPath: probedPath, waiterGen: waiterGen}
+			// Capture the cover selection NOW, before the probe's async
+			// slot wait and extraction begin (finding #17): a cover-only
+			// PUT that lands after this registration but before the
+			// extraction completes must not be overwritten by the stale
+			// probe's publish.
+			var coverAtStart string
+			if err := h.svc.DB.QueryRow("SELECT COALESCE(cover_image_url, '') FROM books WHERE id = ?", bookID).Scan(&coverAtStart); err != nil {
+				log.Printf("update book %d: capture cover selection for probe: %v", bookID, err)
+			}
+			pendingProbe = &probeTarget{id: bookID, srcPath: stalePath, probedPath: probedPath, waiterGen: waiterGen, coverAtStart: coverAtStart}
 		}
 	}
 
@@ -898,14 +907,26 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 						runInsertFailure(http.StatusInternalServerError, "count source metadata: %v", err)
 						return
 					}
-					if hasSnapshot == 0 && h.svc.probeWaitersFor([]int64{survivor.ID}) == nil {
-						waiterGen := h.svc.registerProbeWaiter(survivor.ID)
-						survivorPath := intakeSrcPath
-						survivorProbed := survivorPath
-						if resolved, rerr := filepath.EvalSymlinks(survivorPath); rerr == nil {
-							survivorProbed = resolved
+					// A LEGACY survivor with no snapshot AND no active probe
+					// registration gets one. The check and the registration
+					// are atomic under a single probeMu hold (finding: the
+					// check-then-register race): tryRegisterProbeWaiter
+					// returns 0 when a waiter already exists, so no concurrent
+					// request can interleave between the check and the
+					// registration.
+					if hasSnapshot == 0 {
+						if waiterGen := h.svc.tryRegisterProbeWaiter(survivor.ID); waiterGen != 0 {
+							survivorPath := intakeSrcPath
+							survivorProbed := survivorPath
+							if resolved, rerr := filepath.EvalSymlinks(survivorPath); rerr == nil {
+								survivorProbed = resolved
+							}
+							var coverAtStart string
+							if err := h.svc.DB.QueryRow("SELECT COALESCE(cover_image_url, '') FROM books WHERE id = ?", survivor.ID).Scan(&coverAtStart); err != nil {
+								log.Printf("create books: capture cover selection for survivor %d: %v", survivor.ID, err)
+							}
+							pendingProbes = append(pendingProbes, probeTarget{id: survivor.ID, srcPath: survivorPath, probedPath: survivorProbed, waiterGen: waiterGen, coverAtStart: coverAtStart})
 						}
-						pendingProbes = append(pendingProbes, probeTarget{id: survivor.ID, srcPath: survivorPath, probedPath: survivorProbed, waiterGen: waiterGen})
 					}
 					// Restore the index mapping: a LATER entry of the same
 					// batch (or a retry) must find the survivor through
@@ -933,14 +954,26 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 					runInsertFailure(http.StatusInternalServerError, "count source metadata: %v", err)
 					return
 				}
-				if hasSnapshot == 0 && h.svc.probeWaitersFor([]int64{book.ID}) == nil {
-					waiterGen := h.svc.registerProbeWaiter(book.ID)
-					reusePath := intakeSrcPath
-					reuseProbed := reusePath
-					if resolved, rerr := filepath.EvalSymlinks(reusePath); rerr == nil {
-						reuseProbed = resolved
+				// A LEGACY reused pending row with no snapshot AND no
+				// active probe registration gets one. The check and the
+				// registration are atomic under a single probeMu hold
+				// (finding: the check-then-register race):
+				// tryRegisterProbeWaiter returns 0 when a waiter already
+				// exists, so no concurrent request can interleave between
+				// the check and the registration.
+				if hasSnapshot == 0 {
+					if waiterGen := h.svc.tryRegisterProbeWaiter(book.ID); waiterGen != 0 {
+						reusePath := intakeSrcPath
+						reuseProbed := reusePath
+						if resolved, rerr := filepath.EvalSymlinks(reusePath); rerr == nil {
+							reuseProbed = resolved
+						}
+						var coverAtStart string
+						if err := h.svc.DB.QueryRow("SELECT COALESCE(cover_image_url, '') FROM books WHERE id = ?", book.ID).Scan(&coverAtStart); err != nil {
+							log.Printf("create books: capture cover selection for reused %d: %v", book.ID, err)
+						}
+						pendingProbes = append(pendingProbes, probeTarget{id: book.ID, srcPath: reusePath, probedPath: reuseProbed, waiterGen: waiterGen, coverAtStart: coverAtStart})
 					}
-					pendingProbes = append(pendingProbes, probeTarget{id: book.ID, srcPath: reusePath, probedPath: reuseProbed, waiterGen: waiterGen})
 				}
 				responseIDs = append(responseIDs, book.ID)
 				continue
@@ -1001,7 +1034,15 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 		if resolved, err := filepath.EvalSymlinks(intakeSrcPath); err == nil {
 			probedPath = resolved
 		}
-		pendingProbes = append(pendingProbes, probeTarget{id: id, srcPath: intakeSrcPath, probedPath: probedPath, waiterGen: waiterGen})
+		// Capture the cover selection NOW, before the probe's async slot
+		// wait and extraction begin (finding #17): a cover-only PUT that
+		// lands after this registration but before the extraction completes
+		// must not be overwritten by the stale probe's publish.
+		var coverAtStart string
+		if err := h.svc.DB.QueryRow("SELECT COALESCE(cover_image_url, '') FROM books WHERE id = ?", id).Scan(&coverAtStart); err != nil {
+			log.Printf("create books: capture cover selection for %d: %v", id, err)
+		}
+		pendingProbes = append(pendingProbes, probeTarget{id: id, srcPath: intakeSrcPath, probedPath: probedPath, waiterGen: waiterGen, coverAtStart: coverAtStart})
 		responseIDs = append(responseIDs, id)
 	}
 	// The find-and-insert phase is complete: the persist hook goroutines
@@ -1022,7 +1063,25 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 		h.probeSource(r.Context(), pb, metadataDeadline)
 	}
 	for _, waiter := range probeWaiters {
-		<-waiter
+		<-waiter.ch
+		// A captured channel can wake for TWO reasons: its own probe
+		// finished (the normal case), or a REPLACEMENT probe re-registered
+		// this book and closed the captured channel (finding #7). In the
+		// replacement case the metadata pass is still in flight, so returning
+		// now would hand the client a book whose source metadata does not
+		// exist yet. Re-check the CURRENT registration: keep waiting on the
+		// newer channel while a newer registration is live, and stop only
+		// when the book has no live registration left (its newest probe
+		// finished) — the liveness invariant holds because every replaced
+		// channel is still closed, so this loop always terminates.
+		for {
+			current, ok := h.svc.currentProbeWaiter(waiter.id)
+			if !ok || current.gen == waiter.gen {
+				break
+			}
+			waiter = current
+			<-waiter.ch
+		}
 	}
 
 	// The response is built from the FINALIZED rows, in request order:
@@ -1071,6 +1130,14 @@ type probeTarget struct {
 	// installs a newer generation, so this probe's completion must not
 	// close the newer probe's channel.
 	waiterGen uint64
+	// coverAtStart is the row's cover_image_url captured when the probe
+	// was registered, BEFORE the probe slot wait and source extraction
+	// begin. The publish guard in attachSourceCover compares the row's
+	// current cover_image_url against this captured value: a cover-only
+	// PUT that lands after registration but before the extraction
+	// completes would otherwise be overwritten by the stale probe (finding
+	// #17 — the capture must happen before the asynchronous probe wait).
+	coverAtStart string
 }
 
 // acquireProbeSlot takes one unit of the shared probe semaphore, creating
@@ -1120,26 +1187,57 @@ func (s *Services) probeSlotsFor() int {
 	return cap(s.probeSem)
 }
 
+// probeWaiter is one captured in-flight source pass: the channel the
+// request waits on and the registration generation that installed it. The
+// generation lets the wait loop detect a REPLACEMENT probe that landed
+// after the capture: a captured channel that wakes because a newer
+// registration replaced it must keep waiting on the newer probe instead of
+// returning before the metadata exists (finding #7).
+type probeWaiter struct {
+	id  int64
+	gen uint64
+	ch  chan struct{}
+}
+
 // probeWaitersFor returns the wait channels of the given book IDs whose
 // source pass is still in flight. A book with no registered waiter (an
 // inserted row whose waiter was already closed, or a reused book whose
 // probe finished or never ran) is skipped: the 201 must wait for the
-// metadata pass, not for a book that is already readable.
-func (s *Services) probeWaitersFor(ids []int64) []chan struct{} {
+// metadata pass, not for a book that is already readable. Each captured
+// waiter carries its registration generation so the wait loop can re-check
+// the current registration when the channel wakes.
+func (s *Services) probeWaitersFor(ids []int64) []probeWaiter {
 	s.probeMu.Lock()
 	defer s.probeMu.Unlock()
 	if s.probeWaiters == nil {
 		return nil
 	}
-	waiters := make([]chan struct{}, 0, len(ids))
+	waiters := make([]probeWaiter, 0, len(ids))
 	for _, id := range ids {
 		entry, ok := s.probeWaiters[id]
 		if !ok {
 			continue
 		}
-		waiters = append(waiters, entry.ch)
+		waiters = append(waiters, probeWaiter{id: id, gen: entry.gen, ch: entry.ch})
 	}
 	return waiters
+}
+
+// currentProbeWaiter returns the CURRENT in-flight registration for a book
+// (a replacement probe installed after a capture), or false when the book
+// has no live registration (its probe finished or was never registered).
+// The wait loop uses this to decide whether a captured channel that woke
+// because a REPLACEMENT replaced it must keep waiting on the newer probe
+// (finding #7): a newer registration means the metadata pass is still in
+// flight, so the request must not return before it completes.
+func (s *Services) currentProbeWaiter(id int64) (probeWaiter, bool) {
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+	entry, ok := s.probeWaiters[id]
+	if !ok {
+		return probeWaiter{}, false
+	}
+	return probeWaiter{id: id, gen: entry.gen, ch: entry.ch}, true
 }
 
 // registerProbeWaiter installs a fresh wait channel for an inserted book
@@ -1158,7 +1256,10 @@ func (s *Services) probeWaitersFor(ids []int64) []chan struct{} {
 // replacement merely dropped it, the old channel would never close and
 // its waiter would block forever. Closing releases those waiters and
 // wakes them; the generation token still keeps the older probe's
-// waitProbeDone from touching the NEW entry.
+// waitProbeDone from touching the NEW entry. The woken waiter re-checks
+// the current registration (currentProbeWaiter) and keeps waiting on the
+// replacement when one is in flight, so it never returns before the
+// replacement's metadata exists (finding #7).
 func (s *Services) registerProbeWaiter(id int64) uint64 {
 	s.probeMu.Lock()
 	defer s.probeMu.Unlock()
@@ -1167,6 +1268,29 @@ func (s *Services) registerProbeWaiter(id int64) uint64 {
 	}
 	if old, ok := s.probeWaiters[id]; ok {
 		close(old.ch)
+	}
+	s.probeWaiterGen++
+	s.probeWaiters[id] = probeWaiterEntry{gen: s.probeWaiterGen, ch: make(chan struct{})}
+	return s.probeWaiterGen
+}
+
+// tryRegisterProbeWaiter atomically checks whether a book has an in-flight
+// probe waiter and registers a fresh one ONLY when no waiter exists. The
+// check and the registration run under a single probeMu hold, so a
+// concurrent request cannot register a probe between the check and the
+// registration (finding: the check-then-register race in UpdateBook and
+// the fallback-survivor branch). Returns the generation token of the
+// installed waiter, or 0 when a waiter already exists (the caller must
+// then NOT register a second probe).
+func (s *Services) tryRegisterProbeWaiter(id int64) uint64 {
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+	if s.probeWaiters != nil {
+		if _, exists := s.probeWaiters[id]; exists {
+			return 0
+		}
+	} else {
+		s.probeWaiters = make(map[int64]probeWaiterEntry)
 	}
 	s.probeWaiterGen++
 	s.probeWaiters[id] = probeWaiterEntry{gen: s.probeWaiterGen, ch: make(chan struct{})}
@@ -1253,7 +1377,7 @@ func (h *Handler) probeSource(ctx context.Context, target probeTarget, metadataD
 	// stored path identifies another. The publish guard below re-checks
 	// the row's CURRENT src_path against the probed spelling (finding
 	// R5): a rewrite landing before the publish invalidates the results.
-	h.attachSourceCover(ctx, target.id, target.srcPath, target.probedPath)
+	h.attachSourceCover(ctx, target.id, target.srcPath, target.probedPath, target.coverAtStart)
 	extractCtx, cancel := context.WithDeadline(ctx, metadataDeadline)
 	snap := h.attachSourceMetadata(extractCtx, target.id, target.srcPath, target.probedPath)
 	cancel()
@@ -1327,8 +1451,12 @@ var maxSourceMetadataBatchBudget = 10 * time.Minute
 // never fails intake. The publish is guarded: the row's CURRENT src_path
 // must still name the probed spelling (or a symlinked equivalent) — an
 // UpdateBook rewrite landing before the publish moves the book to another
-// source and the art belongs to the OLD path (finding R5).
-func (h *Handler) attachSourceCover(ctx context.Context, bookID int64, srcPath, probedPath string) {
+// source and the art belongs to the OLD path (finding R5). The row's
+// CURRENT cover_image_url must ALSO still match the selection captured
+// when the probe started: a cover-only PUT (changing cover_image_url but
+// not src_path) passes the src_path check, and publishing without this
+// guard would overwrite the operator's newer cover (finding #17).
+func (h *Handler) attachSourceCover(ctx context.Context, bookID int64, srcPath, probedPath, coverAtStart string) {
 	if h.svc.CoverStarted != nil {
 		h.svc.CoverStarted(bookID)
 	}
@@ -1396,9 +1524,25 @@ func (h *Handler) attachSourceCover(ctx context.Context, bookID int64, srcPath, 
 		log.Printf("record source cover for book %d: src_path moved before publish; cover kept for the old path only", bookID)
 		return
 	}
-	// The source check succeeded: publish the staged cover to the shared
-	// name. The rename is bound to the cover lock, so a concurrent sweep or
-	// another probe cannot interleave between the check and the publish.
+	// The source check succeeded. Now verify the cover selection has NOT
+	// changed since the probe started: a cover-only PUT (changing
+	// cover_image_url but not src_path) passes the src_path check above,
+	// and publishing without this guard would overwrite the operator's
+	// newer cover (finding #17). The read runs under the cover lock, so a
+	// concurrent PUT cannot interleave between the check and the publish.
+	var currentCover string
+	if err := h.svc.DB.QueryRow("SELECT COALESCE(cover_image_url, '') FROM books WHERE id = ?", bookID).Scan(&currentCover); err != nil {
+		log.Printf("record source cover for book %d: re-check cover selection: %v", bookID, err)
+		return
+	}
+	if currentCover != coverAtStart {
+		log.Printf("record source cover for book %d: cover_image_url changed before publish; probe cover discarded", bookID)
+		return
+	}
+	// The source and cover checks succeeded: publish the staged cover to the
+	// shared name. The rename is bound to the cover lock, so a concurrent
+	// sweep or another probe cannot interleave between the check and the
+	// publish.
 	if err := os.Rename(stagedPath, dest); err != nil {
 		log.Printf("record source cover for book %d: publish cover: %v", bookID, err)
 		return

@@ -1110,7 +1110,7 @@ func TestUpgradeReplacementRecoversAfterServiceRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat published output: %v", err)
 	}
-	pubIdentity := outputFileIdentity(pubInfo)
+	pubIdentity := outputFileIdentity(fx.exact, pubInfo)
 	args.Upgrade.PublishedOutput = fx.exact
 	args.Upgrade.PublishedIdentity = &pubIdentity
 	if reSerialized, marshalErr := json.Marshal(args); marshalErr != nil {
@@ -1217,7 +1217,7 @@ func TestUpgradeRestartRecoveryRefusesRelocatingNonPublishedOccupant(t *testing.
 	if err != nil {
 		t.Fatalf("stat exact candidate: %v", err)
 	}
-	pubIdentity := outputFileIdentity(pubInfo)
+	pubIdentity := outputFileIdentity(fx.exact, pubInfo)
 	args.Upgrade.PublishedOutput = fx.exact
 	args.Upgrade.PublishedIdentity = &pubIdentity
 	if _, err := backupUpgradeCandidate(fx.index.outputRootForPath(args.Upgrade.Replace.Path), *args.Upgrade.Replace); err != nil {
@@ -1284,7 +1284,7 @@ func TestUpgradeRestartRecoveryRelocatesMatchingPublishedOccupant(t *testing.T) 
 	if err != nil {
 		t.Fatalf("stat published output: %v", err)
 	}
-	pubIdentity := outputFileIdentity(pubInfo)
+	pubIdentity := outputFileIdentity(fx.exact, pubInfo)
 	args.Upgrade.PublishedOutput = fx.exact
 	args.Upgrade.PublishedIdentity = &pubIdentity
 	if reSerialized, marshalErr := json.Marshal(args); marshalErr != nil {
@@ -1332,7 +1332,7 @@ func TestOutputOnlyUpgradeRecoveryIsRecordedOnRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat unexpected output: %v", err)
 	}
-	unexpectedIdentity := outputFileIdentity(unexpectedInfo)
+	unexpectedIdentity := outputFileIdentity(unexpected, unexpectedInfo)
 	recovery, err := preserveProducedOutput(unexpected, args.Upgrade.OutputRecoveryPath, fx.index.outputRootForPath(fx.exact), &unexpectedIdentity)
 	if err != nil || recovery != args.Upgrade.OutputRecoveryPath {
 		t.Fatalf("move unexpected output to recovery = %q, %v", recovery, err)

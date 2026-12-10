@@ -891,12 +891,21 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 	if fileIdentitySupported() && (!expectedIDOK || !actualIDOK || !actualID.equal(expectedID)) {
 		return failFinal(errors.New("final audio entry changed after file-mode verification"))
 	}
-	if !symlinkMode && actualInfo != nil {
+	if actualInfo != nil {
 		// Bind the publication evidence to the anchored stat result, not the
 		// detached regularInfo: a temporary same-path replacement can make
 		// the detached Lstat and the anchored identity check observe
 		// different files, so the evidence must describe the entry the
-		// anchored check validated.
+		// anchored check validated. This applies in ALL modes, including
+		// symlink mode: on Windows the anchored walk opens the LINK itself
+		// (OBJ_DONT_REPARSE) and returns the LINK's stat, so binding to
+		// actualInfo keeps the evidence consistent with actualID (both
+		// describe the LINK). On Unix symlink mode the anchored open
+		// (O_NOFOLLOW) refuses the link and actualInfo stays nil, so
+		// regularInfo remains the LINK's Lstat — also consistent with
+		// actualID (fstatat no-follow, the LINK's identity). Either way the
+		// evidence's size/mtime and its FileID describe the SAME entry
+		// (finding #3).
 		regularInfo = actualInfo
 	}
 	if symlinkMode {

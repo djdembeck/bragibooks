@@ -172,7 +172,7 @@ func backupUpgradeCandidate(root string, candidate candidateIdentity) (*mediaRec
 	if err != nil {
 		return nil, fmt.Errorf("candidate %q is unavailable: %w", candidate.Path, err)
 	}
-	if !info.Mode().IsRegular() || !sameOutputIdentity(candidate.Identity, outputFileIdentity(info)) {
+	if !info.Mode().IsRegular() || !sameOutputIdentity(candidate.Identity, outputFileIdentity(path, info)) {
 		return nil, fmt.Errorf("candidate %q changed before it could be retired", candidate.Path)
 	}
 	if candidate.RecoveryPath == "" || filepath.Dir(filepath.Clean(candidate.RecoveryPath)) == filepath.Dir(path) {
@@ -225,7 +225,7 @@ func backupUpgradeCandidate(root string, candidate candidateIdentity) (*mediaRec
 		return nil, fmt.Errorf("move candidate %q into recovery: %w", candidate.Path, err)
 	}
 	moved, err := rootedLstat(rootHandle, backup.Path)
-	if err != nil || !moved.Mode().IsRegular() || !sameOutputIdentity(candidate.Identity, outputFileIdentity(moved)) {
+	if err != nil || !moved.Mode().IsRegular() || !sameOutputIdentity(candidate.Identity, outputFileIdentity(backup.Path, moved)) {
 		cause := "moved candidate identity changed"
 		if err != nil {
 			cause = err.Error()
@@ -329,7 +329,7 @@ func (b *mediaRecoveryBackup) restore() error {
 	if err != nil {
 		return fmt.Errorf("cannot inspect recovery copy %s: %w; prior media was not restored", b.Path, err)
 	}
-	if !info.Mode().IsRegular() || !sameOutputIdentity(b.Identity, outputFileIdentity(info)) {
+	if !info.Mode().IsRegular() || !sameOutputIdentity(b.Identity, outputFileIdentity(b.Path, info)) {
 		return fmt.Errorf("recovery copy %s no longer matches the retired candidate; prior media was not restored", b.Path)
 	}
 	if err := restoreBackupNoReplace(b, b.Original, info); err != nil {
@@ -364,18 +364,21 @@ func (b *mediaRecoveryBackup) retire() error {
 	// retire itself: the live completion path calls finishUpgradeLifecycle
 	// after the encode and job commit, and a recovery entry changed in the
 	// window between commit and retire must not be permanently deleted.
-	// A MISSING recovery copy is the already-retired state and is tolerated
-	// (the removal below reports ErrNotExist as success); a PRESENT copy
-	// that no longer matches the candidate's recorded identity is refused.
+	// A MISSING recovery copy is the already-retired state: the copy is
+	// skipped and the removal below never runs, so an absent copy that
+	// becomes occupied between the absence check and the removal cannot
+	// have an entry the retire never inspected deleted (finding #5). A
+	// PRESENT copy that no longer matches the candidate's recorded identity
+	// is refused.
 	if info, err := rootedLstat(root, b.Path); err == nil {
-		if !sameOutputIdentity(b.Identity, outputFileIdentity(info)) {
+		if !sameOutputIdentity(b.Identity, outputFileIdentity(b.Path, info)) {
 			return fmt.Errorf("recovery copy %s no longer matches the retired candidate; it was left untouched", b.Path)
+		}
+		if err := rootedRemove(root, b.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("retired media remains recoverable at %s: %w", b.Path, err)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("inspect recovery copy %s before retiring: %w; retired media remains recoverable at %s", b.Path, err, b.Path)
-	}
-	if err := rootedRemove(root, b.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("retired media remains recoverable at %s: %w", b.Path, err)
 	}
 	if err := rootedRemove(root, b.Dir); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("retired media recovery directory remains at %s: %w", b.Dir, err)
@@ -607,11 +610,60 @@ func preserveProducedOutput(path, recoveryPath, root string, published *OutputFi
 		}
 		return "", fmt.Errorf("inspect output recovery path %s: %w", recoveryPath, err)
 	}
-	// Open the source through the verified root with the rooted nonblocking
-	// no-follow open (openVerifiedInput) and keep the descriptor OPEN through
-	// the move: a FIFO swapped in at the name opens without blocking the
-	// worker, and the descriptor's own type is what the check below refuses.
-	// A missing source is reported as the caller expects (ErrNotExist).
+	// Symlink entries are preserved by their LINK identity (finding #9):
+	// the anchored walk (fileIdentityFromRoot) captures the link's identity
+	// via fstatat no-follow, and the rollback path (rollbackOccupantVerified)
+	// accepts a symlink WHEN its identity matches the published evidence.
+	// The regular-only openVerifiedInput path (O_NOFOLLOW on Unix) rejects
+	// symlinks, so the symlink case is handled separately: Lstat the entry,
+	// verify its identity, and rename the LINK itself (not the target) to
+	// the recovery path.
+	entryInfo, lstatErr := rootHandle.Lstat(srcName)
+	if lstatErr != nil {
+		if created {
+			_ = rootedRemove(rootHandle, dir)
+		}
+		if errors.Is(lstatErr, fs.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("inspect produced output %s: %w", path, lstatErr)
+	}
+	if entryInfo.Mode()&os.ModeSymlink != 0 {
+		// Symlink: verify identity against the published evidence, then
+		// rename the link itself. No open is needed — the rename moves the
+		// symlink entry, not its target.
+		if !sameOutputIdentity(outputFileIdentity(path, entryInfo), *published) {
+			if created {
+				_ = rootedRemove(rootHandle, dir)
+			}
+			return "", fmt.Errorf("produced output %s does not match the job's publication evidence; refusing to relocate it", path)
+		}
+		// Re-verify immediately before the rename: a concurrent writer
+		// that swapped the entry is refused.
+		recheckInfo, recheckErr := rootHandle.Lstat(srcName)
+		if recheckErr != nil || !sameOutputIdentity(outputFileIdentity(path, recheckInfo), outputFileIdentity(path, entryInfo)) {
+			if created {
+				_ = rootedRemove(rootHandle, dir)
+			}
+			return "", fmt.Errorf("produced output %s changed before it could be preserved", path)
+		}
+		if err := renameNoReplaceRooted(rootHandle, srcName, dstName); err != nil {
+			if created {
+				_ = rootedRemove(rootHandle, dir)
+			}
+			if errors.Is(err, fs.ErrExist) {
+				return "", fmt.Errorf("output recovery path %s is already occupied", recoveryPath)
+			}
+			return "", fmt.Errorf("move produced output to recovery path %s: %w", recoveryPath, err)
+		}
+		return filepath.Clean(recoveryPath), nil
+	}
+	// Regular file: open through the verified root with the rooted
+	// nonblocking no-follow open (openVerifiedInput) and keep the descriptor
+	// OPEN through the move: a FIFO swapped in at the name opens without
+	// blocking the worker, and the descriptor's own type is what the check
+	// below refuses. A missing source is reported as the caller expects
+	// (ErrNotExist).
 	srcFile, openErr := openVerifiedInput(rootHandle, srcName)
 	if openErr != nil {
 		if created {
@@ -643,7 +695,7 @@ func preserveProducedOutput(path, recoveryPath, root string, published *OutputFi
 	// publication identity to match the opened descriptor before the move, so
 	// a relocation never moves a file the job did not publish (finding
 	// 4849278887).
-	if !sameOutputIdentity(outputFileIdentity(srcInfo), *published) {
+	if !sameOutputIdentity(outputFileIdentity(path, srcInfo), *published) {
 		if created {
 			_ = rootedRemove(rootHandle, dir)
 		}
@@ -654,8 +706,8 @@ func preserveProducedOutput(path, recoveryPath, root string, published *OutputFi
 	// descriptor refers to. A concurrent writer that swapped the entry after
 	// the verification above is refused instead of having its replacement
 	// relocated as this job's output (finding 4849278887).
-	entryInfo, statErr := rootHandle.Lstat(srcName)
-	if statErr != nil || !entryInfo.Mode().IsRegular() || !sameOutputIdentity(outputFileIdentity(entryInfo), outputFileIdentity(srcInfo)) {
+	entryInfo, statErr = rootHandle.Lstat(srcName)
+	if statErr != nil || !entryInfo.Mode().IsRegular() || !sameOutputIdentity(outputFileIdentity(path, entryInfo), outputFileIdentity(path, srcInfo)) {
 		if created {
 			_ = rootedRemove(rootHandle, dir)
 		}
@@ -765,6 +817,14 @@ func rollbackUpgradeLifecycleWithEvidence(exact *mediaRecoveryBackup, retire []*
 // file this job published: the publication identity must be present AND
 // match the occupant's current stat (D26). Missing or mismatched evidence
 // refuses the relocation — the occupant and the prior backup stay in place.
+//
+// A REGULAR entry is the common case. In SYMLINK mode the published entry
+// is a symlink: the anchored walk (fileIdentityFromRoot) captures the LINK's
+// identity (fstatat no-follow), and os.Lstat below returns the LINK's own
+// stat, so the identity comparison is consistent — but a regular-only check
+// would reject the symlink and strand the prior media in recovery (finding
+// #9). A symlink is therefore accepted WHEN its identity matches the
+// published evidence; the identity match (not the mode) is the authority.
 func rollbackOccupantVerified(destination string, publishedIdentity *OutputFileIdentity) bool {
 	if publishedIdentity == nil {
 		return false
@@ -773,7 +833,10 @@ func rollbackOccupantVerified(destination string, publishedIdentity *OutputFileI
 	if err != nil {
 		return false
 	}
-	return info.Mode().IsRegular() && sameOutputIdentity(outputFileIdentity(info), *publishedIdentity)
+	if !info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
+		return false
+	}
+	return sameOutputIdentity(outputFileIdentity(destination, info), *publishedIdentity)
 }
 
 // recoverUpgradeCandidate restores a retired candidate's prior media from its
@@ -799,7 +862,7 @@ func rollbackOccupantVerified(destination string, publishedIdentity *OutputFileI
 func recoverUpgradeCandidate(jobID string, candidate candidateIdentity, index int, exact bool, published *OutputFileIdentity) (string, string, error) {
 	if candidate.RecoveryPath == "" {
 		info, err := os.Lstat(candidate.Path)
-		if err == nil && info.Mode().IsRegular() && sameOutputIdentity(candidate.Identity, outputFileIdentity(info)) {
+		if err == nil && info.Mode().IsRegular() && sameOutputIdentity(candidate.Identity, outputFileIdentity(candidate.Path, info)) {
 			return "", "", nil
 		}
 		return "", "", fmt.Errorf("candidate %q has no durable recovery mapping; original media cannot be located safely", candidate.Path)
@@ -811,7 +874,7 @@ func recoverUpgradeCandidate(jobID string, candidate candidateIdentity, index in
 	backupInfo, err := os.Lstat(backupPath)
 	if errors.Is(err, os.ErrNotExist) {
 		originalInfo, originalErr := os.Lstat(candidate.Path)
-		if originalErr == nil && originalInfo.Mode().IsRegular() && sameOutputIdentity(candidate.Identity, outputFileIdentity(originalInfo)) {
+		if originalErr == nil && originalInfo.Mode().IsRegular() && sameOutputIdentity(candidate.Identity, outputFileIdentity(candidate.Path, originalInfo)) {
 			return "", "", nil
 		}
 		return "", "", fmt.Errorf("candidate %q and its matching job recovery copy are unavailable", candidate.Path)
@@ -819,7 +882,7 @@ func recoverUpgradeCandidate(jobID string, candidate candidateIdentity, index in
 	if err != nil {
 		return "", "", fmt.Errorf("inspect job recovery copy %s: %w", backupPath, err)
 	}
-	if !backupInfo.Mode().IsRegular() || !sameOutputIdentity(candidate.Identity, outputFileIdentity(backupInfo)) {
+	if !backupInfo.Mode().IsRegular() || !sameOutputIdentity(candidate.Identity, outputFileIdentity(backupPath, backupInfo)) {
 		return "", "", fmt.Errorf("job recovery copy %s no longer matches candidate %q; it was left untouched", backupPath, candidate.Path)
 	}
 	dir := filepath.Dir(backupPath)
@@ -898,7 +961,7 @@ func recoverUpgradeCandidate(jobID string, candidate candidateIdentity, index in
 		if published == nil {
 			return "", "", fmt.Errorf("cannot restore prior media to %s: the job recorded no publication evidence for the occupant; prior media remains at %s", candidate.Path, backupPath)
 		}
-		if !sameOutputIdentity(outputFileIdentity(originalInfo), *published) {
+		if !sameOutputIdentity(outputFileIdentity(candidate.Path, originalInfo), *published) {
 			return "", "", fmt.Errorf("cannot restore prior media to %s: the occupant there is not the file this job published (no publication evidence matches it); prior media remains at %s", candidate.Path, backupPath)
 		}
 		// Validate the recovery root BEFORE the relocation mutates anything
@@ -950,7 +1013,7 @@ func recoverUpgradeCandidate(jobID string, candidate candidateIdentity, index in
 		if statErr != nil {
 			return "", "", fmt.Errorf("cannot re-verify the published occupant %s: %w; prior media remains at %s", candidate.Path, statErr, backupPath)
 		}
-		if !srcInfo.Mode().IsRegular() || !sameOutputIdentity(outputFileIdentity(srcInfo), *published) {
+		if !srcInfo.Mode().IsRegular() || !sameOutputIdentity(outputFileIdentity(candidate.Path, srcInfo), *published) {
 			return "", "", fmt.Errorf("cannot preserve output at %s: the occupant changed after publication verification (no publication evidence matches it); prior media remains at %s", candidate.Path, backupPath)
 		}
 		// The rename re-resolves the source basename, so bind the move to the
@@ -961,7 +1024,7 @@ func recoverUpgradeCandidate(jobID string, candidate candidateIdentity, index in
 		// instead of having its replacement relocated as this job's published
 		// output.
 		entryInfo, statErr := rootHandle.Lstat(srcName)
-		if statErr != nil || !entryInfo.Mode().IsRegular() || !sameOutputIdentity(outputFileIdentity(entryInfo), outputFileIdentity(srcInfo)) {
+		if statErr != nil || !entryInfo.Mode().IsRegular() || !sameOutputIdentity(outputFileIdentity(candidate.Path, entryInfo), outputFileIdentity(candidate.Path, srcInfo)) {
 			return "", "", fmt.Errorf("cannot preserve output at %s: the occupant changed before the move (no publication evidence matches it); prior media remains at %s", candidate.Path, backupPath)
 		}
 		if err := renameNoReplaceRooted(rootHandle, srcName, dstName); err != nil {
@@ -1122,7 +1185,7 @@ func retireUpgradeJobBackups(jobID string, args *jobArgs) error {
 		if err != nil {
 			return fmt.Errorf("inspect retired media %s: %w", candidate.RecoveryPath, err)
 		}
-		if !info.Mode().IsRegular() || !sameOutputIdentity(candidate.Identity, outputFileIdentity(info)) {
+		if !info.Mode().IsRegular() || !sameOutputIdentity(candidate.Identity, outputFileIdentity(candidate.RecoveryPath, info)) {
 			return fmt.Errorf("retired media at %s no longer matches candidate %q; it was left untouched", candidate.RecoveryPath, candidate.Path)
 		}
 		// The reconstructed backup carries the persisted candidate root

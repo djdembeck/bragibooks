@@ -194,8 +194,13 @@ var positionWords = map[string]int{
 }
 
 // positionTokenPattern matches position tokens in title text: #N, book,
-// volume, number, or 1-3 digit numbers.
-var positionTokenPattern = regexp.MustCompile(`#[0-9]{1,3}|[a-z0-9]+`)
+// volume, number, or 1-3 digit numbers. The hash form captures the WHOLE
+// digit run (#[0-9]+) so a long digit sequence (e.g. "Series #2024") is
+// skipped as one out-of-width token rather than split into a short
+// "#202" plus a stray "4" that could assert a wrong position (finding #14);
+// the token loop below skips out-of-width hash tokens, matching the client's
+// rule.
+var positionTokenPattern = regexp.MustCompile(`#[0-9]+|[a-z0-9]+`)
 
 // volumeMarkerPattern matches explicit volume markers: book, volume, number.
 var volumeMarkerPattern = regexp.MustCompile(`^(?:book|volume|number)$`)
@@ -279,8 +284,15 @@ func segmentPosition(segment string, first bool) int {
 	for i := len(tokens) - 1; i >= 0; i-- {
 		token := tokens[i]
 
-		// #N form
+		// #N form. The token is the WHOLE digit run (the pattern matches
+		// #[0-9]+), so a 4+ digit run is one out-of-width token and is
+		// skipped entirely — never split into a short prefix plus a stray
+		// digit. This matches the client's rule (a hash token that is not
+		// #N with N in 1-999 asserts nothing).
 		if strings.HasPrefix(token, "#") {
+			if len(token)-1 < 1 || len(token)-1 > 3 {
+				continue
+			}
 			val, err := strconv.Atoi(token[1:])
 			if err != nil || val < 1 || val > 999 {
 				continue

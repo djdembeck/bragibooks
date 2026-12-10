@@ -95,6 +95,31 @@
 	// state and its status must not be overwritten by the older POST
 	// response. Plain (not $state): reading it must not re-run $effects.
 	let outputIndexSupersedingReadApplied = false;
+	// The server's scan generation the page has last APPLIED (finding #10).
+	// The server generation is the authoritative ordering: a GET that reaches
+	// the server BEFORE a POST queues its refresh describes the PREVIOUS scan
+	// (an OLDER generation), and its response must not take priority over the
+	// POST's newer queued state even though request order would give the GET
+	// precedence. Comparing server generations — not just request order —
+	// rejects that stale response. Plain (not $state): reading it must not
+	// re-run $effects.
+	let outputIndexAppliedGeneration = 0;
+	// The server generation of the last superseding status read that was
+	// APPLIED while a refresh POST owned the state (finding #10). The POST's
+	// response overrides a superseding read whose generation is OLDER than
+	// the POST's: the read describes the previous scan, the POST describes
+	// the queued scan, and the queued scan is the state the operator just
+	// created. Plain (not $state): reading it must not re-run $effects.
+	let outputIndexSupersedingGeneration = 0;
+	// The server generation the page has last APPLIED at the time a refresh
+	// was dispatched (finding: stale generations after refresh settles). A
+	// GET dispatched DURING a refresh can reach the server before the POST
+	// queues its scan; if its older response arrives after the POST settles
+	// (outputIndexRefreshOwned is already false), the owner-only guard does
+	// not reject it. This variable records the generation at dispatch time
+	// so the guard can reject stale responses from reads dispatched during
+	// a refresh, even after the POST settles. Plain (not $state).
+	let outputIndexRefreshDispatchGeneration = 0;
 
 	const pickerTitles: Record<PathField, string> = {
 		input_dir: 'Choose input directory',
@@ -306,7 +331,20 @@
 		void get<OutputIndexStatus>('/output-index')
 			.then((status) => {
 				if (cancelled || gen !== outputIndexRequestGen) return;
+				// Compare SERVER generations, not just request order (finding #10):
+				// a read that reached the server BEFORE a POST queued its refresh
+				// describes the PREVIOUS scan and must not clobber the POST's newer
+				// queued state. The guard applies while the refresh owner is active
+				// AND for reads dispatched during a refresh even after the POST
+				// settles (finding: stale generations after refresh settles).
+				if (
+					(outputIndexRefreshOwned || outputIndexRefreshDispatchGeneration > 0) &&
+					status.generation < outputIndexAppliedGeneration
+				) {
+					return;
+				}
 				if (!outputIndexRefreshing) outputIndexStatus = status;
+				outputIndexAppliedGeneration = status.generation;
 			})
 			.catch(() => {
 				// A failed read must not strand a refresh it superseded
@@ -336,6 +374,7 @@
 					if (cancelled) return;
 					if (current.generation >= generation) {
 						outputIndexStatus = current;
+						outputIndexAppliedGeneration = current.generation;
 						if (!['queued', 'running'].includes(current.status)) {
 							outputIndexRefreshing = false;
 							return;
@@ -378,15 +417,35 @@
 		try {
 			const status = await get<OutputIndexStatus>('/output-index');
 			if (gen !== outputIndexRequestGen) return;
+			// Compare SERVER generations, not just request order (finding #10):
+			// a GET that reached the server BEFORE a POST queued its refresh
+			// describes the PREVIOUS scan (an OLDER generation) even though its
+			// request was dispatched later. Such a stale response must not take
+			// priority over the POST's newer queued state — reject it when the
+			// refresh owns the state OR the read was dispatched during a refresh
+			// (even after the POST settles), and the server generation is older
+			// than the last applied one.
+			if (
+				(outputIndexRefreshOwned || outputIndexRefreshDispatchGeneration > 0) &&
+				status.generation < outputIndexAppliedGeneration
+			) {
+				return;
+			}
 			// A successful read applies the busy flag only for a terminal
 			// status (G2): an active (queued/running) response must not
 			// clear outputIndexRefreshing while a refresh owns it.
 			outputIndexStatus = status;
+			outputIndexAppliedGeneration = status.generation;
 			if (!['queued', 'running'].includes(status.status)) outputIndexRefreshing = false;
 			// R-05: mark that a superseding read succeeded so the older
-			// POST response does not overwrite this newer status.
+			// POST response does not overwrite this newer status. Record its
+			// SERVER generation too (finding #10): the POST's response must
+			// override a superseding read whose generation is OLDER than the
+			// POST's — the read describes the previous scan, the POST the
+			// queued scan the operator just created.
 			if (outputIndexRefreshOwned) {
 				outputIndexSupersedingReadApplied = true;
+				outputIndexSupersedingGeneration = status.generation;
 			}
 		} catch {
 			// A failed read leaves the last known state; when a refresh POST
@@ -411,6 +470,11 @@
 		const gen = ++outputIndexRequestGen;
 		outputIndexRefreshOwned = true;
 		outputIndexSupersedingReadApplied = false;
+		// Record the server generation at dispatch time so the guard can
+		// reject stale responses from reads dispatched during this refresh,
+		// even after the POST settles (finding: stale generations after
+		// refresh settles).
+		outputIndexRefreshDispatchGeneration = outputIndexAppliedGeneration;
 		try {
 			const status = await post<OutputIndexStatus>('/output-index/refresh', {});
 			outputIndexRefreshOwned = false;
@@ -430,8 +494,21 @@
 			// generation is still latest) never clobbers a newer applied
 			// status.
 			if (status) {
-				if (gen === outputIndexRequestGen || !outputIndexSupersedingReadApplied) {
+				// A superseding read that succeeded while this POST owned the
+				// state normally blocks this response (R-05). But a read that
+				// reached the server BEFORE this POST queued the refresh
+				// describes the PREVIOUS scan (an OLDER generation) — request
+				// order gave it precedence, yet the queued scan is the state
+				// the operator just created (finding #10). The POST's response
+				// overrides a superseding read whose SERVER generation is older
+				// than the POST's; a newer-or-equal superseding read keeps
+				// precedence.
+				const supersedingStale =
+					outputIndexSupersedingReadApplied &&
+					status.generation > outputIndexSupersedingGeneration;
+				if (gen === outputIndexRequestGen || !outputIndexSupersedingReadApplied || supersedingStale) {
 					outputIndexStatus = status;
+					outputIndexAppliedGeneration = status.generation;
 					if (!['queued', 'running'].includes(status.status)) outputIndexRefreshing = false;
 				}
 			} else {

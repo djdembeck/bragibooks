@@ -394,6 +394,19 @@ func (h *Handler) captureSnapshotUnlocked(ctx context.Context, bookID int64, cha
 		if sameBook && existing.ADBReleaseID == snap.ADBReleaseID {
 			snap.Subtitle = existing.Subtitle
 		}
+		// The publisher is RELEASE-level content with the SAME retention
+		// rule as the subtitle: when the publisher lookup above was SKIPPED
+		// (the release is unchanged, so `changed || existing == nil` is
+		// false and the lookup never ran) a pre-filled empty Publisher would
+		// erase the stored value in upsertSnapshot. Retain the existing
+		// publisher ONLY for the SKIPPED-lookup case (findings #4, #19):
+		// when the lookup DID run (changed or first capture with a release),
+		// its result — including an authoritative empty — must be kept, so
+		// a newly returned publisher is not lost and an authoritative empty
+		// is not overwritten by a stale stored value.
+		if sameBook && existing.ADBReleaseID == snap.ADBReleaseID && !(changed && snap.ADBReleaseID != "") {
+			snap.Publisher = existing.Publisher
+		}
 	}
 
 	// The snapshot ASIN follows the authoritative-capture rule (v22): a

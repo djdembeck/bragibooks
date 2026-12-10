@@ -762,7 +762,7 @@ func (s *OutputIndexService) ensureDestinationCandidate(ctx context.Context, des
 		// stat (D27): a stored row for a file that changed since the last
 		// scan is stale, so it is re-probed and refreshed below instead of
 		// being returned as the current occupant.
-		if sameOutputIdentity(row.Identity, outputFileIdentity(currentInfo)) {
+		if sameOutputIdentity(row.Identity, outputFileIdentity(path, currentInfo)) {
 			view := outputCandidateFromRow(row, compactOutputMetadata(&metadata))
 			return &view, nil
 		}
@@ -772,7 +772,7 @@ func (s *OutputIndexService) ensureDestinationCandidate(ctx context.Context, des
 
 	identity, metadata, probeErr := s.probeOutputFile(ctx, root, path, currentInfo)
 	if identity.ModTime == "" {
-		identity = outputFileIdentity(currentInfo)
+		identity = outputFileIdentity(path, currentInfo)
 	}
 	if metadata == nil {
 		detail := "metadata extraction was unavailable"
@@ -782,7 +782,7 @@ func (s *OutputIndexService) ensureDestinationCandidate(ctx context.Context, des
 		metadata = audio.DegradedSourceMetadata(detail)
 	}
 	latest, statErr := os.Lstat(path)
-	if statErr != nil || !latest.Mode().IsRegular() || !os.SameFile(currentInfo, latest) || !sameOutputIdentity(identity, outputFileIdentity(latest)) {
+	if statErr != nil || !latest.Mode().IsRegular() || !os.SameFile(currentInfo, latest) || !sameOutputIdentity(identity, outputFileIdentity(path, latest)) {
 		return nil, errors.New("planned destination changed while being probed")
 	}
 	id, err := newOutputCandidateID()
@@ -832,7 +832,7 @@ func (s *OutputIndexService) statRefusedDestination(destination string) (OutputF
 	if err != nil {
 		return OutputFileIdentity{}, false, err
 	}
-	identity := outputFileIdentity(info)
+	identity := outputFileIdentity(destination, info)
 	roots, rootErr := s.configuredRoots()
 	if rootErr != nil {
 		return identity, false, rootErr
@@ -897,7 +897,7 @@ func (s *OutputIndexService) RevalidateCandidate(ctx context.Context, candidateI
 		if statErr != nil || !info.Mode().IsRegular() {
 			return OutputCandidate{}, fmt.Errorf("%w: re-read candidate: %v", ErrOutputCandidateChanged, err)
 		}
-		identity = outputFileIdentity(info)
+		identity = outputFileIdentity(row.Path, info)
 		current = compactOutputMetadata(&stored)
 	} else if err != nil {
 		return OutputCandidate{}, fmt.Errorf("%w: re-read candidate: %v", ErrOutputCandidateChanged, err)
@@ -968,7 +968,7 @@ func (s *OutputIndexService) RefreshCandidate(ctx context.Context, candidateID s
 	}
 	identity, metadata, probeErr := s.probeOutputFile(ctx, row.Root, row.Path, info)
 	if identity.ModTime == "" {
-		identity = outputFileIdentity(info)
+		identity = outputFileIdentity(row.Path, info)
 	}
 	if probeErr != nil || metadata == nil || !metadata.Complete() {
 		if metadata == nil {
@@ -1493,7 +1493,7 @@ func (s *OutputIndexService) probeOutputFile(ctx context.Context, root, path str
 	if !openedInfo.Mode().IsRegular() || !os.SameFile(linkInfo, openedInfo) || (expected != nil && !os.SameFile(expected, openedInfo)) {
 		return OutputFileIdentity{}, nil, errors.New("media path changed while opening")
 	}
-	identity := outputFileIdentity(openedInfo)
+	identity := outputFileIdentity(path, openedInfo)
 	probePath, ok := proberPath(file, path, false)
 	if !ok {
 		return identity, nil, errors.New("could not bind media probe to the opened file")
@@ -1508,7 +1508,7 @@ func (s *OutputIndexService) probeOutputFile(ctx context.Context, root, path str
 	if err != nil {
 		return identity, nil, err
 	}
-	afterIdentity := outputFileIdentity(afterInfo)
+	afterIdentity := outputFileIdentity(path, afterInfo)
 	if !sameOutputIdentity(identity, afterIdentity) {
 		return afterIdentity, metadata, errors.New("media file changed while it was being probed")
 	}
@@ -1595,7 +1595,7 @@ func walkOutputRoot(ctx context.Context, root string) ([]outputIndexFile, bool, 
 					detail = appendOutputDetail(detail, fmt.Sprintf("audio file cap %d reached", outputIndexMaxEntries))
 					return nil
 				}
-				files = append(files, outputIndexFile{Path: fullPath, Info: info, Identity: outputFileIdentity(info)})
+				files = append(files, outputIndexFile{Path: fullPath, Info: info, Identity: outputFileIdentity(fullPath, info)})
 			}
 			if readErr == nil {
 				continue
@@ -1630,30 +1630,33 @@ func walkOutputRoot(ctx context.Context, root string) ([]outputIndexFile, bool, 
 // identity check on every platform. The review capture
 // (api.captureSourceIdentities) and the worker's point-of-opening check
 // (verifyInputIdentities) render the SAME key, so the identities stay
-// comparable across the whole lifecycle. ok is false when the platform does
-// not expose the identity: the identity then keeps an empty FileID, which
-// compares equal only to another empty identity (fail-closed).
-func outputFileIdentity(info os.FileInfo) OutputFileIdentity {
+// comparable across the whole lifecycle. path names the file fi describes:
+// the Windows identity is read through a handle the path must be opened, so
+// an empty path would fail every lookup and leave the FileID empty there.
+// ok is false when the platform does not expose the identity: the identity
+// then keeps an empty FileID, which compares equal only to another empty
+// identity (fail-closed).
+func outputFileIdentity(path string, info os.FileInfo) OutputFileIdentity {
 	return OutputFileIdentity{
 		Size:    info.Size(),
 		ModTime: info.ModTime().UTC().Format("2006-01-02T15:04:05.000000000Z"),
-		FileID:  outputNativeFileID(info),
+		FileID:  outputNativeFileID(path, info),
 	}
 }
 
 // outputNativeFileID renders the platform's native file identity for the
-// file fi describes, bound to the no-follow stat. Windows FileIdentityFor
-// reads the 128-bit FILE_ID plus volume serial through a handle (the basic
-// stat carries no file-index fields); Unix reads the (inode, device) pair.
-// The key form matches audio.NativeFileIDKey so the output-index identity,
-// the review capture, and the worker's point-of-opening check all compare
-// the SAME native representation on every platform. An unavailable identity
-// yields "".
-func outputNativeFileID(fi os.FileInfo) string {
+// file path describes, bound to the no-follow stat fi. Windows FileIdentityFor
+// reads the 128-bit FILE_ID plus volume serial through a handle opened on
+// path (the basic stat carries no file-index fields); Unix reads the
+// (inode, device) pair. The key form matches audio.NativeFileIDKey so the
+// output-index identity, the review capture, and the worker's point-of-
+// opening check all compare the SAME native representation on every
+// platform. An unavailable identity yields "".
+func outputNativeFileID(path string, fi os.FileInfo) string {
 	if fi == nil {
 		return ""
 	}
-	native, ok := audio.FileIdentityFor("", fi)
+	native, ok := audio.FileIdentityFor(path, fi)
 	if !ok {
 		return ""
 	}
@@ -1685,6 +1688,15 @@ func sameFileID(a, b string) bool {
 	if a == b {
 		return true
 	}
+	// Both sides carry a volume serial: compare the FULL keys verbatim, so a
+	// same-FILE_ID on another volume (different serial) is correctly
+	// rejected. The volume-stripping fallback below exists ONLY for a legacy
+	// record that lacks the serial, not for two current records that
+	// explicitly disagree (finding #2).
+	aVol, bVol := extractVolumeSerial(a), extractVolumeSerial(b)
+	if aVol != "" && bVol != "" {
+		return false
+	}
 	// Try to normalize: extract the file-index portion from both.
 	aIdx, aOk := extractFileIndex(a)
 	bIdx, bOk := extractFileIndex(b)
@@ -1692,6 +1704,22 @@ func sameFileID(a, b string) bool {
 		return aIdx == bIdx
 	}
 	return false
+}
+
+// extractVolumeSerial returns the volume serial portion of a current-format
+// native file-ID key ("volume:<serial>:file-index:<hi>:<lo>"), or "" when
+// the key carries no volume serial (a legacy "file-index:<hi>:<lo>" key or
+// any other form). A non-empty result means the key is in the current
+// format and its volume serial is explicit.
+func extractVolumeSerial(key string) string {
+	if !strings.HasPrefix(key, "volume:") {
+		return ""
+	}
+	parts := strings.SplitN(key, ":", 3)
+	if len(parts) == 3 {
+		return parts[1]
+	}
+	return ""
 }
 
 // extractFileIndex extracts the file-index portion of a native file-ID key,

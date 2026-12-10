@@ -420,8 +420,17 @@ func (h *Handler) sourcePathFlags(paths []string) (sourcePathFlagRows, bool) {
 		}
 	}
 	rows := sourcePathFlagRows{done: make(map[string]bool, len(canonical)), queue: make(map[string]bool, len(canonical))}
-	for start := 0; start < len(args); start += completionQueryMaxArgs {
-		end := start + completionQueryMaxArgs
+	// Each chunk carries the path args PLUS the fixed status binds (one per
+	// sourcePathFlagStatuses entry) that querySourcePathFlags prepends, so
+	// the chunk size leaves room for them: a full chunk of
+	// completionQueryMaxArgs path args plus the 4 status binds would total
+	// 1003 and exceed SQLite's 999 host-parameter limit (finding #8).
+	pathChunk := completionQueryMaxArgs - len(sourcePathFlagStatuses)
+	if pathChunk < 1 {
+		pathChunk = 1
+	}
+	for start := 0; start < len(args); start += pathChunk {
+		end := start + pathChunk
 		if end > len(args) {
 			end = len(args)
 		}
@@ -516,9 +525,12 @@ func srcPathForms(c string) []string {
 	forms := []string{c, c + sep}
 	if windows := filepath.Separator != '/'; windows {
 		// Forward-slash aliases of the clean absolute and trailing forms
-		// (no-op on Unix, where the separators already agree).
+		// (no-op on Unix, where the separators already agree). The trailing
+		// forward-slash form is fs+"/" — a forward-slash body with a
+		// native backslash trailing separator would be a spelling no client
+		// ever stored (finding #11).
 		if fs := strings.ReplaceAll(c, sep, "/"); fs != c {
-			forms = append(forms, fs, fs+sep)
+			forms = append(forms, fs, fs+"/")
 		}
 	}
 	add := func(f ...string) {
@@ -562,6 +574,12 @@ func srcPathForms(c string) []string {
 		case strings.HasPrefix(c, cwd+sep):
 			if r, err := filepath.Rel(cwd, c); err == nil && !strings.HasPrefix(r, "..") {
 				add(r, r+sep)
+				// A forward-slash spelling of the relative form (finding #11).
+				if windows := filepath.Separator != '/'; windows {
+					if rFS := strings.ReplaceAll(r, sep, "/"); rFS != r {
+						add(rFS, rFS+"/")
+					}
+				}
 			}
 		default:
 			// A parent-relative spelling: the canonical path is not
@@ -575,6 +593,12 @@ func srcPathForms(c string) []string {
 			// IN lookup reaches such a row.
 			if r, err := filepath.Rel(cwd, c); err == nil {
 				add(r, r+sep)
+				// A forward-slash spelling of the relative form (finding #11).
+				if windows := filepath.Separator != '/'; windows {
+					if rFS := strings.ReplaceAll(r, sep, "/"); rFS != r {
+						add(rFS, rFS+"/")
+					}
+				}
 			}
 		}
 	}
