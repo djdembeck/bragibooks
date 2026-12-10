@@ -25,6 +25,9 @@
 		rows,
 		summary,
 		importableCount = 0,
+		importing = false,
+		importingCount = 0,
+		importElapsedLabel = '',
 		error = null,
 		lastDelayMs = null,
 		onconfirm,
@@ -38,6 +41,16 @@
 		summary: AsinCheckSummary;
 		/** Count of confirmed source paths the import action would POST. */
 		importableCount?: number;
+		/** True while the import POST is in flight: the dialog refuses
+		 *  dismissal and the footer shows the elapsed-time status. */
+		importing?: boolean;
+		/** The source count frozen at submit time, so the in-flight status
+		 *  keeps naming the batch the POST is importing even if a background
+		 *  re-list drains the live importable count mid-import. */
+		importingCount?: number;
+		/** Elapsed-time suffix ("12s", "1m 24s") while the import runs,
+		 *  or '' before the first second has passed. */
+		importElapsedLabel?: string;
 		/** Fatal run error (transport/config) shown in the dialog. */
 		error?: string | null;
 		/** The last delay the runner produced (for the cooldown message). */
@@ -116,11 +129,34 @@
 
 <Modal
 	bind:open
-	title="Check ASINs against AudiobookDB"
-	closeDisabled={phase === 'running'}
-	beforeClose={() => phase !== 'running'}
+	title={importing ? 'Importing confirmed sources' : 'Check ASINs against AudiobookDB'}
+	closeDisabled={phase === 'running' || importing}
+	closeHint={importing ? 'The dialog stays open until the import finishes.' : undefined}
+	beforeClose={() => phase !== 'running' && !importing}
 >
-	{#if phase === 'confirm'}
+	{#if importing}
+		<!-- The import POST is in flight: the server extracts cover art and
+		     source metadata for every confirmed book (up to a minute each)
+		     before it answers, so the wait is long. Show it honestly and
+		     refuse dismissal — a closed dialog would strand the operator
+		     with no way to know the import is still running. -->
+		<div class="flex items-center gap-2" role="status" aria-live="polite">
+			<Spinner size="1rem" />
+			<span class="text-sm text-[var(--text-secondary)]">
+				Importing {importingCount} confirmed source{importingCount === 1 ? '' : 's'}…
+			</span>
+		</div>
+		<!-- The elapsed counter is visual only: it ticks every second, so
+		     announcing it would spam a screen reader for the whole import.
+		     The status region above announces the operation once. -->
+		<p class="mt-2 text-sm text-[var(--text-muted)]">
+			Reading source metadata for each book{importElapsedLabel ? ` — ${importElapsedLabel} elapsed` : ''}.
+			This can take a few minutes for a large batch.
+		</p>
+		<p class="mt-1 text-xs text-[var(--text-muted)]">
+			The dialog stays open until the import finishes.
+		</p>
+	{:else if phase === 'confirm'}
 		<p class="text-sm text-[var(--text-secondary)]">
 			Check {checkedCount} ASIN{checkedCount === 1 ? '' : 's'} against the AudiobookDB catalog. This
 			makes {checkedCount} API call{checkedCount === 1 ? '' : 's'} to audiobookdb.org.
@@ -223,7 +259,13 @@
 			<div class="flex items-center gap-2">
 				<Button variant="ghost" onclick={oncancel}>Cancel</Button>
 			</div>
-		{:else}
+		{:else if importing}
+			<div class="flex items-center gap-2">
+				<Button variant="primary" loading disabled={true}>
+					{importElapsedLabel ? `Importing… ${importElapsedLabel}` : 'Importing…'}
+				</Button>
+			</div>
+	{:else}
 			<div class="flex items-center gap-2">
 				<Button variant="ghost" onclick={onclose}>Close</Button>
 				<Button variant="primary" disabled={existsCount === 0} onclick={onimport}>
