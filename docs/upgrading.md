@@ -23,10 +23,10 @@ These steps update the current Go app in Docker. They use the container name and
 4. Back up the entire host directory mounted at `/config`, including `bragibooks.db` and any `bragibooks.db-wal` and `bragibooks.db-shm` files. Also back up your input, output, and completed audio directories. If `DATABASE_PATH` points outside `/config`, back up that database and its sidecars too. Choose new backup destinations outside the directories you are copying. For the README's config path, for example:
 
    ```sh
-   cp -a "$PWD/config" "$PWD/config-before-upgrade"
+   sudo cp -a "$PWD/config" "$PWD/config-before-upgrade"
    ```
 
-   Bragibooks does not make this backup for you. Keep the backup until you no longer need to roll back.
+   The default container writes `/config` as UID 99, and saved YAML files use mode 0600. Run the copy with an account that can read the whole mount, for example with `sudo`. Check that the copy completed before you continue. Bragibooks does not make this backup for you. Keep the backup until you no longer need to roll back.
 5. Pull the new image. Replace `vX.Y.Z` with the release tag you chose:
 
    ```sh
@@ -46,8 +46,9 @@ For the README command, `--rm` removes the container when it exits. If it exits 
 Database migrations run at startup, so do not assume an older image can use a database changed by the newer one. Restoring the pre-upgrade backup also restores the earlier books and settings state. Work recorded since the backup will no longer appear in that database. Audio files changed since the upgrade are not undone by restoring the database.
 
 1. Stop the new container and remove it if it was not created with `--rm`.
-2. Restore your pre-upgrade `/config` backup to the same host mount. If you used a separate `DATABASE_PATH`, restore that database and its sidecars as well. Restore audio from its backup separately if needed.
+2. Move the current `/config` directory aside, for example `mv "$PWD/config" "$PWD/config-after-upgrade"`. Restore the pre-upgrade backup to the original mount path. If you used a separate `DATABASE_PATH`, move that database and its `-wal` and `-shm` sidecars aside before restoring the backup. Do not copy the backup over the current files, because leftover sidecars can replay changes from the newer database. Restore audio from its backup separately if needed.
 3. Start the container with the same mounts and settings, using the previous versioned image tag. If you were tracking `develop`, use the image ID you recorded before the update, provided that image is still available locally. Do not use the current `develop` tag as a substitute for the old image.
 4. Check `/api/health`, the Books screen, and your settings again.
+5. Before you reopen remote access, check the External API state. The restored database may re-enable an old key or API state that you changed after the backup. Disable the API if you do not need it, and rotate any key you revoked or replaced.
 
 For Python-to-Go rollback, use the separate steps in [Migrating from the Python app](migration-from-python.md#rolling-back-to-the-python-app).

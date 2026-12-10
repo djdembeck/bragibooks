@@ -42,8 +42,10 @@ Set `BRAGIBOOKS_TRUSTED_PROXIES` only when Bragibooks should trust `X-Forwarded-
 
 ## Move a legacy admin token
 
-On the first eligible startup after an upgrade, Bragibooks migrates `BRAGIBOOKS_ADMIN_TOKEN` into the External API key. This happens only when `SERVER_API_ENDPOINT_ENABLED` is absent, the External API has no database state yet (disabled and without a key), and the migration has not run before. The app enables the External API and stores the token's SHA-256 digest, not the raw token.
+On the first eligible startup after an upgrade, Bragibooks migrates `BRAGIBOOKS_ADMIN_TOKEN` into the External API key. This happens only when `SERVER_API_ENDPOINT_ENABLED` is unset or empty, the External API has no database state yet (disabled and without a key), and the migration has not run before. The app enables the External API and stores the token's SHA-256 digest, not the raw token.
 
 The migration is recorded once. Disabling the API later does not run it again. After migration, change the key in Settings under External API.
 
-If `SERVER_API_ENDPOINT_ENABLED` is present, the token is not migrated. The first observation records a mark and logs one line. Later startups with the pin are silent, and removing the pin later does not rerun the migration. If migration already ran or the External API already has state, startup logs a warning that the token is ignored.
+If a YAML file sets `server.api_endpoint.enabled` to `false`, the next restart disables the External API even after migration. The migrated key then stops working. Set the YAML value to `true` or remove it before you restart.
+
+If `SERVER_API_ENDPOINT_ENABLED` is set to a non-empty value, the token is not migrated. An explicitly empty value behaves like an unset variable. The first observation records a mark and logs one line. Later startups with the pin are silent, and removing the pin later does not rerun the migration. If migration already ran or the External API already has state, startup logs a warning that the token is ignored.
