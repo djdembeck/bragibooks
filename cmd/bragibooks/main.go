@@ -254,6 +254,12 @@ func main() {
 		outputIndexSvc.RequestScan()
 	}
 
+	// Webhook dispatcher (issue #541): delivers queued terminal events
+	// from the outbox. Joined after srv.Shutdown so the deferred
+	// database.Close() never lands under a live dispatcher.
+	webhookSvc := api.NewWebhookDispatcher(database)
+	go webhookSvc.Run(ctx)
+
 	handler := api.NewHandler(&api.Services{
 		DB:             database,
 		Config:         cfgMgr,
@@ -340,10 +346,12 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("graceful shutdown failed: %v", err)
 	}
-	// Join the index worker before returning: the deferred database.Close()
-	// runs last and must not close the DB under a live index writer.
+	// Join the index workers and the webhook dispatcher before returning:
+	// the deferred database.Close() runs last and must not close the DB
+	// under a live writer.
 	indexSvc.Wait()
 	outputIndexSvc.Wait()
+	webhookSvc.Wait()
 }
 
 // externalAPIStatusLine renders the one startup line about the external
@@ -446,14 +454,14 @@ func migrateLegacyAdminToken(database *sql.DB) (bool, string, error) {
 	var markerVal int
 	var indexingEnabled, outputIndexingEnabled int
 	var metadataFields, metadataChapters, fileMode string
-	var metadataUpstreamOnly, metadataExtraAtoms, coverResolution string
+	var metadataUpstreamOnly, metadataExtraAtoms, coverResolution, webhooks string
 	err := database.QueryRow(`
 		SELECT m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, audiobookdb_api_key, audiobookdb_base_url,
 		       api_enabled, api_key_digest, COALESCE(legacy_token_migrated, 0), COALESCE(indexing_enabled, 0), COALESCE(output_indexing_enabled, 0),
 		       COALESCE(metadata_fields, ''), COALESCE(metadata_chapters, 'write'), COALESCE(file_mode, 'copy'),
-		       COALESCE(metadata_upstream_only, ''), COALESCE(metadata_extra_atoms, 'preserve'), COALESCE(cover_resolution, 'original')
+		       COALESCE(metadata_upstream_only, ''), COALESCE(metadata_extra_atoms, 'preserve'), COALESCE(cover_resolution, 'original'), COALESCE(webhooks, '')
 		FROM settings WHERE id = 1
-	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &apiEnabled, &digest, &markerVal, &indexingEnabled, &outputIndexingEnabled, &metadataFields, &metadataChapters, &fileMode, &metadataUpstreamOnly, &metadataExtraAtoms, &coverResolution)
+	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &apiEnabled, &digest, &markerVal, &indexingEnabled, &outputIndexingEnabled, &metadataFields, &metadataChapters, &fileMode, &metadataUpstreamOnly, &metadataExtraAtoms, &coverResolution, &webhooks)
 	if err == sql.ErrNoRows {
 		// A new database with no settings row yet: nothing to migrate.
 		return false, "", nil
@@ -486,8 +494,8 @@ func migrateLegacyAdminToken(database *sql.DB) (bool, string, error) {
 	sum := sha256.Sum256([]byte(legacyToken))
 	migratedDigest := hex.EncodeToString(sum[:])
 	if _, err := database.Exec(`
-		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, output_indexing_enabled, metadata_fields, metadata_chapters, file_mode, metadata_upstream_only, metadata_extra_atoms, cover_resolution, updated_at)
-		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, output_indexing_enabled, metadata_fields, metadata_chapters, file_mode, metadata_upstream_only, metadata_extra_atoms, cover_resolution, webhooks, updated_at)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
 	`,
 		apiKey,
 		baseURL,
@@ -507,6 +515,7 @@ func migrateLegacyAdminToken(database *sql.DB) (bool, string, error) {
 		metadataUpstreamOnly,
 		metadataExtraAtoms,
 		coverResolution,
+		webhooks,
 	); err != nil {
 		// Fail closed: the seed write is what makes the cutover a fact
 		// (row + marker persisted). Retrying on the next boot would
@@ -537,22 +546,22 @@ func consumeLegacyTokenMarkerOnObservation(database *sql.DB, reason string) erro
 	var digest string
 	var marker, indexingEnabled, outputIndexingEnabled int
 	var metadataFields, metadataChapters, fileMode string
-	var metadataUpstreamOnly, metadataExtraAtoms, coverResolution string
+	var metadataUpstreamOnly, metadataExtraAtoms, coverResolution, webhooks string
 	if err := database.QueryRow(`
 		SELECT m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, audiobookdb_api_key, audiobookdb_base_url,
 		       api_enabled, api_key_digest, COALESCE(legacy_token_migrated, 0), COALESCE(indexing_enabled, 0), COALESCE(output_indexing_enabled, 0), created_at,
 		       COALESCE(metadata_fields, ''), COALESCE(metadata_chapters, 'write'), COALESCE(file_mode, 'copy'),
-		       COALESCE(metadata_upstream_only, ''), COALESCE(metadata_extra_atoms, 'preserve'), COALESCE(cover_resolution, 'original')
+		       COALESCE(metadata_upstream_only, ''), COALESCE(metadata_extra_atoms, 'preserve'), COALESCE(cover_resolution, 'original'), COALESCE(webhooks, '')
 		FROM settings WHERE id = 1
-	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &apiEnabled, &digest, &marker, &indexingEnabled, &outputIndexingEnabled, &created, &metadataFields, &metadataChapters, &fileMode, &metadataUpstreamOnly, &metadataExtraAtoms, &coverResolution); err != nil {
+	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &apiEnabled, &digest, &marker, &indexingEnabled, &outputIndexingEnabled, &created, &metadataFields, &metadataChapters, &fileMode, &metadataUpstreamOnly, &metadataExtraAtoms, &coverResolution, &webhooks); err != nil {
 		return err
 	}
 	if marker != 0 {
 		return nil // already consumed: no write, no timestamp churn
 	}
 	_, err := database.Exec(`
-		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, output_indexing_enabled, created_at, updated_at, metadata_fields, metadata_chapters, file_mode, metadata_upstream_only, metadata_extra_atoms, cover_resolution)
-		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?)
+		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, output_indexing_enabled, created_at, updated_at, metadata_fields, metadata_chapters, file_mode, metadata_upstream_only, metadata_extra_atoms, cover_resolution, webhooks)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?, ?)
 	`,
 		apiKey,
 		baseURL,
@@ -574,6 +583,7 @@ func consumeLegacyTokenMarkerOnObservation(database *sql.DB, reason string) erro
 		metadataUpstreamOnly,
 		metadataExtraAtoms,
 		coverResolution,
+		webhooks,
 	)
 	if err != nil {
 		return err
@@ -724,14 +734,14 @@ func loadSettingsFromDB(database *sql.DB, cfgMgr *config.ConfigManager) {
 	var numCPUs int
 	var endpointEnabled int
 	var indexingEnabled, outputIndexingEnabled int
-	var metadataFields, metadataChapters, fileMode, metadataUpstreamOnly, metadataExtraAtoms, coverResolution string
+	var metadataFields, metadataChapters, fileMode, metadataUpstreamOnly, metadataExtraAtoms, coverResolution, webhooks string
 
 	err := database.QueryRow(`
 		SELECT m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, audiobookdb_api_key, audiobookdb_base_url, api_enabled, api_key_digest, indexing_enabled, COALESCE(output_indexing_enabled, 0),
 		       COALESCE(metadata_fields, ''), COALESCE(metadata_chapters, 'write'), COALESCE(file_mode, 'copy'),
-		       COALESCE(metadata_upstream_only, ''), COALESCE(metadata_extra_atoms, ''), COALESCE(cover_resolution, 'original')
+		       COALESCE(metadata_upstream_only, ''), COALESCE(metadata_extra_atoms, ''), COALESCE(cover_resolution, 'original'), COALESCE(webhooks, '')
 		FROM settings WHERE id = 1
-	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &endpointEnabled, &endpointKeyDigest, &indexingEnabled, &outputIndexingEnabled, &metadataFields, &metadataChapters, &fileMode, &metadataUpstreamOnly, &metadataExtraAtoms, &coverResolution)
+	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &endpointEnabled, &endpointKeyDigest, &indexingEnabled, &outputIndexingEnabled, &metadataFields, &metadataChapters, &fileMode, &metadataUpstreamOnly, &metadataExtraAtoms, &coverResolution, &webhooks)
 	if err != nil {
 		log.Printf("Warning: could not load settings from DB: %v", err)
 		return
@@ -854,6 +864,19 @@ func loadSettingsFromDB(database *sql.DB, cfgMgr *config.ConfigManager) {
 			cfg.Processing.CoverResolution = coverResolution
 		} else {
 			log.Printf("Warning: settings.cover_resolution holds %q; keeping the default (original)", coverResolution)
+		}
+	}
+	// Webhooks (issue #541): the settings row is the ONLY store (no YAML
+	// key, no env pin), so the DB value is assigned unconditionally. A
+	// corrupt value logs a warning WITHOUT echoing the raw value and keeps
+	// nil (the UI re-save repairs it), the same posture as
+	// metadata_fields.
+	if webhooks != "" {
+		var list []config.WebhookEntry
+		if err := json.Unmarshal([]byte(webhooks), &list); err != nil {
+			log.Printf("Warning: settings.webhooks holds invalid JSON; keeping the empty webhook list (the Settings UI re-save repairs it): %v", err)
+		} else {
+			cfg.Webhooks = list
 		}
 	}
 }

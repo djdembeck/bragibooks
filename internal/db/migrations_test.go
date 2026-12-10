@@ -95,6 +95,23 @@ func TestRunMigrationsRealShape(t *testing.T) {
 	if !hasColumn(t, db, "book_snapshots", "asin") {
 		t.Error("book_snapshots.asin missing (v22)")
 	}
+	if !hasColumn(t, db, "settings", "webhooks") {
+		t.Error("settings.webhooks missing (v31)")
+	}
+	for _, table := range []string{"webhook_outbox"} {
+		var count int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&count); err != nil {
+			t.Fatalf("check table %s: %v", table, err)
+		}
+		if count != 1 {
+			t.Errorf("table %s count = %d, want 1", table, count)
+		}
+	}
+	for _, col := range []string{"id", "event_id", "webhook_id", "job_id", "status", "attempts", "next_attempt_at", "lease_expires_at", "last_error", "payload", "created_at"} {
+		if !hasColumn(t, db, "webhook_outbox", col) {
+			t.Errorf("webhook_outbox missing column %s", col)
+		}
+	}
 	// Re-applying is a no-op (columns are idempotently skipped).
 	if err := RunMigrations(db); err != nil {
 		t.Fatalf("RunMigrations re-apply: %v", err)
@@ -775,6 +792,69 @@ func TestMigrationV24OutputIndexDefaults(t *testing.T) {
 		if !hasColumn(t, dbh, "output_index", col) {
 			t.Errorf("output_index missing column %s", col)
 		}
+	}
+}
+
+// TestMigrationV31WebhookOutbox pins the v31 cutover: a pre-v31 settings
+// row (no webhooks column) upgrades with the column present and defaulting
+// to ” (empty list, the same convention as metadata_fields), the
+// webhook_outbox table appears, and — with the v31 log row missing — a
+// re-apply is a safe no-op (ADD COLUMN is skipped, CREATE TABLE IF NOT
+// EXISTS is skipped). It runs the full production migration list, so it
+// must not be moved after the tests that swap the package's `migrations`
+// var.
+func TestMigrationV31WebhookOutbox(t *testing.T) {
+	old := migrations
+	migrations = migrations[:30]
+	dbh := openTestDB(t)
+	if err := RunMigrations(dbh); err != nil {
+		t.Fatalf("RunMigrations to v30: %v", err)
+	}
+	if _, err := dbh.Exec(`INSERT INTO settings (id) VALUES (1)`); err != nil {
+		t.Fatalf("seed pre-v31 settings: %v", err)
+	}
+
+	// Upgrade: only v31 is pending. The existing settings row gains the
+	// column with ''.
+	migrations = old
+	if err := RunMigrations(dbh); err != nil {
+		t.Fatalf("RunMigrations v30->v31: %v", err)
+	}
+	if !hasColumn(t, dbh, "settings", "webhooks") {
+		t.Fatal("settings.webhooks missing after v31")
+	}
+	var wh string
+	if err := dbh.QueryRow(`SELECT webhooks FROM settings WHERE id = 1`).Scan(&wh); err != nil {
+		t.Fatalf("read settings webhooks: %v", err)
+	}
+	if wh != "" {
+		t.Errorf("upgraded row webhooks = %q, want ''", wh)
+	}
+	var count int
+	if err := dbh.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='webhook_outbox'`).Scan(&count); err != nil {
+		t.Fatalf("check webhook_outbox table: %v", err)
+	}
+	if count != 1 {
+		t.Errorf("webhook_outbox count = %d, want 1", count)
+	}
+	if !indexExists(t, dbh, "idx_webhook_outbox_pending") {
+		t.Error("idx_webhook_outbox_pending missing after v31")
+	}
+
+	// Re-apply with the v31 log row missing: the bare ADD COLUMN is
+	// skipped (column exists) and the CREATE TABLE/INDEX are idempotent,
+	// so the re-run is a no-op with no error.
+	if _, err := dbh.Exec(`DELETE FROM migration_log WHERE name = 'v31'`); err != nil {
+		t.Fatalf("drop v31 log row: %v", err)
+	}
+	if err := RunMigrations(dbh); err != nil {
+		t.Fatalf("RunMigrations v31 re-apply: %v", err)
+	}
+	if n := appliedCount(t, dbh); n != len(migrations) {
+		t.Errorf("applied after re-apply = %d, want %d", n, len(migrations))
+	}
+	if !hasColumn(t, dbh, "settings", "webhooks") {
+		t.Fatal("settings.webhooks missing after v31 re-apply")
 	}
 }
 

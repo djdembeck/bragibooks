@@ -559,6 +559,35 @@ CREATE TABLE IF NOT EXISTS output_index_state (
 );
 `,
 	},
+	{
+		// v31: webhook settings + outbox (issue #541). settings.webhooks
+		// stores the JSON array of webhook entries ('' = none, same
+		// convention as metadata_fields). webhook_outbox holds at-least-
+		// once delivery rows per terminal event: the terminal write and
+		// the outbox insert share one transaction, and the dispatcher
+		// claims pending rows with a lease. No foreign key from
+		// webhook_outbox.webhook_id — entries live in the settings JSON
+		// row, so removal is application-level.
+		version: 31,
+		sql: `
+ALTER TABLE settings ADD COLUMN webhooks TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS webhook_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    webhook_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TEXT NOT NULL DEFAULT (datetime('now')),
+    lease_expires_at TEXT,
+    last_error TEXT NOT NULL DEFAULT '',
+    payload TEXT NOT NULL,
+    created_at TEXT DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_outbox_pending ON webhook_outbox(status, next_attempt_at);
+`,
+	},
 }
 
 // RunMigrations applies all pending schema migrations in order.

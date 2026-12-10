@@ -245,7 +245,7 @@ func TestUpdateOutputProfileUnknownAndInvalidID(t *testing.T) {
 }
 
 func TestDeleteOutputProfileUnknownAndInvalidID(t *testing.T) {
-	h := newTestHandler(t)
+	h := newDeleteTestHandler(t)
 	for id, want := range map[string]int{"99": http.StatusNotFound, "abc": http.StatusBadRequest} {
 		req := httptest.NewRequest("DELETE", "/api/output-profiles/"+id, nil)
 		req = req.WithContext(profileRoute(t, id))

@@ -116,9 +116,33 @@ func (h *Handler) GetSettings(w http.ResponseWriter, r *http.Request) {
 		// these as a fixable list. Empty (not null) when the store is
 		// clean, so the client can count on a list shape.
 		"invalid_output_profiles": bootInvalidProfileList(),
+		// The redacted webhook list (issue #541): the secret never leaves
+		// (secret_set + secret_fingerprint identify it); parked_count and
+		// last_error surface parked delivery failures. Webhooks are managed
+		// only through PUT /api/settings/webhooks, so this read is the
+		// display path.
+		"webhooks": h.webhookViews(),
 	}
 
 	writeJSON(w, http.StatusOK, settings)
+}
+
+// webhookViews reads the stored webhook list and returns the redacted wire
+// view with each entry's parked-failure count and last error. A corrupt
+// stored value yields an empty list (the UI re-save repairs it).
+func (h *Handler) webhookViews() []WebhookView {
+	var raw string
+	if err := h.svc.DB.QueryRow(`SELECT COALESCE(webhooks, '') FROM settings WHERE id = 1`).Scan(&raw); err != nil {
+		return []WebhookView{}
+	}
+	if raw == "" {
+		return []WebhookView{}
+	}
+	var entries []webhookEntryStorable
+	if err := json.Unmarshal([]byte(raw), &entries); err != nil {
+		return []WebhookView{}
+	}
+	return redactWebhookEntries(entries, h.svc.DB)
 }
 
 // generateAPIKey mints a new external-API key: 32 random bytes, exposed to
@@ -1421,6 +1445,16 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 	if coverResolutionCol == "" {
 		coverResolutionCol = audio.CoverResolutionOriginal
 	}
+	// Webhooks (issue #541) ride every full-row write from the live
+	// snapshot: 'snap := *prev' carries the committed list, so an ordinary
+	// settings save PRESERVES it; only UpdateWebhooks changes it. '' =
+	// empty list (the metadata_fields convention).
+	webhooksCol := ""
+	if len(cfg.Webhooks) > 0 {
+		if b, err := json.Marshal(cfg.Webhooks); err == nil {
+			webhooksCol = string(b)
+		}
+	}
 	var legacyMigrated int
 	if err := h.svc.DB.QueryRow(
 		`SELECT COALESCE(legacy_token_migrated, 0) FROM settings WHERE id = 1`,
@@ -1439,8 +1473,8 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 		apiKey = storedAPIKey
 	}
 	_, err := h.svc.DB.Exec(`
-		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, output_indexing_enabled, metadata_fields, metadata_chapters, metadata_upstream_only, metadata_extra_atoms, file_mode, cover_resolution, updated_at)
-		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, output_indexing_enabled, metadata_fields, metadata_chapters, metadata_upstream_only, metadata_extra_atoms, file_mode, cover_resolution, webhooks, updated_at)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
 	`,
 		apiKey,
 		cfg.APIKey.BaseURL,
@@ -1462,6 +1496,7 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 		metadataExtraAtomsCol,
 		fileModeCol,
 		coverResolutionCol,
+		webhooksCol,
 	)
 	return err
 }

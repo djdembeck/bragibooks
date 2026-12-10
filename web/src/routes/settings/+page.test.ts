@@ -1382,3 +1382,139 @@ describe('settings AudiobookDB API key status', () => {
 	});
 });
 
+
+// Webhooks (issue #541): the list is rendered from settings.webhooks,
+// saved through its OWN endpoint (PUT /settings/webhooks), and tested
+// through POST /settings/webhooks/test. The global form save must never
+// carry the list.
+describe('settings webhooks section', () => {
+	let target: HTMLElement;
+	let component: Record<string, any>;
+
+	const webhookView = (over: Record<string, unknown> = {}) => ({
+		id: 'wh-1',
+		url: 'https://example.com/hook',
+		secret_set: true,
+		secret_fingerprint: 'abcd',
+		enabled: true,
+		output_profile_id: null,
+		parked_count: 0,
+		last_error: '',
+		...over
+	});
+
+	beforeEach(() => {
+		vi.useFakeTimers();
+		getMock.mockReset();
+		postMock.mockReset();
+		putMock.mockReset();
+		delMock.mockReset();
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings')
+				return {
+					...settingsFixture(),
+					webhooks: [webhookView()],
+					invalid_output_profiles: []
+				};
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/index') return indexState('never', 0);
+			return {};
+		});
+		putMock.mockResolvedValue({ webhooks: [webhookView()] });
+		postMock.mockResolvedValue({ ok: true, status: 200, error: '' });
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		unmount(component);
+		target.remove();
+		vi.useRealTimers();
+	});
+
+	async function mountPage() {
+		component = mount(SettingsPage, { target });
+		flushSync();
+		await vi.advanceTimersByTimeAsync(250); // delayedLoad
+	}
+
+	function buttonByText(text: string): HTMLButtonElement | undefined {
+		return [...target.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+			b.textContent?.includes(text)
+		);
+	}
+
+	function urlInputs(): HTMLInputElement[] {
+		return [...target.querySelectorAll<HTMLInputElement>('input[id^="wh-url-"]')];
+	}
+
+	function profileSelects(): HTMLSelectElement[] {
+		return [...target.querySelectorAll<HTMLSelectElement>('select[id^="wh-profile-"]')];
+	}
+
+	it('renders a row with the profile select defaulting to All processing jobs', async () => {
+		await mountPage();
+		expect(target.textContent).toContain('Webhooks');
+		const urls = urlInputs();
+		expect(urls.length).toBe(1);
+		expect(urls[0].value).toBe('https://example.com/hook');
+		const selects = profileSelects();
+		expect(selects.length).toBe(1);
+		expect(selects[0].value).toBe('');
+		expect(selects[0].querySelector('option')?.textContent).toBe('All processing jobs');
+	});
+
+	it('saveWebhooks sends the typed list and adopts the server redacted response', async () => {
+		await mountPage();
+		buttonByText('Save webhooks')!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(putMock).toHaveBeenCalledWith('/settings/webhooks', expect.objectContaining({
+			webhooks: expect.arrayContaining([
+				expect.objectContaining({ id: 'wh-1', url: 'https://example.com/hook', secret: '' })
+			])
+		}));
+		// The server's redacted response replaced the drafts.
+		const urls = urlInputs();
+		expect(urls.length).toBe(1);
+		expect(urls[0].value).toBe('https://example.com/hook');
+	});
+
+	it('the global form save does not include webhooks', async () => {
+		await mountPage();
+		buttonByText('Save settings')!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		const body = putMock.mock.calls.find((c) => c[0] === '/settings')![1] as Record<string, unknown>;
+		expect(body.webhooks).toBeUndefined();
+	});
+
+	it('the test button posts the draft values for a new row', async () => {
+		await mountPage();
+		buttonByText('Add webhook')!.click();
+		flushSync();
+		const urls = urlInputs();
+		expect(urls.length).toBe(2);
+		const draft = urls[1];
+		draft.value = 'https://new.example.com/hook';
+		draft.dispatchEvent(new Event('input', { bubbles: true }));
+		flushSync();
+		// Click the NEW row's test button: its row is the one whose URL
+		// input holds the draft value.
+		const row = draft.closest('li')!;
+		const testBtn = [...row.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+			b.textContent?.includes('Send test')
+		)!;
+		testBtn.click();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(postMock).toHaveBeenCalledWith('/settings/webhooks/test', expect.objectContaining({
+			id: '',
+			url: 'https://new.example.com/hook'
+		}));
+	});
+
+	it('the test button posts {id} when the row is unchanged', async () => {
+		await mountPage();
+		buttonByText('Send test')!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(postMock).toHaveBeenCalledWith('/settings/webhooks/test', { id: 'wh-1' });
+	});
+});

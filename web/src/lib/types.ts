@@ -289,10 +289,46 @@ export interface Settings {
 	/** Stored profiles the current engine rejects (empty when clean). The
 	 *  Settings page renders this as a fixable list. */
 	invalid_output_profiles?: InvalidOutputProfile[];
+	/** Redacted webhook list (issue #541). The secret never leaves the
+	 *  server; secret_set + secret_fingerprint identify it. */
+	webhooks?: WebhookView[];
 	created_at?: string;
 	updated_at?: string;
 	bragibooks_version?: string;
 	m4b_merge_version?: string;
+}
+
+/** One webhook notification target, redacted for the wire (#541). */
+export interface WebhookView {
+	id: string;
+	url: string;
+	/** True when a secret is stored (the value itself never leaves). */
+	secret_set: boolean;
+	/** Last 4 characters of the secret, only when it has more than 4. */
+	secret_fingerprint?: string;
+	enabled: boolean;
+	/** Bound output profile: fires only for jobs queued with it; absent =
+	 *  every merge job. */
+	output_profile_id?: number | null;
+	/** Parked (failed) delivery rows for this entry. */
+	parked_count?: number;
+	last_error?: string;
+}
+
+/** Request shape for the webhook list write (#541). */
+export interface WebhookEntryInput {
+	id: string;
+	url: string;
+	secret: string;
+	enabled: boolean;
+	output_profile_id?: number | null;
+}
+
+/** Result of a webhook test delivery (#541). */
+export interface WebhookTestResult {
+	ok: boolean;
+	status: number;
+	error: string;
 }
 
 export interface DirectoryEntry {

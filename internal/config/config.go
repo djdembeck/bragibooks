@@ -24,6 +24,23 @@ type Config struct {
 	APIKey      APIKeyConfig      `mapstructure:"api_key" yaml:"api_key" json:"api_key"`
 	Directories DirectoriesConfig `mapstructure:"directories" yaml:"directories" json:"directories"`
 	Processing  ProcessingConfig  `mapstructure:"processing" yaml:"processing" json:"processing"`
+	// Webhooks is the operator-configured webhook list (issue #541).
+	// Stored in the settings row as JSON; excluded from YAML/env/viper
+	// (the `-` tags): the settings row is the only store in this change.
+	Webhooks []WebhookEntry `mapstructure:"-" yaml:"-" json:"-"`
+}
+
+// WebhookEntry is one webhook notification target. Secret is the raw HMAC
+// key (signing needs the key itself; stored raw in the settings row,
+// redacted on every read path). OutputProfileID binds the entry to a
+// saved output profile: nil fires for every merge job, non-nil only for
+// jobs frozen with that profile ID at queue time.
+type WebhookEntry struct {
+	ID              string `json:"id"`
+	URL             string `json:"url"`
+	Secret          string `json:"secret,omitempty"`
+	Enabled         bool   `json:"enabled"`
+	OutputProfileID *int64 `json:"output_profile_id,omitempty"`
 }
 
 // ServerConfig holds server-related configuration.

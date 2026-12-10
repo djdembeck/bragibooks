@@ -1111,19 +1111,6 @@ func reconcileRecoveredUpgradeArgs(args *jobArgs) (jobArgs, []string, bool) {
 	return reconciled, reconciled.SrcPaths, changed
 }
 
-// recordCancelledOutput keeps the verified published output of a cancelled
-// job discoverable: the job row carries the path, so an operator or a later
-// recovery pass can find the media instead of it sitting at the destination
-// with no job artifact (C31).
-func recordCancelledOutput(db *sql.DB, jobID, path string) {
-	if db == nil || jobID == "" || path == "" {
-		return
-	}
-	if _, err := db.Exec("UPDATE processing_jobs SET output_file = ? WHERE id = ?", path, jobID); err != nil {
-		log.Printf("record cancelled job %s output %s: %v", jobID, path, err)
-	}
-}
-
 func finishUpgradeLifecycle(exact *mediaRecoveryBackup, retire []*mediaRecoveryBackup) []string {
 	var warnings []string
 	all := append([]*mediaRecoveryBackup(nil), retire...)

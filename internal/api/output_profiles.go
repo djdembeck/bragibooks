@@ -314,14 +314,54 @@ func (h *Handler) UpdateOutputProfile(w http.ResponseWriter, r *http.Request) {
 
 // DeleteOutputProfile handles DELETE /api/output-profiles/:id. Jobs already
 // queued remain valid: their args store a resolved snapshot, not a profile
-// reference.
+// reference. A webhook entry bound to the profile blocks the delete (409,
+// naming the entry): the operator must edit the webhook's binding first,
+// which prevents a saved binding from pointing at a missing ID and never
+// silently widens an entry to "all jobs". The reference check and the
+// DELETE run inside ONE transaction (and UpdateWebhooks' binding validation
+// holds settingsMu), so a delete cannot see "no reference" and then have a
+// concurrent PUT bind the profile before the DELETE lands.
 func (h *Handler) DeleteOutputProfile(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseProfileIDParam(chiURLParam(r, "id"))
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid profile id")
 		return
 	}
-	res, err := h.svc.DB.Exec("DELETE FROM output_profiles WHERE id = ?", id)
+
+	h.svc.settingsMu.Lock()
+	defer h.svc.settingsMu.Unlock()
+
+	tx, err := h.svc.DB.Begin()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "delete output profile: "+err.Error())
+		return
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	// Reference check: reject while any webhook entry binds this profile.
+	var raw string
+	if err := tx.QueryRow(`SELECT COALESCE(webhooks, '') FROM settings WHERE id = 1`).Scan(&raw); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusInternalServerError, "delete output profile: "+err.Error())
+		return
+	}
+	if raw != "" {
+		var entries []webhookEntryStorable
+		if err := json.Unmarshal([]byte(raw), &entries); err == nil {
+			for _, e := range entries {
+				if e.OutputProfileID != nil && *e.OutputProfileID == id {
+					writeError(w, http.StatusConflict, fmt.Sprintf("output profile is used by webhook %q; change its binding first", e.URL))
+					return
+				}
+			}
+		}
+	}
+
+	res, err := tx.Exec("DELETE FROM output_profiles WHERE id = ?", id)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "delete output profile: "+err.Error())
 		return
@@ -330,6 +370,12 @@ func (h *Handler) DeleteOutputProfile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "output profile not found")
 		return
 	}
+	if err := tx.Commit(); err != nil {
+		writeError(w, http.StatusInternalServerError, "delete output profile: "+err.Error())
+		return
+	}
+	committed = true
+
 	refreshInvalidProfiles(h.svc.DB)
 	if h.svc.OutputIndexSvc != nil && h.svc.OutputIndexSvc.Enabled() {
 		h.svc.OutputIndexSvc.RequestScan()
