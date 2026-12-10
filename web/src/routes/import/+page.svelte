@@ -92,6 +92,12 @@
 	// status line. The dialog refuses dismissal while its import runs.
 	let importStartedAt = $state<number | null>(null);
 	let checkImportStartedAt = $state<number | null>(null);
+	// The count frozen at the moment the ASIN import was submitted. The
+	// dialog's "Importing N confirmed sources…" must keep naming the batch
+	// the POST is actually importing: a background re-list can mark the
+	// submitted sources in-queue mid-import and drain the live
+	// importableCount to 0, which would otherwise announce "Importing 0".
+	let checkImportSubmittedCount = $state(0);
 	const importClock = liveNow(() => importStartedAt !== null || checkImportStartedAt !== null);
 
 	// The elapsed-time suffix for a running import label: nothing while the
@@ -762,6 +768,7 @@
 		if (sourcePaths.length === 0) return;
 		checkImporting = true;
 		checkImportStartedAt = Date.now();
+		checkImportSubmittedCount = sourcePaths.length;
 		try {
 			await post<CreateBooksResponse>('/books', {
 				books: sourcePaths.map((src_path) => ({ src_path }))
@@ -1218,6 +1225,7 @@
 		summary={checkResult?.summary ?? { total: checkRows.length, checked: 0, pending: checkRows.length, exists: 0, missing: 0, failed: 0, skipped: checkRows.filter(r => r.state === 'skipped').length }}
 		importableCount={importableCount}
 		importing={checkImporting}
+		importingCount={checkImportSubmittedCount}
 		importElapsedLabel={checkImportElapsedLabel}
 		error={checkError}
 		lastDelayMs={checkLastDelay}

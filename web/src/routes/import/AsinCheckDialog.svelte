@@ -26,6 +26,7 @@
 		summary,
 		importableCount = 0,
 		importing = false,
+		importingCount = 0,
 		importElapsedLabel = '',
 		error = null,
 		lastDelayMs = null,
@@ -43,6 +44,10 @@
 		/** True while the import POST is in flight: the dialog refuses
 		 *  dismissal and the footer shows the elapsed-time status. */
 		importing?: boolean;
+		/** The source count frozen at submit time, so the in-flight status
+		 *  keeps naming the batch the POST is importing even if a background
+		 *  re-list drains the live importable count mid-import. */
+		importingCount?: number;
 		/** Elapsed-time suffix ("12s", "1m 24s") while the import runs,
 		 *  or '' before the first second has passed. */
 		importElapsedLabel?: string;
@@ -138,7 +143,7 @@
 		<div class="flex items-center gap-2" role="status" aria-live="polite">
 			<Spinner size="1rem" />
 			<span class="text-sm text-[var(--text-secondary)]">
-				Importing {existsCount} confirmed source{existsCount === 1 ? '' : 's'}…
+				Importing {importingCount} confirmed source{importingCount === 1 ? '' : 's'}…
 			</span>
 		</div>
 		<!-- The elapsed counter is visual only: it ticks every second, so
