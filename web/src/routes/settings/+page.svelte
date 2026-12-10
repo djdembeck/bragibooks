@@ -5,10 +5,10 @@
 	import { PageHeader, Button, Alert, ErrorDetail, Skeleton, Spinner, DirPicker, Modal, PathFormatBuilder } from '#lib/components/index.js';
 	import { parseParts, validateScheme, trimSegment } from '#lib/scheme.js';
 	import { getEngineCapabilities, refreshEngineCapabilities } from '#lib/engineCapabilities.svelte.js';
-	import type { AudiobookDBAPIKeyStatus, AudiobookDBQuotaResult, Settings, OutputProfile, IndexStatus, IndexState, OutputIndexStatus } from '#lib/types.js';
+	import type { AudiobookDBAPIKeyStatus, AudiobookDBQuotaResult, Settings, OutputProfile, IndexStatus, IndexState, OutputIndexStatus, UpdateStatus } from '#lib/types.js';
 	import { delayedLoad, type DelayedLoadState } from '#lib/delayedLoad.svelte.js';
 	import { toCleanedError, type CleanedAdbError } from '#lib/adbError.js';
-	import { Save, FolderOpen, Check, Copy, Plus } from '@lucide/svelte';
+	import { Save, FolderOpen, Check, Copy, Plus, RefreshCw } from '@lucide/svelte';
 
 	type PathField = 'input_dir' | 'output_dir' | 'completed_dir';
 
@@ -73,6 +73,12 @@
 	// unrelated save cannot submit the pin's effective true as an explicit
 	// change the backend would persist (finding 4848470624).
 	let outputIndexToggled = $state(false);
+	// Update-check state (GET /api/updates): the observation the server
+	// cached, refreshed once per page load. `updateChecking` marks the
+	// manual Check now in flight. A failed or never-run check stays
+	// silent: the status line never claims "up to date" from a failure.
+	let updateStatus = $state<UpdateStatus | null>(null);
+	let updateChecking = $state(false);
 	// Generation counter for output-index status requests (C25). Every
 	// consumer that applies a status response tags its dispatch with this
 	// counter and applies the response only while its tag is still the
@@ -204,6 +210,16 @@
 			// value (see serverConfirmedBinary below).
 			serverConfirmedBinary = settings.m4b_merge_binary;
 		});
+		// The update observation is read once per load; the server caches
+		// it for 12h, so this costs nothing. A failed read hides the
+		// status line — the toggle and Check now are unaffected.
+		void get<UpdateStatus>('/updates')
+			.then((st) => {
+				updateStatus = st;
+			})
+			.catch(() => {
+				updateStatus = null;
+			});
 		// The background check runs once per page load so the operator never
 		// has to click for the key's quota and permissions. A key-changing
 		// save resets the results and the manual button re-checks; the
@@ -358,6 +374,24 @@
 			}
 		} catch (e) {
 			indexRefreshError = toCleanedError(e).message;
+		}
+	}
+
+	// Check now: force a fresh GitHub check (bypasses the 12h interval;
+	// the server enforces a 60s cooldown). The response replaces the
+	// observation; a failed check keeps the previous one (the server's
+	// contract), so the status line never regresses to a false claim.
+	async function checkForUpdates() {
+		if (updateChecking) return;
+		updateChecking = true;
+		try {
+			updateStatus = await post<UpdateStatus>('/updates/check', {});
+		} catch {
+			// The manual check failed; keep the last observation. The
+			// status line stays as it was — no error UI for a passive
+			// feature.
+		} finally {
+			updateChecking = false;
 		}
 	}
 
@@ -1997,6 +2031,55 @@
 						<dd class="settings-value font-mono">{settings.bragibooks_version || 'unknown'}</dd>
 					</dl>
 					<p class="settings-help">The version of the running Bragi Books build.</p>
+					{#if updateStatus?.enabled}
+						{#if updateStatus.update_available && updateStatus.latest}
+							<div class="update-alert" role="status">
+								<div class="update-alert__body">
+									<p class="update-alert__title">Update available</p>
+									<p class="update-alert__text">
+										<a
+											class="update-alert__version"
+											href={updateStatus.release_url}
+											target="_blank"
+											rel="noopener noreferrer"
+										>
+											{updateStatus.latest}
+										</a>
+										is out — you're on {settings.bragibooks_version || 'unknown'}.
+									</p>
+								</div>
+								<button
+									type="button"
+									class="update-alert__action"
+									disabled={updateChecking}
+									onclick={checkForUpdates}
+								>
+									{#if updateChecking}
+										<Spinner size="0.875rem" />
+									{:else}
+										<RefreshCw class="h-3.5 w-3.5" aria-hidden="true" />
+									{/if}
+									Check now
+								</button>
+							</div>
+						{:else if updateStatus.check_status === 'ok'}
+							<p class="settings-help">
+								Up to date — the latest release is
+								{#if updateStatus.latest}
+									<a
+										class="update-status-link font-mono"
+										href={updateStatus.release_url}
+										target="_blank"
+										rel="noopener noreferrer"
+									>
+										{updateStatus.latest}
+									</a>
+								{:else}
+									your version
+								{/if}.
+							</p>
+						{/if}
+					{/if}
 				</div>
 				<div class="settings-field">
 					<dl class="version-pair">
@@ -2009,6 +2092,28 @@
 							Processing.
 						{:else}
 							The version of the m4b-merge binary set in Processing; updates after you save.
+						{/if}
+					</p>
+				</div>
+				<div class="settings-field col-span-full">
+					<label class="settings-checkbox-row" for="update_check_enabled">
+						<input
+							id="update_check_enabled"
+							type="checkbox"
+							checked={settings.update_check_enabled === true}
+							disabled={settings.update_check_env_managed === true}
+							aria-describedby="update_check_enabled_desc"
+							onchange={(e) => settings && (settings.update_check_enabled = e.currentTarget.checked)}
+						/>
+						<span>Check for updates</span>
+					</label>
+					<p id="update_check_enabled_desc" class="settings-help">
+						{#if settings.update_check_env_managed === true}
+							Update checks are managed by the SERVER_UPDATE_CHECK_ENABLED environment variable
+							and cannot be changed here.
+						{:else}
+							Check GitHub Releases for a newer version at startup and about every 12 hours.
+							Turn off to make no outbound requests. Saved with the rest of the form.
 						{/if}
 					</p>
 				</div>
@@ -2649,6 +2754,117 @@
 
 	.version-pair dd {
 		margin: 0;
+	}
+
+	/* Update-status link: dark-gold, the workspace's linked-action color. */
+	.update-status-link {
+		color: var(--accent);
+		font-weight: 600;
+		text-decoration: none;
+	}
+
+	.update-status-link:hover {
+		text-decoration: underline;
+	}
+
+	.update-status-link:focus-visible {
+		outline: 2px solid var(--accent);
+		outline-offset: 2px;
+		border-radius: 0.25rem;
+	}
+
+	/* Update alert — an amber notice surface, not help text: the version
+	   leads, the release is the link, and the action is a compact inline
+	   control that never wraps the row. */
+	.update-alert {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.75rem;
+		margin-top: 0.625rem;
+		padding: 0.625rem 0.875rem;
+		border: 1px solid var(--state-amber-border);
+		border-radius: var(--radius-sm);
+		background: var(--state-amber-bg);
+	}
+
+	.update-alert__body {
+		min-width: 0;
+	}
+
+	.update-alert__title {
+		margin: 0;
+		font-size: 0.9375rem;
+		font-weight: 700;
+		color: var(--state-amber);
+	}
+
+	.update-alert__text {
+		margin: 0.125rem 0 0;
+		font-size: 0.8125rem;
+		color: var(--text-secondary);
+	}
+
+	.update-alert__version {
+		font-family: var(--font-mono);
+		font-weight: 700;
+		color: var(--state-amber);
+		text-decoration: none;
+	}
+
+	.update-alert__version:hover {
+		text-decoration: underline;
+	}
+
+	.update-alert__version:focus-visible {
+		outline: 2px solid var(--state-amber);
+		outline-offset: 2px;
+		border-radius: 0.25rem;
+	}
+
+	/* Compact inline action: smaller than the shared .btn so it sits
+	   beside the text without forcing a wrap. */
+	.update-alert__action {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.375rem;
+		flex-shrink: 0;
+		padding: 0.375rem 0.75rem;
+		min-height: 2rem;
+		font-size: 0.8125rem;
+		font-weight: 600;
+		color: var(--state-amber);
+		background: transparent;
+		border: 1px solid var(--state-amber-border);
+		border-radius: var(--radius-sm);
+		cursor: pointer;
+		white-space: nowrap;
+		transition: background-color var(--duration-fast) var(--ease-out);
+	}
+
+	.update-alert__action:hover:not(:disabled) {
+		background: var(--surface-hover);
+	}
+
+	.update-alert__action:disabled {
+		opacity: 0.5;
+		cursor: not-allowed;
+	}
+
+	.update-alert__action:focus-visible {
+		outline: 2px solid var(--state-amber);
+		outline-offset: 2px;
+	}
+
+	@media (max-width: 640px) {
+		.update-alert {
+			flex-direction: column;
+			align-items: stretch;
+		}
+
+		.update-alert__action {
+			justify-content: center;
+		}
 	}
 
 	#input_dir_desc {

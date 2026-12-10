@@ -1,6 +1,6 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AudiobookDBQuotaResult, IndexState, IndexStatus, InvalidOutputProfile, OutputIndexStatus, OutputProfile, Settings } from '#lib/types.js';
+import type { AudiobookDBQuotaResult, IndexState, IndexStatus, InvalidOutputProfile, OutputIndexStatus, OutputProfile, Settings, UpdateStatus } from '#lib/types.js';
 // vi.mock hoists above these, so the factory can name them directly.
 import RefreshButtonStub from './RefreshButtonStub.svelte';
 
@@ -1382,3 +1382,172 @@ describe('settings AudiobookDB API key status', () => {
 	});
 });
 
+// Update notifier: the Version section shows the observed release state
+// (available / up to date / silent), the Check for updates toggle, and the
+// manual Check now action. A pending, failed, or disabled check stays
+// silent — the page never claims "up to date" from a failure.
+describe('update notifier', () => {
+	let target: HTMLElement;
+	let component: Record<string, any>;
+
+	const updateFixture = (overrides: Partial<UpdateStatus> = {}): UpdateStatus => ({
+		enabled: true,
+		env_managed: false,
+		check_status: 'ok',
+		update_available: true,
+		current: '1.3.2',
+		latest: '1.4.0',
+		published_at: '2026-12-01T00:00:00Z',
+		release_url: 'https://github.com/djdembeck/bragibooks/releases/tag/v1.4.0',
+		checked_at: '2026-12-10T00:00:00Z',
+		...overrides
+	});
+
+	beforeEach(() => {
+		vi.useFakeTimers();
+		getMock.mockReset();
+		postMock.mockReset();
+		putMock.mockReset();
+		delMock.mockReset();
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return settingsFixture();
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/index') return indexState('done', 1);
+			return {};
+		});
+		postMock.mockImplementation(async (path: string) => {
+			if (path === '/updates/check') return updateFixture({ update_available: false, check_status: 'ok' });
+			throw new Error(`Unexpected POST: ${path}`);
+		});
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		try {
+			unmount(component);
+		} catch {
+			// not mounted
+		}
+		target.remove();
+		vi.useRealTimers();
+	});
+
+	function versionSection() {
+		return target.querySelector<HTMLElement>('[aria-labelledby="settings-version"]');
+	}
+
+	async function mountPage() {
+		component = mount(SettingsPage, { target });
+		flushSync();
+		await vi.advanceTimersByTimeAsync(250);
+	}
+
+	it('shows the update-available line with a release link when an update exists', async () => {
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return settingsFixture();
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/index') return indexState('done', 1);
+			if (path === '/updates') return updateFixture();
+			return {};
+		});
+		await mountPage();
+		const section = versionSection();
+		expect(section?.textContent).toContain('Update available');
+		expect(section?.textContent).toContain('1.4.0');
+		const link = section?.querySelector<HTMLAnchorElement>('.update-alert__version');
+		expect(link?.getAttribute('href')).toBe(
+			'https://github.com/djdembeck/bragibooks/releases/tag/v1.4.0'
+		);
+		expect(link?.getAttribute('target')).toBe('_blank');
+	});
+
+	it('shows the up-to-date line only after a successful check', async () => {
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return settingsFixture();
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/index') return indexState('done', 1);
+			if (path === '/updates') return updateFixture({ update_available: false });
+			return {};
+		});
+		await mountPage();
+		const section = versionSection();
+		expect(section?.textContent).toContain('Up to date');
+		expect(section?.textContent).not.toContain('Update available');
+	});
+
+	it('stays silent when the check is pending or failed', async () => {
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return settingsFixture();
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/index') return indexState('done', 1);
+			if (path === '/updates') return updateFixture({ check_status: 'failed', update_available: false, latest: undefined });
+			return {};
+		});
+		await mountPage();
+		const section = versionSection();
+		expect(section?.textContent).not.toContain('Update available');
+		expect(section?.textContent).not.toContain('Up to date');
+	});
+
+	it('offers the Check now action and posts to /updates/check', async () => {
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return settingsFixture();
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/index') return indexState('done', 1);
+			if (path === '/updates') return updateFixture();
+			return {};
+		});
+		await mountPage();
+		const section = versionSection();
+		const check = [...section!.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+			b.textContent?.includes('Check now')
+		);
+		expect(check).toBeDefined();
+		check!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(postMock).toHaveBeenCalledWith('/updates/check', {});
+		// The response replaced the observation: up to date now.
+		expect(versionSection()?.textContent).toContain('Up to date');
+	});
+
+	it('shows the Check for updates toggle and saves it with the form', async () => {
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), update_check_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/index') return indexState('done', 1);
+			return {};
+		});
+		putMock.mockResolvedValue({ ...settingsFixture(), update_check_enabled: false });
+		await mountPage();
+		const toggle = target.querySelector<HTMLInputElement>('#update_check_enabled');
+		expect(toggle).not.toBeNull();
+		expect(toggle!.checked).toBe(true);
+		toggle!.checked = false;
+		toggle!.dispatchEvent(new Event('change', { bubbles: true }));
+		const save = [...target.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+			b.textContent?.includes('Save settings')
+		);
+		save!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(putMock).toHaveBeenCalledWith('/settings', expect.objectContaining({ update_check_enabled: false }));
+	});
+
+	it('renders the toggle read-only under the environment pin', async () => {
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings')
+				return { ...settingsFixture(), update_check_enabled: false, update_check_env_managed: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/index') return indexState('done', 1);
+			return {};
+		});
+		await mountPage();
+		const toggle = target.querySelector<HTMLInputElement>('#update_check_enabled');
+		expect(toggle!.disabled).toBe(true);
+		expect(target.querySelector('#update_check_enabled_desc')?.textContent).toContain(
+			'SERVER_UPDATE_CHECK_ENABLED'
+		);
+	});
+});

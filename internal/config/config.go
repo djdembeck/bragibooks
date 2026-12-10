@@ -32,6 +32,10 @@ type ServerConfig struct {
 	Host         string            `mapstructure:"host" yaml:"host" json:"host"`
 	Port         int               `mapstructure:"port" yaml:"port" json:"port"`
 	APIEndpoint  APIEndpointConfig `mapstructure:"api_endpoint" yaml:"api_endpoint" json:"api_endpoint"`
+	// UpdateCheckEnabled turns on the built-in GitHub release check
+	// (default ON; the settings DB row is the runtime preference, the
+	// SERVER_UPDATE_CHECK_ENABLED env var pins the deployment).
+	UpdateCheckEnabled bool `mapstructure:"update_check_enabled" yaml:"update_check_enabled" json:"update_check_enabled"`
 }
 
 // APIEndpointConfig holds the external-API (remote key auth) state.
@@ -271,6 +275,16 @@ func loadWith(explicitPath string) (Config, string, error) {
 			indexingEnvRestore = append(indexingEnvRestore, func() { _ = os.Setenv(key, value) })
 		}
 	}
+	// SERVER_UPDATE_CHECK_ENABLED is a managed pin (any non-empty value
+	// pins the state; isEnvTrue decides it), so an unparseable value such
+	// as "no" would fail Viper's whole decode. Strip it from the env layer
+	// before Unmarshal and re-assert the pinned value after load, like the
+	// indexing pins.
+	updateCheckEnv := os.Getenv("SERVER_UPDATE_CHECK_ENABLED")
+	if updateCheckEnv != "" {
+		_ = os.Unsetenv("SERVER_UPDATE_CHECK_ENABLED")
+		defer func() { _ = os.Setenv("SERVER_UPDATE_CHECK_ENABLED", updateCheckEnv) }()
+	}
 
 	var cfg Config
 	unmarshalErr := v.Unmarshal(&cfg)
@@ -324,7 +338,24 @@ func loadWith(explicitPath string) (Config, string, error) {
 	// mechanism knows (row 13): re-assert them after the override pass.
 	applyEnvPriority(&cfg)
 	expandUserPaths(&cfg)
+	// The update-check pin was stripped from the env layer above (so an
+	// unparseable value could not fail the decode); re-assert it here,
+	// before the deferred restore puts the env var back.
+	if updateCheckEnv != "" {
+		cfg.Server.UpdateCheckEnabled = isEnvTrueValue(updateCheckEnv)
+	}
 	return cfg, configPath, nil
+}
+
+// isEnvTrueValue is isEnvTrue over an explicit value (the env-var strip
+// above removes the variable before Unmarshal, so the pin must be decided
+// from the captured string, not the environment).
+func isEnvTrueValue(v string) bool {
+	switch strings.TrimSpace(strings.ToLower(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
 }
 
 func setLoadError(err error) {
@@ -917,6 +948,13 @@ func applyEnvPriority(cfg *Config) {
 	if isEnvTrue("SERVER_API_ENDPOINT_ENABLED") {
 		cfg.Server.APIEndpoint.Enabled = true
 	}
+	// SERVER_UPDATE_CHECK_ENABLED pins the update-check state
+	// deployment-side (any non-empty value is the pin; isEnvTrue decides
+	// the value, so an explicit "false" turns checks OFF). Re-asserted
+	// after the YAML override pass so the pin wins over a stored row.
+	if os.Getenv("SERVER_UPDATE_CHECK_ENABLED") != "" {
+		cfg.Server.UpdateCheckEnabled = isEnvTrue("SERVER_UPDATE_CHECK_ENABLED")
+	}
 	// On-only and exact: the documented contract is that ONLY the value
 	// "true" force-enables indexing (deployment pin). Any other value —
 	// including "false", "1", "yes", "on", "TRUE" — is NOT a pin:
@@ -1033,6 +1071,8 @@ func overrideKey(target, yamlOnly *Config, key string) {
 		target.Server.Port = yamlOnly.Server.Port
 	case "server.api_endpoint.enabled":
 		target.Server.APIEndpoint.Enabled = yamlOnly.Server.APIEndpoint.Enabled
+	case "server.update_check_enabled":
+		target.Server.UpdateCheckEnabled = yamlOnly.Server.UpdateCheckEnabled
 	// Database
 	case "database.path":
 		target.Database.Path = yamlOnly.Database.Path
@@ -1097,6 +1137,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("server.host", "")
 	v.SetDefault("server.port", 8000)
 	v.SetDefault("server.api_endpoint.enabled", false)
+	v.SetDefault("server.update_check_enabled", true)
 	v.SetDefault("database.path", "config/bragibooks.db")
 	v.SetDefault("m4b_merge.binary", "m4b-merge")
 	v.SetDefault("api_key.api_key", "")
@@ -1128,6 +1169,7 @@ func setDefaults(v *viper.Viper) {
 func setDefaultsOnConfig(cfg *Config) {
 	cfg.Server.Host = ""
 	cfg.Server.Port = 8000
+	cfg.Server.UpdateCheckEnabled = true
 	cfg.Database.Path = "config/bragibooks.db"
 	cfg.M4bMerge.Binary = "m4b-merge"
 	cfg.APIKey.APIKey = ""
@@ -1204,4 +1246,23 @@ func writeConfigFallback(path string, data []byte, perm os.FileMode) error {
 		return fmt.Errorf("chmod fallback config: %w", err)
 	}
 	return nil
+}
+
+// UpdateCheckEnvManaged reports whether the SERVER_UPDATE_CHECK_ENABLED
+// env var is set (to any non-empty value). When true the enabled flag is
+// deployment-managed: the settings UI renders the state read-only and
+// settings saves cannot replace it. Any non-empty value pins the state;
+// isEnvTrue decides the pinned value (mirrors the API-endpoint managed
+// contract, which also treats any non-empty value as the pin).
+func (cm *ConfigManager) UpdateCheckEnvManaged() bool {
+	return os.Getenv("SERVER_UPDATE_CHECK_ENABLED") != ""
+}
+
+// ReassertUpdateCheckPin keeps SERVER_UPDATE_CHECK_ENABLED active after a
+// settings save: the pinned value outranks the stored row for the rest of
+// the process's lifetime.
+func ReassertUpdateCheckPin(cfg *Config) {
+	if os.Getenv("SERVER_UPDATE_CHECK_ENABLED") != "" {
+		cfg.Server.UpdateCheckEnabled = isEnvTrue("SERVER_UPDATE_CHECK_ENABLED")
+	}
 }

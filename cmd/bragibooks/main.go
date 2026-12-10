@@ -29,6 +29,7 @@ import (
 	"github.com/bragibooks/bragibooks/internal/config"
 	"github.com/bragibooks/bragibooks/internal/db"
 	"github.com/bragibooks/bragibooks/internal/server"
+	"github.com/bragibooks/bragibooks/internal/updates"
 	"github.com/bragibooks/bragibooks/webfs"
 )
 
@@ -254,12 +255,24 @@ func main() {
 		outputIndexSvc.RequestScan()
 	}
 
+	// Built-in update notifier: one passive check per process lifetime
+	// (cache-first: fetch only when no successful observation exists or
+	// it is at least 12h old), plus the authenticated manual-check
+	// endpoint. The check never blocks startup and a failure is silent;
+	// the preference is the settings flag (default on), with
+	// SERVER_UPDATE_CHECK_ENABLED pinning the deployment.
+	updatesChecker := updates.New(updateCachePath(cfgMgr.ConfigPath()))
+	if cfg.Server.UpdateCheckEnabled {
+		go updatesChecker.EnsureFresh()
+	}
+
 	handler := api.NewHandler(&api.Services{
 		DB:             database,
 		Config:         cfgMgr,
 		Processor:      processor,
 		AudiobookDB:    audiobookDBVal,
 		ProcessingSvc:  processingSvc,
+		Updates:        updatesChecker,
 		CoversDir:      coversDir,
 		FFmpeg:         ffmpegPath,
 		FFprobe:        ffprobePath,
@@ -723,15 +736,16 @@ func loadSettingsFromDB(database *sql.DB, cfgMgr *config.ConfigManager) {
 	var m4bBinary, inputDir, outputDir, completedDir, outputScheme, region, apiKey, baseURL, endpointKeyDigest string
 	var numCPUs int
 	var endpointEnabled int
-	var indexingEnabled, outputIndexingEnabled int
+	var indexingEnabled, outputIndexingEnabled, updateCheckEnabled int
 	var metadataFields, metadataChapters, fileMode, metadataUpstreamOnly, metadataExtraAtoms, coverResolution string
 
 	err := database.QueryRow(`
 		SELECT m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, audiobookdb_api_key, audiobookdb_base_url, api_enabled, api_key_digest, indexing_enabled, COALESCE(output_indexing_enabled, 0),
+		       COALESCE(update_check_enabled, 1),
 		       COALESCE(metadata_fields, ''), COALESCE(metadata_chapters, 'write'), COALESCE(file_mode, 'copy'),
 		       COALESCE(metadata_upstream_only, ''), COALESCE(metadata_extra_atoms, ''), COALESCE(cover_resolution, 'original')
 		FROM settings WHERE id = 1
-	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &endpointEnabled, &endpointKeyDigest, &indexingEnabled, &outputIndexingEnabled, &metadataFields, &metadataChapters, &fileMode, &metadataUpstreamOnly, &metadataExtraAtoms, &coverResolution)
+	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &endpointEnabled, &endpointKeyDigest, &indexingEnabled, &outputIndexingEnabled, &updateCheckEnabled, &metadataFields, &metadataChapters, &fileMode, &metadataUpstreamOnly, &metadataExtraAtoms, &coverResolution)
 	if err != nil {
 		log.Printf("Warning: could not load settings from DB: %v", err)
 		return
@@ -790,6 +804,16 @@ func loadSettingsFromDB(database *sql.DB, cfgMgr *config.ConfigManager) {
 		cfg.Directories.OutputIndexingEnabled = true
 	} else if !yamlKeys["directories.output_indexing_enabled"] {
 		cfg.Directories.OutputIndexingEnabled = outputIndexingEnabled != 0
+	}
+	// SERVER_UPDATE_CHECK_ENABLED pins the update-check state
+	// deployment-side: any non-empty value is the pin, and its value was
+	// already resolved by applyEnvPriority during config load (isEnvTrue
+	// semantics), so the pin needs no re-assertion here — it only means
+	// the DB row and YAML must not overwrite it. Without the pin, YAML
+	// outranks the DB row, and the row carries the runtime preference
+	// (default on — the migration defaults existing rows to 1).
+	if os.Getenv("SERVER_UPDATE_CHECK_ENABLED") == "" && !yamlKeys["server.update_check_enabled"] {
+		cfg.Server.UpdateCheckEnabled = updateCheckEnabled != 0
 	}
 	// The per-field write selection (#518) follows the same precedence as
 	// the other processing settings: env pin, then YAML, then DB. The DB
@@ -856,6 +880,25 @@ func loadSettingsFromDB(database *sql.DB, cfgMgr *config.ConfigManager) {
 			log.Printf("Warning: settings.cover_resolution holds %q; keeping the default (original)", coverResolution)
 		}
 	}
+}
+
+// updateCachePath returns the on-disk location of the update-check
+// observation cache: next to the config file (the same /config volume the
+// settings row lives in). A missing config path falls back to the
+// conventional default location.
+func updateCachePath(configPath string) string {
+	dir := filepath.Dir(configPath)
+	if dir == "" || dir == "." {
+		return filepath.Join(defaultConfigDir(), "update-check.json")
+	}
+	return filepath.Join(dir, "update-check.json")
+}
+
+func defaultConfigDir() string {
+	if st, err := os.Stat("/config"); err == nil && st.IsDir() {
+		return "/config"
+	}
+	return "config"
 }
 
 func ensureDefaultSettings(database *sql.DB) error {

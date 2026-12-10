@@ -75,6 +75,8 @@ func (h *Handler) GetSettings(w http.ResponseWriter, r *http.Request) {
 		"audiobookdb_api_key_id":         keyID,
 		"audiobookdb_api_key_id_changed": keyChanged,
 		"api_endpoint_enabled":           cfg.Server.APIEndpoint.Enabled,
+		"update_check_enabled":           cfg.Server.UpdateCheckEnabled,
+		"update_check_env_managed":       h.svc.Config.UpdateCheckEnvManaged(),
 		"indexing_enabled":               cfg.Directories.IndexingEnabled,
 		"output_indexing_enabled":        cfg.Directories.OutputIndexingEnabled,
 		"api_endpoint_env_managed":       h.svc.Config.APIEndpointEnvManaged(),
@@ -343,6 +345,11 @@ type UpdateSettingsRequest struct {
 	Region                *string `json:"region"`
 	IndexingEnabled       *bool   `json:"indexing_enabled"`
 	OutputIndexingEnabled *bool   `json:"output_indexing_enabled"`
+	// UpdateCheckEnabled toggles the built-in GitHub release check
+	// (default on). An absent field leaves the saved value untouched; a
+	// deployment pin (SERVER_UPDATE_CHECK_ENABLED) drops the submitted
+	// value before persistence, like the other pinned settings.
+	UpdateCheckEnabled *bool `json:"update_check_enabled"`
 	// MetadataFields is the per-field embedded-metadata write selection
 	// (#518): a present array (possibly empty = write nothing) is the
 	// explicit selection; an ABSENT field leaves the saved selection
@@ -446,6 +453,14 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	fileModePinned := h.svc.Config.FileModeEnvManaged()
 	if fileModePinned {
 		req.FileMode = nil
+	}
+	// A deployment pin (SERVER_UPDATE_CHECK_ENABLED) outranks the
+	// settings form: drop a stale submitted value before persistence so
+	// the pin stays authoritative; GET reports the pin so the UI renders
+	// the control read-only. Same env-managed contract as the API
+	// endpoint.
+	if h.svc.Config.UpdateCheckEnvManaged() {
+		req.UpdateCheckEnabled = nil
 	}
 	// A deployment pin (PROCESSING_METADATA_FIELDS /
 	// PROCESSING_METADATA_CHAPTERS) outranks the settings stores: it stays
@@ -730,6 +745,10 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		snap.Directories.OutputIndexingEnabled = *req.OutputIndexingEnabled
 		changed["directories"] = mergeChangedMap(changed, "directories", "output_indexing_enabled", *req.OutputIndexingEnabled)
 	}
+	if req.UpdateCheckEnabled != nil {
+		snap.Server.UpdateCheckEnabled = *req.UpdateCheckEnabled
+		changed["server"] = mergeChangedMap(changed, "server", "update_check_enabled", *req.UpdateCheckEnabled)
+	}
 	// The rollback must restore the PREVIOUS DURABLE value, not the live
 	// config's effective value: prev carries the re-asserted
 	// DIRECTORIES_OUTPUT_INDEXING_ENABLED pin (the live config is exactly
@@ -848,6 +867,7 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	config.ReassertFileModePin(&live)
 	config.ReassertCoverResolutionPin(&live)
 	config.ReassertOutputIndexingPin(&live)
+	config.ReassertUpdateCheckPin(&live)
 	h.svc.Config.Store(&live)
 	for _, k := range changedDottedKeys(changed) {
 		h.svc.Config.AddYAMLKeys(k)
@@ -941,6 +961,8 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		// saved truth from this response, matching GET's shape.
 		"indexing_enabled":                live.Directories.IndexingEnabled,
 		"output_indexing_enabled":         live.Directories.OutputIndexingEnabled,
+		"update_check_enabled":            live.Server.UpdateCheckEnabled,
+		"update_check_env_managed":        h.svc.Config.UpdateCheckEnvManaged(),
 		"input_dir":                       live.Directories.InputDir,
 		"output_dir":                      live.Directories.OutputDir,
 		"completed_dir":                   live.Directories.CompletedDir,
@@ -1386,6 +1408,10 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 	if cfg.Directories.OutputIndexingEnabled {
 		outputIndexingEnabled = 1
 	}
+	updateCheckEnabled := 0
+	if cfg.Server.UpdateCheckEnabled {
+		updateCheckEnabled = 1
+	}
 	// settings update must preserve: the legacy-token one-shot marker, both
 	// independent index opt-ins, and metadata/write-policy selections.
 	metadataFieldsCol := ""
@@ -1439,8 +1465,8 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 		apiKey = storedAPIKey
 	}
 	_, err := h.svc.DB.Exec(`
-		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, output_indexing_enabled, metadata_fields, metadata_chapters, metadata_upstream_only, metadata_extra_atoms, file_mode, cover_resolution, updated_at)
-		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, output_indexing_enabled, update_check_enabled, metadata_fields, metadata_chapters, metadata_upstream_only, metadata_extra_atoms, file_mode, cover_resolution, updated_at)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
 	`,
 		apiKey,
 		cfg.APIKey.BaseURL,
@@ -1456,6 +1482,7 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 		legacyMigrated,
 		indexingEnabled,
 		outputIndexingEnabled,
+		updateCheckEnabled,
 		metadataFieldsCol,
 		metadataChaptersCol,
 		metadataUpstreamOnlyCol,

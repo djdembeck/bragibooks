@@ -1,0 +1,262 @@
+package api
+
+import (
+	"database/sql"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/bragibooks/bragibooks/internal/updates"
+)
+
+// jsonReader builds an io.Reader for a request body.
+func jsonReader(body string) *strings.Reader {
+	return strings.NewReader(body)
+}
+
+// newUpdatesTestService builds a Handler with a real Checker pointed at a
+// temp cache file, so the endpoints exercise the production path.
+func newUpdatesTestService(t *testing.T, db *sql.DB) *Handler {
+	t.Helper()
+	h := newSettingsTestService(t, db)
+	h.svc.Updates = updates.New(filepath.Join(t.TempDir(), "update-check.json"))
+	return h
+}
+
+func updatesRouter(h *Handler) http.Handler {
+	r := http.NewServeMux()
+	r.HandleFunc("GET /api/updates", h.GetUpdates)
+	r.HandleFunc("POST /api/updates/check", h.CheckUpdatesNow)
+	return r
+}
+
+func decodeUpdates(t *testing.T, rec *httptest.ResponseRecorder) updates.Status {
+	t.Helper()
+	var st updates.Status
+	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+		t.Fatalf("decode updates status: %v (%s)", err, rec.Body.String())
+	}
+	return st
+}
+
+func TestGetUpdatesPendingWithoutCheck(t *testing.T) {
+	h := newUpdatesTestService(t, newSettingsTestDB(t))
+	r := updatesRouter(h)
+
+	req := httptest.NewRequest("GET", "/api/updates", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/updates: %d %s", rec.Code, rec.Body.String())
+	}
+	st := decodeUpdates(t, rec)
+	if st.CheckStatus != updates.StatusPending {
+		t.Fatalf("check_status = %q, want pending", st.CheckStatus)
+	}
+	if st.UpdateAvailable || st.Latest != "" {
+		t.Errorf("pending check leaked release data: %+v", st)
+	}
+	if !st.Enabled {
+		t.Error("update checks default on")
+	}
+}
+
+func TestGetUpdatesReportsObservedRelease(t *testing.T) {
+	// The fetch seam is package-private in internal/updates; seed the
+	// observation through the checker's public CheckNow path by pointing
+	// the seam at a fixed release. The seam lives in the updates package,
+	// so this test exercises the API layer against a checker whose fetch
+	// is already satisfied: construct the checker with a cache file that
+	// already holds a successful observation.
+	dir := t.TempDir()
+	cachePath := filepath.Join(dir, "update-check.json")
+	seed := updates.Observation{
+		LatestTag:   "1.4.0",
+		PublishedAt: "2026-12-01T00:00:00Z",
+		URL:         "https://github.com/djdembeck/bragibooks/releases/tag/v1.4.0",
+		CheckedAt:   time.Now().UTC().Format(time.RFC3339),
+	}
+	data, err := json.Marshal(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cachePath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := newSettingsTestService(t, newSettingsTestDB(t))
+	h.svc.Updates = updates.New(cachePath)
+
+	r := updatesRouter(h)
+	req := httptest.NewRequest("GET", "/api/updates", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	st := decodeUpdates(t, rec)
+	if st.CheckStatus != updates.StatusOK {
+		t.Fatalf("check_status = %q, want ok", st.CheckStatus)
+	}
+	if st.Latest != "1.4.0" {
+		t.Fatalf("status = %+v, want latest 1.4.0", st)
+	}
+	if st.ReleaseURL == "" {
+		t.Error("release url missing")
+	}
+	// The test binary stamps version.Version = "dev", which is never
+	// newer than a release; availability for a real stamp is covered by
+	// the updates package tests (TestNewerThan).
+	if st.UpdateAvailable {
+		t.Errorf("a dev build must not claim an update: %+v", st)
+	}
+}
+
+func TestCheckUpdatesNowReturnsState(t *testing.T) {
+	h := newUpdatesTestService(t, newSettingsTestDB(t))
+	r := updatesRouter(h)
+
+	req := httptest.NewRequest("POST", "/api/updates/check", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/updates/check: %d %s", rec.Code, rec.Body.String())
+	}
+	st := decodeUpdates(t, rec)
+	// The fetch seam is the real network in this test; the handler must
+	// still return a well-formed status (pending or failed, never a
+	// fabricated release).
+	if st.CheckStatus != updates.StatusPending && st.CheckStatus != updates.StatusFailed && st.CheckStatus != updates.StatusOK {
+		t.Fatalf("check_status = %q, want a known state", st.CheckStatus)
+	}
+}
+
+func TestGetUpdatesNilCheckerReportsPending(t *testing.T) {
+	h := newSettingsTestService(t, newSettingsTestDB(t))
+	r := updatesRouter(h)
+
+	req := httptest.NewRequest("GET", "/api/updates", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/updates: %d %s", rec.Code, rec.Body.String())
+	}
+	st := decodeUpdates(t, rec)
+	if st.CheckStatus != updates.StatusPending {
+		t.Fatalf("check_status = %q, want pending", st.CheckStatus)
+	}
+}
+
+func TestCheckUpdatesNowNilChecker503(t *testing.T) {
+	h := newSettingsTestService(t, newSettingsTestDB(t))
+	r := updatesRouter(h)
+
+	req := httptest.NewRequest("POST", "/api/updates/check", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("POST /api/updates/check with nil checker: %d, want 503", rec.Code)
+	}
+}
+
+func TestUpdateCheckSettingRoundTrip(t *testing.T) {
+	h := newUpdatesTestService(t, newSettingsTestDB(t))
+	r := buildSettingsRouter(h)
+
+	// The default is on.
+	req := httptest.NewRequest("GET", "/api/settings", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if on, ok := body["update_check_enabled"].(bool); !ok || !on {
+		t.Fatalf("update_check_enabled = %v, want true by default", body["update_check_enabled"])
+	}
+
+	// A save of false persists and is echoed.
+	req = httptest.NewRequest("PUT", "/api/settings", jsonReader(`{"update_check_enabled":false}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT: %d %s", rec.Code, rec.Body.String())
+	}
+	body = map[string]any{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if on, ok := body["update_check_enabled"].(bool); !ok || on {
+		t.Fatalf("update_check_enabled after save = %v, want false", body["update_check_enabled"])
+	}
+
+	// An unrelated save must not reset the stored preference (the
+	// INSERT OR REPLACE full-row write carries the column).
+	req = httptest.NewRequest("PUT", "/api/settings", jsonReader(`{"region":"us"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT unrelated: %d %s", rec.Code, rec.Body.String())
+	}
+	body = map[string]any{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if on, ok := body["update_check_enabled"].(bool); !ok || on {
+		t.Fatalf("update_check_enabled after unrelated save = %v, want false preserved", body["update_check_enabled"])
+	}
+
+	// The DB row carries the stored value.
+	var stored int
+	if err := h.svc.DB.QueryRow(`SELECT update_check_enabled FROM settings WHERE id = 1`).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored != 0 {
+		t.Fatalf("stored update_check_enabled = %d, want 0", stored)
+	}
+}
+
+func TestUpdateCheckEnvPinOverridesSave(t *testing.T) {
+	t.Setenv("SERVER_UPDATE_CHECK_ENABLED", "false")
+	h := newUpdatesTestService(t, newSettingsTestDB(t))
+	r := buildSettingsRouter(h)
+
+	// GET reports the pin as managed and the pinned value as off.
+	req := httptest.NewRequest("GET", "/api/settings", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if managed, ok := body["update_check_env_managed"].(bool); !ok || !managed {
+		t.Fatalf("update_check_env_managed = %v, want true", body["update_check_env_managed"])
+	}
+	if on, ok := body["update_check_enabled"].(bool); !ok || on {
+		t.Fatalf("update_check_enabled under a false pin = %v, want false", body["update_check_enabled"])
+	}
+
+	// A save submitting true is dropped: the pin stays authoritative.
+	req = httptest.NewRequest("PUT", "/api/settings", jsonReader(`{"update_check_enabled":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT under pin: %d %s", rec.Code, rec.Body.String())
+	}
+	body = map[string]any{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if on, ok := body["update_check_enabled"].(bool); !ok || on {
+		t.Fatalf("update_check_enabled after pinned save = %v, want false (pin wins)", body["update_check_enabled"])
+	}
+}

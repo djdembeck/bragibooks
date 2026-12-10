@@ -1,7 +1,7 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
 	import '../app.css';
-	import { Nav, IndexStatusBanner } from '#lib/components/index.js';
+	import { Nav, IndexStatusBanner, UpdateBanner } from '#lib/components/index.js';
 	import { engineCapabilitiesLoaded, loadEngineCapabilities } from '#lib/engineCapabilities.svelte.js';
 	import { initTheme } from '#lib/theme.svelte.js';
 
@@ -53,6 +53,9 @@
 	<!-- App-wide source-index progress: visible on every page, including
 	     Settings, while a scan is in flight. -->
 	<IndexStatusBanner />
+	<!-- App-wide update notice: a newer release than the running build,
+	     shown once per release until dismissed. -->
+	<UpdateBanner />
 	<main id="main-content" tabindex="-1" class="workspace-main flex-1">
 		{#if capsReady}
 			{@render children()}
