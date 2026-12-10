@@ -52,6 +52,7 @@ function settingsFixture(binary: string): Settings {
 		output_dir: '/out',
 		completed_dir: '',
 		num_cpus: 1,
+		max_concurrent: 1,
 		output_scheme: '{author}/{title}',
 		region: 'us',
 		indexing_enabled: true

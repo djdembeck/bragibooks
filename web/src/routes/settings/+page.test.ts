@@ -87,6 +87,7 @@ function settingsFixture(): Settings {
 		output_dir: '/out',
 		completed_dir: '',
 		num_cpus: 1,
+		max_concurrent: 1,
 		output_scheme: '{author}/{title}',
 		region: 'us',
 		indexing_enabled: true,
@@ -783,6 +784,30 @@ describe('settings save result at the save bar', () => {
 		expect(status().textContent).toContain(
 			'Settings not saved. Fix the highlighted fields above.'
 		);
+	});
+
+	it('blocks save when max_concurrent is less than 1', async () => {
+		await mountPage();
+		const input = target.querySelector<HTMLInputElement>('#max_concurrent');
+		if (!input) throw new Error('max_concurrent not rendered');
+		input.value = '0';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		await clickSave();
+		expect(putMock).not.toHaveBeenCalled();
+		expect(status().textContent).toContain(
+			'Settings not saved. Fix the highlighted fields above.'
+		);
+	});
+
+	it('saves a valid max_concurrent above 1', async () => {
+		putMock.mockResolvedValue(settingsFixture());
+		await mountPage();
+		const input = target.querySelector<HTMLInputElement>('#max_concurrent');
+		if (!input) throw new Error('max_concurrent not rendered');
+		input.value = '2';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		await clickSave();
+		expect(putMock).toHaveBeenCalledWith('/settings', expect.objectContaining({ max_concurrent: 2 }));
 	});
 
 	it('restarts the success countdown on a second save', async () => {

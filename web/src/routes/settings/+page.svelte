@@ -505,6 +505,12 @@
 		return null;
 	}
 
+	function validatePositiveInt(value: number): string | null {
+		if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value)) return 'Enter a whole number of at least 1';
+		if (value < 1) return 'Must be at least 1';
+		return null;
+	}
+
 	function validateRequiredPath(value: string): string | null {
 		if (!value || !value.trim()) return 'This path is required';
 		return null;
@@ -603,6 +609,7 @@
 	const inputDirDescId = $derived(fieldErrors.input_dir ? 'input_dir_desc_err' : 'input_dir_desc');
 	const outputDirDescId = $derived(fieldErrors.output_dir ? 'output_dir_desc_err' : 'output_dir_desc');
 	const numCpusDescId = $derived(fieldErrors.num_cpus ? 'num_cpus_desc_err' : 'num_cpus_desc');
+	const maxConcurrentDescId = $derived(fieldErrors.max_concurrent ? 'max_concurrent_desc_err' : 'max_concurrent_desc');
 
 	function runValidation(): boolean {
 		if (!settings) return false;
@@ -617,6 +624,9 @@
 
 		const cpusErr = validateNonNegativeInt(settings.num_cpus);
 		if (cpusErr) { fieldErrors.num_cpus = cpusErr; valid = false; }
+
+		const mcErr = validatePositiveInt(settings.max_concurrent);
+		if (mcErr) { fieldErrors.max_concurrent = mcErr; valid = false; }
 
 			// A binary swap in this save changes the engine's token vocabulary:
 		// the client's live registry is the CURRENT engine's, so a token
@@ -1537,6 +1547,23 @@
 					<p id="num_cpus_desc" class="settings-help">Number of parallel processing threads. Use 0 to use all available cores.</p>
 					{#if fieldErrors.num_cpus}
 						<p id="num_cpus_desc_err" class="settings-field-error" role="alert">{fieldErrors.num_cpus}</p>
+					{/if}
+				</div>
+
+				<div class="settings-field">
+					<label for="max_concurrent" class="settings-label">Concurrent books</label>
+					<input
+						id="max_concurrent"
+						type="number"
+						min="1"
+						step="1"
+						bind:value={settings.max_concurrent}
+						aria-invalid={!!fieldErrors.max_concurrent}
+						aria-describedby={maxConcurrentDescId}
+					/>
+					<p id="max_concurrent_desc" class="settings-help">How many books are merged at the same time. Set 1 to process one book at a time; raise it to process several together. This is separate from the per-book CPU threads above. <code>PROCESSING_MAX_CONCURRENT</code> overrides the saved value after restart.</p>
+					{#if fieldErrors.max_concurrent}
+						<p id="max_concurrent_desc_err" class="settings-field-error" role="alert">{fieldErrors.max_concurrent}</p>
 					{/if}
 				</div>
 

@@ -77,6 +77,10 @@ type DirectoriesConfig struct {
 // ProcessingConfig holds audiobook processing configuration.
 type ProcessingConfig struct {
 	NumCPUs int `mapstructure:"num_cpus" yaml:"num_cpus" json:"num_cpus"`
+	// MaxConcurrent is how many books are processed (merged) at the same time.
+	// Independent of NumCPUs, which is the per-book encoder thread count passed
+	// to m4b-merge. Minimum 1; values below 1 are normalised to 1.
+	MaxConcurrent int `mapstructure:"max_concurrent" yaml:"max_concurrent" json:"max_concurrent"`
 	// PathFormat is the global output path template.
 	PathFormat string `mapstructure:"path_format" yaml:"path_format" json:"path_format"`
 	Region     string `mapstructure:"region" yaml:"region" json:"region"`
@@ -324,6 +328,9 @@ func loadWith(explicitPath string) (Config, string, error) {
 	// mechanism knows (row 13): re-assert them after the override pass.
 	applyEnvPriority(&cfg)
 	expandUserPaths(&cfg)
+	if cfg.Processing.MaxConcurrent < 1 {
+		cfg.Processing.MaxConcurrent = 1
+	}
 	return cfg, configPath, nil
 }
 
@@ -1056,6 +1063,8 @@ func overrideKey(target, yamlOnly *Config, key string) {
 	// Processing
 	case "processing.num_cpus":
 		target.Processing.NumCPUs = yamlOnly.Processing.NumCPUs
+	case "processing.max_concurrent":
+		target.Processing.MaxConcurrent = yamlOnly.Processing.MaxConcurrent
 	case "processing.path_format":
 		target.Processing.PathFormat = yamlOnly.Processing.PathFormat
 	case "processing.region":
@@ -1107,6 +1116,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("directories.indexing_enabled", false)
 	v.SetDefault("directories.output_indexing_enabled", false)
 	v.SetDefault("processing.num_cpus", 1)
+	v.SetDefault("processing.max_concurrent", 1)
 	v.SetDefault("processing.path_format", "{author}/{title}")
 	v.SetDefault("processing.region", "us")
 	v.SetDefault("processing.log_level", "info")
@@ -1138,6 +1148,7 @@ func setDefaultsOnConfig(cfg *Config) {
 	cfg.Directories.IndexingEnabled = false
 	cfg.Directories.OutputIndexingEnabled = false
 	cfg.Processing.NumCPUs = 1
+	cfg.Processing.MaxConcurrent = 1
 	cfg.Processing.PathFormat = "{author}/{title}"
 	cfg.Processing.Region = "us"
 	cfg.Processing.LogLevel = "info"
