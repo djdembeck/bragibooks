@@ -664,9 +664,15 @@ func (s *WebhookDispatcher) deliverOnce(ctx context.Context) {
 		}
 		if entry.OutputProfileID != nil {
 			var ev webhookEvent
-			if json.Unmarshal([]byte(c.payload), &ev) == nil && ev.OutputProfileID != nil && *ev.OutputProfileID != *entry.OutputProfileID {
-				s.markRow(c.id, "skipped", "binding moved; event no longer belongs to this entry")
-				continue
+			if json.Unmarshal([]byte(c.payload), &ev) == nil {
+				// A bound entry owns ONLY events frozen with that profile ID.
+				// A null event profile (a global job) is NOT a match: the entry
+				// was bound after the event was queued, so the event no longer
+				// belongs to this entry. Treat null and non-null as unequal.
+				if ev.OutputProfileID == nil || *ev.OutputProfileID != *entry.OutputProfileID {
+					s.markRow(c.id, "skipped", "binding moved; event no longer belongs to this entry")
+					continue
+				}
 			}
 		}
 		c.target = entry.URL
@@ -700,14 +706,24 @@ func (s *WebhookDispatcher) deliverOnce(ctx context.Context) {
 	}
 	s.mu.Unlock()
 
+	// Deliver concurrently so a slow endpoint does not hold up later
+	// healthy targets. The per-URL limit of 2 and global cap of 4 are
+	// already enforced above, so at most 4 deliveries run at once.
+	var wg sync.WaitGroup
+loop:
 	for _, c := range deliverable {
 		select {
 		case <-ctx.Done():
-			return
+			break loop
 		default:
 		}
-		s.deliverRow(ctx, c)
+		wg.Add(1)
+		go func(c webhookCandidate) {
+			defer wg.Done()
+			s.deliverRow(ctx, c)
+		}(c)
 	}
+	wg.Wait()
 }
 
 // resolveEntry loads the current settings entry by ID. An entry that is
@@ -747,9 +763,12 @@ type webhookCandidate struct {
 }
 
 // markRow writes a terminal/interim status for one row, conditioned on the
-// current lease so a recovered row is not overwritten.
+// row still being pending so a concurrent claim or finish is not overwritten.
+// The skip transitions run BEFORE the claim, but a candidate scan and a
+// claim are separate statements: a stale candidate whose row was already
+// claimed or finished by another pass must not be clobbered.
 func (s *WebhookDispatcher) markRow(id int64, status, lastErr string) {
-	if _, err := s.db.Exec(`UPDATE webhook_outbox SET status=?, last_error=? WHERE id=?`, status, lastErr, id); err != nil {
+	if _, err := s.db.Exec(`UPDATE webhook_outbox SET status=?, last_error=? WHERE id=? AND status='pending'`, status, lastErr, id); err != nil {
 		log.Printf("webhook dispatcher: mark row %d: %v", id, err)
 	}
 }

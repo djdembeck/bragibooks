@@ -1389,6 +1389,9 @@ type terminalWrite struct {
 	// BookStatus is the winner-only books.status write applied INSIDE the
 	// same transaction after the guarded job UPDATE ("" = no book write).
 	BookStatus string
+	// BookStatusMessage is the books.status_message written with BookStatus
+	// ("" = clear the message, the default for done/cancel restores).
+	BookStatusMessage string
 }
 
 // writeTerminalStatus runs the terminal UPDATE and the shared post-update
@@ -1443,7 +1446,7 @@ func (s *ProcessingService) writeTerminalStatus(job *models.ProcessingJob, w ter
 	// after the helper returns would let a new job claim the book in the
 	// gap (admission only checks queued/running).
 	if w.BookStatus != "" && job.BookID.Valid {
-		if _, err := tx.Exec("UPDATE books SET status = ?, status_message = '' WHERE id = ?", w.BookStatus, job.BookID.Int64); err != nil {
+		if _, err := tx.Exec("UPDATE books SET status = ?, status_message = ? WHERE id = ?", w.BookStatus, w.BookStatusMessage, job.BookID.Int64); err != nil {
 			return 0, err
 		}
 	}
@@ -1482,14 +1485,16 @@ func (s *ProcessingService) writeErrorPath(job *models.ProcessingJob, state *job
 	if output != "" {
 		w.SetOutput = &output
 	}
+	// The book write rides the SAME transaction as the guarded job UPDATE
+	// (winner-only): a post-commit book write could land after a new job
+	// claimed the book, leaving a running job with an error-status book.
+	if job.BookID.Valid {
+		w.BookStatus = jobStatusError
+		w.BookStatusMessage = errStr
+	}
 	rows, dbErr := s.writeTerminalStatus(job, w)
 	if dbErr != nil {
 		log.Printf("mark job %s failed: %v", job.ID, dbErr)
-	}
-	if dbErr == nil && rows > 0 && job.BookID.Valid {
-		if _, bookErr := s.db.Exec("UPDATE books SET status = 'error', status_message = ? WHERE id = ?", errStr, job.BookID.Int64); bookErr != nil {
-			log.Printf("mark book %d failed after processing error: %v", job.BookID.Int64, bookErr)
-		}
 	}
 	if dbErr != nil || rows > 0 {
 		if state != nil {
@@ -1733,9 +1738,10 @@ func (s *ProcessingService) CancelJob(jobID string) (sql.NullInt64, error) {
 	var status string
 	var bookID sql.NullInt64
 	var bookPreStatus sql.NullString
+	var mergeArgs string
 	err := s.db.QueryRow(
-		"SELECT status, book_id, book_pre_status FROM processing_jobs WHERE id = ?", jobID,
-	).Scan(&status, &bookID, &bookPreStatus)
+		"SELECT status, book_id, book_pre_status, m4b_merge_args FROM processing_jobs WHERE id = ?", jobID,
+	).Scan(&status, &bookID, &bookPreStatus, &mergeArgs)
 	if err == sql.ErrNoRows {
 		return sql.NullInt64{}, errJobNotFound
 	}
@@ -1758,7 +1764,7 @@ func (s *ProcessingService) CancelJob(jobID string) (sql.NullInt64, error) {
 		// the job 'cancelled'. When 0 rows were affected the job already
 		// transitioned — the cancel is a no-op and we report the terminal
 		// state the worker will own.
-		job := &models.ProcessingJob{ID: jobID, BookID: bookID}
+		job := &models.ProcessingJob{ID: jobID, BookID: bookID, M4bMergeArgs: mergeArgs}
 		w := terminalWrite{Status: jobStatusCancelled, FromStatus: jobStatusQueued}
 		if bookID.Valid {
 			pre := bookPreStatus.String
@@ -1786,7 +1792,7 @@ func (s *ProcessingService) CancelJob(jobID string) (sql.NullInt64, error) {
 		// restore the book to its PRE-QUEUE status (finding: F28) — not a
 		// hard-coded 'matched', which would demote a reprocessed 'done'
 		// book or promote a 'pending' one.
-		job := &models.ProcessingJob{ID: jobID, BookID: bookID}
+		job := &models.ProcessingJob{ID: jobID, BookID: bookID, M4bMergeArgs: mergeArgs}
 		cancelMsg := "cancelled by user"
 		w := terminalWrite{Status: jobStatusCancelled, SetError: &cancelMsg, FromStatus: jobStatusRunning}
 		if bookID.Valid {
@@ -2628,28 +2634,38 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 			persistErr = fmt.Errorf("%w; moved source remains at %s", persistErr, recoveryPath)
 		}
 		log.Printf("%v", persistErr)
-		if argsJSONErr == nil {
-			if _, recoveryErr := s.db.Exec("UPDATE processing_jobs SET m4b_merge_args = ?, output = ? WHERE id = ?", string(argsJSON), output, job.ID); recoveryErr != nil {
-				log.Printf("persist recovery provenance for job %s at %s: %v", job.ID, recoveryPath, recoveryErr)
-			} else if recoveryPath != "" {
-				log.Printf("job %s failed its success transaction; moved source recovery location: %s", job.ID, recoveryPath)
-			}
-		}
-		if job.BookID.Valid {
-			s.db.Exec("UPDATE books SET status = 'error', status_message = ? WHERE id = ?", persistErr.Error(), job.BookID.Int64)
-		}
 		persistErrStr := persistErr.Error()
 		w := terminalWrite{Status: jobStatusError, SetError: &persistErrStr, FromStatus: jobStatusRunning}
 		if retainOutput != "" {
 			w.SetOutputFile = &retainOutput
 		}
-		if _, dbErr := s.writeTerminalStatus(job, w); dbErr != nil {
+		// The guarded terminal UPDATE runs FIRST and arbitrates against a
+		// concurrent transition (a cancel won the race): a lost transition
+		// means another owner already finalized, so the recovery provenance,
+		// the book error write, and the progress/finalize must NOT run.
+		rows, dbErr := s.writeTerminalStatus(job, w)
+		if dbErr != nil {
 			log.Printf("mark job %s persist-failed: %v", job.ID, dbErr)
 		}
-		if state != nil {
-			state.finalize(`{"status":"error","message":"`+escapeJSON(persistErrStr)+`"}`, persistErr)
+		if dbErr != nil || rows > 0 {
+			// Recovery provenance and the book error write ride with the won
+			// transition. A lost transition leaves the winner's row, output,
+			// and book status untouched.
+			if argsJSONErr == nil {
+				if _, recoveryErr := s.db.Exec("UPDATE processing_jobs SET m4b_merge_args = ?, output = ? WHERE id = ?", string(argsJSON), output, job.ID); recoveryErr != nil {
+					log.Printf("persist recovery provenance for job %s at %s: %v", job.ID, recoveryPath, recoveryErr)
+				} else if recoveryPath != "" {
+					log.Printf("job %s failed its success transaction; moved source recovery location: %s", job.ID, recoveryPath)
+				}
+			}
+			if job.BookID.Valid {
+				s.db.Exec("UPDATE books SET status = 'error', status_message = ? WHERE id = ?", persistErr.Error(), job.BookID.Int64)
+			}
+			if state != nil {
+				state.finalize(`{"status":"error","message":"`+escapeJSON(persistErrStr)+`"}`, persistErr)
+			}
+			s.forgetJob(job.ID)
 		}
-		s.forgetJob(job.ID)
 		return
 	}
 	if successRows > 0 {
@@ -2703,11 +2719,10 @@ func (s *ProcessingService) finalizeCancelledWithOutputFile(job *models.Processi
 	if outputFile != "" {
 		w.SetOutputFile = &outputFile
 	}
-	rows, err := s.writeTerminalStatus(job, w)
-	if err != nil {
-		log.Printf("finalize cancelled job %s: %v", job.ID, err)
-	}
-	if err == nil && rows > 0 && job.BookID.Valid {
+	// The book restore rides the SAME transaction as the guarded job UPDATE
+	// (winner-only): a post-commit restore could land after a new job claimed
+	// the book, leaving a running job with a restored-status book.
+	if job.BookID.Valid {
 		pre := ""
 		if job.BookPreStatus.Valid {
 			pre = job.BookPreStatus.String
@@ -2715,7 +2730,10 @@ func (s *ProcessingService) finalizeCancelledWithOutputFile(job *models.Processi
 		if pre == "" {
 			pre = s.bookPreStatus(job.ID)
 		}
-		s.restoreBookOnCancel(job.BookID.Int64, pre)
+		w.BookStatus = pre
+	}
+	if _, err := s.writeTerminalStatus(job, w); err != nil {
+		log.Printf("finalize cancelled job %s: %v", job.ID, err)
 	}
 	if state := s.GetJob(job.ID); state != nil {
 		state.finalize(cancelledProgressMsg, nil)
