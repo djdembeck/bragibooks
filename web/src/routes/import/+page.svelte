@@ -12,7 +12,8 @@
 		IndexState
 	} from '#lib/types.js';
 	import { SvelteSet } from 'svelte/reactivity';
-	import { PageHeader, Alert, ErrorDetail, Button, Skeleton, EmptyState } from '#lib/components/index.js';
+	import { liveNow } from '#lib/liveNow.svelte.js';
+	import { PageHeader, Alert, ErrorDetail, Button, Skeleton, EmptyState, Spinner } from '#lib/components/index.js';
 	import { delayedLoad, type DelayedLoadState } from '#lib/delayedLoad.svelte.js';
 	import { toCleanedError, type CleanedAdbError } from '#lib/adbError.js';
 	import { isInQueue, IN_QUEUE_LABEL } from '#lib/importQueue.js';
@@ -83,6 +84,26 @@
 	// Double-click guard: prevents re-entering importExistingAsins while
 	// the POST is in flight.
 	let checkImporting = $state(false);
+	// Elapsed-time anchors while an import POST is in flight, from either
+	// entry point: the intake probe pass (cover + ffprobe metadata, up to
+	// 60s per book) can run for minutes before the response, so the wait gets
+	// an honest visible status instead of a silent button. `importStartedAt`
+	// feeds the footer button; `checkImportStartedAt` feeds the dialog's
+	// status line. The dialog refuses dismissal while its import runs.
+	let importStartedAt = $state<number | null>(null);
+	let checkImportStartedAt = $state<number | null>(null);
+	const importClock = liveNow(() => importStartedAt !== null || checkImportStartedAt !== null);
+
+	// The elapsed-time suffix for a running import label: nothing while the
+	// wait is under a second, then "Ns", then "Nm Ss" once a minute is up.
+	function elapsedLabel(ms: number): string {
+		const totalSeconds = Math.floor(ms / 1000);
+		if (totalSeconds < 1) return '';
+		if (totalSeconds < 60) return `${totalSeconds}s`;
+		const minutes = Math.floor(totalSeconds / 60);
+		const seconds = totalSeconds % 60;
+		return `${minutes}m ${seconds}s`;
+	}
 	// The last delay the runner produced (for the cooldown message in the dialog).
 	let checkLastDelay = $state<number | null>(null);
 
@@ -563,6 +584,7 @@
 		const sourcePaths = selectedSourcePaths();
 		if (sourcePaths.length === 0) return;
 		creating = true;
+		importStartedAt = Date.now();
 		dl.setError(null);
 		try {
 			const payload = { books: sourcePaths.map((src_path) => ({ src_path })) };
@@ -571,6 +593,8 @@
 		} catch (e) {
 			dl.setError(toCleanedError(e));
 			creating = false;
+		} finally {
+			importStartedAt = null;
 		}
 	}
 
@@ -737,6 +761,7 @@
 		const sourcePaths = importablePaths;
 		if (sourcePaths.length === 0) return;
 		checkImporting = true;
+		checkImportStartedAt = Date.now();
 		try {
 			await post<CreateBooksResponse>('/books', {
 				books: sourcePaths.map((src_path) => ({ src_path }))
@@ -746,6 +771,7 @@
 			// Keep the dialog open; show the error so the user can retry.
 			checkError = toCleanedError(e).message;
 		} finally {
+			checkImportStartedAt = null;
 			checkImporting = false;
 		}
 	}
@@ -813,6 +839,18 @@
 		return settings?.indexing_enabled === true && hasEvidenceProjection();
 	}
 	const canFilterByAsin = $derived(canFilter());
+
+	// Elapsed-time labels for the two import surfaces while their POST runs.
+	// A short wait reads "Importing…"; a long one appends the honest elapsed
+	// time ("Importing… 1m 24s"), because the intake probe pass can run for
+	// minutes and a frozen label would look like a dead click again. Empty
+	// while no import is in flight.
+	const importElapsedLabel = $derived(
+		importStartedAt !== null ? elapsedLabel(importClock.now - importStartedAt) : ''
+	);
+	const checkImportElapsedLabel = $derived(
+		checkImportStartedAt !== null ? elapsedLabel(importClock.now - checkImportStartedAt) : ''
+	);
 </script>
 
 <svelte:head>
@@ -1160,7 +1198,11 @@
 					loading={creating}
 					onclick={start}
 				>
-					{creating ? 'Importing…' : 'Import and match'}
+					{creating
+						? importElapsedLabel !== ''
+							? `Importing… ${importElapsedLabel}`
+							: 'Importing…'
+						: 'Import and match'}
 				</Button>
 			</div>
 		</div>
@@ -1175,6 +1217,8 @@
 		rows={checkResult?.rows ?? checkRows}
 		summary={checkResult?.summary ?? { total: checkRows.length, checked: 0, pending: checkRows.length, exists: 0, missing: 0, failed: 0, skipped: checkRows.filter(r => r.state === 'skipped').length }}
 		importableCount={importableCount}
+		importing={checkImporting}
+		importElapsedLabel={checkImportElapsedLabel}
 		error={checkError}
 		lastDelayMs={checkLastDelay}
 		onconfirm={runAsinCheck}
