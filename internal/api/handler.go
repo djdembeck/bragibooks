@@ -16,6 +16,7 @@ import (
 	"github.com/bragibooks/bragibooks/internal/audio"
 	"github.com/bragibooks/bragibooks/internal/audiobookdb"
 	"github.com/bragibooks/bragibooks/internal/config"
+	"github.com/bragibooks/bragibooks/internal/updates"
 )
 
 // Services holds all dependencies needed by API handlers.
@@ -25,6 +26,11 @@ type Services struct {
 	Processor     *audio.Processor
 	AudiobookDB   *atomic.Value
 	ProcessingSvc *ProcessingService
+
+	// Updates is the GitHub release checker (internal/updates). Nil in
+	// test-built Services that do not exercise the update endpoints; the
+	// handlers then report pending / 503.
+	Updates *updates.Checker
 
 	// settingsMu serializes every full settings-row read-modify-write
 	// (the form save and the external-API enable/disable/regenerate
@@ -294,6 +300,10 @@ func (h *Handler) RegisterRoutes(r chi.Router, auth func(http.Handler) http.Hand
 		r.Post("/output-profiles", h.CreateOutputProfile)
 		r.Put("/output-profiles/{id}", h.UpdateOutputProfile)
 		r.Delete("/output-profiles/{id}", h.DeleteOutputProfile)
+
+		// Update checks (built-in GitHub release notifier)
+		r.Get("/updates", h.GetUpdates)
+		r.Post("/updates/check", h.CheckUpdatesNow)
 
 		// Settings
 		r.Get("/settings", h.GetSettings)

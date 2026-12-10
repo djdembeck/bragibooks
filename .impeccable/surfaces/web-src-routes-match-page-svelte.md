@@ -231,3 +231,21 @@ The user accepted every recommended critique fix except F2, where they chose to 
 - **F2:** Closed by the user's choice to keep the crescent icon.
 
 Verified after the last edit: `bun run check` 0 errors and the pre-existing `PFBProbe` warning; 726 tests passed; production build passed; `impeccable detect --json --changed` returned no findings; `--scope type` and `--scope layout` returned no findings; the Settings URL scan at 1440 reports only the known `nested-cards` false positive on the Chapters fieldset. Captures live at `.impeccable/review/fix-*.png`.
+
+## Update notifier (current)
+
+Mode: Operate. The user asked for a built-in update notifier and chose server-side checking, placement in both the nav banner and the Settings Version section, and on-by-default with a Settings toggle. This extends the Record workspace; it does not add a dashboard or replace any import, catalog, settings, matching, processing, or recovery behavior.
+
+### Direction contract
+
+**THESIS:** The server learns about new releases quietly and tells the operator once, plainly, with a direct link. The notifier refuses to nag: no banner when nothing is newer, no error UI when the check fails, no badge on the nav.
+
+**OWN-WORLD:** Inherits the neutral/graphite surfaces and gold actions. The banner is a slim full-width strip under the gold nav (same slot family as the source-index strip): neutral panel fill, hairline bottom border, one line of text, dark-gold "View release" link, and a quiet dismiss ×. No gold field, no badge, no animation, no new component system.
+
+**STORY:** Open Bragi Books, see one line when a newer release exists, click through to the GitHub release page for notes and the image tag to pull, or dismiss until the next release. The Version section in Settings carries the same truth plus the controls: a status line, the "Check for updates" toggle, and "Check now".
+
+**FIRST VIEWPORT:** Nothing changes when up to date or when the check has not run: the page looks exactly as before. When an update exists, a single strip appears under the nav above every page, one line of text with the link and dismiss control. The Settings Version section gains a status line under the Bragi Books version row and a control row (toggle + Check now) below the version pairs.
+
+**FORM:** Local extension of the adopted workspace; seed: none (pinned). Reuse the shared banner grammar, the shared Button/Alert vocabulary, and the existing settings checkbox pattern. The check runs server-side: the Go backend fetches the GitHub latest-release endpoint at startup and at most every 12h, persisting the result so container restarts do not re-fetch; the frontend only displays it. Cache-first startup: fetch only when no successful result exists or it is at least 12h old. A manual "Check now" (authenticated POST, inside the gated /api subtree) bypasses the interval, deduplicates concurrent checks, and is rate-limited by a 60s cooldown. Silence rules: dev/unknown/unparseable current version, current newer than latest, a failed check, or the toggle off all mean no notice. A failed refresh keeps the last successful cached release; with no prior success the state stays pending and silent. The response separates check state from availability: `check_status: ok|failed|pending` plus `checked_at`; "Up to date" renders only on a successful check. Dismissal is per-release (localStorage keyed on the latest tag); a new release re-arms the banner. The preference persists through the existing settings path: migration v31 defaults existing rows to enabled, the column rides through every settings write, and SERVER_UPDATE_CHECK_ENABLED (any non-empty value) pins the state deployment-side with a read-only UI, mirroring the external-API managed contract.
+
+**FINISH:** Exercise the checking, up-to-date, available, dismissed, disabled, failed-check, and dev-build states at 1440px and 390px, light and dark. No raw JSON in operator-facing UI. Nothing blocks app startup on the check. Accessibility: the dismiss control has an accessible name and a 44px target, the banner never steals focus, and the link text names the destination.

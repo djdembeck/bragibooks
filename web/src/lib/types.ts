@@ -264,6 +264,10 @@ export interface Settings {
 	api_endpoint_env_managed?: boolean;
 	/** Opt-in input-directory index (pre-extracted ASIN/title evidence). */
 	indexing_enabled?: boolean;
+	/** Built-in update-check preference (default on). */
+	update_check_enabled?: boolean;
+	/** True while SERVER_UPDATE_CHECK_ENABLED pins the preference. */
+	update_check_env_managed?: boolean;
 	/** Independent opt-in index of finished audio for Queue's existing-media review. */
 	output_indexing_enabled?: boolean;
 	/** Per-field embedded-metadata write selection (#518); absent = all supported. */
@@ -293,6 +297,30 @@ export interface Settings {
 	updated_at?: string;
 	bragibooks_version?: string;
 	m4b_merge_version?: string;
+}
+
+/** Update-check state served by GET /api/updates. */
+export interface UpdateStatus {
+	/** Whether update checks are enabled (default on). */
+	enabled: boolean;
+	/** True while SERVER_UPDATE_CHECK_ENABLED pins the preference. */
+	env_managed: boolean;
+	/** pending = no successful check yet; ok = a check succeeded;
+	 *  failed = the latest check failed. */
+	check_status: 'pending' | 'ok' | 'failed';
+	/** True only when the running build is older than the observed
+	 *  latest release (and the check succeeded). */
+	update_available: boolean;
+	/** The stamped running version. */
+	current: string;
+	/** The observed latest release tag (only on a successful check). */
+	latest?: string;
+	/** The release's published timestamp (only on a successful check). */
+	published_at?: string;
+	/** The GitHub release page URL (only on a successful check). */
+	release_url?: string;
+	/** When the successful check ran (RFC3339). */
+	checked_at?: string;
 }
 
 export interface DirectoryEntry {

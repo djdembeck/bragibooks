@@ -559,6 +559,17 @@ CREATE TABLE IF NOT EXISTS output_index_state (
 );
 `,
 	},
+	{
+		// v31: the built-in update-check preference. Default 1 (ON):
+		// existing rows keep checking, matching the documented
+		// default-on posture; an operator who wants zero outbound calls
+		// turns it off in Settings. The column is the runtime
+		// preference; SERVER_UPDATE_CHECK_ENABLED pins the deployment.
+		version: 31,
+		sql: `
+ALTER TABLE settings ADD COLUMN update_check_enabled BOOLEAN NOT NULL DEFAULT 1;
+`,
+	},
 }
 
 // RunMigrations applies all pending schema migrations in order.

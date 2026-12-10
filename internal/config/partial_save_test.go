@@ -622,3 +622,59 @@ func TestLoadAudiobookdbKeyEnvPrecedence(t *testing.T) {
 		})
 	}
 }
+
+// TestLoadYAMLUpdateCheckEnabledPrecedence pins the update-check
+// preference precedence: the default is ON; a YAML key is authoritative
+// when no env var is set; SERVER_UPDATE_CHECK_ENABLED (any non-empty
+// value) pins the state deployment-side, with isEnvTrue deciding the
+// pinned value (the API-endpoint managed contract, not the on-only
+// exact-true indexing contract).
+func TestLoadYAMLUpdateCheckEnabledPrecedence(t *testing.T) {
+	tests := []struct {
+		name string
+		seed string
+		env  string // "" = unset
+		want bool
+	}{
+		{"default-on", "", "", true},
+		{"yaml-false-no-env-disabled", "server:\n  update_check_enabled: false\n", "", false},
+		{"yaml-true-no-env-enabled", "server:\n  update_check_enabled: true\n", "", true},
+		// Any non-empty env value is the pin; isEnvTrue decides it.
+		{"yaml-true-env-false-disables", "server:\n  update_check_enabled: true\n", "false", false},
+		{"yaml-false-env-true-enables", "server:\n  update_check_enabled: false\n", "true", true},
+		{"no-yaml-env-false-disables", "", "false", false},
+		{"no-yaml-env-true-enables", "", "true", true},
+		// Non-true-ish values are still pins (the managed contract):
+		// anything outside 1/true/yes/on pins the state OFF.
+		{"no-yaml-env-0-disables", "", "0", false},
+		{"no-yaml-env-no-disables", "", "no", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SERVER_UPDATE_CHECK_ENABLED", tc.env)
+			m, _ := newTestManager(t, tc.seed)
+			if got := m.Config().Server.UpdateCheckEnabled; got != tc.want {
+				t.Fatalf("UpdateCheckEnabled = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestReassertUpdateCheckPin keeps the deployment pin authoritative after
+// a settings save swaps the live config.
+func TestReassertUpdateCheckPin(t *testing.T) {
+	t.Setenv("SERVER_UPDATE_CHECK_ENABLED", "false")
+	cfg := &Config{}
+	cfg.Server.UpdateCheckEnabled = true
+	ReassertUpdateCheckPin(cfg)
+	if cfg.Server.UpdateCheckEnabled {
+		t.Fatal("pin false must force the live config off")
+	}
+	t.Setenv("SERVER_UPDATE_CHECK_ENABLED", "")
+	cfg2 := &Config{}
+	cfg2.Server.UpdateCheckEnabled = false
+	ReassertUpdateCheckPin(cfg2)
+	if cfg2.Server.UpdateCheckEnabled {
+		t.Fatal("no pin must leave the saved value alone")
+	}
+}
