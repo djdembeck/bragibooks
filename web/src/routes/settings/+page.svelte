@@ -5,7 +5,7 @@
 	import { PageHeader, Button, Alert, ErrorDetail, Skeleton, Spinner, DirPicker, Modal, PathFormatBuilder } from '#lib/components/index.js';
 	import { parseParts, validateScheme, trimSegment } from '#lib/scheme.js';
 	import { getEngineCapabilities, refreshEngineCapabilities } from '#lib/engineCapabilities.svelte.js';
-	import type { AudiobookDBAPIKeyStatus, AudiobookDBQuotaResult, Settings, OutputProfile, IndexStatus, IndexState, OutputIndexStatus } from '#lib/types.js';
+	import type { AudiobookDBAPIKeyStatus, AudiobookDBQuotaResult, Settings, OutputProfile, IndexStatus, IndexState, OutputIndexStatus, WebhookView, WebhookEntryInput, WebhookTestResult } from '#lib/types.js';
 	import { delayedLoad, type DelayedLoadState } from '#lib/delayedLoad.svelte.js';
 	import { toCleanedError, type CleanedAdbError } from '#lib/adbError.js';
 	import { Save, FolderOpen, Check, Copy, Plus } from '@lucide/svelte';
@@ -43,6 +43,30 @@
 	};
 
 	let settings = $state<Settings | null>(null);
+
+	// Webhook drafts (issue #541): one row per webhook, keyed by a
+	// client-side key for {#each}. id "" = new; secret is the DRAFT value
+	// (blank on a saved row keeps the stored secret on save).
+	interface WebhookDraftRow {
+		key: string;
+		id: string;
+		url: string;
+		secret: string;
+		secretSet: boolean;
+		fingerprint: string;
+		enabled: boolean;
+		profileID: number | null;
+		parkedCount: number;
+		lastError: string;
+	}
+	let webhookDrafts = $state<WebhookDraftRow[]>([]);
+	let webhookSaving = $state(false);
+	let webhookSaved = $state(false);
+	let webhookError = $state<string | null>(null);
+	let webhookPendingRemove = $state<string | null>(null);
+	let webhookTestResults = $state<Record<string, WebhookTestResult | null>>({});
+	let webhookTesting = $state<Record<string, boolean>>({});
+
 	let quotaResult = $state<AudiobookDBQuotaResult | null>(null);
 	let quotaCheckedAt = $state<Date | null>(null);
 	let quotaRequest = $state<AbortController | null>(null);
@@ -203,6 +227,7 @@
 			// Seed the swap-detection baseline from the server's confirmed
 			// value (see serverConfirmedBinary below).
 			serverConfirmedBinary = settings.m4b_merge_binary;
+			webhookDrafts = (settings.webhooks ?? []).map((w) => webhookDraftFromView(w));
 		});
 		// The background check runs once per page load so the operator never
 		// has to click for the key's quota and permissions. A key-changing
@@ -685,10 +710,12 @@
 			// for display. Submit it ONLY when the operator toggled the checkbox:
 			// an unrelated save (e.g. a region-only change) under the pin would
 			// otherwise send output_indexing_enabled: true as an explicit change
-			// the backend persists (finding 4848470624).
+			// the backend persists (finding 4848470624). The webhooks field is
+			// STRIPPED: webhooks are managed only through their own endpoint, so
+			// an unrelated save never carries or deletes them.
 			const body: Settings = outputIndexToggled
-				? settings
-				: { ...settings, output_indexing_enabled: undefined };
+				? { ...settings, webhooks: undefined }
+				: { ...settings, output_indexing_enabled: undefined, webhooks: undefined };
 			const updated = await put<Settings>('/settings', body);
 			if (updated) {
 				if (updated.audiobookdb_api_key_set !== settings.audiobookdb_api_key_set ||
@@ -1197,6 +1224,118 @@
 			profileDeleting = false;
 		}
 		await loadProfiles();
+	}
+
+	// ---- Webhooks (issue #541) ----
+
+	let webhookKeySeq = 0;
+
+	function webhookDraftFromView(w: WebhookView): WebhookDraftRow {
+		webhookKeySeq += 1;
+		return {
+			key: `wh-${webhookKeySeq}`,
+			id: w.id,
+			url: w.url,
+			secret: '',
+			secretSet: w.secret_set,
+			fingerprint: w.secret_fingerprint ?? '',
+			enabled: w.enabled,
+			profileID: w.output_profile_id ?? null,
+			parkedCount: w.parked_count ?? 0,
+			lastError: w.last_error ?? ''
+		};
+	}
+
+	function addWebhookDraft() {
+		webhookKeySeq += 1;
+		webhookDrafts = [
+			...webhookDrafts,
+			{
+				key: `wh-new-${webhookKeySeq}`,
+				id: '',
+				url: '',
+				secret: '',
+				secretSet: false,
+				fingerprint: '',
+				enabled: true,
+				profileID: null,
+				parkedCount: 0,
+				lastError: ''
+			}
+		];
+	}
+
+	function removeWebhookDraft(key: string) {
+		webhookDrafts = webhookDrafts.filter((d) => d.key !== key);
+		if (webhookPendingRemove === key) webhookPendingRemove = null;
+	}
+
+	// Two-step remove confirm: the first click asks, the second removes.
+	function requestRemoveWebhook(key: string) {
+		webhookPendingRemove = key;
+	}
+
+	function cancelRemoveWebhook() {
+		webhookPendingRemove = null;
+	}
+
+	// Webhooks save through their OWN endpoint (the mixed settings form
+	// never carries them): PUT /settings/webhooks replaces the whole list
+	// and the server's redacted response replaces the drafts, so
+	// server-minted IDs land here. An empty list clears all webhooks.
+	async function saveWebhooks() {
+		if (webhookSaving) return;
+		webhookSaving = true;
+		webhookSaved = false;
+		webhookError = null;
+		const body: { webhooks: WebhookEntryInput[] } = {
+			webhooks: webhookDrafts.map((d) => ({
+				id: d.id,
+				url: d.url.trim(),
+				secret: d.secret,
+				enabled: d.enabled,
+				output_profile_id: d.profileID
+			}))
+		};
+		try {
+			const res = await put<{ webhooks: WebhookView[] }>('/settings/webhooks', body);
+			if (settings) settings.webhooks = res.webhooks ?? [];
+			webhookDrafts = (res.webhooks ?? []).map((w) => webhookDraftFromView(w));
+			webhookSaved = true;
+		} catch (e) {
+			webhookError = e instanceof ApiError ? e.message : e instanceof Error ? e.message : 'Failed to save webhooks.';
+		} finally {
+			webhookSaving = false;
+		}
+	}
+
+	// Send test: an unchanged saved row sends {id} only; an edit to a saved
+	// row sends {id, url/secret}; a new row sends draft url/secret alone. A
+	// blank secret on a saved row resolves to the stored secret server-side.
+	async function testWebhook(row: WebhookDraftRow) {
+		if (webhookTesting[row.key]) return;
+		webhookTesting = { ...webhookTesting, [row.key]: true };
+		webhookTestResults = { ...webhookTestResults, [row.key]: null };
+		// An unchanged saved row (id set, no draft edits) sends {id} only;
+		// any draft value overrides the stored row; a new row (no id) sends
+		// its draft values alone.
+		const payload: Record<string, unknown> = { id: row.id };
+		const urlChanged = row.id !== '' && row.url.trim() !== (settings?.webhooks?.find((w) => w.id === row.id)?.url ?? row.url);
+		if (row.id === '' || urlChanged || row.secret) {
+			if (row.url.trim()) payload.url = row.url.trim();
+			if (row.secret) payload.secret = row.secret;
+		}
+		try {
+			const result = await post<WebhookTestResult>('/settings/webhooks/test', payload);
+			webhookTestResults = { ...webhookTestResults, [row.key]: result };
+		} catch (e) {
+			webhookTestResults = {
+				...webhookTestResults,
+				[row.key]: { ok: false, status: 0, error: e instanceof Error ? e.message : 'Test failed.' }
+			};
+		} finally {
+			webhookTesting = { ...webhookTesting, [row.key]: false };
+		}
 	}
 </script>
 
@@ -1987,6 +2126,143 @@
 				{/if}
 		</div>
 		</section>
+		<!-- Webhooks (issue #541) -->
+		<section class="settings-section" aria-labelledby="settings-webhooks">
+			<div class="settings-section__header">
+				<h2 class="settings-section__title settings-section__title--inline" id="settings-webhooks">Webhooks</h2>
+				<Button variant="secondary" class="shrink-0" onclick={addWebhookDraft}>
+					<Plus class="h-4 w-4" aria-hidden="true" />
+					Add webhook
+				</Button>
+			</div>
+			<div class="settings-grid">
+				<div class="settings-field">
+					<p class="settings-help">
+						Each entry posts a signed JSON event when a merge job reaches a terminal state. An entry
+						bound to an output profile fires only for jobs queued with that profile.
+					</p>
+					{#if webhookError}
+						<div class="mb-3">
+							<Alert variant="error" role="status">{webhookError}</Alert>
+						</div>
+					{/if}
+					{#if webhookDrafts.length === 0}
+						<p class="profile-empty">No webhooks configured.</p>
+					{:else}
+						<ul class="profile-list" aria-label="Configured webhooks">
+							{#each webhookDrafts as row (row.key)}
+								<li class="profile-row">
+									<div class="settings-field">
+										<label class="settings-label" for={`wh-url-${row.key}`}>URL</label>
+										<input
+											id={`wh-url-${row.key}`}
+											type="text"
+											bind:value={row.url}
+											placeholder="https://example.com/hook"
+										/>
+									</div>
+									<div class="settings-field">
+										<label class="settings-label" for={`wh-secret-${row.key}`}>Secret</label>
+										<input
+											id={`wh-secret-${row.key}`}
+											type="text"
+											bind:value={row.secret}
+											placeholder={row.secretSet ? `Stored — •••••• (${row.fingerprint})` : 'Optional HMAC signing key'}
+										/>
+									</div>
+									<div class="settings-field">
+										<label class="settings-label" for={`wh-enabled-${row.key}`}>
+											<input
+												id={`wh-enabled-${row.key}`}
+												type="checkbox"
+												bind:checked={row.enabled}
+											/>
+											Enabled
+										</label>
+									</div>
+									<div class="settings-field">
+										<label class="settings-label" for={`wh-profile-${row.key}`}>Output profile</label>
+										<select
+											id={`wh-profile-${row.key}`}
+											bind:value={row.profileID}
+										>
+											<option value={null}>All processing jobs</option>
+											{#each profiles as profile (profile.id)}
+												<option value={profile.id}>{profile.name}</option>
+											{/each}
+										</select>
+									</div>
+									{#if row.parkedCount > 0}
+										<p class="settings-help text-[var(--state-red)]">
+											{row.parkedCount} parked delivery failure{row.parkedCount === 1 ? '' : 's'}
+											{row.lastError ? `(${row.lastError})` : ''}
+										</p>
+									{/if}
+									{#if webhookPendingRemove === row.key}
+										<div class="settings-confirm" role="alert">
+											<p class="settings-confirm__text">
+												Remove this webhook? Its queued deliveries are deleted.
+											</p>
+											<div class="settings-confirm__actions">
+												<Button
+													variant="danger"
+													onclick={() => removeWebhookDraft(row.key)}
+												>
+													Yes, remove
+												</Button>
+												<Button variant="ghost" onclick={cancelRemoveWebhook}>Cancel</Button>
+											</div>
+										</div>
+									{:else}
+										<div class="profile-row__actions">
+											<Button
+												variant="secondary"
+												loading={webhookTesting[row.key] ?? false}
+												disabled={webhookTesting[row.key] ?? false}
+												onclick={() => testWebhook(row)}
+											>
+												Send test
+											</Button>
+											<Button
+												variant="ghost"
+												class="min-h-9 min-w-9 !px-2"
+												aria-label="Remove webhook"
+												onclick={() => requestRemoveWebhook(row.key)}
+											>
+												<Trash2 class="h-4 w-4" aria-hidden="true" />
+											</Button>
+										</div>
+									{/if}
+									{#if webhookTestResults[row.key] !== undefined}
+										<p class="settings-help">
+											{#if webhookTestResults[row.key]?.ok}
+												Test delivered (HTTP {webhookTestResults[row.key]?.status}).
+											{:else}
+												Test failed: {webhookTestResults[row.key]?.error || `HTTP ${webhookTestResults[row.key]?.status}`}
+											{/if}
+										</p>
+									{/if}
+								</li>
+							{/each}
+						</ul>
+					{/if}
+					<div class="settings-confirm__actions mt-4">
+						<Button
+							variant="primary"
+							onclick={saveWebhooks}
+							loading={webhookSaving}
+							disabled={webhookSaving}
+						>
+							Save webhooks
+						</Button>
+						{#if webhookSaved}
+							<span class="settings-save__result settings-save__result--ok" aria-live="polite">Webhooks saved.</span>
+						{/if}
+					</div>
+				</div>
+			</div>
+		</section>
+
 		<!-- Version -->
 		<section class="settings-section" aria-labelledby="settings-version">
 			<h2 class="settings-section__title" id="settings-version">Version</h2>

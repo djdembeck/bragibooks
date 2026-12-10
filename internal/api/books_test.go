@@ -95,6 +95,24 @@ func newTestHandler(t *testing.T) *Handler {
 	return &Handler{svc: &Services{DB: newTestDB(t)}}
 }
 
+// newDeleteTestHandler returns a Handler whose DB carries the settings
+// table: DeleteOutputProfile reads the stored webhook list inside its
+// delete transaction, so the reference-check path needs the table present.
+func newDeleteTestHandler(t *testing.T) *Handler {
+	t.Helper()
+	h := newTestHandler(t)
+	if _, err := h.svc.DB.Exec(`
+		CREATE TABLE settings (
+			id INTEGER PRIMARY KEY CHECK(id = 1),
+			webhooks TEXT NOT NULL DEFAULT ''
+		);
+		INSERT INTO settings (id) VALUES (1)
+	`); err != nil {
+		t.Fatalf("create settings schema: %v", err)
+	}
+	return h
+}
+
 func TestUpdateBookMultiFieldSQLConstruction(t *testing.T) {
 	h := newTestHandler(t)
 

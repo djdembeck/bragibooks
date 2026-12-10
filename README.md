@@ -210,6 +210,16 @@ processing:
 
 Output-directory validation (saved output profiles and queue output-directory overrides) is platform-appropriate: the directory must be absolute, and on the Windows build `C:\...` and UNC roots are accepted alongside the `/`-prefixed paths used on Unix.
 
+Webhooks are configured in the Settings UI (Webhooks section) and stored in the settings row. There is no YAML key or environment variable for them. Each entry posts a signed JSON event when a merge job reaches a terminal state, and an entry bound to an output profile fires only for jobs queued with that profile. The "Send test" button delivers a synthetic signed event so you can verify a URL before a real job runs.
+
+Example: trigger an Audiobookshelf library scan when a job finishes. Audiobookshelf has no webhook receiver, so point the webhook at its scan API. Create a webhook in Settings whose URL is the scan endpoint with an admin token:
+
+```
+https://abs.example.com/api/libraries/<libraryId>/scan?token=<adminJWT>
+```
+
+Audiobookshelf authenticates the scan with a bearer token, and its API also accepts the token as a `?token=` query parameter. A completed merge job then triggers a scan of that library. The finished file must be inside one of the library's folders, or the scan will not find it. The webhook fires on every terminal status, so a failed or cancelled job also triggers a scan. The token sits in the URL, which the Settings UI shows, so treat that URL as a secret.
+
 <details>
 <summary>All configuration keys and precedence details</summary>
 
@@ -269,6 +279,8 @@ The web frontend uses the HTTP API below. Responses are JSON unless noted otherw
 | `GET` | `/api/settings` | Read runtime settings |
 | `POST` | `/api/settings/audiobookdb/quota` | Check the active AudiobookDB key and read its daily quota without using daily cost units. Includes the key’s permissions when AudiobookDB reports them. |
 | `PUT` | `/api/settings` | Update runtime settings |
+| `PUT` | `/api/settings/webhooks` | Replace the webhook list |
+| `POST` | `/api/settings/webhooks/test` | Deliver a synthetic signed test event to verify a webhook URL |
 | `POST` | `/api/migrate` | Migrate a legacy database |
 | `POST` | `/api/migrate/people` | Recover people from a legacy database |
 

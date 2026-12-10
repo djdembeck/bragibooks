@@ -300,6 +300,10 @@ func (h *Handler) RegisterRoutes(r chi.Router, auth func(http.Handler) http.Hand
 		// On-demand quota check for the active AudiobookDB key.
 		r.Post("/settings/audiobookdb/quota", h.GetAudiobookdbQuota)
 		r.Put("/settings", h.UpdateSettings)
+		// Webhooks (issue #541): the list's own write path and its
+		// verify-before-a-real-job test delivery.
+		r.Put("/settings/webhooks", h.UpdateWebhooks)
+		r.Post("/settings/webhooks/test", h.TestWebhook)
 		r.Post("/settings/api-endpoint/enable", h.EnableAPIEndpoint)
 		r.Post("/settings/api-endpoint/disable", h.DisableAPIEndpoint)
 		r.Post("/settings/api-endpoint/regenerate", h.RegenerateAPIEndpoint)
