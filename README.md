@@ -13,16 +13,16 @@
 
 With minimal setup, tag your audiobooks consistently using AudiobookDB metadata.
 
-Bragibooks is a self-hosted web app for one person. It matches books with [AudiobookDB](https://audiobookdb.org/) and uses [`m4b-merge`](https://github.com/djdembeck/m4b-merge) to merge `mp3`, `m4a`, and `m4b` chapters, convert audio, clean existing metadata, and write tags. You can watch each job as it runs. The app is local-first, with no account and no telemetry.
+Bragibooks is a self-hosted web app that helps you match your books with [AudiobookDB](https://audiobookdb.org/). It uses [`m4b-merge`](https://github.com/djdembeck/m4b-merge) to merge `mp3`, `m4a`, and `m4b` chapters, convert audio, clean existing metadata, and write tags. You can follow each job as it runs. The app is local-first, with no account and no telemetry.
 
 ## Contents
 
 - [Background](#background)
+- [Screens](#screens)
 - [Install](#install)
   - [Docker](#docker)
   - [Existing binary](#existing-binary)
 - [Usage](#usage)
-- [Screens](#screens)
 - [Configuration](#configuration)
 - [Security](#security)
 - [Upgrading](#upgrading)
@@ -34,9 +34,19 @@ Bragibooks is a self-hosted web app for one person. It matches books with [Audio
 
 ## Background
 
-[Bragi](https://en.wikipedia.org/wiki/Bragi) is the Norse god of poetry. The name fits an app for spoken books and music. Bragibooks aims for a calm work surface where you can see what your books are doing: select, match, queue, finish.
+Bragibooks takes its name from [Bragi](https://en.wikipedia.org/wiki/Bragi), the Norse god of poetry. It's a fitting name for an app for spoken books and music. The aim is a calm place to work, where you can see what your books are doing as you select and match them, queue them, and follow them to completion.
+
+## Screens
+
+The interface follows your system color scheme by default. You can also use the header control to choose System, Light, or Dark, and your browser remembers your choice. Here's the overview in both light and dark mode:
+
+| Light mode | Dark mode |
+| --- | --- |
+| <p align="center"><img width="100%" alt="Bragibooks overview in light mode: pipeline status, next action, and recent books" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/overview-desktop.png"></p> | <p align="center"><img width="100%" alt="Bragibooks overview in dark mode: pipeline status, next action, and recent books" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/overview-desktop-dark.png"></p> |
 
 ## Install
+
+You can run Bragibooks in Docker or use an existing binary. Either way, you'll point it at directories for your books.
 
 ### Docker
 
@@ -90,44 +100,40 @@ The default port is `8000`. By default, `SERVER_HOST` is empty and the server bi
 
 ## Usage
 
-1. In Import, select audiobook folders or files from the input directory. Sources already in the pipeline are dimmed and marked "Already in queue".
-2. Match the books against AudiobookDB. Confirm or correct the book, release, author, and narrator. Use custom search if the first match is wrong.
-3. Select the matched books and queue them. You can choose a saved output profile from Settings for an output directory, path format, or both. Each job records its output directory, path format, and completed directory. Later settings changes do not redirect queued work.
-4. Follow the live output, then review the finished books and any errors. Jobs can take seconds or hours, depending on the files.
+Once Bragibooks is running, you can bring in books from your input directory and check their matches before queueing them for processing. Here's how the flow fits together:
+
+1. Open Import and select audiobook folders or files from the input directory. If a source is already in the pipeline, it will be dimmed and marked "Already in queue".
+2. Match the books against AudiobookDB, then confirm or correct the book, release, author, and narrator. If the first match isn't right, you can use custom search.
+3. When you're happy with the matches, select the matched books and queue them. You can choose a saved output profile from Settings for an output directory, path format, or both. Each job records its output directory, path format, and completed directory, so later settings changes do not redirect queued work.
+4. While the jobs run, follow the live output. Once they finish, review the books and any errors. Jobs can take seconds or hours, depending on the files.
 
 If Bragibooks finds an existing output file, compare it with the new source before queueing. For a path conflict, **Replace file** replaces it and **Keep both** lets you choose a folder and name for the new file. When the paths differ, **Process new file** keeps the existing file unless you select it for removal. **Skip processing** leaves that book out of the batch. Reprocessing a finished book runs the same check.
 
 In **Full comparison**, **History** can show whether Bragibooks processed a file and whether that run copied or re-encoded its audio. A copy stamp does not describe how the source was originally encoded. Bragibooks requests these tags from engines that support them. Older engines still process books without adding them, and file modes that reuse the original leave its tags unchanged.
 
-## Screens
-
-The interface follows your system color scheme by default. Use the header control to choose System, Light, or Dark. Your browser remembers the choice.
-
-| Light mode | Dark mode |
-| --- | --- |
-| <p align="center"><img width="100%" alt="Bragibooks overview in light mode: pipeline status, next action, and recent books" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/overview-desktop.png"></p> | <p align="center"><img width="100%" alt="Bragibooks overview in dark mode: pipeline status, next action, and recent books" src="https://raw.githubusercontent.com/djdembeck/bragibooks/assets/screens/record-workspace/overview-desktop-dark.png"></p> |
-
 ## Configuration
 
-The Docker command sets the three directories. You can change processing options and other settings in the app. Environment variables override YAML settings. Some environment variables also pin settings that would otherwise be editable in the app.
+The Docker command above sets the three directories to get you started. You can adjust processing options and other settings in the app as you go. Environment variables override YAML settings, and some also pin settings that would otherwise be editable in the app.
 
-See [Configuration](docs/configuration.md) for all documented variables, defaults, YAML examples, and pin behavior. For proxy settings, see [Reverse proxy](docs/reverse-proxy.md).
+For the documented variables, defaults, YAML examples, and pin behavior, see [Configuration](docs/configuration.md). If you're setting up a proxy, see [Reverse proxy](docs/reverse-proxy.md).
 
 ## Security
 
-By default, protected routes accept keyless requests only from loopback and private IPv4 networks. The web interface has no login screen. An optional external API key permits API access from other addresses. Do not expose the port directly to the public internet. See [Security](docs/security.md) for the access rules and remote-access options.
+By default, protected routes accept keyless requests only from loopback and private IPv4 networks. The web interface has no login screen, and an optional external API key permits API access from other addresses. Do not expose the port directly to the public internet. Before setting up remote access, see [Security](docs/security.md) for the access rules and options.
 
 ## Upgrading
 
-Back up your configuration and audio before updating. See [Upgrading](docs/upgrading.md) for Docker steps, rollback, release notes, and the guide for migrating from the Python app.
+Before updating, back up your configuration and audio. You'll find Docker steps, rollback guidance, release notes, and a guide to migrating from the Python app in [Upgrading](docs/upgrading.md).
 
 ## API
 
-The web app uses an HTTP API. See the [API reference](docs/api.md) for endpoints and an example of streaming job output.
+Bragibooks uses an HTTP API for the web app. If you'd like to work with it directly, the [API reference](docs/api.md) covers the endpoints and includes an example of streaming job output.
 
 ## Building and development
 
-Building from source requires Go `1.26+` and [Bun](https://bun.sh/). The resulting binary needs the runtime tools described under [Existing binary](#existing-binary).
+If you'd like to build Bragibooks from source, you'll need Go `1.26+` and [Bun](https://bun.sh/). The resulting binary also needs the runtime tools described under [Existing binary](#existing-binary).
+
+To build and run the app:
 
 ```sh
 make build
@@ -180,7 +186,7 @@ The development backend allows the service name `bragibooks-dev` as a Host. If y
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for bug reports, proposals, and the contribution workflow. Feature work normally targets `develop`. CI checks formatting, vetting, module tidiness, frontend type checks, builds, and tests. Maintainers can find the release process in [Releasing](docs/releasing.md).
+If you'd like to report a bug, make a proposal, or contribute, [CONTRIBUTING.md](CONTRIBUTING.md) covers the workflow. Feature work normally targets `develop`, and CI checks formatting, vetting, module tidiness, frontend type checks, builds, and tests. Maintainers can find the release process in [Releasing](docs/releasing.md).
 
 ## Maintainers
 
