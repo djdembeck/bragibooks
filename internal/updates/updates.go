@@ -5,6 +5,7 @@
 package updates
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -77,6 +78,19 @@ type Status struct {
 // fetchLatest is the test seam for the HTTP fetch. Production uses
 // fetchLatestLive; tests replace it.
 var fetchLatest = fetchLatestLive
+
+// SetFetcher replaces the HTTP fetch seam and returns the previous one, so
+// a test can drive the checker without contacting GitHub and restore the
+// production fetcher afterwards. Passing nil restores fetchLatestLive.
+func SetFetcher(fn func(*http.Client) (Release, error)) func(*http.Client) (Release, error) {
+	prev := fetchLatest
+	if fn == nil {
+		fetchLatest = fetchLatestLive
+	} else {
+		fetchLatest = fn
+	}
+	return prev
+}
 
 // Checker owns the cached observation, the manual-check cooldown, and the
 // single-flight fetch guard. It is safe for concurrent use.
@@ -156,6 +170,25 @@ func (c *Checker) EnsureFresh() {
 		return
 	}
 	c.fetch()
+}
+
+// Run keeps the observation fresh for the life of a long-running server:
+// it performs the startup check, then re-evaluates the cache every
+// CheckInterval so an observation older than 12h is refreshed even while
+// the process stays up (a container is rarely restarted as often as the
+// cache ages). The ticker stops when ctx is cancelled.
+func (c *Checker) Run(ctx context.Context) {
+	c.EnsureFresh()
+	ticker := time.NewTicker(CacheInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			c.EnsureFresh()
+		}
+	}
 }
 
 // CheckNow forces a fetch, bypassing the interval, but honors the manual

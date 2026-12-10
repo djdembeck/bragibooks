@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { get } from '#lib/api.js';
+	import { get, post } from '#lib/api.js';
 	import type { UpdateStatus } from '#lib/types.js';
 	import { X, ArrowUpCircle } from '@lucide/svelte';
 
@@ -31,6 +31,9 @@
 		if (fetchFailed) return true;
 		const st = status;
 		if (!st || !st.enabled) return false;
+		// The server's own check failure (a GitHub check failed with no
+		// usable observation) shows the unavailable state + Retry too.
+		if (st.check_status === 'failed') return true;
 		if (st.update_available && st.latest) return dismissedTag !== st.latest;
 		// No update observed: stay hidden for pending, disabled, or ok.
 		return false;
@@ -70,7 +73,10 @@
 		retrying = true;
 		fetchFailed = false;
 		try {
-			status = await get<UpdateStatus>('/updates');
+			// Retry runs a FRESH check (the manual endpoint bypasses the
+			// cache interval); re-reading the cached status could never
+			// recover a genuinely failed GitHub check.
+			status = await post<UpdateStatus>('/updates/check', {});
 		} catch {
 			fetchFailed = true;
 		} finally {

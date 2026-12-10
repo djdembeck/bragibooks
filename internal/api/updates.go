@@ -35,15 +35,24 @@ func (h *Handler) GetUpdates(w http.ResponseWriter, r *http.Request) {
 
 // CheckUpdatesNow handles POST /api/updates/check. It forces a fresh
 // GitHub check (bypassing the 12h interval, honoring the 60s manual
-// cooldown) and returns the resulting state.
+// cooldown) and returns the resulting state. When update checks are
+// disabled, no outbound request is made: the Settings promise is that
+// turning them off makes zero outbound calls, so the manual check
+// reports the disabled state instead of fetching.
 func (h *Handler) CheckUpdatesNow(w http.ResponseWriter, r *http.Request) {
 	if h.svc.Updates == nil {
 		writeError(w, http.StatusServiceUnavailable, "update checks are not available")
 		return
 	}
 	cfg := h.svc.Config.Config()
+	enabled := cfg.Server.UpdateCheckEnabled
+	envManaged := h.svc.Config.UpdateCheckEnvManaged()
+	if !enabled {
+		writeJSON(w, http.StatusOK, h.svc.Updates.Status(currentVersion(), false, envManaged))
+		return
+	}
 	st := h.svc.Updates.CheckNow(currentVersion())
-	st.Enabled = cfg.Server.UpdateCheckEnabled
-	st.EnvManaged = h.svc.Config.UpdateCheckEnvManaged()
+	st.Enabled = enabled
+	st.EnvManaged = envManaged
 	writeJSON(w, http.StatusOK, st)
 }

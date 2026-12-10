@@ -116,6 +116,17 @@ func TestGetUpdatesReportsObservedRelease(t *testing.T) {
 }
 
 func TestCheckUpdatesNowReturnsState(t *testing.T) {
+	// Drive the checker through a deterministic fetcher: the handler must
+	// never contact live GitHub, and the response must reflect the fetch.
+	prev := updates.SetFetcher(func(*http.Client) (updates.Release, error) {
+		return updates.Release{
+			TagName:     "1.4.0",
+			PublishedAt: "2026-12-01T00:00:00Z",
+			HTMLURL:     "https://github.com/djdembeck/bragibooks/releases/tag/v1.4.0",
+		}, nil
+	})
+	t.Cleanup(func() { updates.SetFetcher(prev) })
+
 	h := newUpdatesTestService(t, newSettingsTestDB(t))
 	r := updatesRouter(h)
 
@@ -127,11 +138,11 @@ func TestCheckUpdatesNowReturnsState(t *testing.T) {
 		t.Fatalf("POST /api/updates/check: %d %s", rec.Code, rec.Body.String())
 	}
 	st := decodeUpdates(t, rec)
-	// The fetch seam is the real network in this test; the handler must
-	// still return a well-formed status (pending or failed, never a
-	// fabricated release).
-	if st.CheckStatus != updates.StatusPending && st.CheckStatus != updates.StatusFailed && st.CheckStatus != updates.StatusOK {
-		t.Fatalf("check_status = %q, want a known state", st.CheckStatus)
+	if st.CheckStatus != updates.StatusOK {
+		t.Fatalf("check_status = %q, want ok after a successful fetch", st.CheckStatus)
+	}
+	if st.Latest != "1.4.0" {
+		t.Fatalf("latest = %q, want 1.4.0", st.Latest)
 	}
 }
 

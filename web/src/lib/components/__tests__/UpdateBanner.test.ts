@@ -1,12 +1,12 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { getMock } = vi.hoisted(() => ({ getMock: vi.fn() }));
+const { getMock, postMock } = vi.hoisted(() => ({ getMock: vi.fn(), postMock: vi.fn() }));
 
 vi.mock('#lib/api.js', () => ({
 	get: getMock,
 	put: vi.fn(),
-	post: vi.fn(),
+	post: postMock,
 	del: vi.fn(),
 	ApiError: class ApiError extends Error {}
 }));
@@ -118,11 +118,13 @@ describe('update banner', () => {
 		const retry = el!.querySelector<HTMLButtonElement>('.update-banner__link');
 		expect(retry?.textContent).toContain('Retry');
 
-		// Retry re-reads and clears the unavailable state on success.
-		getMock.mockResolvedValue(updateFixture({ update_available: false, check_status: 'ok' }));
+		// Retry runs a FRESH check through the manual endpoint and clears
+		// the unavailable state on success.
+		postMock.mockResolvedValue(updateFixture({ update_available: false, check_status: 'ok' }));
 		retry!.click();
 		await vi.advanceTimersByTimeAsync(0);
 		flushSync();
+		expect(postMock).toHaveBeenCalledWith('/updates/check', {});
 		expect(banner()).toBeNull();
 	});
 

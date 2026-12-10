@@ -216,6 +216,12 @@ func (h *Handler) persistAPIEndpointState(w http.ResponseWriter, enabled bool, k
 		writeError(w, http.StatusInternalServerError, ferr.Error())
 		return false
 	}
+	// Same contract for the update-check pin: this flow never changes
+	// update_check_enabled, so the pin freeze always applies here.
+	if ferr := h.freezePinnedUpdateCheck(&snap); ferr != nil {
+		writeError(w, http.StatusInternalServerError, ferr.Error())
+		return false
+	}
 	snap.Server.APIEndpoint = config.APIEndpointConfig{
 		Enabled:   enabled,
 		KeyDigest: keyDigest,
@@ -598,6 +604,14 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, ferr.Error())
 			return
 		}
+	}
+	// Same contract for the update-check pin: an unrelated save must not
+	// copy the re-asserted SERVER_UPDATE_CHECK_ENABLED value into the
+	// durable row. The submitted value is already dropped while the pin is
+	// set (above), so this freeze always applies here.
+	if ferr := h.freezePinnedUpdateCheck(&snap); ferr != nil {
+		writeError(w, http.StatusInternalServerError, ferr.Error())
+		return
 	}
 	// Token-vocabulary validation for this request's output scheme runs
 	// HERE, under the lock: the lock-free precheck above covered only the
@@ -1116,6 +1130,34 @@ func (h *Handler) freezePinnedOutputIndexing(snap *config.Config) error {
 		stored = 0
 	}
 	snap.Directories.OutputIndexingEnabled = stored != 0
+	return nil
+}
+
+// freezePinnedUpdateCheck restores the saved update-check preference when
+// SERVER_UPDATE_CHECK_ENABLED pins it, mirroring freezePinnedOutputIndexing:
+// a full-row write must not let the re-asserted pin ride into the durable
+// row. The leak this prevents: a saved preference of false with the pin set
+// to true — an unrelated save (e.g. region) would copy the live re-asserted
+// true into the settings row; after the operator removes the pin and
+// restarts, that saved true leaks in as if it were a user selection. Only an
+// EXPLICIT update_check_enabled change in the request (dropped before this
+// freeze while the pin is set, so it never reaches here) may override the
+// saved preference.
+func (h *Handler) freezePinnedUpdateCheck(snap *config.Config) error {
+	if !h.svc.Config.UpdateCheckEnvManaged() {
+		return nil
+	}
+	var stored int
+	err := h.svc.DB.QueryRow(
+		`SELECT COALESCE(update_check_enabled, 1) FROM settings WHERE id = 1`,
+	).Scan(&stored)
+	if err != nil && err != sql.ErrNoRows {
+		return fmt.Errorf("cannot save while SERVER_UPDATE_CHECK_ENABLED is set: the saved update-check preference is unreadable: %w", err)
+	}
+	if err == sql.ErrNoRows {
+		stored = 1
+	}
+	snap.Server.UpdateCheckEnabled = stored != 0
 	return nil
 }
 

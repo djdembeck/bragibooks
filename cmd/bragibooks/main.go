@@ -255,15 +255,17 @@ func main() {
 		outputIndexSvc.RequestScan()
 	}
 
-	// Built-in update notifier: one passive check per process lifetime
-	// (cache-first: fetch only when no successful observation exists or
-	// it is at least 12h old), plus the authenticated manual-check
-	// endpoint. The check never blocks startup and a failure is silent;
-	// the preference is the settings flag (default on), with
-	// SERVER_UPDATE_CHECK_ENABLED pinning the deployment.
+	// Built-in update notifier: a passive check at startup and about
+	// every 12 hours while the server runs (cache-first: fetch only when
+	// no successful observation exists or it is at least 12h old), plus
+	// the authenticated manual-check endpoint. The check never blocks
+	// startup and a failure is silent; the preference is the settings
+	// flag (default on), with SERVER_UPDATE_CHECK_ENABLED pinning the
+	// deployment. Run re-evaluates the cache on a ticker so a long-lived
+	// container refreshes without a restart.
 	updatesChecker := updates.New(updateCachePath(cfgMgr.ConfigPath()))
 	if cfg.Server.UpdateCheckEnabled {
-		go updatesChecker.EnsureFresh()
+		go updatesChecker.Run(ctx)
 	}
 
 	handler := api.NewHandler(&api.Services{

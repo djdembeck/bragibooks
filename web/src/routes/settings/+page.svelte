@@ -2756,19 +2756,22 @@
 		margin: 0;
 	}
 
-	/* Update-status link: dark-gold, the workspace's linked-action color. */
+	/* Update-status link: the dark-gold workspace action token (readable on
+	   the light panel, unlike the pale brand gold) with a persistent
+	   underline so the link is identifiable without relying on color. */
 	.update-status-link {
-		color: var(--accent);
+		color: var(--workspace-action);
 		font-weight: 600;
-		text-decoration: none;
+		text-decoration: underline;
+		text-underline-offset: 2px;
 	}
 
 	.update-status-link:hover {
-		text-decoration: underline;
+		opacity: 0.85;
 	}
 
 	.update-status-link:focus-visible {
-		outline: 2px solid var(--accent);
+		outline: 2px solid var(--focus-ring);
 		outline-offset: 2px;
 		border-radius: 0.25rem;
 	}
