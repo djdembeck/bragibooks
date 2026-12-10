@@ -36,7 +36,7 @@
 		phase: 'confirm' | 'running' | 'done';
 		rows: AsinCheckRow[];
 		summary: AsinCheckSummary;
-		/** Count of existing srcPaths that would actually be imported (filtered by selection). */
+		/** Count of confirmed source paths the import action would POST. */
 		importableCount?: number;
 		/** Fatal run error (transport/config) shown in the dialog. */
 		error?: string | null;
@@ -51,10 +51,9 @@
 	// The lookup count: every row the check covers, excluding skipped rows
 	// (ambiguous rows are counted but never looked up).
 	const checkedCount = $derived(rows.length - summary.skipped);
-	// The import count: the number of existing srcPaths the user actually
-	// selected. The page computes this (filtered by selectedPaths) and passes
-	// it here, so the button label matches what importExistingAsins() would
-	// actually import.
+	// The import count: the number of confirmed srcPaths the import action
+	// would POST. The page computes this from the check result and passes it
+	// here, so the button label matches what importExistingAsins() imports.
 	const existsCount = $derived(importableCount ?? 0);
 
 	// Rows that could not be resolved or are not in the catalog: the done

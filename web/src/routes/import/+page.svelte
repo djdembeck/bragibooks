@@ -578,16 +578,20 @@
 
 	/**
 	 * Build the check rows from the CURRENT filtered listing. One row per
-	 * entry whose ASIN evidence is 'present' (single value); ambiguous rows
-	 * become skipped rows. Dedupe by ASIN, keeping every source path: the
-	 * FIRST entry in listing order is the row, but other entries sharing
-	 * that ASIN are appended to the row's srcPaths list.
+	 * importable entry whose ASIN evidence is 'present' (single value);
+	 * ambiguous rows become skipped rows. Entries Import cannot accept
+	 * (unsupported files, sources already in the pipeline) are left out, so
+	 * the count the dialog reports is the count its import action can send.
+	 * Dedupe by ASIN, keeping every source path: the FIRST entry in listing
+	 * order is the row, but other entries sharing that ASIN are appended to
+	 * the row's srcPaths list.
 	 */
 	function openAsinCheck() {
 		const rows: AsinCheckRow[] = [];
 		const asinToRows = new Map<string, AsinCheckRow>();
 
 		for (const entry of filtered) {
+			if (!isSelectable(entry)) continue;
 			const evidence = entry.evidence;
 			if (!evidence?.asin) continue;
 			const asinInfo = evidence.asin;
@@ -702,47 +706,45 @@
 	}
 
 	/**
-	 * Count of srcPaths from existing rows that the user actually selected.
-	 * This is the count the dialog's "Import {n} existing" button shows and
-	 * the count that importExistingAsins() would actually import.
+	 * The source paths the dialog's "Import {n} existing" action POSTs:
+	 * every path on a row the catalog confirmed. The check covers the whole
+	 * filtered listing, so its confirmed set — not the page selection — is
+	 * the import scope; the dialog counts the same set it imports.
 	 */
-	const importableCount = $derived(
+	const importablePaths = $derived(
 		checkResult
 			? checkResult.rows
 					.filter((r) => r.state === 'exists')
 					.flatMap((r) => r.srcPaths)
-					.filter((p) => selectedPaths.has(p)).length
-			: 0
+					// A background re-list can make a source ineligible AFTER
+					// the check confirmed it: in queue (a book reached
+					// pending/matched) or completed (the filter is off). The
+					// fresher listing evidence wins, mirroring
+					// selectedSourcePaths(), so a stale or duplicate queue
+					// item is never filed.
+					.filter((p) => (showCompleted || !completedPaths.has(p)) && !inQueuePaths.has(p))
+			: []
 	);
+	const importableCount = $derived(importablePaths.length);
 
-	/** Import the existing rows and navigate to Match.
+	/** Import the confirmed rows and navigate to Match.
 	 *  TODO: The precheck result could be reused by Match to avoid re-lookup
 	 *  of the books it just confirmed. This would require cross-page state
 	 *  sharing (sessionStorage, query param, or a shared store).
 	 */
 	async function importExistingAsins() {
 		if (checkImporting) return;
+		const sourcePaths = importablePaths;
+		if (sourcePaths.length === 0) return;
 		checkImporting = true;
 		try {
-			if (!checkResult) return;
-			const existingRows = checkResult.rows.filter((r) => r.state === 'exists');
-			if (existingRows.length === 0) return;
-
-			// Only import paths the user actually selected; the check covers
-			// the whole filtered listing, but the import honors the selection.
-			const sourcePaths = existingRows
-				.flatMap((r) => r.srcPaths)
-				.filter((p) => selectedPaths.has(p));
-			if (sourcePaths.length === 0) return;
-			try {
-				await post<CreateBooksResponse>('/books', {
-					books: sourcePaths.map((src_path) => ({ src_path }))
-				});
-				await goto('/match');
-			} catch (e) {
-				// Keep the dialog open; show the error so the user can retry.
-				checkError = toCleanedError(e).message;
-			}
+			await post<CreateBooksResponse>('/books', {
+				books: sourcePaths.map((src_path) => ({ src_path }))
+			});
+			await goto('/match');
+		} catch (e) {
+			// Keep the dialog open; show the error so the user can retry.
+			checkError = toCleanedError(e).message;
 		} finally {
 			checkImporting = false;
 		}
