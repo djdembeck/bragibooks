@@ -1208,7 +1208,7 @@ describe('import ASIN pre-import catalog check', () => {
 		expect(writeText).toHaveBeenCalledWith('B0AAAA0001');
 	});
 
-	it('imports existing rows and navigates to match', async () => {
+	it('imports every confirmed row with no prior page selection', async () => {
 		// Mock the catalog lookup: exists.
 		getMock.mockImplementation(async (path: string) => {
 			if (path === '/settings') return { ...settingsFixture(), indexing_enabled: true };
@@ -1221,12 +1221,8 @@ describe('import ASIN pre-import catalog check', () => {
 		postMock.mockResolvedValue({});
 		await mountPage();
 
-		// Select book-a so the importableCount reflects the selection.
-		const bookACheckbox = target.querySelector('input[aria-label="Select directory book-a"]') as HTMLInputElement;
-		bookACheckbox.checked = true;
-		bookACheckbox.dispatchEvent(new Event('change', { bubbles: true }));
-		await vi.advanceTimersByTimeAsync(0);
-
+		// No row is selected: the Check ASINs action is the whole flow, so
+		// the confirmed rows must be offered for import anyway.
 		const box = asinCheckbox();
 		box.checked = true;
 		box.dispatchEvent(new Event('change', { bubbles: true }));
@@ -1321,13 +1317,11 @@ describe('import ASIN pre-import catalog check', () => {
 		postMock.mockResolvedValue({});
 		await mountPage();
 
-		// Select dup-a and dup-b so the importableCount reflects the selection.
+		// Select only dup-a: the check covers the whole filtered listing, so
+		// the import must still carry every path the check confirmed.
 		const dupACheckbox = target.querySelector('input[aria-label="Select directory dup-a"]') as HTMLInputElement;
 		dupACheckbox.checked = true;
 		dupACheckbox.dispatchEvent(new Event('change', { bubbles: true }));
-		const dupBCheckbox = target.querySelector('input[aria-label="Select directory dup-b"]') as HTMLInputElement;
-		dupBCheckbox.checked = true;
-		dupBCheckbox.dispatchEvent(new Event('change', { bubbles: true }));
 		await vi.advanceTimersByTimeAsync(0);
 
 		const box = asinCheckbox();
@@ -1370,6 +1364,86 @@ describe('import ASIN pre-import catalog check', () => {
 		expect(body).toEqual({
 			books: [{ src_path: '/in/dup-a' }, { src_path: '/in/dup-b' }]
 		});
+	});
+
+	it('leaves in-queue sources out of the check and the import', async () => {
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), indexing_enabled: true };
+			if (path.startsWith('/directories')) {
+				return {
+					path: '/in',
+					entries: [
+						{
+							name: 'queued',
+							type: 'dir',
+							path: '/in/queued',
+							in_queue: true,
+							size: 0,
+							mod_time: '2026-01-02T03:04:05Z',
+							evidence: { asin: { status: 'present', value: 'B0QUEUED1' }, title: 'Queued' }
+						},
+						{
+							name: 'fresh',
+							type: 'dir',
+							path: '/in/fresh',
+							size: 0,
+							mod_time: '2026-01-02T03:04:05Z',
+							evidence: { asin: { status: 'present', value: 'B0FRESH01' }, title: 'Fresh' }
+						}
+					],
+					index: {
+						root: '/in',
+						entries: 2,
+						last_run_at: '2026-11-10T12:00:00Z',
+						status: 'done',
+						detail: '',
+						generation: 7
+					}
+				};
+			}
+			if (path.startsWith('/search/by-asin/')) {
+				return { id: '1', title: 'Fresh Found', description: null, subtitle: null, disambiguation: null, images: [], people: [], releases: [], series: [], external: [], genres: [], tags: [] };
+			}
+			return {};
+		});
+		postMock.mockResolvedValue({});
+		await mountPage();
+
+		const box = asinCheckbox();
+		box.checked = true;
+		box.dispatchEvent(new Event('change', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+
+		const btn = checkAsinsButton();
+		btn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		// The queued source is already in the pipeline: the check covers
+		// only the fresh one, so its counts match what the import sends.
+		expect(dialogText()).toContain('Check 1 ASIN');
+
+		const checkBtn = [...target.querySelectorAll('button')].find(
+			(b) => b.textContent?.trim() === 'Check 1'
+		);
+		checkBtn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(0);
+
+		const lookupCalls = getMock.mock.calls.filter((c) =>
+			typeof c[0] === 'string' && c[0].startsWith('/search/by-asin/')
+		);
+		expect(lookupCalls.map((c) => c[0])).toEqual(['/search/by-asin/B0FRESH01']);
+
+		const importBtn = [...target.querySelectorAll('button')].find(
+			(b) => b.textContent?.trim() === 'Import 1 existing'
+		);
+		expect(importBtn).toBeTruthy();
+		importBtn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		const postCalls = postMock.mock.calls.filter((c) => c[0] === '/books');
+		expect(postCalls.length).toBe(1);
+		expect(postCalls[0][1]).toEqual({ books: [{ src_path: '/in/fresh' }] });
 	});
 });
 
