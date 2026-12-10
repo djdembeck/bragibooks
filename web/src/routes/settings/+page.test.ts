@@ -799,6 +799,17 @@ describe('settings save result at the save bar', () => {
 		);
 	});
 
+	it('saves a valid max_concurrent above 1', async () => {
+		putMock.mockResolvedValue(settingsFixture());
+		await mountPage();
+		const input = target.querySelector<HTMLInputElement>('#max_concurrent');
+		if (!input) throw new Error('max_concurrent not rendered');
+		input.value = '2';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		await clickSave();
+		expect(putMock).toHaveBeenCalledWith('/settings', expect.objectContaining({ max_concurrent: 2 }));
+	});
+
 	it('restarts the success countdown on a second save', async () => {
 		putMock.mockResolvedValue(settingsFixture());
 		await mountPage();

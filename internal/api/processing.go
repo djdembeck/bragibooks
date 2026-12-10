@@ -33,11 +33,9 @@ type ProcessingService struct {
 	workerCtx      context.Context // RunWorkers root context; nil until RunWorkers starts the dispatcher
 	jobs           map[string]*jobState
 	mu             sync.RWMutex
-	workerCh       chan *models.ProcessingJob
 	wg             sync.WaitGroup
-	// dispatching is the set of job IDs already handed to a worker (on
-	// workerCh or being processed), so the dispatcher never sends the same
-	// job twice. Guarded by mu.
+	// dispatching is the set of job IDs already admitted to a worker, so
+	// the dispatcher never admits the same job twice. Guarded by mu.
 	dispatching map[string]struct{}
 	// dispatchSig wakes the dispatcher (one slot coalesces bursts).
 	dispatchSig chan struct{}
@@ -63,6 +61,12 @@ type ProcessingService struct {
 	// upsert+prune and pin the enqueue serialization). Nil = the direct
 	// mutex lock below.
 	bookCoverLockFn func(bookID int64) (unlock func())
+	// dispatcherPassHook (test-only, production nil) runs after every
+	// dispatcher pump pass with the in-flight count observed at pass end,
+	// letting a test observe that the dispatcher has had a chance to admit
+	// work before asserting a negative. The dispatcher goroutine reads the
+	// field, so a test must set it before RunWorkers starts the goroutine.
+	dispatcherPassHook func(activeWorkers int)
 }
 
 // lockBookCover returns unlock, the per-book lock that pairs a capture's
@@ -155,7 +159,6 @@ func NewProcessingService(db *sql.DB, proc *audio.Processor) *ProcessingService 
 		db:             db,
 		proc:           proc,
 		jobs:           make(map[string]*jobState),
-		workerCh:       make(chan *models.ProcessingJob, 100),
 		dispatching:    make(map[string]struct{}),
 		dispatchSig:    make(chan struct{}, 1),
 		jobRunDeadline: 4 * time.Hour,
@@ -376,29 +379,40 @@ func (s *ProcessingService) ResizeWorkers(target int) {
 	s.signalDispatcher()
 }
 
-// dispatch is the worker-refill loop (finding: F7). It is the only code that
-// sends on workerCh. It runs continuously (no drain-and-stop, which would
-// re-introduce the blocking-send problem when the queue is deep), pulling
-// the oldest queued DB job that has not already been handed to a worker and
-// sending it — blocking only while a worker is busy, which is exactly the
-// case where a slot is about to free.
+// dispatch is the admission loop. It runs continuously: an initial scan
+// covers jobs queued before the pool started, and each dispatcher signal
+// (one enqueue batch, a completion, or a ResizeWorkers raise) pulls the
+// next queued DB jobs into a worker slot.
 func (s *ProcessingService) dispatch(ctx context.Context) {
 	// The initial scan covers jobs queued before RunWorkers started.
 	s.pump(ctx)
+	if s.dispatcherPassHook != nil {
+		s.mu.RLock()
+		active := s.activeWorkers
+		s.mu.RUnlock()
+		s.dispatcherPassHook(active)
+	}
 	for {
 		select {
 		case <-s.dispatchSig:
 			s.pump(ctx)
+			if s.dispatcherPassHook != nil {
+				s.mu.RLock()
+				active := s.activeWorkers
+				s.mu.RUnlock()
+				s.dispatcherPassHook(active)
+			}
 		case <-ctx.Done():
 			return
 		}
 	}
 }
 
-// pump is the demand-driven admission point. It dispatches a job only while
-// activeWorkers < workers; each dispatched job gets its own goroutine that runs
-// processJob and decrements activeWorkers on completion. The blocking workerCh
-// send and the persistent-worker loop are gone.
+// pump is the demand-driven admission point: it pulls queued DB jobs into
+// a worker slot only while activeWorkers < workers. Each dispatched job gets
+// its own goroutine that runs processJob and decrements activeWorkers on
+// completion; the blocking channel send and the persistent-worker loop are
+// gone, so nothing waits on a worker before a slot exists.
 func (s *ProcessingService) pump(ctx context.Context) {
 	for {
 		select {
@@ -418,12 +432,13 @@ func (s *ProcessingService) pump(ctx context.Context) {
 		if job == nil {
 			return
 		}
-		// Atomic admission: the final target check, the dispatching insertion,
-		// and the activeWorkers increment all happen under one lock, so a
-		// ResizeWorkers lowering the target during the query above cannot
-		// admit a job past the new limit.
+		// Atomic admission: the final target check, a cancellation recheck,
+		// the dispatching insertion, and the activeWorkers increment all
+		// happen under one lock, so a ResizeWorkers lowering the target or a
+		// shutdown during the query above cannot admit a job past the new
+		// limit or dispatch work onto a done context.
 		s.mu.Lock()
-		if s.activeWorkers >= s.workers {
+		if s.activeWorkers >= s.workers || ctx.Err() != nil {
 			s.mu.Unlock()
 			return
 		}
@@ -501,21 +516,6 @@ func (s *ProcessingService) nextQueuedJob() *models.ProcessingJob {
 		return nil
 	}
 	return nil
-}
-
-// markDispatched records that jobID has been handed to a worker.
-func (s *ProcessingService) markDispatched(id string) {
-	s.mu.Lock()
-	s.dispatching[id] = struct{}{}
-	s.mu.Unlock()
-}
-
-// markUndispatched removes jobID from the in-flight set so the dispatcher
-// may hand it to a worker again.
-func (s *ProcessingService) markUndispatched(id string) {
-	s.mu.Lock()
-	delete(s.dispatching, id)
-	s.mu.Unlock()
 }
 
 // errActiveJobForBook is returned when the book already has a queued or
@@ -1058,11 +1058,11 @@ func (s *ProcessingService) QueueJob(ctx context.Context, bookID int64, srcPaths
 	// captured above on the job for the cancel-restore path.)
 	//
 	// Enqueue is NON-blocking (finding: F7): the DB queue is the backlog.
-	// The dispatcher (started by RunWorkers) is the sole producer of
-	// workerCh — it pulls 'queued' rows in queue_seq order as slots free,
-	// so a 1000-book bulk action returns job IDs immediately instead of
-	// blocking the HTTP request until workers drain. Signalling is
-	// non-blocking (one slot coalesces a burst of enqueues).
+	// The dispatcher (started by RunWorkers) admits 'queued' rows in
+	// queue_seq order as worker slots free, so a 1000-book bulk action
+	// returns job IDs immediately instead of blocking the HTTP request
+	// until workers drain. Signalling is non-blocking (one slot coalesces a
+	// burst of enqueues).
 	s.signalDispatcher()
 	return id, nil
 }
@@ -1666,9 +1666,15 @@ func (s *ProcessingService) CancelJob(jobID string) (sql.NullInt64, error) {
 			s.restoreBookOnCancel(bookID.Int64, pre)
 		}
 		// Close any open progress stream; the worker's skip path finalizes
-		// idempotently via sync.Once.
+		// idempotently via sync.Once. The job is now terminal and the
+		// dispatcher will never select it again, so drop its in-memory state
+		// instead of leaking the map entry until restart. A worker that
+		// already claimed the job finds its context cancelled and finalizes
+		// again (idempotent via sync.Once), so the release is safe either
+		// way.
 		if state != nil {
 			state.finalize(cancelledProgressMsg, nil)
+			s.forgetJob(jobID)
 		}
 	} else if status == jobStatusRunning && state == nil {
 		// Running job with no in-memory state (the process restarted while
@@ -4105,8 +4111,22 @@ func (h *Handler) StreamJob(w http.ResponseWriter, r *http.Request) {
 	// Get the in-memory job state and stream progress
 	state := h.svc.ProcessingSvc.GetJob(jobID)
 	if state == nil {
-		// No in-memory state; stream DB state (including any output a
-		// terminal-but-not-yet-polled row already has).
+		// No in-memory state; the job is not running, so its terminal result
+		// is whatever the DB holds. Re-read it rather than reusing the
+		// status scanned at the top of this handler: a queued job can be
+		// cancelled between the two reads (and CancelJob drops the job state
+		// once it is terminal), so the scan may still show a non-terminal
+		// status the job has since outgrown. Streaming that stale status
+		// would send a reconnecting client the pre-cancel "queued" instead of
+		// the terminal "cancelled" the cancel wrote. The re-read closes the
+		// race: it is ordered after the cancel's DB write, so the terminal
+		// result is the one the stream sees.
+		var latestStatus string
+		if err := h.svc.DB.QueryRow(
+			"SELECT status FROM processing_jobs WHERE id = ?", jobID,
+		).Scan(&latestStatus); err == nil {
+			status = latestStatus
+		}
 		initial := map[string]string{"status": status}
 		if output != "" {
 			initial["output"] = output

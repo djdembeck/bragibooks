@@ -1561,7 +1561,7 @@
 						aria-invalid={!!fieldErrors.max_concurrent}
 						aria-describedby={maxConcurrentDescId}
 					/>
-					<p id="max_concurrent_desc" class="settings-help">How many books are merged at the same time. Set 1 to process one book at a time; raise it to process several together. This is separate from the per-book CPU threads above.</p>
+					<p id="max_concurrent_desc" class="settings-help">How many books are merged at the same time. Set 1 to process one book at a time; raise it to process several together. This is separate from the per-book CPU threads above. <code>PROCESSING_MAX_CONCURRENT</code> overrides the saved value after restart.</p>
 					{#if fieldErrors.max_concurrent}
 						<p id="max_concurrent_desc_err" class="settings-field-error" role="alert">{fieldErrors.max_concurrent}</p>
 					{/if}

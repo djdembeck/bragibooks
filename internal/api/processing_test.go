@@ -4698,35 +4698,95 @@ func TestProcessJobFileModeWarningInOutput(t *testing.T) {
 	}
 }
 
-// TestResizeWorkersEnforcesLimitUnderBacklog proves that ResizeWorkers actually
-// reduces concurrency under a backlog: jobs already running finish, but no NEW
-// job starts beyond the lowered target. This is the runtime-hook contract that
-// the Settings save depends on.
+// waitStartedCount blocks until the test hook has acknowledged `n` job
+// starts, or fails after 5s. Every assertion in the resize test waits on a
+// start acknowledgement instead of a fixed sleep.
+func waitStartedCount(t *testing.T, started chan string, n int) {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for range n {
+		select {
+		case <-started:
+		case <-deadline:
+			t.Fatalf("timed out waiting for %d started jobs", n)
+		}
+	}
+}
+
+// TestResizeWorkersEnforcesLimitUnderBacklog proves that ResizeWorkers lowering
+// the target stops new admissions under a backlog: jobs already running finish,
+// but no NEW job starts beyond the lowered target. This is the runtime-hook
+// contract that the Settings save depends on.
 func TestResizeWorkersEnforcesLimitUnderBacklog(t *testing.T) {
 	h, svc := newTestJobsHandler(t)
 
-	// Record job starts and block jobs on a test-controlled channel so they
-	// stay in flight.
+	// Every job start is acknowledged on a buffered channel. The test
+	// registers each job's release channel as the job starts, then releases
+	// one job at a time so exactly one completion wakes the dispatcher while
+	// the rest stay in flight. Cleanup releases every job so a failed
+	// assertion cannot leave workers blocked.
+	const totalJobs = 4
+	startedCh := make(chan string, totalJobs)
 	var startedMu sync.Mutex
-	var started []string
-	release := make(chan struct{})
+	started := []string{}
+	releaseFor := map[string]chan struct{}{}
 	svc.runJobHook = func(_ context.Context, jobID string, jf audio.JobFile, opts audio.JobRunOptions) (*audio.JobRunResult, error) {
+		// Register the job BEFORE acknowledging the start. If the
+		// acknowledgement went out first, the test could receive it and
+		// snapshot started before this job was appended — leaving an
+		// already-started job missing from the snapshot (and started[0]
+		// panicking in the earliest-start case). Under one critical section
+		// the append and the release-channel registration are both visible
+		// by the time the acknowledgement is sent.
 		startedMu.Lock()
 		started = append(started, jobID)
+		ch := make(chan struct{})
+		releaseFor[jobID] = ch
 		startedMu.Unlock()
-		<-release // block until released
+		startedCh <- jobID
+		<-ch
 		return &audio.JobRunResult{PrimaryOutput: jf.OutputRoot + "/fake.m4b"}, nil
 	}
-
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	// Registered after the cancel defer, so this cleanup runs FIRST (LIFO):
+	// releasing the channels unblocks the in-flight workers while the
+	// dispatcher context is still live. The select guards against a double
+	// close if a test already released them.
+	t.Cleanup(func() {
+		startedMu.Lock()
+		defer startedMu.Unlock()
+		for _, ch := range releaseFor {
+			select {
+			case <-ch:
+			default:
+				close(ch)
+			}
+		}
+	})
+
+	// The dispatcher pass hook reports the in-flight count observed at the
+	// end of each pump pass. It is installed BEFORE RunWorkers starts the
+	// dispatcher goroutine, so the goroutine's read is race-free. The test
+	// waits for a pass that observed the count at 2 — the completion's
+	// wake — before asserting the shrink gate admitted nothing.
+	passed := make(chan struct{}, 4)
+	svc.dispatcherPassHook = func(active int) {
+		if active == 2 {
+			select {
+			case passed <- struct{}{}:
+			default:
+			}
+		}
+	}
 
 	// Start with target=1.
 	svc.RunWorkers(ctx, 1)
 
-	// Seed books and snapshots, then queue several jobs.
+	// Seed books and snapshots, then queue the backlog.
 	var ids []string
-	for i := range 3 {
+	for i := range totalJobs {
 		bookID := int64(i + 1)
 		if _, err := h.svc.DB.Exec(`INSERT INTO books (id, title) VALUES (?, ?)`, bookID, "Test Book"); err != nil {
 			t.Fatalf("seed book %d: %v", bookID, err)
@@ -4739,61 +4799,64 @@ func TestResizeWorkersEnforcesLimitUnderBacklog(t *testing.T) {
 		ids = append(ids, id)
 	}
 
-	// Wait for the first job to start (hook blocks, so it stays in flight).
-	time.Sleep(50 * time.Millisecond)
-	svc.mu.RLock()
-	active := svc.activeWorkers
-	target := svc.workers
-	svc.mu.RUnlock()
-	if active != 1 {
-		t.Fatalf("activeWorkers = %d, want 1 (only one job admitted at target=1)", active)
-	}
-	if target != 1 {
-		t.Fatalf("workers target = %d, want 1", target)
-	}
+	// (b) Wait for exactly 1 job acknowledged as started.
+	waitStartedCount(t, startedCh, 1)
 
-	// Resize to 3: the dispatcher should admit two more.
+	// (c) Raise the target to 3: exactly 3 jobs start; 1 stays queued.
 	svc.ResizeWorkers(3)
-	time.Sleep(50 * time.Millisecond)
-	svc.mu.RLock()
-	active = svc.activeWorkers
-	target = svc.workers
-	svc.mu.RUnlock()
-	if target != 3 {
-		t.Fatalf("workers target after resize = %d, want 3", target)
-	}
-	if active < 2 {
-		t.Fatalf("activeWorkers after resize to 3 = %d, want at least 2 (up to 3 admitted)", active)
-	}
+	waitStartedCount(t, startedCh, 2)
 
-	// Resize back to 1: no NEW job should start; in-flight jobs finish.
-	// Record the started set before the shrink, then verify no additional
-	// jobs start after the shrink while the pool is still above the target.
+	// (d) Record the started set, shrink to 1, and release ONE in-flight
+	// job. Its completion wakes the dispatcher, which must admit nothing:
+	// 2 jobs stay active above the target of 1.
 	startedMu.Lock()
 	startedBefore := append([]string(nil), started...)
+	firstID := started[0]
+	firstCh := releaseFor[firstID]
 	startedMu.Unlock()
 
 	svc.ResizeWorkers(1)
-	time.Sleep(100 * time.Millisecond) // give the dispatcher time to try admitting more
-	svc.mu.RLock()
-	target = svc.workers
-	svc.mu.RUnlock()
-	if target != 1 {
-		t.Fatalf("workers target after shrink = %d, want 1", target)
+	close(firstCh)
+	waitJobStatus(t, h.svc.DB, firstID, "done")
+
+	// The completion path decrements activeWorkers and wakes the dispatcher,
+	// but observing the count drop to 2 does not prove the dispatcher has
+	// yet attempted another admission. A broken shrink gate could admit the
+	// fourth queued job just after the assertion below snapshots the started
+	// set, and the test would pass without detecting it. The dispatcher
+	// pass hook closes that window: it reports the in-flight count observed
+	// at the end of each pump pass, so the test waits for a pass that ran
+	// with the count already at 2 — the completion's wake — before asserting
+	// the started set did not grow.
+	select {
+	case <-passed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for dispatcher pass with 2 active workers")
 	}
 
-	// Verify no NEW job started after the shrink.
+	// The dispatcher has now woken on the completion signal and tried to
+	// admit the next queued job. A broken gate admits it, so assert the
+	// started set did not grow past the pre-shrink set.
 	startedMu.Lock()
-	startedAfter := append([]string(nil), started...)
+	grew := len(started) > len(startedBefore)
 	startedMu.Unlock()
-	if len(startedAfter) != len(startedBefore) {
-		t.Fatalf("shrink admitted new job: started went from %d to %d (new: %v)",
-			len(startedBefore), len(startedAfter), startedAfter[len(startedBefore):])
+	if grew {
+		t.Fatalf("shrink admitted a new job after target lowered to 1: started %v", started)
 	}
 
-	// Release all jobs so they can finish.
-	close(release)
-	for _, id := range ids {
+	// Release the remaining in-flight jobs so they can finish.
+	startedMu.Lock()
+	for _, id := range started {
+		if id == firstID {
+			continue
+		}
+		close(releaseFor[id])
+	}
+	startedMu.Unlock()
+	for _, id := range started {
+		if id == firstID {
+			continue
+		}
 		waitJobStatus(t, h.svc.DB, id, "done")
 	}
 }

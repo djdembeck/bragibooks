@@ -503,6 +503,46 @@ func TestMigrateSettings(t *testing.T) {
 	}
 }
 
+// --- TestMigrateSettingsCarriesNonDefaultMaxConcurrent ---
+
+// The migration must not flatten a non-default concurrency: the settings row
+// in the new DB already carries max_concurrent = 4, and migrateSettings must
+// carry it through instead of resetting it to the DEFAULT 1.
+func TestMigrateSettingsCarriesNonDefaultMaxConcurrent(t *testing.T) {
+	legacy := newLegacyDB(t)
+	t.Cleanup(func() { legacy.Close() })
+
+	newDB := newEmptyDB(t)
+	t.Cleanup(func() { newDB.Close() })
+	if err := setupNewSchema(newDB); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := legacy.Exec(`INSERT INTO importer_setting (id, input_directory, output_directory,
+		completed_directory, num_cpus, output_scheme)
+		VALUES (1, '/tmp/input', '/tmp/output', '/tmp/done', 4, '{author}/{title}')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed the new-schema row with a non-default concurrency.
+	if _, err := newDB.Exec(`INSERT INTO settings (id, max_concurrent) VALUES (1, 4)`); err != nil {
+		t.Fatal(err)
+	}
+
+	err = migrateSettings(legacy, newDB, "")
+	if err != nil {
+		t.Fatalf("migrateSettings error: %v", err)
+	}
+
+	var maxConcurrent int
+	if err := newDB.QueryRow("SELECT max_concurrent FROM settings WHERE id = 1").Scan(&maxConcurrent); err != nil {
+		t.Fatal(err)
+	}
+	if maxConcurrent != 4 {
+		t.Errorf("max_concurrent = %d, want 4 (carry-through, not the DEFAULT 1)", maxConcurrent)
+	}
+}
+
 // --- TestMigrateSettingsNoRows ---
 
 func TestMigrateSettingsNoRows(t *testing.T) {
