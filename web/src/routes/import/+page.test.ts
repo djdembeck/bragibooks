@@ -1446,9 +1446,12 @@ describe('import ASIN pre-import catalog check', () => {
 		expect(postCalls[0][1]).toEqual({ books: [{ src_path: '/in/fresh' }] });
 	});
 
-	it('drops a confirmed row that a re-list marks in queue before import', async () => {
+	it.each([
+		['in queue', { in_queue: true }],
+		['completed', { completed: true }]
+	])('drops a confirmed row that a re-list marks %s before import', async (_label, flag) => {
 		// The initial listing is importable; the background refresh then
-		// reports book-a in queue while the dialog is open.
+		// reports book-a ineligible while the dialog is open.
 		let relisted = false;
 		function listing() {
 			return {
@@ -1458,7 +1461,7 @@ describe('import ASIN pre-import catalog check', () => {
 						name: 'book-a',
 						type: 'dir',
 						path: '/in/book-a',
-						...(relisted ? { in_queue: true } : {}),
+						...(relisted ? flag : {}),
 						size: 0,
 						mod_time: '2026-01-02T03:04:05Z',
 						evidence: { asin: { status: 'present', value: 'B0AAAA0001' }, title: 'Book A' }
@@ -1516,7 +1519,7 @@ describe('import ASIN pre-import catalog check', () => {
 			)
 		).toBeTruthy();
 
-		// The refresh poll lands: the re-list now reports book-a in queue.
+		// The refresh poll lands: the re-list now reports book-a ineligible.
 		relisted = true;
 		await vi.advanceTimersByTimeAsync(2000);
 		await vi.advanceTimersByTimeAsync(0);

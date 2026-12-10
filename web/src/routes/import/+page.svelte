@@ -716,11 +716,13 @@
 			? checkResult.rows
 					.filter((r) => r.state === 'exists')
 					.flatMap((r) => r.srcPaths)
-					// A background re-list can mark a source in queue AFTER the
-					// check confirmed it (a book reached pending/matched since
-					// the row was captured). Importing it then would file a
-					// second queue item, so the fresher listing evidence wins.
-					.filter((p) => !inQueuePaths.has(p))
+					// A background re-list can make a source ineligible AFTER
+					// the check confirmed it: in queue (a book reached
+					// pending/matched) or completed (the filter is off). The
+					// fresher listing evidence wins, mirroring
+					// selectedSourcePaths(), so a stale or duplicate queue
+					// item is never filed.
+					.filter((p) => (showCompleted || !completedPaths.has(p)) && !inQueuePaths.has(p))
 			: []
 	);
 	const importableCount = $derived(importablePaths.length);
