@@ -175,6 +175,24 @@ describe('cleanAdbError outage scope', () => {
 					'API 502: audiobookdb search: audiobookdb 502: rate limit exceeded',
 				expectOutage: true,
 				expectRateLimited: false
+			},
+			{
+				// A framed upstream 4xx (a 400 rejecting a search) is a request
+				// rejection, NOT an outage: the service responded. The detail
+				// stays visible and no outage copy or Settings link appears.
+				name: 'framed upstream 400 is a request rejection, not an outage',
+				input:
+					'API 502: {"error":"audiobookdb search: audiobookdb 400: invalid status filter"}',
+				expectOutage: false,
+				expectRateLimited: false
+			},
+			{
+				// Same for a 422 validation failure wrapped in the proxy frame.
+				name: 'framed upstream 422 is a request rejection, not an outage',
+				input:
+					'API 502: {"error":"audiobookdb get book: audiobookdb 422: unprocessable entity"}',
+				expectOutage: false,
+				expectRateLimited: false
 			}
 		];
 		for (const testCase of cases) {

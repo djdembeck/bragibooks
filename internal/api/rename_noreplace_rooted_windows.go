@@ -98,6 +98,14 @@ func renameNoReplaceRootedPlatform(root *os.Root, srcName, dstName string) error
 
 // rootedWindowsPathNames splits a root-relative name into its parent
 // directory name and final component (both slash-normalized).
+//
+// filepath.Dir cleans its result back to the platform's native separators
+// (backslashes on Windows) even though name was converted to slashes first,
+// so the parent is re-normalized to slashes before it is returned: the
+// caller (rootedWindowsDir) splits the parent on "/" to walk the components
+// one at a time, and an un-normalized multi-component parent would be passed
+// to ONE NtCreateFile call as a single component, skipping the
+// component-by-component handle walk the code relies on.
 func rootedWindowsPathNames(name string) (string, string, error) {
 	name = filepath.ToSlash(name)
 	if name == "." {
@@ -107,7 +115,7 @@ func rootedWindowsPathNames(name string) (string, string, error) {
 	if parent == "." {
 		return "", filepath.Base(name), nil
 	}
-	return parent, filepath.Base(name), nil
+	return filepath.ToSlash(parent), filepath.Base(name), nil
 }
 
 // rootedWindowsDir opens the parent directory of a root-relative name

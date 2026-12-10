@@ -1212,11 +1212,16 @@ func (h *Handler) freezePinnedMetadata(snap *config.Config) error {
 			// instead of guessing.
 			return fmt.Errorf("cannot save while a metadata write pin is set: the stored selection is unreadable (settings row query failed); resolve the failure, then retry")
 		}
-		if !rowExists && (fieldsCorrupt || chaptersCorrupt) {
+		if !rowExists && (fieldsCorrupt || chaptersCorrupt || upstreamCorrupt || extraCorrupt) {
 			// The file manages a pinned key with a value the loader will
 			// not honor, and there is no durable row to fall back to: a
 			// first save would persist the pin (or default-overwrite the
-			// file's intent). Abort before any store write.
+			// file's intent). Abort before any store write. This covers
+			// the upstream-only and extra-atoms pins too (F-35): a
+			// malformed upstream-only pin with no stored row was not
+			// aborted before, so the pin was persisted on the first
+			// full-row save, silently changing the preference after the
+			// pin was removed.
 			return fmt.Errorf("cannot save while a metadata write pin is set: the stored selection is unreadable (malformed config value and no stored row); resolve the config, then retry")
 		}
 	}

@@ -4697,3 +4697,115 @@ func TestProcessJobFileModeWarningInOutput(t *testing.T) {
 		t.Errorf("job output lacks the single-input diagnosis:\n%s", output)
 	}
 }
+
+// TestProcessJobMediaGateShutdownFailsWorker pins R-02: a confirmed
+// existing-media action (replace/retire) takes the exclusive media action
+// gate through BeginMediaAction. When the acquisition is CANCELLED by
+// shutdown, the gate is NOT held and the worker must fail the job
+// (failWorkerJob) instead of proceeding under the false assumption the
+// gate is held — a replacement that runs without exclusive media-tree
+// ownership during shutdown is the shutdown-window gap (F-37). The test
+// cancels the worker's shutdown context BEFORE the job starts, drives
+// processJob with the gate held by an independent acquisition, and
+// asserts the job lands in 'error' with the gate-cancellation message and
+// NEVER reaches the engine (the runJobHook would have fired).
+func TestProcessJobMediaGateShutdownFailsWorker(t *testing.T) {
+	h, svc := newTestJobsHandler(t)
+	svc.runJobHook = func(context.Context, string, audio.JobFile, audio.JobRunOptions) (*audio.JobRunResult, error) {
+		t.Error("the engine ran despite the cancelled media action gate")
+		return &audio.JobRunResult{}, nil
+	}
+
+	cm := config.NewConfigManager()
+	cfg := cm.Config()
+	cfg.Directories.OutputIndexingEnabled = true
+	cm.Store(cfg)
+	h.svc.Config = cm
+
+	indexSvc := NewOutputIndexService(h.svc.DB, cm, "")
+	svc.setOutputIndexService(indexSvc)
+
+	// Seed a book + snapshot, then a job row carrying an upgrade action
+	// with a Replace candidate: the confirmed existing-media branch that
+	// takes BeginMediaAction.
+	if _, err := h.svc.DB.Exec(
+		"INSERT INTO books (id, title, status) VALUES (1, 'Gate Book', 'matched')",
+	); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+	seedSnapshot(t, h.svc.DB, 1)
+	srcDir := t.TempDir()
+	src := filepath.Join(srcDir, "a.m4b")
+	if err := os.WriteFile(src, []byte("x"), 0o644); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	outRoot := t.TempDir()
+	args := jobArgs{
+		SrcPaths:     []string{src},
+		OutputDir:    outRoot,
+		OutputScheme: "{title}",
+		Snapshot: &snapshotJSON{
+			Version: snapshotVersionCurrent,
+			Snapshot: BookSnapshot{
+				Title:     "Gate Book",
+				Authors:   []string{"Author"},
+				Narrators: []string{"Narrator"},
+			},
+		},
+		Upgrade: &upgradeJobAction{
+			DestinationPath: filepath.Join(outRoot, "Gate Book.m4b"),
+			Replace: &candidateIdentity{
+				ID:       "cand-1",
+				Path:     filepath.Join(outRoot, "Gate Book.m4b"),
+				Root:     outRoot,
+				Exact:    true,
+				Identity: OutputFileIdentity{},
+			},
+		},
+	}
+	argsJSON, err := json.Marshal(args)
+	if err != nil {
+		t.Fatalf("marshal job args: %v", err)
+	}
+	job := &models.ProcessingJob{
+		ID:           "gate-shutdown-job",
+		BookID:       sql.NullInt64{Int64: 1, Valid: true},
+		M4bMergeArgs: string(argsJSON),
+		Action:       "merge",
+		Status:       "queued",
+	}
+	if _, err := h.svc.DB.Exec(
+		`INSERT INTO processing_jobs (id, book_id, m4b_merge_args, action, status)
+		 VALUES (?, 1, ?, 'merge', 'queued')`,
+		job.ID, job.M4bMergeArgs,
+	); err != nil {
+		t.Fatalf("seed job: %v", err)
+	}
+
+	// The worker's shutdown context is already cancelled: the gate
+	// acquisition observes ctx.Err() != nil at entry and returns
+	// (nil, false) — the R-02 / F-37 contract. (The mid-wait cancellation
+	// branch of acquireMediaActionGate is exercised by the same contract;
+	// driving it deterministically would need an acquisition-start hook
+	// the service does not expose, so the entry check is the branch this
+	// test pins.) The gate observes the service's OWN shutdownCtx (set by
+	// Run in production), so the test injects the cancelled context there
+	// directly rather than starting the scanner worker.
+	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
+	shutdownCancel()
+	indexSvc.shutdownCtx = shutdownCtx
+
+	svc.processJob(shutdownCtx, job)
+
+	var status, errMsg string
+	if err := h.svc.DB.QueryRow("SELECT status, COALESCE(error, '') FROM processing_jobs WHERE id = ?", job.ID).
+		Scan(&status, &errMsg); err != nil {
+		t.Fatalf("query job: %v", err)
+	}
+	if status != jobStatusError {
+		t.Fatalf("job status = %q; want error (the cancelled gate must fail the worker)", status)
+	}
+	if !strings.Contains(errMsg, "cannot begin the confirmed media action") {
+		t.Errorf("job error = %q; want the cancelled-gate message", errMsg)
+	}
+}

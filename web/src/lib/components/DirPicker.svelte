@@ -32,9 +32,23 @@
 
 	function normalizePath(p: string): string {
 		let path = p.trim();
+		// A bare drive-relative token ("C:" with no separator) is NOT an
+		// absolute path: it stays relative, exactly as the old code did
+		// (the old absolute test required a trailing separator or slash).
+		if (/^[a-z]:$/i.test(path)) return path;
 		if (/^(?:[a-z]:[\\/]|\\\\)/i.test(path)) {
 			path = path.replaceAll('/', '\\');
-			return path.replace(/\\+$/, '') + (path === pathRoot(path) && path.endsWith('\\') ? '\\' : '');
+			// A drive root ("C:\", "C:\\", "C:/") is the ROOT itself: on
+			// Windows "C:" is drive-relative, not the root, so the trailing
+			// separator must survive. The old check compared the RAW string
+			// against pathRoot (drive + its first separator), so a repeated
+			// trailing separator ("C:\\") never matched and every separator
+			// was stripped, sending "C:" instead of "C:\". Compare the
+			// separator-stripped path against the drive letter instead.
+			const stripped = path.replace(/\\+$/, '');
+			const drive = /^[a-z]:$/i.exec(stripped);
+			if (drive) return `${drive[0].toUpperCase()}\\`;
+			return stripped;
 		}
 		if (!path.startsWith('/')) path = '/' + path;
 		return path.replace(/\/+$/, '') || '/';

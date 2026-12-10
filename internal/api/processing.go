@@ -2063,8 +2063,18 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		// that run. Residual: two concurrent REPLACE/RETIRE upgrade jobs still
 		// serialize on the gate, because the complete-coverage retirement
 		// contract requires it.
-		releaseMediaAction = indexSvc.BeginMediaAction()
-		gateHeld = true
+		//
+		// A cancelled acquisition (shutdown) reports ok=false (F-37): the
+		// replacement MUST NOT proceed without exclusive media-tree
+		// ownership — the gate is the binding that keeps a concurrent scan
+		// or retirement out of the tree this job mutates.
+		var gateOK bool
+		releaseMediaAction, gateOK = indexSvc.BeginMediaAction()
+		if !gateOK {
+			mediaGateErr = errors.New("cannot begin the confirmed media action: the output scan gate was cancelled")
+		} else {
+			gateHeld = true
+		}
 	}
 	if mediaGateErr != nil {
 		s.failWorkerJob(job, state, fmt.Errorf("confirmed existing-media action: %w", mediaGateErr), "")
@@ -2234,8 +2244,24 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		// non-regular entry) leaves the evidence without an identity, and
 		// the rollback/restart recovery then refuses to relocate the
 		// occupant — the safe direction.
-		if result.PrimaryOutputInfo != nil && result.PrimaryOutputInfo.Mode().IsRegular() {
-			identity := outputFileIdentity(result.PrimaryOutputInfo)
+		//
+		// The native FileID comes from the anchored rooted walk the engine
+		// captured (PrimaryOutputIdentity), NOT from a stat-derived key: on
+		// Windows the basic stat (Win32FileAttributeData) carries no
+		// FileIndexHigh/Low, so a stat-derived FileID would be EMPTY and a
+		// same-size same-time replacement could be mistaken for the job's
+		// output during rollback/restart recovery (F-39). The native identity
+		// is also set in symlink mode, where the published entry is a symlink
+		// the regular-file-only stat check would otherwise leave the evidence
+		// without an identity (F-45): Replace rollback can then verify and
+		// relocate the published symlink instead of stranding the old file in
+		// recovery.
+		if result.PrimaryOutputInfo != nil && result.PrimaryOutputIdentityOK {
+			identity := OutputFileIdentity{
+				Size:    result.PrimaryOutputInfo.Size(),
+				ModTime: result.PrimaryOutputInfo.ModTime().UTC().Format("2006-01-02T15:04:05.000000000Z"),
+				FileID:  audio.NativeFileIDKey(result.PrimaryOutputIdentity),
+			}
 			args.Upgrade.PublishedIdentity = &identity
 		}
 	}
@@ -2323,7 +2349,20 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		// cannot race it. The normal engine run stays ungated.
 		var releaseExceptionalGate func()
 		if !gateHeld && indexSvc != nil && indexSvc.Enabled() {
-			releaseExceptionalGate = indexSvc.BeginMediaAction()
+			// A cancelled acquisition (shutdown) reports ok=false (F-37):
+			// the relocation must not run without exclusive media-tree
+			// ownership. The job fails instead of relocating an output
+			// under a gate that was never held.
+			var gateOk bool
+			releaseExceptionalGate, gateOk = indexSvc.BeginMediaAction()
+			if !gateOk {
+				// The gate was not acquired (shutdown cancellation). Do NOT
+				// proceed with preservation/rollback under a gate that was
+				// never held — the job fails instead (R-02).
+				pathErr := fmt.Errorf("engine published %s instead of the confirmed destination %s; media action gate not acquired (shutdown)", outputFile, args.Upgrade.DestinationPath)
+				s.failWorkerJob(job, state, pathErr, result.Stderr)
+				return
+			}
 		}
 		recovery, recoveryErr := preserveProducedOutput(outputFile, args.Upgrade.OutputRecoveryPath, recoveryRoot, publishedIdentity(args.Upgrade))
 		pathErr := fmt.Errorf("engine published %s instead of the confirmed destination %s", outputFile, args.Upgrade.DestinationPath)

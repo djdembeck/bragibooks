@@ -90,6 +90,11 @@
 	// (success or failure), and a failed superseding status read recovers the
 	// refresh state instead of stranding it true. Plain (not $state).
 	let outputIndexRefreshOwned = false;
+	// Tracks whether a superseding status read SUCCEEDED after the current
+	// refresh POST was dispatched (R-05). A successful newer read owns the
+	// state and its status must not be overwritten by the older POST
+	// response. Plain (not $state): reading it must not re-run $effects.
+	let outputIndexSupersedingReadApplied = false;
 
 	const pickerTitles: Record<PathField, string> = {
 		input_dir: 'Choose input directory',
@@ -378,6 +383,11 @@
 			// clear outputIndexRefreshing while a refresh owns it.
 			outputIndexStatus = status;
 			if (!['queued', 'running'].includes(status.status)) outputIndexRefreshing = false;
+			// R-05: mark that a superseding read succeeded so the older
+			// POST response does not overwrite this newer status.
+			if (outputIndexRefreshOwned) {
+				outputIndexSupersedingReadApplied = true;
+			}
 		} catch {
 			// A failed read leaves the last known state; when a refresh POST
 			// owns the refreshing state, recover it so the owner's response
@@ -400,17 +410,31 @@
 		// flag, and this owner's response always applies when it lands.
 		const gen = ++outputIndexRequestGen;
 		outputIndexRefreshOwned = true;
+		outputIndexSupersedingReadApplied = false;
 		try {
 			const status = await post<OutputIndexStatus>('/output-index/refresh', {});
 			outputIndexRefreshOwned = false;
-			// G3: reconcile generations — an older POST response must not
-			// overwrite a newer status the page already applied. A status
-			// read dispatched after this POST (a newer generation) owns the
-			// state; this response only applies while it is still latest.
-			if (gen === outputIndexRequestGen && status) {
-				outputIndexStatus = status;
-				if (!['queued', 'running'].includes(status.status)) outputIndexRefreshing = false;
-			} else if (!status) {
+			// G3/R-05: reconcile generations — an older POST response must
+			// not overwrite a newer status the page already APPLIED. A
+			// status read dispatched after this POST (a newer generation)
+			// that SUCCEEDED owns the state; this response only applies
+			// while no superseding read has been applied. A FAILED
+			// superseding status read (D17) recovers the refresh state but
+			// applies no status of its own, so it must not discard this
+			// response: a `queued` result is the state the POST created,
+			// and discarding it leaves the page with a terminal last
+			// status, no poller, and Refresh stuck disabled until reload.
+			// The superseding-read flag distinguishes the two: a
+			// successful newer read set it true, while a failed one left
+			// it false — so applying only when the flag is false (or the
+			// generation is still latest) never clobbers a newer applied
+			// status.
+			if (status) {
+				if (gen === outputIndexRequestGen || !outputIndexSupersedingReadApplied) {
+					outputIndexStatus = status;
+					if (!['queued', 'running'].includes(status.status)) outputIndexRefreshing = false;
+				}
+			} else {
 				outputIndexRefreshing = false;
 			}
 		} catch (error) {
@@ -712,7 +736,25 @@
 				settings.audiobookdb_api_key_set = updated.audiobookdb_api_key_set;
 				settings.audiobookdb_api_key_env_managed = updated.audiobookdb_api_key_env_managed;
 				settings.audiobookdb_api_key_status = updated.audiobookdb_api_key_status ?? null;
+				// Compare the raw identity token BEFORE assigning the new
+				// one: the one-shot _changed flag may have been consumed by
+				// another tab's PUT (this tab's unrelated save reports it
+				// false), but the identity move is still visible in the raw
+				// token. A moved credential clears the quota verdict so the
+				// old key's quota is never shown beside the new key's
+				// lookup status.
+				if (settings.audiobookdb_api_key_id !== undefined &&
+					updated.audiobookdb_api_key_id !== undefined &&
+					updated.audiobookdb_api_key_id !== settings.audiobookdb_api_key_id) {
+					resetQuotaCheck();
+				}
 				settings.audiobookdb_api_key_id = updated.audiobookdb_api_key_id;
+				// Clear the submitted draft: the next unrelated save must not
+				// resend the password (which invalidates the quota panel as
+				// if it were a key change) and must never overwrite a key
+				// another tab replaced in the meantime with this tab's old
+				// password. The server's key is the saved truth now.
+				settings.audiobookdb_api_key = undefined;
 				// An engine-binary swap in this save re-derives the
 				// invalid-profile list server-side; copy it so the repair
 				// list tracks the live engine (the PUT response carries it

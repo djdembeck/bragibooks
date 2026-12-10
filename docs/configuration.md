@@ -19,10 +19,13 @@ Bragibooks reads `config/config.yaml` and environment variables. Environment var
 | `DIRECTORIES_OUTPUT_DIR` | Destination directory for processed books | unset |
 | `DIRECTORIES_COMPLETED_DIR` | Directory for completed source files | unset |
 | `DIRECTORIES_INDEXING_ENABLED` | Forces input directory pre-indexing on at boot only for the exact value `"true"`. Any other value, such as `false`, `1`, `yes`, or `TRUE`, is ignored and the saved or YAML preference stays in effect. Use the Settings toggle to disable it. | `false` |
+| `DIRECTORIES_OUTPUT_INDEXING_ENABLED` | Forces output directory indexing on only for the exact value `"true"`. Any other value, such as `false`, `1`, `yes`, or `TRUE`, is ignored and the saved or YAML preference stays in effect. | `false` |
 | `PROCESSING_NUM_CPUS` | Number of processing workers | `1` |
 | `PROCESSING_PATH_FORMAT` | Output path format | `{author}/{title}` |
 | `PROCESSING_METADATA_FIELDS` | Comma-separated embedded-metadata fields processing may write: `title`, `subtitle`, `authors`, `narrators`, `series`, `description`, `genres`, `year`, `publisher`, `cover`. While set, this pin controls processing jobs. The Settings UI shows the selection read-only and ignores saves to it, while applying unrelated changes. The pin is not saved in durable stores and stops applying when removed. | empty (all supported fields) |
 | `PROCESSING_METADATA_CHAPTERS` | Chapter write policy: `write` or `preserve`. While set, this pin controls processing jobs. The Settings UI shows the policy read-only and ignores saves to it, while applying unrelated changes. The pin is not saved in durable stores and stops applying when removed. | `write` |
+| `PROCESSING_METADATA_UPSTREAM_ONLY` | Makes the matched AudiobookDB metadata authoritative: the finished file carries the upstream metadata and any embedded tag the upstream record does not carry is removed. `true` or `false`. The setting defaults to on. While set, this pin controls processing jobs and the per-field write selection has no effect. The Settings UI shows the setting read-only and ignores saves to it, while applying unrelated changes. The pin is not saved in durable stores and stops applying when removed. | on |
+| `PROCESSING_METADATA_EXTRA_ATOMS` | Non-core atom policy: `preserve` or `clear`. `preserve` leaves every engine-owned atom untouched. `clear` removes them all, keeping the freeform processing stamps. While set, this pin controls processing jobs. The Settings UI shows the policy read-only and ignores saves to it, while applying unrelated changes. The pin is not saved in durable stores and stops applying when removed. | `preserve` |
 | `PROCESSING_REGION` | Accepted for compatibility with older setups, with no effect | `us` |
 | `PROCESSING_LOG_LEVEL` | Processing log level | `info` |
 | `PROCESSING_FILE_MODE` | How the finished `.m4b` relates to the source: `copy`, `move`, `hardlink`, or `symlink`. Non-copy modes apply only to single native `.m4a` or `.m4b` runs. Other runs fall back to `copy` with a job-log warning. While set, the pin wins at startup over the saved or YAML preference. | `copy` |
@@ -45,6 +48,7 @@ directories:
   output_dir: /output
   completed_dir: /input/done
   indexing_enabled: false
+  # output_indexing_enabled: false            # or: true
 
 processing:
   num_cpus: 1
@@ -52,6 +56,8 @@ processing:
   region: us
   # metadata_fields: [title, authors, cover]  # omit for all supported fields
   # metadata_chapters: write                  # or: preserve
+  # metadata_upstream_only: true              # or: false; defaults to true
+  # metadata_extra_atoms: preserve            # or: clear
   # file_mode: copy                           # or: move, hardlink, symlink
   # cover_resolution: original                # or: detail, large, medium, small
 ```

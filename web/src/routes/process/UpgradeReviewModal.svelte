@@ -360,7 +360,7 @@
 						<h3 id={`upgrade-book-${book.book_id}`} class="break-words text-base font-semibold leading-6 text-[var(--text)]">{book.title}</h3>
 
 						{#if metrics}
-							{@render audioChanges(metrics)}
+							{@render audioChanges(metrics, Boolean(book.source.quality_partial || compared?.quality_partial))}
 						{/if}
 
 						<fieldset class="file-decision" class:has-alternate={exact} aria-label={`Processing choice for ${book.title}`}>
@@ -482,8 +482,11 @@
 	<DirPicker bind:open={folderOpen} startPath={folderDraft} title="Choose output folder" onselect={(path) => (folderDraft = path)} />
 {/if}
 
-{#snippet audioChanges(metrics: ReturnType<typeof comparisonMetrics>)}
+{#snippet audioChanges(metrics: ReturnType<typeof comparisonMetrics>, qualityPartial = false)}
 	<section aria-label="Audio changes" class="rounded-sm border border-[var(--border-subtle)] bg-[var(--surface)] px-3 py-3 sm:px-4">
+		{#if qualityPartial}
+			<p class="mb-2 text-xs text-[var(--state-amber)]">Some audio details are incomplete — these measurements may be partial.</p>
+		{/if}
 		<div class="audio-charts">
 			{@render metricChart(metrics.bitrate)}
 			{@render metricChart(metrics.size, true)}

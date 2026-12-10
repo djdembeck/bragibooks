@@ -57,7 +57,9 @@ export interface LookupQueue {
 	 *  The row's own admission token (the run that recorded the 429) is
 	 *  released; the paused wait keeps the row's attempt count. Returns
 	 *  false once the row's attempt limit is reached (the row stays failed
-	 *  and retryable by hand). */
+	 *  and retryable by hand), and ALSO when the admission token no longer
+	 *  holds the row's admission (a removed or superseded run): a 429 from
+	 *  a run the queue no longer owns changes nothing. */
 	pauseFor(id: number, admission: LookupAdmission, retryAfterMs?: number): boolean;
 	/** The row completed (success or a non-429 failure): release the slot
 	 *  the given admission holds and admit the next queued row. A token
@@ -81,7 +83,10 @@ export interface LookupQueue {
 	 *  the three-wide cap; the re-fetch's selectResult settles the slot when
 	 *  it completes, so no slot leaks. */
 	cancel(id: number): void;
-	/** The row no longer exists (removed, or a reload pruned it). */
+	/** The row no longer exists (removed, or a reload pruned it). Its
+	 *  slot, paused wait, waiting entry, and start callback are dropped
+	 *  and the freed slot admits the next queued row (like `cancel`, the
+	 *  row is simply gone: a later `settle` or `requeue` is a no-op). */
 	forget(id: number): void;
 	/** How many lookups may run right now. */
 	inFlight(): number;
@@ -162,30 +167,36 @@ export function createLookupQueue(
 	/** Admit queued (and cooldown-expired) rows while a slot is free. An
 	 *  admitted row's registered start callback runs (the page's lookup
 	 *  for that row); the entry is consumed so a later settle or requeue
-	 *  never fires it twice. */
+	 *  never fires it twice. PAUSED 429 retries are served BEFORE waiting
+	 *  rows on every open drain: a fresh direct admission must not jump
+	 *  ahead of a row already waiting for its retry, and a drain that runs
+	 *  after the deadline passes (track() took the last free slot before
+	 *  the timer callback) must still admit the paused row. */
 	function drain() {
-		if (cooldownUntil !== null) {
+		if (cooldownUntil !== null && now() < cooldownUntil) {
 			// A 429 pauses ALL admission until the shared cooldown
 			// expires. Admitting a waiting row here would keep the
 			// upstream burst going through the window the 429 opened.
-			if (now() < cooldownUntil) {
-				// A real timer can fire just before the clock reaches its
-				// deadline. Reschedule for the remaining window instead of
-				// returning with no wake-up, which would strand every
-				// paused row.
-				const remaining = Math.max(1, Math.ceil(cooldownUntil - now()));
-				void sleep(remaining).then(() => drain());
-				return;
-			}
-			cooldownUntil = null;
-			while (paused.length > 0 && inFlight.size < concurrency) {
-				const id = paused.shift()!;
-				const admission = Symbol(id);
-				inFlight.set(admission, id);
-				const start = starts.get(id);
-				starts.delete(id);
-				start?.(admission);
-			}
+			// A real timer can fire just before the clock reaches its
+			// deadline. Reschedule for the remaining window instead of
+			// returning with no wake-up, which would strand every
+			// paused row.
+			const remaining = Math.max(1, Math.ceil(cooldownUntil - now()));
+			void sleep(remaining).then(() => drain());
+			return;
+		}
+		// The deadline passed (or never ran): admission is open. Clear the
+		// marker first — the paused loop below must not re-enter the
+		// cooldown branch — then serve the paused retries, then the rows
+		// that are only waiting for a slot.
+		cooldownUntil = null;
+		while (paused.length > 0 && inFlight.size < concurrency) {
+			const id = paused.shift()!;
+			const admission = Symbol(id);
+			inFlight.set(admission, id);
+			const start = starts.get(id);
+			starts.delete(id);
+			start?.(admission);
 		}
 		while (waiting.length > 0 && inFlight.size < concurrency) {
 			const id = waiting.shift()!;
@@ -216,13 +227,19 @@ export function createLookupQueue(
 				waiting.push(id);
 				return null;
 			}
-			if (inFlight.size < concurrency) {
-				const admission = Symbol(id);
-				inFlight.set(admission, id);
-				return admission;
+			// A direct admission must not jump ahead of the paused 429
+			// retries: while any row waits in the paused queue, the new
+			// row waits too, and the next open drain serves the retries
+			// first. (Without this, a track() landing after the deadline
+			// passed but before the timer callback would take the free
+			// slot and the paused retry would never be admitted.)
+			if (paused.length > 0 || inFlight.size >= concurrency) {
+				waiting.push(id);
+				return null;
 			}
-			waiting.push(id);
-			return null;
+			const admission = Symbol(id);
+			inFlight.set(admission, id);
+			return admission;
 		},
 		onAdmit(id: number, start: (admission: LookupAdmission) => void): void {
 			// The callback belongs to the CURRENT queued entry only: a
@@ -231,6 +248,24 @@ export function createLookupQueue(
 			starts.set(id, start);
 		},
 		pauseFor(id: number, admission: LookupAdmission, retryAfterMs?: number): boolean {
+			// OWNERSHIP first: the 429 must come from the run the admission
+			// token holds. A removed row's forget() releases its admission
+			// without changing the row object's seq, so a 429 from its
+			// outstanding request can still pass the page's generation
+			// check; without this guard that removed row reopens the shared
+			// cooldown, enters the paused queue, and (when a newer
+			// admission holds the same id) alters the newer run's retry
+			// count. A token that no longer holds its admission changes no
+			// retry state. It still releases whatever it holds, though: if
+			// a newer admission for the same id is still in flight, that
+			// token is the one this row's slot is keyed by — a settle of
+			// the stale run's token would release nothing and the slot
+			// would leak (the row would never be admitted again).
+			if (!inFlight.has(admission) || inFlight.get(admission) !== id) {
+				releaseAdmission(admission);
+				drain();
+				return false;
+			}
 			const current = attempts.get(id) ?? 0;
 			if (current >= LOOKUP_MAX_ATTEMPTS - 1) {
 				// The attempt limit is reached: the row stays failed with
@@ -346,6 +381,12 @@ export function createLookupQueue(
 			if (wi >= 0) waiting.splice(wi, 1);
 			const pi = paused.indexOf(id);
 			if (pi >= 0) paused.splice(pi, 1);
+			// The removed row held no slot: release it and DRAIN, so a
+			// waiting row is admitted. A settle of the removed row's old
+			// admission is a no-op (its token is gone), so without this
+			// drain a row that forgot the last running admission would
+			// leave the waiting row queued indefinitely.
+			drain();
 		},
 		inFlight(): number {
 			return inFlight.size;

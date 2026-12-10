@@ -87,7 +87,7 @@ The image includes `ffmpeg` and `m4b-merge`, so you do not need a host toolchain
 
 ### Existing binary
 
-An existing `bragibooks` binary needs [`m4b-merge`](https://github.com/djdembeck/m4b-merge) version `2.3.1` or later on `PATH`. Install `ffmpeg` and `ffprobe` too, to extract covers and metadata from source files. Run the binary with your directories:
+An existing `bragibooks` binary needs [`m4b-merge`](https://github.com/djdembeck/m4b-merge) version `2.4.0` or later on `PATH`. Install `ffmpeg` and `ffprobe` too, to extract covers and metadata from source files. Run the binary with your directories:
 
 ```sh
 DIRECTORIES_INPUT_DIR=/path/to/input \

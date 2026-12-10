@@ -543,6 +543,18 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// F-07: the source-path probe is registered under the per-book cover
+	// lock below but must NOT run while that lock is held — probeSource ->
+	// attachSourceCover reacquires the same non-reentrant lockBookCover.
+	// The probe target is stored here and the extraction runs AFTER the
+	// critical section releases the lock (see below).
+	var pendingProbe *probeTarget
+	// R-06: track the waiter generation at the outer scope so error
+	// returns after registration can close the waiter (otherwise a
+	// failed replacePeople or captureSnapshotUnlocked leaves the waiter
+	// open and a later CreateBooks blocks on it indefinitely).
+	var registeredWaiterGen uint64
+
 	if len(setters) > 0 {
 		args = append(args, bookID)
 		settersStr := strings.Join(setters, ", ")
@@ -561,17 +573,29 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 		// re-probe the new source so the row gains evidence for the file
 		// it now names (finding: a stored snapshot must not be shown for
 		// a book whose src_path no longer names the file that was probed).
+		// F-07: the source-path probe must NOT run while the per-book cover
+		// lock is held. probeSource -> attachSourceCover reacquires the
+		// SAME non-reentrant lockBookCover(bookID) to publish its result,
+		// so calling it here would deadlock the PUT and every later
+		// operation on the book. The probe is REGISTERED under the lock
+		// (the waiter must exist before the lock releases so a re-add
+		// finds it), but the extraction itself runs AFTER the critical
+		// section releases the lock. The guarded publication path in
+		// attachSourceCover re-checks the row's current src_path under its
+		// own lock before publishing, so the deferred probe still publishes
+		// only when the row's source path is unchanged.
 		if req.SrcPath != nil {
 			if _, derr := h.svc.DB.Exec("DELETE FROM book_source_metadata WHERE book_id = ?", bookID); derr != nil {
 				log.Printf("update book %d: src_path rewritten — invalidate source metadata: %v", bookID, derr)
 			}
-			h.svc.registerProbeWaiter(bookID)
+			waiterGen := h.svc.registerProbeWaiter(bookID)
+			registeredWaiterGen = waiterGen
 			stalePath := resolveSymlinkedDir(*req.SrcPath)
 			probedPath := stalePath
 			if resolved, rerr := filepath.EvalSymlinks(stalePath); rerr == nil {
 				probedPath = resolved
 			}
-			h.probeSource(r.Context(), probeTarget{id: bookID, srcPath: stalePath, probedPath: probedPath}, time.Now().Add(maxSourceMetadataBatchBudget))
+			pendingProbe = &probeTarget{id: bookID, srcPath: stalePath, probedPath: probedPath, waiterGen: waiterGen}
 		}
 	}
 
@@ -584,6 +608,11 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 			// early return path the same way a hard capture failure does:
 			// invalidate the snapshot under the per-book lock (held since
 			// the writes) so the book can never run on the stale row.
+			// R-06: close the waiter registered for the source-path probe
+			// so a later CreateBooks does not block on it indefinitely.
+			if registeredWaiterGen != 0 {
+				h.svc.waitProbeDone(bookID, registeredWaiterGen)
+			}
 			if derr := h.invalidateBookSnapshotLocked(bookID); derr != nil {
 				log.Printf("update book %d: replace people failed (%v) AND invalidation failed: %v", bookID, err, derr)
 				writeError(w, http.StatusInternalServerError, fmt.Sprintf(
@@ -625,6 +654,11 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 		// snapshot waited for the whole section, so the queued copy is
 		// either the new snapshot (capture succeeded) or none at all
 		// (invalidated below) — never the pre-update one.
+		// R-06: close the waiter registered for the source-path probe
+		// so a later CreateBooks does not block on it indefinitely.
+		if registeredWaiterGen != 0 {
+			h.svc.waitProbeDone(bookID, registeredWaiterGen)
+		}
 		if derr := h.invalidateBookSnapshotLocked(bookID); derr != nil {
 			log.Printf("capture snapshot for book %d: %v — AND invalidation failed: %v", bookID, cerr, derr)
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf(
@@ -641,6 +675,17 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 	// concurrent enqueue does not wait on these reads.
 	if bookUnlock != nil {
 		bookUnlock()
+	}
+
+	// F-07: run the source-path probe AFTER the per-book cover lock is
+	// released. probeSource -> attachSourceCover reacquires the same
+	// non-reentrant lockBookCover(bookID) to publish its result; running
+	// the probe while the lock was held would deadlock the PUT. The
+	// guarded publication path re-checks the row's current src_path under
+	// attachSourceCover's own lock, so a later rewrite still discards the
+	// stale probe results.
+	if pendingProbe != nil {
+		h.probeSource(r.Context(), *pendingProbe, time.Now().Add(maxSourceMetadataBatchBudget))
 	}
 
 	book, err := h.getBook(bookID)
@@ -838,6 +883,30 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 					return
 				} else if ok {
 					responseIDs = append(responseIDs, survivor.ID)
+					// F-47: a fallback survivor (lookupSurvivingBook) is a
+					// LEGACY row that may carry no book_source_metadata and no
+					// in-flight waiter. Register one probe for that row before
+					// releasing the intake lock, so the import does not open
+					// Match with no source ASIN or author evidence. Rows WITH a
+					// snapshot and rows whose probe is already in flight keep
+					// the immediate-reuse behavior (same rule as the reuse
+					// branch above).
+					var hasSnapshot int
+					if err := h.svc.DB.QueryRow(
+						"SELECT COUNT(*) FROM book_source_metadata WHERE book_id = ?", survivor.ID,
+					).Scan(&hasSnapshot); err != nil {
+						runInsertFailure(http.StatusInternalServerError, "count source metadata: %v", err)
+						return
+					}
+					if hasSnapshot == 0 && h.svc.probeWaitersFor([]int64{survivor.ID}) == nil {
+						waiterGen := h.svc.registerProbeWaiter(survivor.ID)
+						survivorPath := intakeSrcPath
+						survivorProbed := survivorPath
+						if resolved, rerr := filepath.EvalSymlinks(survivorPath); rerr == nil {
+							survivorProbed = resolved
+						}
+						pendingProbes = append(pendingProbes, probeTarget{id: survivor.ID, srcPath: survivorPath, probedPath: survivorProbed, waiterGen: waiterGen})
+					}
 					// Restore the index mapping: a LATER entry of the same
 					// batch (or a retry) must find the survivor through
 					// the index instead of missing the dropped key and
@@ -865,13 +934,13 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				if hasSnapshot == 0 && h.svc.probeWaitersFor([]int64{book.ID}) == nil {
-					h.svc.registerProbeWaiter(book.ID)
+					waiterGen := h.svc.registerProbeWaiter(book.ID)
 					reusePath := intakeSrcPath
 					reuseProbed := reusePath
 					if resolved, rerr := filepath.EvalSymlinks(reusePath); rerr == nil {
 						reuseProbed = resolved
 					}
-					pendingProbes = append(pendingProbes, probeTarget{id: book.ID, srcPath: reusePath, probedPath: reuseProbed})
+					pendingProbes = append(pendingProbes, probeTarget{id: book.ID, srcPath: reusePath, probedPath: reuseProbed, waiterGen: waiterGen})
 				}
 				responseIDs = append(responseIDs, book.ID)
 				continue
@@ -879,18 +948,19 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if h.svc.IntakeLookupPause != nil {
-			// The pause runs in its OWN goroutine and NEVER touches the
-			// intake lock: the main goroutine keeps the lock (the pause
-			// holds the critical section open across the lookup→insert
-			// window) while the hook blocks, so the second request is
-			// observed against the window — the mutex closes the window
-			// only when the pause holds the section open across it
-			// (finding R2).
-			h.svc.intakeHooks.Add(1)
-			go func() {
-				defer h.svc.intakeHooks.Done()
-				h.svc.IntakeLookupPause()
-			}()
+			// F-15 / R2: the pause runs INLINE — it blocks the first
+			// request's OWN goroutine inside the intake critical section
+			// BEFORE the insert, so the window between the lookup (already
+			// missed) and the insert is genuinely held while the hook is
+			// open. The previous shape ran the hook in a fire-and-forget
+			// goroutine, so the INSERT proceeded immediately and the
+			// lookup→insert window was never actually held: a competing
+			// request was observed against a closed window, and the dedupe
+			// race the test claims to pin was not exercised. Running the
+			// hook inline matches its documented contract ("a blocking hook
+			// then holds the critical section open across the lookup→insert
+			// window") and makes the window observable.
+			h.svc.IntakeLookupPause()
 		}
 		res, err := h.svc.DB.Exec(
 			`INSERT INTO books (title, src_path, release_date, status, created_at, updated_at)
@@ -912,7 +982,7 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 		// its waiter (finding R10): registering it only when the probe
 		// goroutine reaches its own registration let a batch re-add return
 		// 201 before the row's source metadata existed.
-		h.svc.registerProbeWaiter(id)
+		waiterGen := h.svc.registerProbeWaiter(id)
 		if h.svc.IntakePersistHook != nil {
 			h.svc.intakeHooks.Add(1)
 			go func() {
@@ -931,7 +1001,7 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 		if resolved, err := filepath.EvalSymlinks(intakeSrcPath); err == nil {
 			probedPath = resolved
 		}
-		pendingProbes = append(pendingProbes, probeTarget{id: id, srcPath: intakeSrcPath, probedPath: probedPath})
+		pendingProbes = append(pendingProbes, probeTarget{id: id, srcPath: intakeSrcPath, probedPath: probedPath, waiterGen: waiterGen})
 		responseIDs = append(responseIDs, id)
 	}
 	// The find-and-insert phase is complete: the persist hook goroutines
@@ -994,6 +1064,13 @@ type probeTarget struct {
 	id         int64
 	srcPath    string
 	probedPath string
+	// waiterGen is the generation token of the probe-waiter registration
+	// this target's probe must close on completion (finding F-13). A
+	// probe that registered its own waiter before this target was built
+	// carries that registration's generation; an overlapping re-register
+	// installs a newer generation, so this probe's completion must not
+	// close the newer probe's channel.
+	waiterGen uint64
 }
 
 // acquireProbeSlot takes one unit of the shared probe semaphore, creating
@@ -1056,11 +1133,11 @@ func (s *Services) probeWaitersFor(ids []int64) []chan struct{} {
 	}
 	waiters := make([]chan struct{}, 0, len(ids))
 	for _, id := range ids {
-		ch, ok := s.probeWaiters[id]
+		entry, ok := s.probeWaiters[id]
 		if !ok {
 			continue
 		}
-		waiters = append(waiters, ch)
+		waiters = append(waiters, entry.ch)
 	}
 	return waiters
 }
@@ -1069,25 +1146,51 @@ func (s *Services) probeWaitersFor(ids []int64) []chan struct{} {
 // BEFORE the intake lock releases: a re-add that reuses the row always
 // finds its waiter, not only one installed when the probe goroutine
 // reaches its registration (finding R10 — a batch re-add of B could
-// otherwise return 201 before B's source metadata existed).
-func (s *Services) registerProbeWaiter(id int64) {
+// otherwise return 201 before B's source metadata existed). The entry
+// carries a fresh generation token (probeWaiterGen + 1) so the probe that
+// registered it can close ITS OWN channel and remove the entry only while
+// the entry still belongs to it (finding F-13): an overlapping
+// re-register for the same book installs a new channel and a new
+// generation, and the older probe's completion must not close the newer
+// probe's channel or delete its entry. The entry being replaced is
+// CLOSED BEFORE the assignment (finding RG-01): a request that captured
+// the old channel from probeWaitersFor still waits on it — if the
+// replacement merely dropped it, the old channel would never close and
+// its waiter would block forever. Closing releases those waiters and
+// wakes them; the generation token still keeps the older probe's
+// waitProbeDone from touching the NEW entry.
+func (s *Services) registerProbeWaiter(id int64) uint64 {
 	s.probeMu.Lock()
 	defer s.probeMu.Unlock()
 	if s.probeWaiters == nil {
-		s.probeWaiters = make(map[int64]chan struct{})
+		s.probeWaiters = make(map[int64]probeWaiterEntry)
 	}
-	s.probeWaiters[id] = make(chan struct{})
+	if old, ok := s.probeWaiters[id]; ok {
+		close(old.ch)
+	}
+	s.probeWaiterGen++
+	s.probeWaiters[id] = probeWaiterEntry{gen: s.probeWaiterGen, ch: make(chan struct{})}
+	return s.probeWaiterGen
 }
 
 // waitProbeDone closes a book's wait channel once its probe completes.
-func (s *Services) waitProbeDone(id int64) {
-	if s.probeWaiters == nil {
-		return
-	}
+// The probe closes ONLY the channel it registered (identified by the
+// entry's generation): an overlapping re-register for the same book
+// installed a new channel under a new generation AND closed the entry
+// it replaced (finding RG-01 — a captured channel must always close),
+// so the older probe leaving the registry entry alone keeps the newer
+// probe's waiters asleep (finding F-13). The entry is removed only
+// while it still carries the probe's generation, so a newer registration
+// is never deleted by an older probe's completion.
+func (s *Services) waitProbeDone(id int64, gen uint64) {
 	s.probeMu.Lock()
 	defer s.probeMu.Unlock()
-	if ch, ok := s.probeWaiters[id]; ok {
-		close(ch)
+	entry, ok := s.probeWaiters[id]
+	if !ok || entry.gen != gen {
+		return
+	}
+	close(entry.ch)
+	if s.probeWaiters[id].gen == gen {
 		delete(s.probeWaiters, id)
 	}
 }
@@ -1103,8 +1206,12 @@ func (s *Services) waitProbeDone(id int64) {
 func (h *Handler) probeSource(ctx context.Context, target probeTarget, metadataDeadline time.Time) {
 	// The book's waiter was registered at INSERT time (registerProbeWaiter),
 	// so a re-add that reuses this row always finds it before the intake
-	// lock releases (finding R10). Close it when the pass ends.
-	defer h.svc.waitProbeDone(target.id)
+	// lock releases (finding R10). Close ONLY this probe's own registered
+	// channel when the pass ends: an overlapping re-register for the same
+	// book installs a new channel under a newer generation, so closing
+	// only target.waiterGen's channel keeps the newer probe's waiters
+	// asleep and never deletes its entry (finding F-13).
+	defer h.svc.waitProbeDone(target.id, target.waiterGen)
 	// The service-wide bound the intake lock once gave every subprocess:
 	// concurrent imports with distinct paths must not each start a cover/
 	// metadata pass at once. The slot wait honors the ctx (finding R13):
@@ -1230,17 +1337,34 @@ func (h *Handler) attachSourceCover(ctx context.Context, bookID int64, srcPath, 
 	}
 	name := strconv.FormatInt(bookID, 10) + ".jpg"
 	dest := filepath.Join(h.svc.CoversDir, name)
+	// Stage the extraction in a PRIVATE per-run directory instead of the
+	// shared <bookID>.jpg name (F-17): the source-path update and the intake
+	// probe can overlap for the same book, and both used to extract directly
+	// to the shared name BEFORE taking the cover lock — a stale or failed
+	// probe removes that shared filename, so an older probe could overwrite
+	// or remove a newer probe's valid cover even though the path check
+	// rejects its database write. The extraction writes to a unique staged
+	// file; the staged file is published to the shared name ONLY after the
+	// source check succeeds, under the cover lock. A failed or stale probe
+	// removes its OWN staged file and never touches the shared name.
+	staged, err := os.CreateTemp(h.svc.CoversDir, fmt.Sprintf(".%d-source-cover-", bookID))
+	if err != nil {
+		log.Printf("record source cover for book %d: stage cover: %v", bookID, err)
+		return
+	}
+	stagedPath := staged.Name()
+	staged.Close()
+	defer os.Remove(stagedPath)
 	extractCtx, cancel := context.WithTimeout(ctx, sourceCoverTimeout)
 	defer cancel()
 	// Read the CAPTURED TARGET (probedPath), not the mutable name: a
 	// rewrite of the name to a different target mid-extraction would
 	// otherwise open the wrong file while the publish guards compare the
 	// captured spelling.
-	if err := audio.ExtractCover(extractCtx, h.svc.FFmpeg, probedPath, dest); err != nil {
+	if err := audio.ExtractCover(extractCtx, h.svc.FFmpeg, probedPath, stagedPath); err != nil {
 		if !errors.Is(err, audio.ErrNoCover) {
 			log.Printf("extract source cover for book %d: %v", bookID, err)
 		}
-		os.Remove(dest)
 		return
 	}
 	// Publish under the per-book cover lock: DeleteBook sweeps the book's
@@ -1263,16 +1387,20 @@ func (h *Handler) attachSourceCover(ctx context.Context, bookID int64, srcPath, 
 	var exists int
 	if err := h.svc.DB.QueryRow("SELECT COUNT(*) FROM books WHERE id = ?", bookID).Scan(&exists); err != nil {
 		log.Printf("record source cover for book %d: check row: %v", bookID, err)
-		os.Remove(dest)
 		return
 	}
 	if exists == 0 {
-		os.Remove(dest)
 		return
 	}
 	if !h.bookStillAtProbedPath(bookID, probedPath) {
 		log.Printf("record source cover for book %d: src_path moved before publish; cover kept for the old path only", bookID)
-		os.Remove(dest)
+		return
+	}
+	// The source check succeeded: publish the staged cover to the shared
+	// name. The rename is bound to the cover lock, so a concurrent sweep or
+	// another probe cannot interleave between the check and the publish.
+	if err := os.Rename(stagedPath, dest); err != nil {
+		log.Printf("record source cover for book %d: publish cover: %v", bookID, err)
 		return
 	}
 	if _, err := h.svc.DB.Exec(
@@ -1987,11 +2115,22 @@ func (h *Handler) loadSrcPathIndex() (*srcPathIndex, error) {
 	index := &srcPathIndex{byKey: map[string]int64{}}
 	for rows.Next() {
 		var id int64
-		var stored string
+		// F-18: the schema allows SQL NULL in books.src_path (a legacy
+		// column the schema's DEFAULT does not make NOT NULL). Scanning
+		// into a plain string would fail the whole scan on one unrelated
+		// NULL row and return 500 for every import. Scan into a nullable
+		// value and SKIP NULL rows: they carry no source path to dedupe
+		// against, and no supported write path produces one (the schema
+		// default is '' and every INSERT supplies a value), so skipping is
+		// the safe, reachable behavior.
+		var stored sql.NullString
 		if err := rows.Scan(&id, &stored); err != nil {
 			return nil, err
 		}
-		key := findSrcKey(stored)
+		if !stored.Valid {
+			continue
+		}
+		key := findSrcKey(stored.String)
 		if _, exists := index.byKey[key]; !exists {
 			index.byKey[key] = id
 		}
@@ -2097,11 +2236,15 @@ func (h *Handler) lookupSurvivingBook(canonicalSrc string) (*models.Book, bool, 
 	defer rows.Close()
 	for rows.Next() {
 		var id int64
-		var stored, status string
+		var status string
+		// F-18: the same NULL-safety rule as loadSrcPathIndex — the schema
+		// allows SQL NULL in books.src_path, so scan into a nullable value
+		// and skip NULL rows (they carry no source path to compare).
+		var stored sql.NullString
 		if err := rows.Scan(&id, &stored, &status); err != nil {
 			return nil, false, err
 		}
-		if status != bookStatusPending || !sameSrcPath(stored, canonicalSrc) {
+		if !stored.Valid || status != bookStatusPending || !sameSrcPath(stored.String, canonicalSrc) {
 			continue
 		}
 		// The RETURNED row IS the cursor's own checked row (finding R15):
@@ -2112,7 +2255,7 @@ func (h *Handler) lookupSurvivingBook(canonicalSrc string) (*models.Book, bool, 
 		// so a rewrite landing before the cursor's read makes the moved
 		// row fail sameSrcPath and skip here (finding R11 — the
 		// pre-fix shape revalidated the row's path in a SECOND query).
-		return &models.Book{ID: id, SrcPath: stored, Status: status}, true, nil
+		return &models.Book{ID: id, SrcPath: stored.String, Status: status}, true, nil
 	}
 	return nil, false, rows.Err()
 }

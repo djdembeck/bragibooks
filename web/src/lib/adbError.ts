@@ -352,6 +352,28 @@ export function cleanAdbError(message: string): CleanedAdbError {
 		};
 	}
 
+	// Any OTHER framed upstream 4xx (a 400 malformed request, a 422
+	// validation failure) is a REQUEST REJECTION, not an outage: the
+	// service responded and rejected the request itself. The detail the
+	// unwrap loop extracted explains what to correct, so it stays visible
+	// instead of being thrown away behind outage copy with a Settings
+	// link that cannot fix a rejected request. Retry and status checks
+	// cannot fix it either, so no retry guidance is offered.
+	if (proxyFrame !== null && innerStatus !== null && innerStatus >= 400 && innerStatus < 500) {
+		// The nested status frame the unwrap loop kept (`audiobookdb 400: …`)
+		// must not leak into the operator's message: strip it, like the
+		// 404/410 branch does. A JSON:API body was already replaced by its
+		// plain detail above, so only the raw frame remains to strip.
+		const detail = working.replace(/^(?:audiobookdb\s+)+\d{3}:\s*/i, '').trim();
+		return {
+			message: detail
+				? `AudiobookDB rejected the request — ${detail}`
+				: 'AudiobookDB rejected the request.',
+			rateLimited: false,
+			raw
+		};
+	}
+
 	// The upstream itself failed (a 5xx from AudiobookDB, or a proxy that
 	// could not reach it): never render the raw envelope text. The operator
 	// can only retry, so the sentence says so. The sentence is only true when

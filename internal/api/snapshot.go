@@ -321,34 +321,45 @@ func (h *Handler) captureSnapshotUnlocked(ctx context.Context, bookID int64, cha
 		Year:         parseYear(releaseDate),
 	}
 	snap.SeriesName, snap.SeriesPosition = splitSeries(series)
-	// The publisher is captured from the SELECTED release's publisher
-	// credits (the same release.PublisherName() path the Match evidence
-	// uses), so the snapshot's value is exactly what the operator saw at
-	// Match. The book row's publisher column is the fallback, but ONLY
-	// when a release is selected: with no release the selection has no
-	// publisher, so the snapshot stays empty and an upstream-only job
-	// clears ©pub. The fallback still serves the catalog-degraded case
-	// (release id present but GetRelease failed): the book row holds the
-	// Match-written publisher. The capture runs ONLY when the full
-	// enrichment does (changed or a first capture): the local-only
-	// backfill path must not fetch the release.
-	if changed && snap.ADBReleaseID != "" {
-		if rel, err := h.getAudiobookDB().GetRelease(ctx, snap.ADBReleaseID, "publishers"); err == nil && rel != nil {
-			if p := strings.TrimSpace(rel.PublisherName()); p != "" {
-				snap.Publisher = p
-			}
-		}
-	}
-	if snap.Publisher == "" && snap.ADBReleaseID != "" {
-		var bookPublisher string
-		if err := h.svc.DB.QueryRow("SELECT COALESCE(publisher, '') FROM books WHERE id = ?", bookID).Scan(&bookPublisher); err == nil {
-			snap.Publisher = strings.TrimSpace(bookPublisher)
-		}
-	}
-
+	// Load the existing snapshot BEFORE the publisher lookup: a first-time
+	// capture (no existing row) must also capture the publisher, not just
+	// a changed capture. The old condition `changed && ...` skipped the
+	// publisher lookup on first-time captures (changed==false), and the
+	// old unconditional books.publisher fallback was removed by F-48, so
+	// the snapshot stored empty publisher and later upstream-only
+	// processing cleared ©pub (R-03).
 	existing, err := h.loadSnapshot(bookID)
 	if err != nil {
 		return false, fmt.Errorf("load existing snapshot: %w", err)
+	}
+
+	// The publisher is captured from the SELECTED release's publisher
+	// credits (the same release.PublisherName() path the Match evidence
+	// uses), so the snapshot's value is exactly what the operator saw at
+	// Match. The book row's publisher column is the fallback, but ONLY for
+	// the catalog-DEGRADED case: a release is selected AND the release
+	// lookup FAILED (the book row holds the Match-written publisher). A
+	// SUCCESSFUL lookup with no publisher credits is an AUTHORITATIVE empty
+	// (F-48): the release carries no publisher, so the snapshot stays empty
+	// and an upstream-only job clears ©pub instead of writing the book row's
+	// stale publisher. With no release the selection has no publisher either,
+	// so the snapshot stays empty. The capture runs when the full enrichment
+	// does (changed or a first capture): the local-only backfill path must
+	// not fetch the release.
+	if (changed || existing == nil) && snap.ADBReleaseID != "" {
+		rel, err := h.getAudiobookDB().GetRelease(ctx, snap.ADBReleaseID, "publishers")
+		if err != nil || rel == nil {
+			// The lookup FAILED: the book row's publisher is the fallback.
+			var bookPublisher string
+			if err := h.svc.DB.QueryRow("SELECT COALESCE(publisher, '') FROM books WHERE id = ?", bookID).Scan(&bookPublisher); err == nil {
+				snap.Publisher = strings.TrimSpace(bookPublisher)
+			}
+		} else if p := strings.TrimSpace(rel.PublisherName()); p != "" {
+			snap.Publisher = p
+		}
+		// A successful lookup with no publisher credits leaves the
+		// snapshot's publisher empty (authoritative), so the fallback
+		// above does not run for it.
 	}
 	// The row's catalog-derived content survives a degraded capture, but ONLY
 	// when it belongs to the SAME catalog selection the new row names:
@@ -1218,8 +1229,20 @@ var adbBaseKey = regexp.MustCompile(`(?i)/[a-f0-9]{16,}$`)
 // derivative Match persisted: Match rewrites the catalog URL to `/medium.jpg`
 // before storing it, so a catalog image recorded as `/small.webp` would
 // otherwise match neither the persisted Medium URL nor its stripped key.
+//
+// The suffix regex is end-anchored, so applying it to the WHOLE URL fails on
+// a query-terminated derivative like `/KEY/medium.jpg?rev=2` (the `$` anchors
+// at the query) and resolveSelectedImage would miss the selected image,
+// falling back to the detail derivative (F-49). The suffix is therefore
+// stripped from the URL's PATH only (the query string is preserved), the
+// same path-only classification coverDerivativeURL already uses. A bare key
+// or foreign URL with no derivative suffix is returned unchanged.
 func coverBaseKey(u string) string {
-	return adbDerivativeSuffix.ReplaceAllString(u, "")
+	if parsed, err := url.Parse(u); err == nil && parsed.Path != "" && adbDerivativeSuffix.MatchString(parsed.Path) {
+		parsed.Path = adbDerivativeSuffix.ReplaceAllString(parsed.Path, "")
+		return parsed.String()
+	}
+	return u
 }
 
 // coverTrustedOrigin reports whether a cover URL's origin is trusted for an

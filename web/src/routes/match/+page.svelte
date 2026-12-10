@@ -1089,7 +1089,14 @@
 					try {
 						book = await getBookDetail(hit.id);
 						detailLoaded = true;
-					} catch {
+					} catch (e) {
+						// A 429 is NOT a detail-load failure: rethrow it to
+						// the run's catch so the queue's bounded retry path
+						// (startLookup → pauseFor) owns the row. Swallowing it
+						// would keep the unverified hit with no automatic retry
+						// armed. Every other failure keeps the already-resolved
+						// by-asin book (detailLoaded stays false).
+						if (e instanceof ApiError && e.status === 429) throw e;
 						book = hit;
 					}
 					if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
@@ -1183,7 +1190,13 @@
 						results: retryHits.length,
 						outcome: retryHits.length > 0 ? 'matched' : fallbackFailed ? 'failed' : 'none'
 					});
-					best = bestContainedHit(coreQuery, retryHits, candidate.sourceAuthors, coreQuery, sourcePositionFromText(candidate.title));
+					// The gate reads the position from the ORIGINAL COMPOSED
+					// QUERY (the same string the first pass scored), not the
+					// filename-derived candidate.title: the composed query
+					// embeds the source's title, so a filename that diverges
+					// ("Book 7" vs the embedded "Winter's Lament") must not
+					// let a wrong numbered record win the retry's gate.
+					best = bestContainedHit(coreQuery, retryHits, candidate.sourceAuthors, coreQuery, sourcePositionFromText(fullQuery));
 					if (retryHits.length > 0) {
 						// Merge the retry results into the picker list (by ID,
 						// first pass first) instead of overwriting: the first

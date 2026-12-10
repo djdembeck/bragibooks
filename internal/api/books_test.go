@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -783,26 +784,33 @@ func TestCreateBooksPartialBatchRejected(t *testing.T) {
 // TestCreateBooksConcurrentRequestsReuse pins the atomic dedupe fix: two
 // overlapping POST /api/books requests for the same new path must both
 // reuse one row — the lookup and the insert are atomic per source path,
-// so the second request never inserts a duplicate. The persist hook holds
-// the first request INSIDE its intake critical section after its insert
-// (the pre-fix window); the second request starts there and its lookup
-// still finds the row the first inserted.
+// so the second request never inserts a duplicate.
 //
 // The race is pinned at the WINDOW between the first request's lookup and
-// its insert (finding R2): IntakeLookupPause holds the first request
-// INSIDE the critical section with its lookup already MISSED and its
-// insert NOT yet run, so the second request's find-and-insert is fully
+// its insert (finding R2 / F-15): the test hook blocks the first request
+// INSIDE its intake critical section with its lookup already MISSED and
+// its insert NOT yet run, so the second request's find-and-insert is fully
 // exercised against the window. Without the intake mutex the second
 // request also misses its lookup and inserts a second row; with it, the
 // second request waits, finds the first's row, and both responses carry
 // ONE ID with the table holding ONE row.
+//
+// F-15: the previous shape ran the pause in a goroutine and immediately
+// executed the INSERT, so seeing lookupMissed did not prove the first
+// request was still in the lookup-to-insert window — the test could pass
+// without exercising the duplicate-insert race. The hook now BLOCKS the
+// first request's own goroutine (the production seam's goroutine wrapper
+// made the pause fire-and-forget, so the test's own hook must hold the
+// window directly), and the test asserts the window is genuinely held:
+// the first request must NOT have inserted while the pause is open.
 func TestCreateBooksConcurrentRequestsReuse(t *testing.T) {
 	h := newTestHandlerWithJobs(t)
 	srcPath := "/some/path/Author_Book_Title.m4b"
 	// lookupMissed fires when the FIRST request's lookup missed (before
 	// its insert); releaseInsert unblocks the pause so the first request
-	// inserts. The second request starts while the pause holds the
-	// critical section open.
+	// inserts. The hook runs INLINE (blocking the first request's own
+	// goroutine inside its critical section), so the window between the
+	// lookup and the insert is genuinely held while the pause is open.
 	lookupMissed := make(chan struct{})
 	releaseInsert := make(chan struct{})
 	h.svc.IntakeLookupPause = func() {
@@ -822,6 +830,16 @@ func TestCreateBooksConcurrentRequestsReuse(t *testing.T) {
 	case firstBook = <-firstResults:
 		t.Fatal("first request completed while the pause held the insert window")
 	case <-time.After(150 * time.Millisecond):
+	}
+	// F-15: the first request is still paused INSIDE the critical section
+	// (the lock has not been released) — prove the INSERT has NOT run yet:
+	// the books table must still be empty while the window is held.
+	var countDuring int
+	if err := h.svc.DB.QueryRow("SELECT COUNT(*) FROM books").Scan(&countDuring); err != nil {
+		t.Fatalf("count books during window: %v", err)
+	}
+	if countDuring != 0 {
+		t.Fatalf("books = %d during the held window; want 0 — the INSERT ran before the pause held the window (F-15: the test does not exercise the duplicate-insert race)", countDuring)
 	}
 	// The first request is still paused INSIDE the critical section (the
 	// lock has not been released): release the pause so it inserts and
@@ -3667,4 +3685,228 @@ func TestCreateBooksIntakeIndexGate(t *testing.T) {
 			t.Fatalf("persisted asin = %s, want B0STORED00 (enabled index with a fresh complete row must reuse the stored snapshot, no probe)", got)
 		}
 	})
+}
+
+// TestUpdateBookSrcPathRewriteProbesAfterLock pins F-07: a source-path
+// rewrite registers the probe under the per-book cover lock, but the
+// probeSource pass must NOT run while that lock is held — probeSource ->
+// attachSourceCover reacquires the same non-reentrant lockBookCover, so a
+// probe run inside the critical section would deadlock the PUT. The test
+// drives a real src_path PUT and wraps the per-book lock with a counting
+// hook: the cover pass (the FIRST step of probeSource) records how many
+// lock acquisitions are in flight. With the probe deferred (F-07), the
+// handler's lock is released BEFORE probeSource runs, so the cover pass
+// sees zero in-flight acquisitions; with the probe run inside the
+// critical section (the regression), the hook's own acquisition would
+// block (the non-reentrant lock is still held by the handler), so the
+// test fails. The completed PUT plus the persisted book_source_metadata
+// row for the NEW path then prove the probe ran and published after the
+// lock release.
+func TestUpdateBookSrcPathRewriteProbesAfterLock(t *testing.T) {
+	srcDir := t.TempDir()
+	newSrc := filepath.Join(srcDir, "b.mp3")
+	if err := os.WriteFile(newSrc, []byte("x"), 0o644); err != nil {
+		t.Fatalf("write new source: %v", err)
+	}
+	ffprobe, respDir := stubFFprobeForMetadata(t)
+	writeProbeSidecar(t, respDir, "b.mp3",
+		`{"format": {"duration": "300.0", "tags": {"title": "Rewritten", "album_artist": "New Author", "audible_asin": "B0NEWPATH1"}}, "streams": []}`)
+
+	db := newTestDB(t)
+	proc := NewProcessingService(db, &audio.Processor{}, 1)
+	h := &Handler{svc: &Services{DB: db, FFprobe: ffprobe, ProcessingSvc: proc}}
+
+	// The lock-observability hook: every lockBookCover acquisition goes
+	// through it. The cover-pass hook (below) records the in-flight count
+	// at the moment the probe's cover pass begins.
+	var inFlight int32
+	proc.bookCoverLockFn = func(bookID int64) func() {
+		atomic.AddInt32(&inFlight, 1)
+		return func() {
+			atomic.AddInt32(&inFlight, -1)
+			proc.lockBookCoverDirect(bookID)()
+		}
+	}
+
+	// The cover-pass gate: attachSourceCover fires CoverStarted at the
+	// TOP of the probe pass. The hook records the in-flight lock count at
+	// that moment and blocks until the test releases it, so the probe's
+	// completion is deterministic.
+	coverStarted := make(chan struct{})
+	releaseCover := make(chan struct{})
+	lockCountAtCover := make(chan int32, 1)
+	h.svc.CoverStarted = func(bookID int64) {
+		lockCountAtCover <- atomic.LoadInt32(&inFlight)
+		close(coverStarted)
+		<-releaseCover
+	}
+
+	if _, err := db.Exec(
+		`INSERT INTO books (id, title, status, src_path) VALUES (1, 'Old Book', 'pending', ?)`,
+		filepath.Join(srcDir, "a.mp3"),
+	); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- putBookRaw(t, h, 1, UpdateBookRequest{SrcPath: &newSrc})
+	}()
+
+	// Wait for the cover pass to start, then check the lock state at that
+	// moment: the deferred probe must find the handler's lock RELEASED
+	// (in-flight count zero — the hook's own acquisition is not in play
+	// here because the handler released before the probe ran).
+	select {
+	case <-coverStarted:
+	case <-time.After(5 * time.Second):
+		close(releaseCover)
+		t.Fatal("the source-path rewrite's probe never started")
+	}
+	if count := <-lockCountAtCover; count != 0 {
+		t.Errorf("probe cover pass ran with %d in-flight lock acquisitions; want 0 — F-07 regression (the probe must run after the handler releases the per-book lock)", count)
+	}
+	close(releaseCover)
+
+	w := <-done
+	if w.Code != http.StatusOK {
+		t.Fatalf("update status = %d; want 200 — body: %s", w.Code, w.Body.String())
+	}
+
+	var srcPath string
+	if err := db.QueryRow("SELECT src_path FROM books WHERE id = 1").Scan(&srcPath); err != nil {
+		t.Fatalf("query src_path: %v", err)
+	}
+	if srcPath != newSrc {
+		t.Errorf("src_path = %q; want %q (the rewrite landed)", srcPath, newSrc)
+	}
+	// The probe published the NEW source's evidence under the rewritten
+	// row: the probe ran and completed after the lock release.
+	var payload string
+	if err := db.QueryRow("SELECT payload FROM book_source_metadata WHERE book_id = 1").Scan(&payload); err != nil {
+		t.Fatalf("fetch source metadata row: %v (the deferred probe never published)", err)
+	}
+	snap := make(map[string]any)
+	if err := json.Unmarshal([]byte(payload), &snap); err != nil {
+		t.Fatalf("decode source metadata payload: %v", err)
+	}
+	fields := sourceMetadataFields(t, snap)
+	if asin := fields["asin"]; asin["status"] != "present" || asin["source"] != "embedded" {
+		t.Errorf("asin field = %v, want present/embedded for the new path", asin)
+	}
+	asinValues, _ := fields["asin"]["values"].([]any)
+	if len(asinValues) != 1 || asinValues[0] != "B0NEWPATH1" {
+		t.Errorf("asin values = %v, want [B0NEWPATH1]", asinValues)
+	}
+}
+
+// putBookRaw drives UpdateBook and returns the recorder WITHOUT asserting
+// the status (the caller may be racing a deadlock check).
+func putBookRaw(t *testing.T, h *Handler, bookID int64, body UpdateBookRequest) *httptest.ResponseRecorder {
+	t.Helper()
+	reqBody, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	ctx := chi.NewRouteContext()
+	ctx.URLParams.Keys = append(ctx.URLParams.Keys, "id")
+	ctx.URLParams.Values = append(ctx.URLParams.Values, fmt.Sprint(bookID))
+	req := httptest.NewRequest("PUT", fmt.Sprintf("/api/books/%d", bookID), bytes.NewReader(reqBody))
+	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, ctx))
+	w := httptest.NewRecorder()
+	h.UpdateBook(w, req)
+	return w
+}
+
+// TestCreateBooksSurvivorReaddProbesBeforeResponse pins F-47: a fallback
+// survivor (lookupSurvivingBook) is a LEGACY row that may carry no
+// book_source_metadata and no in-flight waiter, so the survivor re-add
+// registers a probe for it BEFORE releasing the intake lock. The test
+// drives the exact race shape the survivor re-add covers (the indexed row
+// deleted between the index load and the re-check), with a readable source
+// whose stub ffprobe carries ASIN and author tags: the response must not
+// return before the survivor's source metadata (ASIN/author) is available.
+// Reverting the fix returns the reused row's ID with no probe, so the
+// book_source_metadata row is absent when the response returns and the
+// test fails.
+func TestCreateBooksSurvivorReaddProbesBeforeResponse(t *testing.T) {
+	srcDir := t.TempDir()
+	src := filepath.Join(srcDir, "book.m4b")
+	if err := os.WriteFile(src, []byte("x"), 0o644); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	ffprobe, respDir := stubFFprobeForMetadata(t)
+	writeProbeSidecar(t, respDir, "book.m4b",
+		`{"format": {"duration": "300.0", "tags": {"title": "Survivor Book", "album_artist": "Survivor Author", "audible_asin": "B0SURVIVR"}}, "streams": []}`)
+
+	db := newTestDB(t)
+	h := &Handler{svc: &Services{DB: db, FFprobe: ffprobe}}
+
+	// Seed TWO rows sharing one path (a historical duplicate set); the
+	// index maps the path to the LOWEST id (1).
+	for _, title := range []string{"Dup A", "Dup B"} {
+		if _, err := db.Exec(
+			`INSERT INTO books (title, src_path, release_date, status, created_at, updated_at)
+			 VALUES (?, ?, '', 'pending', datetime('now'), datetime('now'))`,
+			title, src,
+		); err != nil {
+			t.Fatalf("seed duplicate: %v", err)
+		}
+	}
+	// The race shape the survivor re-add covers: load the index snapshot,
+	// then delete the indexed row (id 1) — the request's lookup finds the
+	// vanished row, the re-check finds the LEGACY survivor (id 2) with no
+	// book_source_metadata and no in-flight waiter, and the response must
+	// gate on the survivor's probe.
+	pathIndex, err := h.loadSrcPathIndex()
+	if err != nil {
+		t.Fatalf("load path index: %v", err)
+	}
+	if _, err := db.Exec(`DELETE FROM books WHERE id = 1`); err != nil {
+		t.Fatalf("delete indexed row: %v", err)
+	}
+	h.svc.indexOverride = pathIndex
+
+	reqBody, err := json.Marshal(CreateBooksRequest{Books: []CreateBookEntry{{SrcPath: src}}})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	req := httptest.NewRequest("POST", "/api/books", bytes.NewReader(reqBody))
+	w := httptest.NewRecorder()
+	h.CreateBooks(w, req)
+	h.svc.indexOverride = nil
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create status = %d; want 201 — body: %s", w.Code, w.Body.String())
+	}
+	var resp CreateBooksResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(resp.Books) != 1 {
+		t.Fatalf("created %d books; want 1", len(resp.Books))
+	}
+	if resp.Books[0].ID != 2 {
+		t.Fatalf("re-add resolved to book %d; want the survivor book 2", resp.Books[0].ID)
+	}
+
+	// The F-47 contract: when the response returns, the survivor's source
+	// metadata (ASIN/author) is available — the probe was registered and
+	// completed before the 201, not after.
+	snap := metadataPayloadFor(t, db, 2)
+	fields := sourceMetadataFields(t, snap)
+	if asin := fields["asin"]; asin["status"] != "present" || asin["source"] != "embedded" {
+		t.Errorf("asin field = %v, want present/embedded (the survivor's probe must have run before the response)", asin)
+	}
+	asinValues, _ := fields["asin"]["values"].([]any)
+	if len(asinValues) != 1 || asinValues[0] != "B0SURVIVR" {
+		t.Errorf("asin values = %v, want [B0SURVIVR]", asinValues)
+	}
+	author := fields["author"]
+	if author["status"] != "present" {
+		t.Errorf("author field = %v, want present (the survivor's probe must have run before the response)", author)
+	}
+	authorValues, _ := author["values"].([]any)
+	if len(authorValues) != 1 || authorValues[0] != "Survivor Author" {
+		t.Errorf("author values = %v, want [Survivor Author]", authorValues)
+	}
 }

@@ -236,9 +236,14 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 				if (attemptCount >= ASIN_CHECK_MAX_ATTEMPTS - 1) {
 					// The attempt limit is reached: the row stays failed with
 					// the rate-limit message and the operator retries by hand.
+					// The upstream delay is BOUNDED like lookupQueue's: a large
+					// value would leave the dialog running for an impractical
+					// time, and a value above the browser timer range can fire
+					// immediately and reschedule against a deadline still far
+					// away.
 					const delay =
 						retryAfterMs != null && retryAfterMs > 0
-							? retryAfterMs
+							? Math.min(retryAfterMs, MAX_RETRY_AFTER_MS)
 							: delayFor(attemptCount);
 					lastDelay = delay;
 					if (cooldownUntil === null || delay > cooldownUntil - now()) {
@@ -259,7 +264,7 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 				attempts.set(id, attemptCount + 1);
 				const delay =
 					retryAfterMs != null && retryAfterMs > 0
-						? retryAfterMs
+						? Math.min(retryAfterMs, MAX_RETRY_AFTER_MS)
 						: delayFor(attemptCount);
 				lastDelay = delay;
 				if (cooldownUntil === null || delay > cooldownUntil - now()) {
@@ -389,6 +394,15 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 			return lastDelay;
 		},
 		reset(): void {
+			// Invalidate in-flight completions: bump the run token so a
+			// lookup from the dismissed run refuses to commit state (its
+			// guard compares the captured token with runId). Reset clears
+			// the collections but must NOT leave cancelled=false with the
+			// OLD runId — the import page dismisses the dialog with reset()
+			// and then aborts the fetch, and the old rejection would still
+			// pass the run guard, mutate its detached row, and invoke the
+			// old subscription, writing back to the page's check state.
+			runId++;
 			cancelled = false;
 			states.clear();
 			waiting.length = 0;

@@ -24,9 +24,10 @@ try {
 export class ApiError extends Error {
 	readonly status: number;
 	readonly cleaned: CleanedAdbError;
-	/** The parsed `Retry-After` value (seconds) when the response carried
-	 *  one, so the match page can honor the upstream retry hint. Null
-	 *  otherwise. */
+	/** The parsed `Retry-After` value in milliseconds when the response
+	 *  carried one — a delay in seconds OR an HTTP-date deadline (a past
+	 *  date reads 0) — so the match page can honor the upstream retry hint.
+	 *  Null when absent or unparseable. */
 	readonly retryAfterMs: number | null;
 
 	constructor(status: number, text: string, retryAfterMs?: number | null) {
@@ -72,8 +73,16 @@ export async function get<T>(path: string, init?: RequestInit): Promise<T> {
 		const retryAfter = res.headers.get('Retry-After');
 		let retryAfterMs: number | null = null;
 		if (retryAfter != null && retryAfter.trim() !== '') {
-			const seconds = Number(retryAfter.trim());
-			if (Number.isFinite(seconds)) retryAfterMs = Math.max(0, seconds * 1000);
+			const value = retryAfter.trim();
+			const seconds = Number(value);
+			if (Number.isFinite(seconds)) {
+				retryAfterMs = Math.max(0, seconds * 1000);
+			} else {
+				// HTTP-date form (RFC 9110): the deadline the upstream named.
+				// A date in the past reads 0; an unparseable value stays null.
+				const date = Date.parse(value);
+				if (!Number.isNaN(date)) retryAfterMs = Math.max(0, date - Date.now());
+			}
 		}
 		throw new ApiError(res.status, text, retryAfterMs);
 	}

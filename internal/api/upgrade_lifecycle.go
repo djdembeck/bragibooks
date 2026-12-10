@@ -182,16 +182,49 @@ func backupUpgradeCandidate(root string, candidate candidateIdentity) (*mediaRec
 	if err != nil {
 		return nil, err
 	}
+	// Every mutation below runs through the OPENED ROOT handle, never the
+	// absolute pathnames pinUpgradePath returned: a concurrent writer with
+	// access to an output parent can redirect an absolute os.Mkdir/os.Rename
+	// after containment was checked, and an absolute rename can overwrite an
+	// occupied recovery entry on Unix. The rooted operations resolve both
+	// endpoints root-relative (D21) and the platform's atomic no-replace
+	// primitive refuses an occupied destination instead of overwriting it
+	// (D38). An unopenable root refuses the backup instead of falling back
+	// to unanchored mutations (the D21 binding for every backup/restore/
+	// retirement mutation).
+	rootHandle, err := openLifecycleRoot(filepath.Clean(root))
+	if err != nil {
+		return nil, fmt.Errorf("open output root %s: %w", root, err)
+	}
+	defer rootHandle.Close()
 	dir := filepath.Dir(recoveryPath)
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("create recovery directory %q: %w", dir, err)
+	dirName, err := rootedName(rootHandle.Name(), dir)
+	if err != nil {
+		return nil, err
+	}
+	created := false
+	if err := rootHandle.Mkdir(dirName, 0o700); err != nil {
+		if !errors.Is(err, fs.ErrExist) {
+			return nil, fmt.Errorf("create recovery directory %q: %w", dir, err)
+		}
+		dirInfo, statErr := rootHandle.Lstat(dirName)
+		if statErr != nil || !dirInfo.IsDir() {
+			return nil, fmt.Errorf("recovery directory %q is occupied", dir)
+		}
+	} else {
+		created = true
 	}
 	backup := &mediaRecoveryBackup{Original: path, Dir: dir, Path: recoveryPath, Root: root, Identity: candidate.Identity}
-	if err := os.Rename(path, backup.Path); err != nil {
-		_ = os.Remove(dir)
+	if err := rootedRenameNoReplace(rootHandle, path, backup.Path); err != nil {
+		if created {
+			_ = rootedRemove(rootHandle, dir)
+		}
+		if errors.Is(err, fs.ErrExist) {
+			return nil, fmt.Errorf("move candidate %q into recovery: recovery path %q is occupied", candidate.Path, backup.Path)
+		}
 		return nil, fmt.Errorf("move candidate %q into recovery: %w", candidate.Path, err)
 	}
-	moved, err := os.Lstat(backup.Path)
+	moved, err := rootedLstat(rootHandle, backup.Path)
 	if err != nil || !moved.Mode().IsRegular() || !sameOutputIdentity(candidate.Identity, outputFileIdentity(moved)) {
 		cause := "moved candidate identity changed"
 		if err != nil {
@@ -200,7 +233,7 @@ func backupUpgradeCandidate(root string, candidate candidateIdentity) (*mediaRec
 		// The rename succeeded but the moved file is not what the candidate
 		// recorded: restore the original path by rename (no hard links) when
 		// it is free; keep the recovery copy visible otherwise.
-		if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
+		if _, statErr := rootedLstat(rootHandle, path); errors.Is(statErr, os.ErrNotExist) {
 			if err != nil {
 				return nil, fmt.Errorf("candidate %q changed while moving (%s); recoverable media remains at %s", candidate.Path, cause, backup.Path)
 			}
@@ -307,9 +340,13 @@ func (b *mediaRecoveryBackup) restore() error {
 
 // retire removes a recovery copy after the replacement has completed. The
 // removal runs through the opened root handle (D21), so a renamed ancestor
-// cannot redirect it outside the authorized tree. If cleanup fails, the old
-// media remains hidden at the reported recovery path; it is never discarded
-// as part of rollback.
+// cannot redirect it outside the authorized tree. Before the removal, the
+// recovery copy's identity is verified against the retired candidate's
+// recorded identity: a changed recovery entry is never permanently deleted,
+// even though rooting limits WHERE cleanup happens — rooting says nothing
+// about WHICH file is removed. If cleanup fails, the old media remains
+// hidden at the reported recovery path; it is never discarded as part of
+// rollback.
 func (b *mediaRecoveryBackup) retire() error {
 	if b == nil {
 		return nil
@@ -322,6 +359,21 @@ func (b *mediaRecoveryBackup) retire() error {
 		return fmt.Errorf("cannot re-validate the authorized output root before retiring %s: %w; retired media remains recoverable at %s", b.Path, err, b.Path)
 	}
 	defer root.Close()
+	// The startup-cleanup path (retireUpgradeJobBackups) already checks the
+	// recovery copy's identity before retiring; make that an invariant of
+	// retire itself: the live completion path calls finishUpgradeLifecycle
+	// after the encode and job commit, and a recovery entry changed in the
+	// window between commit and retire must not be permanently deleted.
+	// A MISSING recovery copy is the already-retired state and is tolerated
+	// (the removal below reports ErrNotExist as success); a PRESENT copy
+	// that no longer matches the candidate's recorded identity is refused.
+	if info, err := rootedLstat(root, b.Path); err == nil {
+		if !sameOutputIdentity(b.Identity, outputFileIdentity(info)) {
+			return fmt.Errorf("recovery copy %s no longer matches the retired candidate; it was left untouched", b.Path)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect recovery copy %s before retiring: %w; retired media remains recoverable at %s", b.Path, err, b.Path)
+	}
 	if err := rootedRemove(root, b.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("retired media remains recoverable at %s: %w", b.Path, err)
 	}
@@ -808,12 +860,26 @@ func recoverUpgradeCandidate(jobID string, candidate candidateIdentity, index in
 			return "", "", fmt.Errorf("cannot restore prior media to occupied path %s; recovery copy remains at %s", candidate.Path, backupPath)
 		}
 		if os.SameFile(originalInfo, backupInfo) {
-			if err := os.Remove(backupPath); err != nil {
+			// The duplicate-copy cleanup runs through the authorized root
+			// handle, opened against the STORED root anchor (D21): the
+			// absolute pathnames are only reports. A writer with access to
+			// an output parent must not be able to redirect the removal of
+			// backupPath or dir outside the verified tree. The duplicate
+			// state itself was already verified by the identity check above
+			// and the SameFile comparison (the candidate and the recovery
+			// copy are the same file), so the cleanup deletes only what the
+			// job's own lifecycle created.
+			rootHandle, err := openLifecycleRoot(resolvedRoot)
+			if err != nil {
+				return "", "", fmt.Errorf("open output root %s for duplicate-copy cleanup: %w; prior media remains at %s", resolvedRoot, err, candidate.Path)
+			}
+			defer rootHandle.Close()
+			if err := rootedRemove(rootHandle, backupPath); err != nil {
 				return "", "", fmt.Errorf("prior media already exists at %s but duplicate recovery copy remains at %s: %w", candidate.Path, backupPath, err)
 			}
-			if err := os.Remove(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if err := rootedRemove(rootHandle, dir); err != nil && !errors.Is(err, os.ErrNotExist) {
 				newOutput := filepath.Join(dir, "new-output")
-				if _, statErr := os.Lstat(newOutput); statErr == nil {
+				if _, statErr := rootedLstat(rootHandle, newOutput); statErr == nil {
 					return newOutput, "", nil
 				}
 				return "", "", fmt.Errorf("prior media already exists at %s but recovery directory remains at %s: %w", candidate.Path, dir, err)
@@ -935,10 +1001,22 @@ func recoverUpgradeCandidate(jobID string, candidate candidateIdentity, index in
 	// preserved new output makes it nonempty). The retained new-output path
 	// (when it exists) and a cleanup note are returned as SEPARATE reports,
 	// never as an error, so the operator gets the artifact path even though
-	// cleanup failed (N03).
-	if err := os.Remove(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+	// cleanup failed (N03). The removal runs through the authorized root
+	// handle (D21) against the same STORED root anchor the restore used, so
+	// a writer with access to an output parent cannot redirect the cleanup
+	// outside the verified tree.
+	cleanupRoot, err := openLifecycleRoot(resolvedRoot)
+	if err != nil {
 		newOutput := filepath.Join(dir, "new-output")
 		if _, statErr := os.Lstat(newOutput); statErr == nil {
+			return newOutput, "", nil
+		}
+		return "", fmt.Sprintf("prior media restored to %s but recovery directory remains at %s: %v", candidate.Path, dir, err), nil
+	}
+	defer cleanupRoot.Close()
+	if err := rootedRemove(cleanupRoot, dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		newOutput := filepath.Join(dir, "new-output")
+		if _, statErr := rootedLstat(cleanupRoot, newOutput); statErr == nil {
 			return newOutput, "", nil
 		}
 		return "", fmt.Sprintf("prior media restored to %s but recovery directory remains at %s: %v", candidate.Path, dir, err), nil

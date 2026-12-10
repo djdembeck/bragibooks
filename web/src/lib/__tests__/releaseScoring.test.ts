@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { pickClosestRelease, scoreRelease, type ReleaseScoreInput } from '../releaseScoring';
+import {
+	explicitPositionFromText,
+	pickClosestRelease,
+	positionFromText,
+	scoreRelease,
+	titlePosition,
+	type ReleaseScoreInput
+} from '../releaseScoring';
 
 function narrator(name: string) {
 	return { role: { name: 'narrator' }, person: { name } };
@@ -320,5 +327,24 @@ describe('pickClosestRelease', () => {
 		const { best, ranked } = pickClosestRelease([]);
 		expect(best).toBeNull();
 		expect(ranked).toEqual([]);
+	});
+
+	it('never splits a four-digit hash number into volume tokens', () => {
+		// "#2024" is one out-of-width token (a year), never split into
+		// "#202" + "4": neither reader may assert a position under the
+		// four-digit rule. A three-digit hash still reads.
+		expect(positionFromText('Series #2024')).toBeNull();
+		expect(explicitPositionFromText('Series #2024')).toBeNull();
+		expect(titlePosition('Series #2024')).toBeNull();
+		expect(positionFromText('Series #202')).toBe(202);
+		expect(explicitPositionFromText('Series #202')).toBe(202);
+		// The scorer agrees: a four-digit hash never conflicts with a
+		// source volume claim (it asserts no position).
+		const year = scoreRelease(input({ volume: 4, release: { id: 'r', title: 'Series #2024' } }));
+		expect(year.volumeConflict).toBe(false);
+		const real = scoreRelease(input({ volume: 202, release: { id: 'r', title: 'Series #202' } }));
+		expect(real.volumeConflict).toBe(false);
+		const mismatch = scoreRelease(input({ volume: 3, release: { id: 'r', title: 'Series #202' } }));
+		expect(mismatch.volumeConflict).toBe(true);
 	});
 });

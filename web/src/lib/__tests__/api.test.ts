@@ -60,10 +60,40 @@ describe('get', () => {
 		}
 	});
 
-	it('leaves retryAfterMs null for a non-numeric header', async () => {
+	it('parses an HTTP-date Retry-After header into milliseconds', async () => {
+		// RFC 9110 permits an HTTP-date as well as a delay in seconds. The
+		// proxy forwards the header verbatim, so the client must honor the
+		// upstream deadline instead of dropping it.
 		const original = globalThis.fetch;
 		globalThis.fetch = async () =>
-			stubResponse({ status: 429, headers: { 'Retry-After': 'Thu, 01 Dec 2026 16:41:10 GMT' }, body: '{}' });
+			stubResponse({ status: 429, headers: { 'Retry-After': 'Thu, 01 Dec 2028 16:41:10 GMT' }, body: '{}' });
+		try {
+			const error = await get('/search').catch((e: unknown) => e);
+			expect(error).toBeInstanceOf(ApiError);
+			expect((error as ApiError).retryAfterMs).toBeCloseTo(
+				Date.parse('Thu, 01 Dec 2028 16:41:10 GMT') - Date.now(),
+				-3
+			);
+		} finally {
+			globalThis.fetch = original;
+		}
+	});
+
+	it('reads a past HTTP-date Retry-After as zero', async () => {
+		const original = globalThis.fetch;
+		globalThis.fetch = async () =>
+			stubResponse({ status: 429, headers: { 'Retry-After': 'Thu, 01 Dec 2022 16:41:10 GMT' }, body: '{}' });
+		try {
+			await expect(get('/search')).rejects.toMatchObject({ retryAfterMs: 0 });
+		} finally {
+			globalThis.fetch = original;
+		}
+	});
+
+	it('leaves retryAfterMs null for an unparseable header', async () => {
+		const original = globalThis.fetch;
+		globalThis.fetch = async () =>
+			stubResponse({ status: 429, headers: { 'Retry-After': 'soon' }, body: '{}' });
 		try {
 			await expect(get('/search')).rejects.toMatchObject({ retryAfterMs: null });
 		} finally {

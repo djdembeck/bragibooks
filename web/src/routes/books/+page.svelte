@@ -106,7 +106,13 @@
 	let upgradeReviewOpen = $state(false);
 	let upgradeReview = $state<UpgradeReviewModel | null>(null);
 	let upgradeReviewDecisions = $state<UpgradeReviewDecision[]>([]);
-	let upgradeReviewRequest = $state<{ payload: Record<string, unknown> } | null>(null);
+	// The criteria generation the review was opened under: a filter/search
+	// change bumps criteriaGen and clears the selection, so a review whose
+	// captured payload belongs to the OLD criteria must not be confirmable
+	// against the NEW one (its confirmation would submit the old selection
+	// and profile). null = no criteria binding (a re-review of a response
+	// that already queued jobs keeps the current generation).
+	let upgradeReviewRequest = $state<{ payload: Record<string, unknown>; criteriaGen: number } | null>(null);
 	let upgradeReviewError = $state<string | null>(null);
 	const upgradeReviewUnreviewedCount = $derived.by(() => {
 		if (!upgradeReview) return 0;
@@ -114,9 +120,14 @@
 		return upgradeReview.queueable_book_ids.filter((id) => !reviewed.has(id)).length;
 	});
 
-	function openUpgradeReview(review: UpgradeReviewModel, payload: Record<string, unknown>, error: string | null = null) {
+	function openUpgradeReview(
+		review: UpgradeReviewModel,
+		payload: Record<string, unknown>,
+		error: string | null = null,
+		criteriaGenAtOpen: number | null = null
+	) {
 		upgradeReview = review;
-		upgradeReviewRequest = { payload };
+		upgradeReviewRequest = { payload, criteriaGen: criteriaGenAtOpen ?? criteriaGen };
 		upgradeReviewDecisions = review.books.map((entry) => ({
 			book_id: entry.book_id,
 			queue: !entry.candidates.some((candidate) => candidate.exact_destination),
@@ -144,6 +155,14 @@
 		const request = upgradeReviewRequest;
 		const review = upgradeReview;
 		if (!request || !review) return;
+		// A criteria change (filter/search) between opening the review and
+		// confirming it invalidated the captured selection: the confirmation
+		// would submit the OLD payload against the NEW criteria. Discard the
+		// stale review instead of confirming it.
+		if (criteriaGen !== request.criteriaGen) {
+			clearUpgradeReview();
+			return;
+		}
 		// Keep the modal busy for the whole confirmation POST so Cancel stays
 		// disabled while the server commits the batch, matching the record
 		// page's pattern (N04). bulkRequeue's finally clears bulkActing before
@@ -160,8 +179,18 @@
 				openUpgradeReview(
 					response.upgrade_review,
 					request.payload,
-					'Existing media changed during review. Check the updated details before continuing.'
+					'Existing media changed during review. Check the updated details before continuing.',
+					request.criteriaGen
 				);
+				return;
+			}
+			// A confirmation that skipped EVERY book returns successfully
+			// with zero jobs: there is nothing queued to follow, so the
+			// handler must not navigate to /process (the queue page would
+			// show an empty run the operator never started). Clear the
+			// review and stay on the list.
+			if (response.jobs.length === 0) {
+				clearUpgradeReview();
 				return;
 			}
 			recordQueuedJobs(response.jobs.map((job) => job.id));
@@ -327,6 +356,12 @@
 			removeList = [];
 			removeSkipped = [];
 		}
+		// Same rule for the upgrade review: a review whose captured payload
+		// belongs to the old criteria must not stay confirmable against the
+		// new one (its confirmation would submit the old selection and
+		// profile). Close it; the operator re-runs the batch under the new
+		// criteria.
+		if (upgradeReviewOpen) clearUpgradeReview();
 	}
 
 	// Count of selected books across the WHOLE matching set (not just the
@@ -438,9 +473,15 @@
 			const response = await post<ProcessingResponse & { upgrade_review?: UpgradeReviewModel }>('/process', payload);
 			// With indexing enabled a collision returns the review instead
 			// of jobs: open it instead of dropping the token and navigating
-			// away (C09).
+			// away (C09). The review carries the criteria generation it was
+			// opened under: a filter/search change while the POST was
+			// pending bumped criteriaGen, and the old review must not be
+			// confirmable against the new selection (its confirmation would
+			// submit the old payload). A response that already queued jobs
+			// (no review) keeps the normal handling.
 			if (response.upgrade_review) {
-				openUpgradeReview(response.upgrade_review, payload);
+				if (criteriaGen !== requestedGen) return;
+				openUpgradeReview(response.upgrade_review, payload, null, requestedGen);
 				return;
 			}
 			// This tab session queued the batch: the queue page's banner

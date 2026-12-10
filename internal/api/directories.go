@@ -238,19 +238,15 @@ func (h *Handler) ListDirectories(w http.ResponseWriter, r *http.Request) {
 			entries[i].Path = filepath.Join(path, entries[i].Name)
 		}
 	}
-	// Mark entries whose source path has a completed book; the flag binds
-	// to the final client-facing path above.
-	if done := h.doneSourcePaths(pathsOf(entries)); done != nil {
+	// Mark entries whose source path has a completed book or is already
+	// in the pipeline (pending, matched, processing). ONE scoped lookup
+	// feeds both flags (F-25/R-07): the path variants are built once and
+	// the combined query runs once per listing, not twice.
+	if rows, ok := h.sourcePathFlags(pathsOf(entries)); ok {
 		for i := range entries {
-			entries[i].Completed = done[canonicalRoot(entries[i].Path)]
-		}
-	}
-	// Mark entries whose source path is owned by a book already in the
-	// pipeline (pending, matched, processing): the same scoped lookup
-	// shape, the same client-facing path binding.
-	if queue := h.queueSourcePaths(pathsOf(entries)); queue != nil {
-		for i := range entries {
-			entries[i].InQueue = queue[canonicalRoot(entries[i].Path)]
+			c := canonicalRoot(entries[i].Path)
+			entries[i].Completed = rows.done[c]
+			entries[i].InQueue = rows.queue[c]
 		}
 	}
 
@@ -299,9 +295,9 @@ func (h *Handler) ListDirectories(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// doneSourcePaths returns the subset of paths that are completed: a
-// completed (status='done') book AND a source that currently exists at the
-// path and is plausibly the imported one. The lookup is scoped to the
+// sourcePathFlags returns the subset of paths that are completed and the
+// subset that are in the pipeline, from ONE shared scoped lookup. The
+// lookup is scoped to the
 // forms of the canonical paths being listed — never the full books table —
 // so an empty or one-child directory pays one lookup instead of a
 // full-table scan on every listing call. The IN list carries EVERY form a
@@ -339,7 +335,37 @@ func (h *Handler) ListDirectories(w http.ResponseWriter, r *http.Request) {
 // the bounded superset is safe.
 const completionQueryMaxArgs = 999
 
-func (h *Handler) doneSourcePaths(paths []string) map[string]bool {
+// sourcePathFlagStatuses are the book statuses the scoped source-path
+// lookup reads: 'done' rows feed the Completed flag (with the import-time
+// identity check) and the pipeline statuses feed the InQueue flag. One
+// lookup covers both flags so a listing never generates the same path
+// variants, resolves the same parents, or sends the same bind arguments to
+// SQLite twice (F-25).
+var sourcePathFlagStatuses = []string{"done", "pending", "matched", "processing"}
+
+// sourcePathFlagRows carries the two flags of one shared scoped lookup.
+type sourcePathFlagRows struct {
+	done  map[string]bool
+	queue map[string]bool
+}
+
+// sourcePathFlags resolves the listing's path variants ONCE and runs ONE
+// chunked lookup over the four flag statuses, dispatching the returned rows
+// to the two flags (F-25). Every listing previously generated the same path
+// variants twice (the old per-flag wrappers each built
+// srcPathForms+canonicalForms and resolved each entry's parent through
+// resolveSymlinkedDir) and ran their own chunked queries with the same bind
+// arguments; for a large shelf the 64 dot variants per path made that
+// substantial before a single flag could be returned.
+//
+// The scoped index lookup is kept: the lookup stays scoped to the forms of
+// the canonical paths being listed — never the full books table — so an
+// empty or one-child directory pays one lookup instead of a full-table scan.
+// ok is false only on a DB read failure (the caller degrades to an empty
+// flag set — the listing must never fail because the flags are unavailable);
+// a late iteration error degrades to the empty set, mirroring the previous
+// per-flag treatment.
+func (h *Handler) sourcePathFlags(paths []string) (sourcePathFlagRows, bool) {
 	canonical := make([]string, 0, len(paths))
 	seen := make(map[string]struct{}, len(paths))
 	for _, p := range paths {
@@ -350,7 +376,7 @@ func (h *Handler) doneSourcePaths(paths []string) map[string]bool {
 		}
 	}
 	if len(canonical) == 0 {
-		return map[string]bool{}
+		return sourcePathFlagRows{done: map[string]bool{}, queue: map[string]bool{}}, true
 	}
 	// books.src_path stores the client string VERBATIM, so a stored row for
 	// a clean canonical path C carries C in any lexical form that
@@ -393,56 +419,80 @@ func (h *Handler) doneSourcePaths(paths []string) map[string]bool {
 			addForm(ik)
 		}
 	}
-	m := make(map[string]bool, len(canonical))
+	rows := sourcePathFlagRows{done: make(map[string]bool, len(canonical)), queue: make(map[string]bool, len(canonical))}
 	for start := 0; start < len(args); start += completionQueryMaxArgs {
 		end := start + completionQueryMaxArgs
 		if end > len(args) {
 			end = len(args)
 		}
-		rows, err := h.svc.DB.Query(
-			"SELECT src_path, created_at FROM books WHERE status = 'done' AND src_path IN ("+
-				strings.Repeat("?,", len(args[start:end])-1)+"?)",
-			args[start:end]...,
-		)
+		found, err := h.querySourcePathFlags(args[start:end], intakeSeen, seen, &rows)
 		if err != nil {
-			return nil
+			return sourcePathFlagRows{}, false
 		}
-		for rows.Next() {
-			// created_at is NULLABLE (the schema's DEFAULT does not make
-			// it NOT NULL): a NULL timestamp reaches the documented
-			// existence fallback (importTime("") -> zero time), so Scan
-			// must accept NULL instead of silently dropping the row.
-			var (
-				p       string
-				created sql.NullString
-			)
-			if rows.Scan(&p, &created) == nil {
-				c := canonicalRoot(p)
-				// The stored row's path may match a listed path
-				// lexically (seen), match the intake-normalized form
-				// of a listed path (intakeSeen), or both. isImportedSource
-				// checks the stored (matched) path — the source's actual
-				// location — and, when it is the imported source, marks
-				// every listed path the row names.
-				if isImportedSource(c, importTime(created.String)) {
-					if _, ok := seen[c]; ok {
-						m[c] = true
-					}
-					for _, lc := range intakeSeen[c] {
-						m[lc] = true
-					}
-				}
-			}
-		}
-		// A late iteration (or close) error degrades to the empty set
-		// (nil): a partial map would mark an arbitrary subset completed,
-		// which is worse than marking nothing. Mirrors the index listing's
-		// treatment of late row errors.
-		if rows.Close() != nil || rows.Err() != nil {
-			return nil
+		if !found {
+			return sourcePathFlagRows{}, false
 		}
 	}
-	return m
+	return rows, true
+}
+
+// querySourcePathFlags runs one chunked lookup over the flag statuses and
+// dispatches the returned rows to the two flags. ok is false on a query
+// failure (the caller degrades the whole listing's flags to empty); found
+// is false when a late iteration/close error occurred (the caller degrades
+// to an empty set — a partial map would mark an arbitrary subset, which is
+// worse than marking nothing).
+func (h *Handler) querySourcePathFlags(args []any, intakeSeen map[string][]string, seen map[string]struct{}, rows *sourcePathFlagRows) (bool, error) {
+	found := true
+	result, err := h.svc.DB.Query(
+		"SELECT src_path, status, created_at FROM books WHERE status IN ("+placeholders(len(sourcePathFlagStatuses))+
+			") AND src_path IN ("+strings.Repeat("?,", len(args)-1)+"?)",
+		append(append([]any{}, toArgs(sourcePathFlagStatuses)...), args...)...,
+	)
+	if err != nil {
+		return false, err
+	}
+	for result.Next() {
+		// created_at is NULLABLE (the schema's DEFAULT does not make
+		// it NOT NULL): a NULL timestamp reaches the documented
+		// existence fallback (importTime("") -> zero time), so Scan
+		// must accept NULL instead of silently dropping the row.
+		var (
+			p, status string
+			created   sql.NullString
+		)
+		if result.Scan(&p, &status, &created) != nil {
+			continue
+		}
+		c := canonicalRoot(p)
+		// The stored row's path may match a listed path lexically (seen),
+		// match the intake-normalized form of a listed path (intakeSeen),
+		// or both.
+		mark := func() {
+			if _, ok := seen[c]; ok {
+				rows.done[c] = rows.done[c] || status == "done"
+				rows.queue[c] = rows.queue[c] || status != "done"
+			}
+			for _, lc := range intakeSeen[c] {
+				rows.done[lc] = rows.done[lc] || status == "done"
+				rows.queue[lc] = rows.queue[lc] || status != "done"
+			}
+		}
+		if status == "done" {
+			// isImportedSource checks the stored (matched) path — the
+			// source's actual location — and, when it is the imported
+			// source, marks every listed path the row names completed.
+			if isImportedSource(c, importTime(created.String)) {
+				mark()
+			}
+		} else {
+			mark()
+		}
+	}
+	if result.Close() != nil || result.Err() != nil {
+		found = false
+	}
+	return found, nil
 }
 
 // srcPathForms returns every lexical form a stored books.src_path for the
@@ -453,9 +503,24 @@ func (h *Handler) doneSourcePaths(paths []string) map[string]bool {
 // spelling — expandTilde recognizes only a "~/" prefix), and the
 // relative form (under the server's working directory). Duplicates
 // (e.g. cwd == home) collapse to one entry.
+//
+// On Windows the CLEAN absolute and relative spellings are ALSO emitted in
+// forward-slash form (F-19): canonicalRoot maps a stored "C:/input/book"
+// to the same canonical "C:\input\book", but canonicalFormsFor emits
+// forward-slash spellings only for the MODIFIED (dot-inserted) variants,
+// never the ordinary clean spelling — so a row stored with forward slashes
+// would miss the scoped IN query and the Go-side canonicalization could
+// never recover a row SQLite never returned.
 func srcPathForms(c string) []string {
 	sep := string(filepath.Separator)
 	forms := []string{c, c + sep}
+	if windows := filepath.Separator != '/'; windows {
+		// Forward-slash aliases of the clean absolute and trailing forms
+		// (no-op on Unix, where the separators already agree).
+		if fs := strings.ReplaceAll(c, sep, "/"); fs != c {
+			forms = append(forms, fs, fs+sep)
+		}
+	}
 	add := func(f ...string) {
 		for _, x := range f {
 			dup := false
@@ -523,7 +588,7 @@ func srcPathForms(c string) []string {
 // covered COMPLETELY (every subset of interior separator positions) while
 // a deep path's enumeration stops at the cap: the per-entry emitted-form
 // count is bounded by this constant instead of growing as 2^(component
-// count). The Go-side canonicalRoot membership check in doneSourcePaths
+// count). The Go-side canonicalRoot membership check in sourcePathFlags
 // keeps the match exact for whatever the bounded set does reach.
 const maxDotInsertForms = 64
 
@@ -683,98 +748,6 @@ func isImportedSource(p string, importedAt time.Time) bool {
 	return !fi.ModTime().Truncate(time.Second).After(importedAt)
 }
 
-// queueSourcePaths returns the subset of paths that are in the pipeline: a
-// book whose status is pending, matched, or processing. This is a plain
-// signal, like the done flag: a book at the path is already on Match or the
-// Queue, so the Import listing can gray the entry out instead of letting the
-// operator re-import it. The lookup is scoped to the forms of the canonical
-// paths being listed — never the full books table — so an empty or one-child
-// directory pays one lookup instead of a full-table scan on every listing
-// call. The forms per canonical path are the lexical forms (srcPathForms —
-// tilde, relative, trailing separator — plus canonicalForms, the bounded
-// dot-inserted and double-separator variants), so a book imported via a
-// relative or tilde path of the same location, or stored with lexical
-// redundancy ("/input/./book", which matches none of the Clean'd forms), is
-// found; and the INTAKE-NORMALIZED key (resolveSymlinkedDir of the
-// canonical path), so a book CreateBooks stored under the symlink-resolved
-// directory form of a listed path (intakeSrcPath) is found too. A matched
-// row is mapped back to the listed (lexical) canonical paths it names, so
-// the entry gets the flag regardless of which spelling matched.
-//
-// Unlike doneSourcePaths, the identity check does NOT apply: a pending or
-// matched book keeps its src_path even if the source is replaced, and the
-// flag is a hint, not a guarantee. A DB read failure degrades to an empty
-// set — the listing must never fail because the flag is unavailable.
-func (h *Handler) queueSourcePaths(paths []string) map[string]bool {
-	canonical := make([]string, 0, len(paths))
-	seen := make(map[string]struct{}, len(paths))
-	for _, p := range paths {
-		c := canonicalRoot(p)
-		if _, ok := seen[c]; !ok {
-			seen[c] = struct{}{}
-			canonical = append(canonical, c)
-		}
-	}
-	if len(canonical) == 0 {
-		return map[string]bool{}
-	}
-	intakeSeen := make(map[string][]string)
-	var args []any
-	seenForm := make(map[string]struct{})
-	addForm := func(f string) {
-		if _, ok := seenForm[f]; !ok {
-			seenForm[f] = struct{}{}
-			args = append(args, f)
-		}
-	}
-	for _, c := range canonical {
-		for _, f := range srcPathForms(c) {
-			addForm(f)
-		}
-		for _, f := range canonicalForms(c) {
-			addForm(f)
-		}
-		if ik := resolveSymlinkedDir(c); ik != c {
-			intakeSeen[ik] = append(intakeSeen[ik], c)
-			addForm(ik)
-		}
-	}
-	m := make(map[string]bool, len(canonical))
-	for start := 0; start < len(args); start += completionQueryMaxArgs {
-		end := start + completionQueryMaxArgs
-		if end > len(args) {
-			end = len(args)
-		}
-		rows, err := h.svc.DB.Query(
-			"SELECT src_path FROM books WHERE status IN ('pending', 'matched', 'processing') AND src_path IN ("+
-				strings.Repeat("?,", len(args[start:end])-1)+"?)",
-			args[start:end]...,
-		)
-		if err != nil {
-			return nil
-		}
-		for rows.Next() {
-			var p string
-			if rows.Scan(&p) == nil {
-				c := canonicalRoot(p)
-				if _, ok := seen[c]; ok {
-					m[c] = true
-				}
-				for _, lc := range intakeSeen[c] {
-					m[lc] = true
-				}
-			}
-		}
-		// A late iteration (or close) error degrades to the empty set
-		// (nil): a partial map would mark an arbitrary subset in queue,
-		// which is worse than marking nothing.
-		if rows.Close() != nil || rows.Err() != nil {
-			return nil
-		}
-	}
-	return m
-}
-
 // pathsOf extracts the entry paths for a scoped completion lookup.
 func pathsOf(entries []DirectoryEntry) []string {
 	paths := make([]string, len(entries))
@@ -800,15 +773,12 @@ func (h *Handler) StreamDirectories(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if done := h.doneSourcePaths(pathsOf(entries)); done != nil {
+	// ONE scoped lookup feeds both flags (F-25/R-07).
+	if rows, ok := h.sourcePathFlags(pathsOf(entries)); ok {
 		for i := range entries {
-			entries[i].Completed = done[canonicalRoot(entries[i].Path)]
-		}
-	}
-
-	if queue := h.queueSourcePaths(pathsOf(entries)); queue != nil {
-		for i := range entries {
-			entries[i].InQueue = queue[canonicalRoot(entries[i].Path)]
+			c := canonicalRoot(entries[i].Path)
+			entries[i].Completed = rows.done[c]
+			entries[i].InQueue = rows.queue[c]
 		}
 	}
 

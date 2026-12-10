@@ -26,6 +26,7 @@ The web frontend uses this HTTP API. Responses are JSON unless noted otherwise. 
 | `GET` | `/api/search?query=...&types=books&skip=0&take=20` | Search AudiobookDB |
 | `GET` | `/api/search/books/{id}` | Fetch an AudiobookDB book |
 | `GET` | `/api/search/releases/{id}` | Fetch an AudiobookDB release |
+| `GET` | `/api/output-index` | Read output index status: enabled state, status, generation, and per-root coverage |
 | `POST` | `/api/output-index/refresh` | Request an output index scan |
 | `GET` | `/api/output-profiles` | List saved output profiles |
 | `POST` | `/api/output-profiles` | Create a saved output profile |

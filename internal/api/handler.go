@@ -107,8 +107,15 @@ type Services struct {
 	// that reuses a book whose source pass is still running waits on the
 	// registry's channel OUTSIDE the intake lock, so the 201 does not
 	// return before the book's source metadata (ASIN, authors) is
-	// readable — Match reads it once.
-	probeWaiters map[int64]chan struct{}
+	// readable — Match reads it once. The value is the registration's own
+	// channel plus a generation token: registerProbeWaiter captures the
+	// current generation and installs a fresh channel, closing the entry
+	// it replaces so any request that captured the old channel wakes
+	// instead of blocking on an unreachable channel (finding RG-01); the
+	// older probe's own completion closes its OWN channel (the waiters
+	// that captured it wake) and removes the map entry only while the
+	// entry still belongs to it (finding F-13).
+	probeWaiters map[int64]probeWaiterEntry
 
 	// probeSem bounds concurrent source probes service-wide: the probes
 	// run outside the intake lock, so without the shared channel every
@@ -116,6 +123,15 @@ type Services struct {
 	// subprocess. Created on first acquisition so a test-built Services
 	// (no NewHandler) still gets the bound.
 	probeSem chan struct{}
+	// probeWaiterGen is the probe-waiter registration counter: every
+	// registerProbeWaiter captures the next value as its entry's
+	// generation, so waitProbeDone can verify the map entry still belongs
+	// to the registering probe before closing its channel (finding F-13);
+	// the generation also keeps a replaced entry from being closed twice
+	// — registerProbeWaiter closes the old channel under the lock, and
+	// the older probe's waitProbeDone finds a generation mismatch and
+	// leaves the new entry alone (finding RG-01).
+	probeWaiterGen uint64
 
 	// SettingsPersistDelay is a test hook called, under the settings
 	// lock, inside the pre-commit window of the settings persistence
@@ -208,6 +224,19 @@ const intakeProbeConcurrency = 4
 // (EnginePreview's WithTimeout takes the MINIMUM of this and the request
 // context, so a request-side timeout would mask the server-side one).
 var enginePreviewDeadline = 30 * time.Second
+
+// probeWaiterEntry is one registered probe waiter: the channel the
+// request waits on and the generation that registered it. The generation
+// lets waitProbeDone verify the map entry still belongs to the
+// registering probe before closing its channel — an overlapping
+// re-register for the same book installs a NEW channel and bumps the
+// counter AND closes the replaced entry (finding RG-01), so the older
+// probe closes only its OWN captured channel and removes the entry only
+// while the entry still carries its generation (finding F-13).
+type probeWaiterEntry struct {
+	gen uint64
+	ch  chan struct{}
+}
 
 // NewHandler creates a new Handler with the given services.
 func NewHandler(svc *Services) *Handler {

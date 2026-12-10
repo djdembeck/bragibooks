@@ -198,10 +198,16 @@ describe('lookupQueue', () => {
 		q.track(2);
 		q.track(3);
 		q.track(4);
+		// Forgetting an in-flight row releases its slot AND drains: the
+		// waiting row 4 is admitted, so the cap stays full.
 		q.forget(2);
-		expect(q.inFlight()).toBe(2);
+		expect(q.inFlight()).toBe(3);
+		expect(q.queued()).toBe(0);
+		// Forgetting a queued row removes its wait without admitting
+		// anything new.
+		q.track(5);
 		expect(q.queued()).toBe(1);
-		q.forget(4);
+		q.forget(5);
 		expect(q.queued()).toBe(0);
 	});
 
@@ -273,32 +279,162 @@ describe('lookupQueue', () => {
 	it('a terminal attempt still opens the shared cooldown', async () => {
 		// The attempt limit ends the failed row's retries, not the queue's
 		// admission pause: a 5th 429 releases the slot but a waiting row
-		// must not start before the response's Retry-After deadline.
+		// must not start before the response's Retry-After deadline. The
+		// fifth attempt is REAL: the page re-admits the paused row through
+		// the cooldown drain before the terminal 429 lands, so each pauseFor
+		// carries the token of the run actually in flight.
 		const q = makeQueue(3);
-		const a1 = q.track(1)!;
+		let a1: symbol | null = q.track(1)!;
 		q.track(2);
 		q.track(3);
 		q.track(4); // queued behind the cap
 		// Exhaust row 1's attempt budget: four 429s, the fifth is terminal.
 		// Each pauseFor pushes the row into paused and frees its slot; the
 		// drain during the window admits nothing (cooldown open), so the
-		// row stays paused with its token untouched.
+		// row stays paused. Re-admit it through the expired window (the
+		// page's onAdmit path) so the NEXT pauseFor drives a real attempt
+		// with a fresh token, never a stale one. The fifth attempt's
+		// callback is registered BEFORE its re-admission so the drain's
+		// onAdmit captures its token.
+		let next: symbol | null = null;
 		for (let i = 1; i < LOOKUP_MAX_ATTEMPTS; i++) {
-			expect(q.pauseFor(1, a1, 5000)).toBe(true);
+			expect(q.pauseFor(1, a1!, 5000)).toBe(true);
 			expect(q.attemptsOf(1)).toBe(i);
+			next = null;
+			q.onAdmit(1, (token) => {
+				next = token;
+			});
+			await vi.advanceTimersByTimeAsync(5000);
+			expect(next).not.toBeNull();
+			a1 = next;
 		}
-		// Row 4 still waits: admission stayed closed through the window.
-		expect(q.queued()).toBe(2); // row 1 paused + row 4 waiting
-		expect(q.inFlight()).toBe(2);
+		// The row is in flight again (the terminal attempt's own run).
+		expect(q.inFlight()).toBe(3);
+		expect(q.queued()).toBe(1); // row 4 still waits
 		// The terminal 429: the attempt limit refuses the retry, but the
 		// response's Retry-After still opens the shared cooldown — the
 		// released slot does NOT admit the waiting row immediately.
-		expect(q.pauseFor(1, a1, 5000)).toBe(false);
-		expect(q.queued()).toBe(2);
+		expect(q.pauseFor(1, a1!, 5000)).toBe(false);
+		expect(q.queued()).toBe(1); // row 4 waits; the terminal row is out
 		expect(q.inFlight()).toBe(2);
-		// After the terminal cooldown expires, the waiting row runs.
+		// After the terminal cooldown expires, the waiting row runs. Row 1
+		// is NOT re-admitted: the terminal pauseFor refused its retry, so
+		// the drain admits only row 4.
 		await vi.advanceTimersByTimeAsync(5000);
-		expect(q.queued()).toBe(1); // row 1 stays paused (terminal, retry refused)
+		expect(q.queued()).toBe(0);
 		expect(q.inFlight()).toBe(3);
+	});
+
+	it('forget drains the freed slot and admits a waiting row', () => {
+		// The removal path: the Match page forgets a deleted row. Forgetting
+		// the LAST running admission must release the slot AND drain, so a
+		// waiting row is admitted instead of staying queued until reload.
+		const q = makeQueue(3);
+		const a1 = q.track(1);
+		q.track(2);
+		q.track(3);
+		q.track(4); // queued behind the cap
+		expect(q.queued()).toBe(1);
+		q.forget(1); // the removed row held a running admission
+		expect(q.inFlight()).toBe(3);
+		expect(q.queued()).toBe(0);
+		// The removed row's old admission settles as a no-op: the newer
+		// admissions keep their slots.
+		q.settle(a1!);
+		expect(q.inFlight()).toBe(3);
+		expect(q.queued()).toBe(0);
+	});
+
+	it('a 429 from an admission the queue no longer owns changes nothing', () => {
+		// The removed-row race: forget() releases the admission but the row
+		// object keeps its seq, so a 429 from the removed row's outstanding
+		// request still passes the page's generation check. The queue must
+		// NOT reopen the shared cooldown, enter the paused queue, or alter
+		// a newer admission's retry count for the stale token.
+		const q = makeQueue(3);
+		const a1 = q.track(1);
+		q.track(2);
+		q.track(3);
+		q.track(4); // queued behind the cap
+		q.forget(1); // the row is removed; its admission is released
+		expect(q.inFlight()).toBe(3);
+		expect(q.queued()).toBe(0);
+		// The removed row's stale 429 lands: the token no longer holds the
+		// row's admission, so nothing changes — no cooldown, no paused
+		// entry, no attempt count, and row 4 keeps its admitted slot.
+		expect(q.pauseFor(1, a1!, 5000)).toBe(false);
+		expect(q.cooldownDeadlineMs()).toBeNull();
+		expect(q.queued()).toBe(0);
+		expect(q.inFlight()).toBe(3);
+		expect(q.attemptsOf(1)).toBe(0);
+	});
+
+	it('a superseded 429 token releases its slot without changing retry state', () => {
+		// The superseded-run race: a retry re-admits the row under a new
+		// token while the OLD run's admission is released by the pick. A
+		// 429 from the old run must not reopen the cooldown or bump the
+		// count; the newer admission keeps its own slot.
+		const q = makeQueue(3);
+		const aOld = q.track(1);
+		q.track(2);
+		q.track(3);
+		// The operator's pick supersedes the run: cancel drops the old
+		// bookkeeping (the old admission is released) and the retry
+		// re-admits the row under a new token.
+		q.cancel(1);
+		const aNew = q.track(1)!;
+		expect(aNew).not.toBeNull();
+		expect(q.inFlight()).toBe(3);
+		expect(q.queued()).toBe(0);
+		// A 429 from the OLD (superseded) run: no cooldown, no paused
+		// entry, no attempt bump — the newer admission's retry state is
+		// untouched.
+		expect(q.pauseFor(1, aOld!, 5000)).toBe(false);
+		expect(q.cooldownDeadlineMs()).toBeNull();
+		expect(q.queued()).toBe(0);
+		expect(q.attemptsOf(1)).toBe(0);
+		// The newer admission still holds the slot and can settle.
+		q.settle(aNew);
+		expect(q.inFlight()).toBe(2);
+		expect(q.queued()).toBe(0);
+	});
+
+	it('a paused retry is admitted when the deadline passes before the timer runs', async () => {
+		// The stranded-retry race: track() can take the last free slot as
+		// soon as the deadline passes, before the timer callback runs. If
+		// it takes the last slot, the timer clears the deadline but leaves
+		// the paused retry behind. A new direct admission must NOT jump
+		// ahead of the paused retries: the retry is served first, and a
+		// settle's drain admits it too.
+		let retried1 = 0;
+		let retried4 = 0;
+		const q = makeQueue(3);
+		const a1 = q.track(1)!;
+		const a2 = q.track(2)!;
+		q.track(3);
+		expect(q.pauseFor(1, a1, 5000)).toBe(true); // admission paused
+		expect(q.queued()).toBe(1); // row 1 paused
+		expect(q.inFlight()).toBe(2);
+		// The deadline passes; a new row is tracked BEFORE the timer runs.
+		// It must wait (the paused retry owns the slot), not jump ahead.
+		const a4 = q.track(4);
+		expect(a4).toBeNull();
+		expect(q.queued()).toBe(2); // row 1 paused + row 4 waiting
+		expect(q.inFlight()).toBe(2);
+		// Register the start callbacks BEFORE the drain admits the rows.
+		q.onAdmit(1, () => {
+			retried1 += 1;
+		});
+		q.onAdmit(4, () => {
+			retried4 += 1;
+		});
+		// A settle's drain runs after the deadline: the paused retry is
+		// served FIRST, then the waiting row.
+		q.settle(a2); // releases row 2's admission; row 1 is paused
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(q.queued()).toBe(0);
+		expect(q.inFlight()).toBe(3);
+		expect(retried1).toBe(1);
+		expect(retried4).toBe(1);
 	});
 });

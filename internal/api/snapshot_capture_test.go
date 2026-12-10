@@ -1217,3 +1217,65 @@ func TestCaptureSnapshotPublisherNoReleaseNoFallback(t *testing.T) {
 		t.Errorf("degraded snapshot publisher = %q; want 'Old Press' (the Match-written book-row fallback serves the degraded case)", s.Publisher)
 	}
 }
+
+// TestCaptureSnapshotFirstCapturePublisher pins the R-03 fix: a FIRST
+// capture (changed==false, no existing snapshot row) must still look up the
+// selected release's publisher credits — the old condition `changed && ...`
+// skipped the publisher lookup on first-time captures, so the snapshot
+// stored an empty publisher and later upstream-only processing cleared
+// ©pub. The test seeds a catalog-linked book with NO snapshot row, serves
+// a release with publisher credits from a stub catalog, and captures with
+// changed=false: the snapshot row's publisher must be the release's
+// PublisherName() (not the book-row fallback, which only serves the
+// catalog-degraded case).
+func TestCaptureSnapshotFirstCapturePublisher(t *testing.T) {
+	h := newTestHandler(t)
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/books/42":
+			fmt.Fprint(w, `{"id":"42","title":"Seed Book"}`)
+		case "/releases/5":
+			fmt.Fprint(w, `{"id":"5","title":"Seed Book","publishers":[{"id":"p1","name":"Podium Audio","position":0}]}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	av := &atomic.Value{}
+	av.Store(audiobookdb.NewClient("k", srv.URL))
+	h.svc.AudiobookDB = av
+	h.svc.CoversDir = t.TempDir()
+
+	// A catalog-linked book with a selected release, but NO snapshot row:
+	// the first capture. The book row also carries a publisher (the
+	// tempting fallback source): the release's own credits must win.
+	if _, err := h.svc.DB.Exec(
+		"INSERT INTO books (id, title, status, audiobookdb_book_id, audiobookdb_release_id, publisher) VALUES (1, 'Seed Book', 'matched', '42', '5', 'Book Row Press')",
+	); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+	if _, err := h.svc.DB.Exec(
+		`INSERT INTO people (book_id, name, role) VALUES (1, 'The Author', 'author')`,
+	); err != nil {
+		t.Fatalf("seed people: %v", err)
+	}
+
+	// changed=false with no existing row: the FIRST-capture path. The
+	// publisher lookup must run despite changed==false.
+	if _, err := h.captureSnapshot(context.Background(), 1, false); err != nil {
+		t.Fatalf("first capture: %v", err)
+	}
+	s, err := h.loadSnapshot(1)
+	if err != nil {
+		t.Fatalf("load snapshot: %v", err)
+	}
+	if s == nil {
+		t.Fatal("first capture produced no snapshot row")
+	}
+	if s.Publisher != "Podium Audio" {
+		t.Errorf("first-capture snapshot publisher = %q; want 'Podium Audio' (the selected release's publisher credits)", s.Publisher)
+	}
+}

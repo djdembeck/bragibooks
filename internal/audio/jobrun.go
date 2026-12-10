@@ -117,6 +117,20 @@ type JobRunResult struct {
 	// this job's own output (D3). Nil when the run did not reach a validated
 	// publication.
 	PrimaryOutputInfo os.FileInfo
+	// PrimaryOutputIdentity is the NATIVE identity of the primary output
+	// entry, captured through the same anchored rooted walk that validates
+	// it (fileIdentityFromRoot). The worker's publication evidence uses this
+	// instead of a stat-derived FileID: on Windows the basic stat
+	// (Win32FileAttributeData) carries no FileIndexHigh/Low, so a
+	// stat-derived FileID would be EMPTY and a same-size same-time
+	// replacement could be mistaken for the job's output during
+	// rollback/restart recovery (F-39). It is also set in symlink mode,
+	// where the published entry is a symlink the regular-file-only stat
+	// check would otherwise leave the evidence without an identity (F-45).
+	// Zero-value with OK=false when the run did not reach a validated
+	// publication or the platform does not expose the identity.
+	PrimaryOutputIdentity   FileIdentity
+	PrimaryOutputIdentityOK bool
 	// MovedSourcePath is set when move mode consumed its input.
 	MovedSourcePath string
 	// MovedSourceRoot and MovedSourceRelative identify the canonical output
@@ -824,6 +838,8 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 		result.PrimaryOutput = ""
 		result.OutputFiles = nil
 		result.PrimaryOutputInfo = nil
+		result.PrimaryOutputIdentity = FileIdentity{}
+		result.PrimaryOutputIdentityOK = false
 		result.MovedSourcePath = ""
 		result.MovedSourceRoot = ""
 		result.MovedSourceRelative = ""
@@ -924,6 +940,16 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 	// worker binds its publication evidence to THIS entry, not to a fresh
 	// path lookup that a concurrent same-path replacement could slip into.
 	result.PrimaryOutputInfo = regularInfo
+	// Record the NATIVE identity captured through the same anchored rooted
+	// walk (F-39, F-45): on Windows the basic stat carries no file-index
+	// fields, so the worker's evidence must use this handle-derived identity
+	// instead of a stat-derived FileID; in symlink mode the published entry
+	// is a symlink, and the anchored identity (fileIdentityFromRoot reads it
+	// through the opened descriptor / anchored fstatat) is the identity the
+	// publication evidence must carry so Replace rollback can verify and
+	// relocate the published symlink.
+	result.PrimaryOutputIdentity = persistedFileIdentity(actualID)
+	result.PrimaryOutputIdentityOK = actualIDOK
 	if finalMode.transaction != nil {
 		if warning := finalMode.transaction.commit(); warning != "" {
 			result.Warnings = append(result.Warnings, warning)

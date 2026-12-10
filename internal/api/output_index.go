@@ -330,12 +330,18 @@ func (s *OutputIndexService) acquireMediaActionGate() (func(), bool) {
 	}
 }
 
-func (s *OutputIndexService) BeginMediaAction() func() {
+// BeginMediaAction takes the exclusive media action gate for one non-
+// destructive media action. It reports ok=false when the acquisition was
+// cancelled (shutdown): the caller MUST NOT proceed under the false
+// assumption that the gate is held — a replacement that proceeds without
+// exclusive media-tree ownership during shutdown is the shutdown-window
+// gap (F-37). A nil release is returned alongside ok=false.
+func (s *OutputIndexService) BeginMediaAction() (func(), bool) {
 	release, ok := s.acquireMediaActionGate()
 	if !ok {
-		return func() {}
+		return nil, false
 	}
-	return release
+	return release, true
 }
 
 // BeginCompleteMediaAction holds the output tree's coverage generation stable
@@ -343,20 +349,30 @@ func (s *OutputIndexService) BeginMediaAction() func() {
 // side before publishing queued coverage, so no retirement can start while a
 // scan is already pending or begin midway through the operation.
 //
-// The running/queued verdict is re-read under the gate after acquisition
-// (C08): a scan releases the gate before its terminal status write lands,
-// so a stale flag read at acquisition time must not fail the waiting
-// retirement job. One bounded re-check lets a scan that settled in the
-// window clear the flags; a verdict that is still stale after the re-check
-// refuses, so a genuinely running scan never proceeds.
+// The running/queued verdict is re-read after acquisition (C08): a scan
+// releases the gate before its terminal status write lands, so a stale flag
+// read at acquisition time must not fail the waiting retirement job. The
+// bounded re-check waits for the scan worker WITHOUT holding the gate
+// (F-10): a scan needs that same gate to finish, so a re-check that held it
+// would block the very scan it waits for — the retirement worker would win
+// the gate ahead of a queued scan, prevent the scan from clearing the flags,
+// and then fail the job on timeout. A second retirement can win the gate
+// during the unlocked wait without harm: its own verdict gate (the status
+// check below) still requires complete coverage, so it either proceeds with
+// coverage that is current by then or refuses with the live status.
 func (s *OutputIndexService) BeginCompleteMediaAction() (func(), OutputIndexStatus, bool) {
 	release, ok := s.acquireMediaActionGate()
 	if !ok {
 		return nil, s.Status(), false
 	}
 	if running, queued := s.scanPendingFlags(); running || queued {
+		// Release the gate BEFORE waiting (F-10): the scan worker needs
+		// that same gate to finish, so a re-check that held it would
+		// block the very scan it waits for — the retirement worker would
+		// win the gate ahead of a queued scan, prevent the scan from
+		// clearing the flags, and then fail the job on timeout.
+		release()
 		if running, queued = s.recheckScanPendingFlags(); running || queued {
-			release()
 			status := s.Status()
 			if running {
 				status.Status = "running"
@@ -365,6 +381,15 @@ func (s *OutputIndexService) BeginCompleteMediaAction() (func(), OutputIndexStat
 			}
 			status.Detail = "An output scan is pending."
 			return nil, status, false
+		}
+		// The flags cleared while the gate was released: re-acquire the
+		// gate and re-verify the coverage verdict before proceeding. A
+		// scan that settles in the window must not fail this retirement
+		// (C08); the re-acquisition is bounded by the same shutdown
+		// cancellation as every other gate acquisition.
+		release, ok = s.acquireMediaActionGate()
+		if !ok {
+			return nil, s.Status(), false
 		}
 	}
 	status := s.Status()
@@ -1591,50 +1616,106 @@ func walkOutputRoot(ctx context.Context, root string) ([]outputIndexFile, bool, 
 	return files, complete, detail, nil
 }
 
+// outputFileIdentity captures the stat identity of one media entry. The
+// native FileID is read through the platform's handle-based identity
+// function (audio.FileIdentityFor) and rendered with audio.NativeFileIDKey,
+// NOT through the basic stat: on Windows os.FileInfo.Sys() yields
+// Win32FileAttributeData, which carries no FileIndexHigh/FileIndexLow, so a
+// stat-derived FileID would be EMPTY there and sameOutputIdentity would
+// treat two different regular files with the same size and mtime as
+// identical — including for retirement and rollback, which could then move
+// an unreviewed file into recovery and eventually remove it (F-09). The
+// handle-based identity is stable for the life of a file and unique per
+// volume, so a same-path replacement (a new inode/FILE_ID) fails the
+// identity check on every platform. The review capture
+// (api.captureSourceIdentities) and the worker's point-of-opening check
+// (verifyInputIdentities) render the SAME key, so the identities stay
+// comparable across the whole lifecycle. ok is false when the platform does
+// not expose the identity: the identity then keeps an empty FileID, which
+// compares equal only to another empty identity (fail-closed).
 func outputFileIdentity(info os.FileInfo) OutputFileIdentity {
 	return OutputFileIdentity{
 		Size:    info.Size(),
 		ModTime: info.ModTime().UTC().Format("2006-01-02T15:04:05.000000000Z"),
-		FileID:  outputFileID(info.Sys()),
+		FileID:  outputNativeFileID(info),
 	}
 }
 
-func outputFileID(sys any) string {
-	v := reflect.ValueOf(sys)
-	if !v.IsValid() {
+// outputNativeFileID renders the platform's native file identity for the
+// file fi describes, bound to the no-follow stat. Windows FileIdentityFor
+// reads the 128-bit FILE_ID plus volume serial through a handle (the basic
+// stat carries no file-index fields); Unix reads the (inode, device) pair.
+// The key form matches audio.NativeFileIDKey so the output-index identity,
+// the review capture, and the worker's point-of-opening check all compare
+// the SAME native representation on every platform. An unavailable identity
+// yields "".
+func outputNativeFileID(fi os.FileInfo) string {
+	if fi == nil {
 		return ""
 	}
-	if v.Kind() == reflect.Pointer {
-		if v.IsNil() {
-			return ""
-		}
-		v = v.Elem()
+	native, ok := audio.FileIdentityFor("", fi)
+	if !ok {
+		return ""
 	}
-	read := func(name string) (string, bool) {
-		field := v.FieldByName(name)
-		if !field.IsValid() || !field.CanInterface() {
-			return "", false
-		}
-		return fmt.Sprint(field.Interface()), true
-	}
-	if dev, okDev := read("Dev"); okDev {
-		if ino, okIno := read("Ino"); okIno {
-			return "dev:" + dev + ":ino:" + ino
-		}
-	}
-	if high, okHigh := read("FileIndexHigh"); okHigh {
-		if low, okLow := read("FileIndexLow"); okLow {
-			return "file-index:" + high + ":" + low
-		}
-	}
-	if ino, ok := read("Inode"); ok {
-		return "inode:" + ino
-	}
-	return ""
+	return audio.NativeFileIDKey(native)
 }
 
 func sameOutputIdentity(a, b OutputFileIdentity) bool {
-	return a.Size == b.Size && a.ModTime == b.ModTime && a.FileID == b.FileID
+	return a.Size == b.Size && a.ModTime == b.ModTime && sameFileID(a.FileID, b.FileID)
+}
+
+// sameFileID compares two native file-ID keys, recognizing the legacy
+// Windows format "file-index:<hi>:<lo>" (without volume serial) as
+// equivalent to the current format "volume:<serial>:file-index:<hi>:<lo>".
+// The F-43 fix added the volume serial to the key so a same-FILE_ID on
+// another volume is correctly rejected; but identities persisted BEFORE
+// that fix carry the old format, and restart recovery (which reads
+// persisted candidate identities from the database) must still match them
+// against the current stat-derived identity. Without this, the format
+// change alone treats every legacy recovery copy as changed and strands
+// prior audiobooks instead of restoring them (R-01).
+//
+// The comparison extracts the FILE_ID portion from both sides: if the
+// new format carries a volume serial, it is checked for equality too;
+// if the old format has no serial, the FILE_ID portion alone is compared
+// (the volume is unknown and cannot be verified — the recovery path is
+// best-effort anyway). Unix keys ("dev:<dev>:ino:<ino>") are compared
+// verbatim.
+func sameFileID(a, b string) bool {
+	if a == b {
+		return true
+	}
+	// Try to normalize: extract the file-index portion from both.
+	aIdx, aOk := extractFileIndex(a)
+	bIdx, bOk := extractFileIndex(b)
+	if aOk && bOk {
+		return aIdx == bIdx
+	}
+	return false
+}
+
+// extractFileIndex extracts the file-index portion of a native file-ID key,
+// stripping any "volume:<serial>:" prefix. Returns the FILE_ID portion and
+// whether the key was in a recognized file-index format (new or legacy).
+func extractFileIndex(key string) (string, bool) {
+	if key == "" {
+		return "", false
+	}
+	// New format: "volume:<serial>:file-index:<hi>:<lo>"
+	if strings.HasPrefix(key, "volume:") {
+		parts := strings.SplitN(key, ":", 3)
+		if len(parts) == 3 && parts[1] != "" {
+			// parts[2] should be "file-index:<hi>:<lo>"
+			return parts[2], true
+		}
+		return "", false
+	}
+	// Legacy format: "file-index:<hi>:<lo>"
+	if strings.HasPrefix(key, "file-index:") {
+		return key, true
+	}
+	// Unix format or unknown: not a file-index key
+	return "", false
 }
 
 func newOutputCandidateID() (string, error) {

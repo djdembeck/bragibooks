@@ -213,23 +213,51 @@ var rangePattern = regexp.MustCompile(`^[0-9]+\s*[-–—]\s*[0-9]+$`)
 var inlineRangePattern = regexp.MustCompile(`[0-9]+\s*[-–—]\s*[0-9]+`)
 
 // positionFromText reads ONE position from a title string, porting the
-// client's positionFromText rules:
-//   - The colon segment (": " split) is NOT scanned.
-//   - Scan right-to-left so the LAST assertion wins.
+// client's segment-aware titlePosition rules:
+//   - The title is split on ": " (a colon WITH a following space). The
+//     FIRST segment is read with the full position rules; LATER segments
+//     are read with explicit markers only (a bare number never asserts).
+//   - Scan right-to-left within a segment so the LAST assertion wins.
 //   - A WORD form (one..ten) needs its book/volume/number marker.
 //   - A 4-digit number is a year, not a position.
 //   - A range ("Books 1-3") reads none.
-//   - A bare number is a position on its own.
+//   - A bare number is a position on its own (first segment only).
 //   - #N is read as one token.
+//
+// Segment-awareness (F-24): the source parser used to drop everything after
+// the first ": ", while the catalog scorer (the client's titlePosition)
+// reads explicit markers in those segments: a source titled "Warlock: Book
+// 2" sent no volume hint, so a catalog release titled "Warlock: Book 3"
+// passed the volume guard despite the conflicting source title. The same
+// segment-aware rule now applies on both sides; a bare subtitle number still
+// does not count.
 func positionFromText(text string) int {
 	if text == "" {
 		return 0
 	}
-	// Trim leading separators, then split on ": " and use only the first
-	// segment (the colon segment is not scanned).
+	// Trim leading separators, then split on ": " (the client splits on
+	// /:\s/, which for the ": " boundary is the same split; a colon NOT
+	// followed by a space stays part of the segment).
 	trimmed := strings.TrimLeft(text, " \t-–—:")
-	segments := strings.SplitN(trimmed, ": ", 2)
-	segment := strings.TrimSpace(segments[0])
+	segments := strings.Split(trimmed, ": ")
+	for i, segment := range segments {
+		segment = strings.TrimSpace(segment)
+		if segment == "" {
+			continue
+		}
+		if position := segmentPosition(segment, i == 0); position > 0 {
+			return position
+		}
+	}
+	return 0
+}
+
+// segmentPosition reads ONE position from a single title segment. The full
+// position rules apply to the FIRST segment (a bare number is a position on
+// its own); later segments assert only through an EXPLICIT marker (#N,
+// book/volume/number + value), never a bare number — the client's
+// explicitPositionFromText rule.
+func segmentPosition(segment string, first bool) int {
 	if segment == "" {
 		return 0
 	}
@@ -277,8 +305,11 @@ func positionFromText(text string) int {
 			return 0
 		}
 
-		// Bare 1-3 digit number (not 4+ which is a year)
-		if len(token) >= 1 && len(token) <= 3 {
+		// Bare 1-3 digit number (not 4+ which is a year): a position on
+		// its own in the FIRST segment only. A later segment asserts only
+		// through an explicit marker (the client's explicitPositionFromText
+		// rule): a bare subtitle number is subtitle content, not a position.
+		if first && len(token) >= 1 && len(token) <= 3 {
 			if val, err := strconv.Atoi(token); err == nil && val >= 1 && val <= 999 {
 				return val
 			}

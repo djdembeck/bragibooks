@@ -190,15 +190,22 @@
 		if (!book) return;
 		acting = 'reprocess';
 		actionError = null;
-		const payload = { book_ids: [book.id], src_dirs: [book.src_path] };
+		const bookId = book.id;
+		const payload = { book_ids: [bookId], src_dirs: [book.src_path] };
 		try {
 			const response = await post<QueueReviewResponse>('/process', payload);
 			if (response.upgrade_review) {
 				confirming = null;
+				// The review is bound to the book that initiated it: if
+				// navigation moved to another record while the POST was
+				// pending, the stale review must not open (its confirmation
+				// would submit this book's decisions from another page).
+				if (book?.id !== bookId) return;
 				openUpgradeReview(response.upgrade_review, {
 					path: '/process',
 					payload,
-					returnToReprocessDialog: false
+					returnToReprocessDialog: false,
+					bookId
 				});
 				return;
 			}
@@ -276,10 +283,16 @@
 	let upgradeReviewOpen = $state(false);
 	let upgradeReview = $state<UpgradeReviewModel | null>(null);
 	let upgradeReviewDecisions = $state<UpgradeReviewDecision[]>([]);
+	// The book id the review was initiated for: SvelteKit reuses the detail
+	// component when navigating between /books/[id] records, so a review
+	// from book A must not stay confirmable (or be reopened by a stale
+	// response) after navigation to book B — its confirmation would submit
+	// A's replacement or retirement decisions from B's page.
 	let upgradeReviewRequest = $state<{
 		path: '/process' | '/process/reprocess';
 		payload: Record<string, unknown>;
 		returnToReprocessDialog: boolean;
+		bookId: number;
 	} | null>(null);
 	let upgradeReviewError = $state<string | null>(null);
 	const upgradeReviewUnreviewedCount = $derived.by(() => {
@@ -492,6 +505,17 @@
 		upgradeReviewError = null;
 	}
 
+	// A review belongs to the book that initiated it. SvelteKit reuses the
+	// detail component when navigating between /books/[id] records, so a
+	// review left open across the navigation would confirm (or reopen)
+	// against the NEW book's page. Drop it when the book id moves.
+	$effect(() => {
+		const id = book?.id;
+		if (upgradeReviewRequest && id !== undefined && id !== upgradeReviewRequest.bookId) {
+			clearUpgradeReview();
+		}
+	});
+
 	function cancelUpgradeReview() {
 		const returnToDialog = upgradeReviewRequest?.returnToReprocessDialog === true;
 		clearUpgradeReview();
@@ -513,16 +537,22 @@
 	async function doReprocessFromDialog() {
 		const payload = reprocessPayload();
 		if (!payload) return;
+		const bookId = book?.id;
 		reprocessSubmitting = true;
 		reprocessError = null;
 		try {
 			const response = await post<QueueReviewResponse>('/process/reprocess', payload);
 			if (response.upgrade_review) {
 				reprocessOpen = false;
+				// The review is bound to the book that initiated it: if
+				// navigation moved to another record while the POST was
+				// pending, the stale review must not open.
+				if (bookId == null || book?.id !== bookId) return;
 				openUpgradeReview(response.upgrade_review, {
 					path: '/process/reprocess',
 					payload: { ...payload },
-					returnToReprocessDialog: true
+					returnToReprocessDialog: true,
+					bookId
 				});
 				return;
 			}
@@ -538,6 +568,14 @@
 		const request = upgradeReviewRequest;
 		const review = upgradeReview;
 		if (!request || !review || reprocessSubmitting || acting === 'reprocess') return;
+		// The review belongs to the book that initiated it: navigation to
+		// another /books/[id] record reuses this component, and confirming
+		// a stale review would submit the OTHER book's replacement or
+		// retirement decisions from this page. Discard it instead.
+		if (book?.id !== request.bookId) {
+			clearUpgradeReview();
+			return;
+		}
 		reprocessSubmitting = true;
 		upgradeReviewError = null;
 		try {

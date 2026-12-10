@@ -357,6 +357,61 @@ describe('settings output media index', () => {
 		await mountPage();
 		expect(getMock.mock.calls.some((call) => call[0] === '/output-index')).toBe(false);
 	});
+
+	it('keeps the refresh POST result when a competing status GET fails', async () => {
+		// A save-triggered status GET bumps the generation even if its GET
+		// fails. When a manual refresh POST is already in flight, the failed
+		// GET must NOT discard the POST's `queued` result: discarding it
+		// leaves the last applied status terminal, no poller starts, and
+		// Refresh stays disabled until reload. The POST's response applies.
+		await mountPage();
+		const section = target.querySelector<HTMLElement>('[aria-labelledby="settings-output-index"]');
+		if (!section) throw new Error('output media index section not rendered');
+		// The last applied status is terminal (complete): without the fix, a
+		// discarded POST response would leave it terminal and Refresh stuck.
+		expect(section.textContent).toContain('7 audio files indexed');
+		// A manual refresh POST is dispatched (deferred), then a competing
+		// status GET is dispatched and FAILS.
+		const { promise: postPromise, resolve: resolvePost } =
+			Promise.withResolvers<OutputIndexStatus>();
+		postMock.mockImplementation(async (path: string) => {
+			if (path === '/output-index/refresh') return postPromise;
+			throw new Error(`Unexpected POST: ${path}`);
+		});
+		const refresh = [...section.querySelectorAll<HTMLButtonElement>('button')].find(
+			(b) => b.textContent?.trim() === 'Refresh now'
+		);
+		if (!refresh) throw new Error('output index Refresh now button not rendered');
+		refresh.click();
+		await vi.advanceTimersByTimeAsync(0);
+		// The competing status GET fails (the save-triggered read bumps the
+		// generation and its GET rejects).
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/output-index') throw new Error('status read failed');
+			if (path === '/settings')
+				return { ...settingsFixture(), indexing_enabled: false, output_indexing_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			return {};
+		});
+		// Trigger the save-triggered status read (a settings save).
+		const save = [...target.querySelectorAll<HTMLButtonElement>('button')].find(
+			(b) => b.textContent?.includes('Save settings')
+		);
+		if (!save) throw new Error('Save settings button not rendered');
+		save.click();
+		await vi.advanceTimersByTimeAsync(0);
+		// The refresh POST lands with `queued`: its response must apply even
+		// though a newer generation's status GET failed.
+		resolvePost(outputIndexStatus('queued', 4));
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		// The queued state is shown (the POST's response applied; the failed
+		// GET did not strand it). Refresh stays disabled WHILE the queued
+		// scan runs — that is the correct busy state, not a strand: the
+		// poller is now armed and will re-enable Refresh at the terminal.
+		expect(section.textContent).toContain('Index queued. Starting soon.');
+		expect(refresh.disabled).toBe(true);
+	});
 });
 
 // The metadata write selection (#518) must distinguish the three states the
@@ -1379,6 +1434,49 @@ describe('settings AudiobookDB API key status', () => {
 		await settle();
 		expect(quotaStatus()?.textContent).toContain('5 cost units left');
 		expect(quotaStatus()?.textContent).not.toContain('12 cost units left');
+	});
+
+	it('clears the quota verdict on a raw identity move even when the one-shot flag is false', async () => {
+		// Another tab consumed the one-shot _changed flag, so this tab's
+		// unrelated save reports it false — but the raw identity token moved.
+		// The comparison must detect the move (not the flag) and clear the
+		// old key's quota verdict, so the stale quota is never shown beside
+		// the new key's lookup status.
+		await mountPage({
+			audiobookdb_api_key_set: true,
+			audiobookdb_api_key_id: 'old-key-id',
+			audiobookdb_api_key_status: { outcome: 'accepted', timestamp: '2026-12-02T13:30:00Z', daily_units_remaining: 12 }
+		});
+		putMock.mockResolvedValue({
+			...settingsFixture(),
+			audiobookdb_api_key_set: true,
+			audiobookdb_api_key_id: 'new-key-id',
+			// The one-shot flag was consumed by another tab: this save sees
+			// it false. The raw identity move is the only signal.
+			audiobookdb_api_key_id_changed: false
+		});
+		button('Save settings').click();
+		await settle();
+		// The old key's quota verdict is cleared (not shown beside the new
+		// key): the panel falls back to "Not checked yet".
+		expect(quotaStatus()?.textContent).toContain('Not checked yet');
+		expect(quotaStatus()?.textContent).not.toContain('12 cost units left');
+	});
+
+	it('clears the submitted key draft after a successful save', async () => {
+		// The entered password must not survive the save: the next unrelated
+		// save would otherwise resend it (invalidating the quota panel as if
+		// it were a key change) and could overwrite a key another tab
+		// replaced in the meantime.
+		await mountPage({ audiobookdb_api_key_set: true });
+		const input = target.querySelector<HTMLInputElement>('#audiobookdb_api_key')!;
+		input.value = 'secret-key';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		putMock.mockResolvedValue({ ...settingsFixture(), audiobookdb_api_key_set: true });
+		button('Save settings').click();
+		await settle();
+		// The draft is cleared: the input no longer holds the submitted key.
+		expect(input.value).toBe('');
 	});
 });
 

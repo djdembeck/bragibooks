@@ -263,4 +263,57 @@ describe('asinCheck', () => {
 		expect(result.rows.length).toBe(0);
 		expect(result.summary.total).toBe(0);
 	});
+
+	it('caps a large Retry-After delay before scheduling the timer', async () => {
+		// Both 429 branches bound the upstream delay like lookupQueue: a
+		// value above the browser timer range would fire immediately and
+		// reschedule against a deadline still far away, burning CPU.
+		let callCount = 0;
+		const lookup = vi.fn().mockImplementation(async () => {
+			callCount++;
+			const err = new Error('rate limited') as Error & { status: number; retryAfterMs: number };
+			err.status = 429;
+			// Above the 32-bit timer range (2^31-1 ms) and far above the
+			// 60 s cap: the runner must schedule the CAPPED delay.
+			err.retryAfterMs = 2 ** 31;
+			throw err;
+		});
+		const runner = makeRunner(lookup, 1);
+		runner.start([makeRow('1', 'B0AAAA0001')]);
+		await vi.advanceTimersByTimeAsync(0);
+		// The reported delay is capped, not the raw upstream value.
+		expect(runner.lastDelayMs()).toBe(60_000);
+		// The row is paused (not failed) and the cooldown runs; advancing
+		// past the CAP (not the raw value) resumes admission.
+		expect(runner.result().rows[0].state).toBe('pending');
+		await vi.advanceTimersByTimeAsync(60_000);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(callCount).toBe(2);
+	});
+
+	it('reset invalidates an in-flight lookup from the dismissed run', async () => {
+		// The dismissal race: the import page dismisses the dialog with
+		// reset() and then aborts the fetch. The old rejection must NOT
+		// commit state or invoke the old subscription: reset bumps the run
+		// token, so the old run's guard refuses.
+		const { promise: lookupPromise, reject: rejectLookup } =
+			Promise.withResolvers<{ exists: boolean; title?: string }>();
+		const lookup = vi.fn().mockReturnValue(lookupPromise);
+		let notifyCount = 0;
+		const runner = makeRunner(lookup, 1);
+		runner.subscribe(() => {
+			notifyCount++;
+		});
+		runner.start([makeRow('1', 'B0AAAA0001')]);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(notifyCount).toBeGreaterThan(0);
+		// The dialog is dismissed: reset, then the page aborts the fetch.
+		runner.reset();
+		const afterReset = notifyCount;
+		// The old run's rejection lands: it must not commit state.
+		rejectLookup!(new Error('aborted'));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(notifyCount).toBe(afterReset);
+		expect(runner.result().rows.length).toBe(0);
+	});
 });

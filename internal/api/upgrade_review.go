@@ -1599,7 +1599,12 @@ func validateUpgradeDecisions(state *upgradeReviewState, decisions []UpgradeDeci
 	// path (C07). Collected in a first pass so the check does not depend
 	// on decision order. A Keep-both book replaces its exact candidate by
 	// design and is not a protection; its KeepBothPath reservation is
-	// checked separately.
+	// checked separately. A Keep-both book's own KeepBothPath IS protected
+	// (F-38): another book's retirement must not move an existing file onto
+	// the keep-both destination. The keep-both destination is a fresh
+	// non-existent path (findKeepBothDestination Lstat-checks it absent), so
+	// this is a belt-and-braces guard against a conflicting decision moving
+	// a file the keep-both book's own path names.
 	protectedDestinations := make(map[string]int64, len(decisions))
 	for _, decision := range decisions {
 		book := state.ReviewBooks[decision.BookID]
@@ -1610,6 +1615,15 @@ func validateUpgradeDecisions(state *upgradeReviewState, decisions []UpgradeDeci
 			if candidate.Exact {
 				protectedDestinations[upgradePathKey(candidate.Path)] = decision.BookID
 			}
+		}
+	}
+	for _, decision := range decisions {
+		book := state.ReviewBooks[decision.BookID]
+		if book == nil || decision.Queue == nil || !decision.KeepBoth {
+			continue
+		}
+		if book.KeepBothPath != "" {
+			protectedDestinations[upgradePathKey(book.KeepBothPath)] = decision.BookID
 		}
 	}
 	for _, decision := range decisions {

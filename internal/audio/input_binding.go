@@ -6,13 +6,17 @@ import (
 	"os"
 )
 
-// NativeFileIDKey renders a native FileIdentity in the same string form the
-// worker's outputFileID produces from the platform stat, so the review's
-// captured FileID string can be compared against the identity read at the
-// point of opening. On Unix FileIdentity carries {Low: Ino, High: Dev} and
-// outputFileID renders "dev:<Dev>:ino:<Ino>" = "dev:<High>:ino:<Low>". On
-// Windows FileIdentity carries the 128-bit FILE_ID {High, Low} plus the
-// volume serial, and outputFileID renders "file-index:<High>:<Low>".
+// NativeFileIDKey renders a native FileIdentity as its comparison key. On
+// Unix FileIdentity carries {Low: Ino, High: Dev} and the key renders
+// "dev:<Dev>:ino:<Ino>" = "dev:<High>:ino:<Low>", matching the form the
+// worker's outputFileID produces from the platform stat. On Windows
+// FileIdentity carries the 128-bit FILE_ID {High, Low} PLUS the volume
+// serial, and the key renders "volume:<Serial>:file-index:<High>:<Low>":
+// a FILE_ID is unique per VOLUME, so the same FILE_ID on another volume is
+// a different file — the volume serial must be part of the key (F-43). The
+// old key omitted the serial, so a same-FILE_ID file on another volume with
+// the same size/modtime passed verifyInputIdentities and an unreviewed
+// input could be processed.
 //
 // The review capture (api.captureSourceIdentities) and the worker's
 // point-of-opening check (verifyInputIdentities) BOTH render through this
@@ -21,9 +25,15 @@ import (
 // FileIndexHigh/Low, so a stat-derived FileID would be empty while the
 // handle-derived FileIdentityFor is nonempty (finding 4849598235); routing
 // both sides through FileIdentityFor + NativeFileIDKey keeps them consistent.
+//
+// The Unix branch keys on Volume != 0 because the Unix FileIdentityFor never
+// populates Volume (it is zero for every Unix identity), so the Windows
+// branch is selected exactly when a Windows identity is present; no Unix
+// device number can collide with a Windows volume serial on a key that
+// carries the "volume:" prefix.
 func NativeFileIDKey(id FileIdentity) string {
 	if id.Volume != 0 {
-		return fmt.Sprintf("file-index:%d:%d", id.High, id.Low)
+		return fmt.Sprintf("volume:%d:file-index:%d:%d", id.Volume, id.High, id.Low)
 	}
 	return fmt.Sprintf("dev:%d:ino:%d", id.High, id.Low)
 }

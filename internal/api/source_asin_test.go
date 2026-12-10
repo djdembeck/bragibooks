@@ -1658,3 +1658,47 @@ func TestListBooksPendingMetadataQueryFailureLeavesNil(t *testing.T) {
 		t.Errorf("query failure must leave source_asin nil; got %+v", resp.Books[0].SourceASIN)
 	}
 }
+
+// TestDeriveSourceReleaseHintsExplicitLaterSegmentMarker pins the F-24
+// segment-aware parser fix: an EXPLICIT volume marker in a LATER segment
+// ('Warlock: Book 2') asserts the volume, while a BARE number in a later
+// segment asserts nothing (the companion negative to the existing
+// bare-subtitle rule). The source parser used to drop everything after the
+// first ": ", so a source titled "Warlock: Book 2" sent no volume hint and
+// a conflicting catalog release passed the volume guard.
+func TestDeriveSourceReleaseHintsExplicitLaterSegmentMarker(t *testing.T) {
+	tests := []struct {
+		name  string
+		title string
+		want  int
+	}{
+		{"explicit marker in later segment", "Warlock: Book 2", 2},
+		{"explicit word form in later segment", "Warlock: Volume Two", 2},
+		{"hash form in later segment", "Warlock: #2", 2},
+		{"bare number in later segment is not a position", "Warlock: 2", 0},
+		{"no marker anywhere", "Warlock", 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			snap := &audio.SourceMetadata{
+				Schema: audio.SourceMetadataSchema,
+				Fields: map[string]audio.SourceField{
+					audio.FieldTitle: {
+						Values: []string{tt.title},
+						Source: audio.SourceEmbedded,
+						Status: audio.StatusPresent,
+					},
+				},
+				FilesTotal:  1,
+				FilesProbed: 1,
+			}
+			got := deriveSourceReleaseHints(snap, "")
+			if got == nil {
+				t.Fatal("deriveSourceReleaseHints returned nil")
+			}
+			if got.Volume != tt.want {
+				t.Errorf("volume = %d; want %d (title %q)", got.Volume, tt.want, tt.title)
+			}
+		})
+	}
+}

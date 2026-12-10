@@ -112,8 +112,12 @@ export function positionFromText(text: string | null | undefined): number | null
 	const lowerSegment = segment.toLowerCase();
 	if (/[0-9]+\s*[-–—]\s*[0-9]+/.test(lowerSegment)) return null;
 	// "#3" tokenizes as one token so the ordinal form is read as a unit;
-	// every other word/number token is alphanumeric.
-	const tokens = lowerSegment.match(/#[0-9]{1,3}|[a-z0-9]+/g);
+	// every other word/number token is alphanumeric. A '#' consumes the WHOLE
+	// digit run: "#2024" is one out-of-width token (a year), never split into
+	// "#202" + "4" — the split would let the full-position parser report
+	// volume 4 while the explicit parser reports 202, and neither should
+	// assert a position under the four-digit rule.
+	const tokens = lowerSegment.match(/#[0-9]+|[a-z0-9]+/g);
 	if (!tokens) return null;
 	// Right to left: the last assertion a record makes wins. A 4-digit number
 	// is a year (title content), not a position: the scan keeps looking past it.
@@ -124,6 +128,9 @@ export function positionFromText(text: string | null | undefined): number | null
 	for (let i = tokens.length - 1; i >= 0; i--) {
 		const token = tokens[i];
 		if (token.startsWith('#')) {
+			// Out-of-width hash tokens (four or more digits) assert no
+			// position: a year, not a volume. Keep scanning.
+			if (!/^#[0-9]{1,3}$/.test(token)) continue;
 			const value = parseInt(token.slice(1), 10);
 			if (value > 0) return value;
 			continue;
@@ -158,11 +165,14 @@ export function explicitPositionFromText(text: string | null | undefined): numbe
 	// it reads none. Checked before tokenizing.
 	const lowerSegment = segment.toLowerCase();
 	if (/[0-9]+\s*[-–—]\s*[0-9]+/.test(lowerSegment)) return null;
-	const tokens = lowerSegment.match(/#[0-9]{1,3}|[a-z0-9]+/g);
+	// Same whole-digit-run rule as positionFromText: a '#' consumes the whole
+	// digit run, and an out-of-width token (a year) asserts no position.
+	const tokens = lowerSegment.match(/#[0-9]+|[a-z0-9]+/g);
 	if (!tokens) return null;
 	for (let i = tokens.length - 1; i >= 0; i--) {
 		const token = tokens[i];
 		if (token.startsWith('#')) {
+			if (!/^#[0-9]{1,3}$/.test(token)) continue;
 			const value = parseInt(token.slice(1), 10);
 			if (value > 0) return value;
 			continue;

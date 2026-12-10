@@ -4892,6 +4892,109 @@ describe('match catalog search', () => {
 		await vi.waitFor(() => expect(component.getCandidates()[0].selectedReleaseId).toBe('mccormick'));
 		expect(getMock.mock.calls.filter(([path]) => (path as string).startsWith('/search/books/hunger-games'))).toHaveLength(detailCallsBefore);
 	});
+
+	it('keeps the composed query position gate in the fallback retry', async () => {
+		// The fallback gate reads the position from the ORIGINAL COMPOSED
+		// QUERY, not the filename-derived candidate.title. The source's
+		// filename is "Book 7" (no position) while the composed query embeds
+		// the real title with its ordinal ("03 Starship Tigress"); the retry
+		// finds a differently-numbered record. The gate must keep the
+		// composed query's asserted position (3), not the filename's (null),
+		// so the wrong numbered record is never auto-selected.
+		const noise = { id: 'noise', title: 'Starship Tigress: The Early Voyages', people: [], series: [] };
+		const st1 = { id: 'st1', title: 'Starship Tigress 1', people: [], series: [] };
+		const pendingBook = {
+			id: 7,
+			title: 'Book 7',
+			src_path: '/in/Book 7.m4b',
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: '',
+			catalog_search_query: '03 Starship Tigress'
+		};
+		wireApi({}, {}, {});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent((path.split('query=')[1] ?? '').split('&')[0]);
+				if (query === '03 Starship Tigress') {
+					return { results: [{ type: 'books', data: noise }] };
+				}
+				return { results: [{ type: 'books', data: st1 }] };
+			}
+			if (path === '/settings') return { output_scheme: '{title}', output_dir: '/out' };
+			if (path.startsWith('/books?')) {
+				return { books: [pendingBook], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search/books/')) return st1;
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Starship Tigress', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return {};
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		// The retry ran (the full query was drowned), but the differently-
+		// numbered hit (volume 1) was NOT auto-selected: the gate kept the
+		// COMPOSED query's asserted ordinal (3), not the filename's (null).
+		await vi.waitUntil(
+			() => queries().some((query) => query === 'Starship Tigress'),
+			{ timeout: 4000, interval: 5 }
+		);
+		const detailCalls = getMock.mock.calls.map((c) => c[0] as string).filter((p) => p.startsWith('/search/books/'));
+		expect(detailCalls).toEqual([]);
+		expect(component.getCandidates()[0].selectedBookId).toBeNull();
+	});
+
+	it('rethrows a canonical detail 429 to the queue retry path (ASIN path)', async () => {
+		// A 429 from the canonical book-detail lookup (getBookDetail) on the
+		// ASIN fast path is NOT a detail-load failure: it rethrows to the
+		// run's catch so the queue's bounded retry path (startLookup →
+		// pauseFor) owns the row. Swallowing it would keep the unverified
+		// hit with no automatic retry armed.
+		const hit = { ...BOOK, id: 'asin1', title: 'Winter’s Lament' };
+		wireApi({}, {}, { source_asin: { status: 'present', value: 'B00B5HZGUG' } });
+		const base = getMock.getMockImplementation()!;
+		let detailCalls = 0;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search/books/')) {
+				detailCalls += 1;
+				if (detailCalls === 1) throw new ApiErrorStub(429, 'rate limit', 30);
+				return { ...hit, external: [{ type: 'amazon', id: 'B00B5HZGUG' }] };
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		// The row is paused by the 429 (rate-limit error, auto-retry armed),
+		// not settled as an unverified hit with no retry.
+		await vi.waitUntil(
+			() => component.getCandidates()[0]?.error != null,
+			{ timeout: 4000, interval: 5 }
+		);
+		expect(component.getCandidates()[0].error!.rateLimited).toBe(true);
+		// The bounded retry runs after the cooldown: the detail fetches again
+		// and the row settles ready (verified).
+		await vi.waitUntil(() => detailCalls >= 2, { timeout: 6000, interval: 5 });
+		await vi.waitUntil(
+			() => component.getCandidates()[0]?.loading === false && component.getCandidates()[0]?.error === null,
+			{ timeout: 6000, interval: 5 }
+		);
+		expect(component.getCandidates()[0].details.detailLoaded).toBe(true);
+	}, 15000);
 });
 
 // ── Lookup queue (issue #597) ───────────────────────────────

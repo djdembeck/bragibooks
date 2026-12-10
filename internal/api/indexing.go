@@ -1939,19 +1939,15 @@ func (h *Handler) listIndexedChildren(dir string) ([]IndexedDirectoryEntry, bool
 	if decodeFail > 0 {
 		log.Printf("index: %d entries with undecodable payloads in %s", decodeFail, dir)
 	}
-	// Mark entries whose source path has a completed book; the paths are
-	// already rebased onto the lexical display root the client sees.
-	if done := h.doneSourcePaths(indexedPathsOf(out)); done != nil {
+	// Mark entries whose source path has a completed book or is already
+	// in the pipeline. ONE scoped lookup feeds both flags (F-25/R-07):
+	// the path variants are built once and the combined query runs once
+	// per listing, not twice.
+	if rows, ok := h.sourcePathFlags(indexedPathsOf(out)); ok {
 		for i := range out {
-			out[i].Completed = done[canonicalRoot(out[i].Path)]
-		}
-	}
-	// Mark entries whose source path is owned by a book already in the
-	// pipeline (pending, matched, processing): same scoped lookup shape,
-	// same rebased paths.
-	if queue := h.queueSourcePaths(indexedPathsOf(out)); queue != nil {
-		for i := range out {
-			out[i].InQueue = queue[canonicalRoot(out[i].Path)]
+			c := canonicalRoot(out[i].Path)
+			out[i].Completed = rows.done[c]
+			out[i].InQueue = rows.queue[c]
 		}
 	}
 	// Same rule as the page's filesystem listing: dirs first, name
