@@ -1445,6 +1445,93 @@ describe('import ASIN pre-import catalog check', () => {
 		expect(postCalls.length).toBe(1);
 		expect(postCalls[0][1]).toEqual({ books: [{ src_path: '/in/fresh' }] });
 	});
+
+	it('drops a confirmed row that a re-list marks in queue before import', async () => {
+		// The initial listing is importable; the background refresh then
+		// reports book-a in queue while the dialog is open.
+		let relisted = false;
+		function listing() {
+			return {
+				path: '/in',
+				entries: [
+					{
+						name: 'book-a',
+						type: 'dir',
+						path: '/in/book-a',
+						...(relisted ? { in_queue: true } : {}),
+						size: 0,
+						mod_time: '2026-01-02T03:04:05Z',
+						evidence: { asin: { status: 'present', value: 'B0AAAA0001' }, title: 'Book A' }
+					},
+					{
+						name: 'book-b',
+						type: 'dir',
+						path: '/in/book-b',
+						size: 0,
+						mod_time: '2026-01-02T03:04:05Z',
+						evidence: { asin: { status: 'present', value: 'B0BBBB0002' }, title: 'Book B' }
+					}
+				],
+				index: {
+					root: '/in',
+					entries: 2,
+					last_run_at: '2026-11-10T12:00:00Z',
+					status: relisted ? 'done' : 'running',
+					detail: '',
+					generation: 8
+				}
+			};
+		}
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), indexing_enabled: true };
+			if (path === '/index') return { state: listing().index };
+			if (path.startsWith('/directories')) return listing();
+			if (path.startsWith('/search/by-asin/')) {
+				return { id: '1', title: 'Found', description: null, subtitle: null, disambiguation: null, images: [], people: [], releases: [], series: [], external: [], genres: [], tags: [] };
+			}
+			return {};
+		});
+		postMock.mockResolvedValue({});
+		await mountPage();
+
+		const box = asinCheckbox();
+		box.checked = true;
+		box.dispatchEvent(new Event('change', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+
+		const btn = checkAsinsButton();
+		btn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		const checkBtn = [...target.querySelectorAll('button')].find(
+			(b) => b.textContent?.trim() === 'Check 2'
+		);
+		checkBtn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(
+			[...target.querySelectorAll('button')].find(
+				(b) => b.textContent?.trim() === 'Import 2 existing'
+			)
+		).toBeTruthy();
+
+		// The refresh poll lands: the re-list now reports book-a in queue.
+		relisted = true;
+		await vi.advanceTimersByTimeAsync(2000);
+		await vi.advanceTimersByTimeAsync(0);
+
+		const importBtn = [...target.querySelectorAll('button')].find(
+			(b) => b.textContent?.trim() === 'Import 1 existing'
+		);
+		expect(importBtn).toBeTruthy();
+		importBtn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		const postCalls = postMock.mock.calls.filter((c) => c[0] === '/books');
+		expect(postCalls.length).toBe(1);
+		expect(postCalls[0][1]).toEqual({ books: [{ src_path: '/in/book-b' }] });
+	});
 });
 
 describe('import in-queue exclusion', () => {
