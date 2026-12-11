@@ -107,8 +107,15 @@ type Services struct {
 	// that reuses a book whose source pass is still running waits on the
 	// registry's channel OUTSIDE the intake lock, so the 201 does not
 	// return before the book's source metadata (ASIN, authors) is
-	// readable — Match reads it once.
-	probeWaiters map[int64]chan struct{}
+	// readable — Match reads it once. Each entry carries the generation
+	// of the registration that installed it, so a probe only ever closes
+	// ITS OWN waiter and only publishes source metadata while its
+	// registration is still the current one.
+	probeWaiters map[int64]probeWaiterEntry
+	// probeWaiterSeq issues registration generations. Monotonic for the
+	// service's lifetime so a generation is never reused after its entry
+	// is removed. Guarded by probeMu.
+	probeWaiterSeq uint64
 
 	// probeSem bounds concurrent source probes service-wide: the probes
 	// run outside the intake lock, so without the shared channel every

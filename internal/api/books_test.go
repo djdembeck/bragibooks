@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1625,6 +1626,78 @@ func TestCreateBooksReAddWaitsForProbe(t *testing.T) {
 	}
 }
 
+// TestCreateBooksSupersededProbeCannotRestoreMetadata pins the ownership
+// contract of the probe registry: a PUT that probes the book's source while
+// an intake probe is still running supersedes that probe, and the superseded
+// probe must not publish its snapshot afterwards. The PUT keeps src_path
+// unchanged (a re-save of the same source), so the path guard alone accepts
+// the old probe's write; only the registration generation rejects it.
+func TestCreateBooksSupersededProbeCannotRestoreMetadata(t *testing.T) {
+	srcDir := t.TempDir()
+	src := filepath.Join(srcDir, "book.m4b")
+	if err := os.WriteFile(src, []byte("not really audio"), 0o644); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	db := newTestDB(t)
+	h := &Handler{svc: &Services{
+		DB:            db,
+		FFprobe:       "ffprobe-missing",
+		ProcessingSvc: NewProcessingService(db, &audio.Processor{}, 1),
+	}}
+
+	// The intake request is the only probe that can reach the hold before
+	// the PUT is issued, so the first holder is the intake probe. It
+	// signals from INSIDE the hold: waiting on the signal proves this
+	// probe (not the PUT's later probe) is the blocked one.
+	intakeHeld := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var calls atomic.Int32
+	h.svc.ProbeHold = func(bookID int64) <-chan struct{} {
+		ch := make(chan struct{})
+		if calls.Add(1) == 1 {
+			close(intakeHeld)
+			go func() {
+				<-releaseFirst
+				close(ch)
+			}()
+		} else {
+			close(ch)
+		}
+		return ch
+	}
+
+	firstDone := postBookGoroutine(t, h, src)
+	<-intakeHeld
+
+	// The newer save probes the same source path: it deletes the old
+	// snapshot and installs a fresh registration while the intake probe is
+	// still held.
+	putBook(t, h, 1, UpdateBookRequest{SrcPath: &src})
+
+	// Stand in for the newer save's authoritative snapshot. The stale
+	// intake probe overwrites it if its publication is not rejected.
+	const sentinel = `{"sentinel":"newer save"}`
+	if _, err := db.Exec(`INSERT INTO book_source_metadata (book_id, payload) VALUES (1, ?)
+		ON CONFLICT(book_id) DO UPDATE SET payload = excluded.payload`, sentinel); err != nil {
+		t.Fatalf("seed newer snapshot: %v", err)
+	}
+
+	close(releaseFirst)
+	select {
+	case <-firstDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("intake did not complete after the held probe was released")
+	}
+
+	var payload string
+	if err := db.QueryRow("SELECT payload FROM book_source_metadata WHERE book_id = 1").Scan(&payload); err != nil {
+		t.Fatalf("read metadata row: %v", err)
+	}
+	if payload != sentinel {
+		t.Errorf("source metadata = %s; want the newer save's row %s (a superseded intake probe must not publish)", payload, sentinel)
+	}
+}
+
 // TestCreateBooksUnrelatedImportDuringProbe pins the F14 remedy: a request
 // for a DIFFERENT path completes while the first request's source probe is
 // blocked. The old hook blocked the persistence phase, not a probe, so it
@@ -2383,6 +2456,94 @@ func TestBookStillAtProbedPath(t *testing.T) {
 	}
 	if h.bookStillAtProbedPath(1, filepath.Join(tmp, "other.m4b")) {
 		t.Error("unrelated path accepted; want the probe results discarded")
+	}
+}
+
+// TestProbeWaiterGenerationOwnership pins the registry contract: only the
+// registration that owns an entry may close it or remove it, a displaced
+// registration's captured channel is woken, and a registration is not
+// installed over a live one.
+func TestProbeWaiterGenerationOwnership(t *testing.T) {
+	s := &Services{}
+
+	first := s.registerProbeWaiter(7)
+	firstWaiter, ok := s.currentProbeWaiter(7)
+	if !ok || firstWaiter.gen != first {
+		t.Fatalf("current waiter = %+v (ok=%v); want generation %d", firstWaiter, ok, first)
+	}
+	if got := s.tryRegisterProbeWaiter(7); got != 0 {
+		t.Fatalf("tryRegisterProbeWaiter over a live probe = %d; want 0", got)
+	}
+
+	second := s.registerProbeWaiter(7)
+	select {
+	case <-firstWaiter.ch:
+	default:
+		t.Fatal("displaced registration's channel was not closed; a captured waiter would block forever")
+	}
+
+	// The superseded probe's completion must not touch the newer entry.
+	s.waitProbeDone(7, first)
+	if current, ok := s.currentProbeWaiter(7); !ok || current.gen != second {
+		t.Fatalf("completion of superseded probe left registration %+v (ok=%v); want generation %d", current, ok, second)
+	}
+
+	// The owning probe's completion removes the entry and wakes waiters.
+	current, _ := s.currentProbeWaiter(7)
+	s.waitProbeDone(7, second)
+	select {
+	case <-current.ch:
+	default:
+		t.Fatal("owning probe's completion did not close its channel")
+	}
+	if _, ok := s.currentProbeWaiter(7); ok {
+		t.Fatal("owning probe's completion left the registration in place")
+	}
+}
+
+// TestPersistSourceMetadataOutcomes pins the three-way publish decision:
+// the current generation stores, a superseded generation is discarded
+// without touching the stored row, and a failed readiness query reports
+// unknown state instead of being collapsed into either outcome.
+func TestPersistSourceMetadataOutcomes(t *testing.T) {
+	db := newTestDB(t)
+	h := &Handler{svc: &Services{DB: db}}
+	if _, err := db.Exec(`INSERT INTO books (title, src_path, status) VALUES ('B', '/lib/a.m4b', 'pending')`); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+
+	gen := h.svc.registerProbeWaiter(1)
+	if got := h.persistSourceMetadata(1, audio.DegradedSourceMetadata("current"), "/lib/a.m4b", gen); got != probePublishStored {
+		t.Fatalf("current generation outcome = %v; want stored", got)
+	}
+	const sentinel = `{"sentinel":"newer revision"}`
+	if _, err := db.Exec(`UPDATE book_source_metadata SET payload = ? WHERE book_id = 1`, sentinel); err != nil {
+		t.Fatalf("seed newer payload: %v", err)
+	}
+
+	superseding := h.svc.registerProbeWaiter(1)
+	if got := h.persistSourceMetadata(1, audio.DegradedSourceMetadata("stale"), "/lib/a.m4b", gen); got != probePublishSuperseded {
+		t.Fatalf("superseded generation outcome = %v; want superseded", got)
+	}
+	var payload string
+	if err := db.QueryRow("SELECT payload FROM book_source_metadata WHERE book_id = 1").Scan(&payload); err != nil {
+		t.Fatalf("read stored payload: %v", err)
+	}
+	if payload != sentinel {
+		t.Errorf("superseded probe published: payload = %s; want the newer revision %s", payload, sentinel)
+	}
+
+	if got := h.persistSourceMetadata(1, audio.DegradedSourceMetadata("fresh"), "/lib/a.m4b", superseding); got != probePublishStored {
+		t.Fatalf("current generation after supersession = %v; want stored", got)
+	}
+
+	// A readiness read that cannot run is unknown state: the publish must
+	// fail closed instead of reporting stored or superseded.
+	if _, err := db.Exec("ALTER TABLE books RENAME TO books_unavailable"); err != nil {
+		t.Fatalf("hide books table: %v", err)
+	}
+	if got := h.persistSourceMetadata(1, audio.DegradedSourceMetadata("unknown"), "/lib/a.m4b", superseding); got != probePublishReadinessFailed {
+		t.Fatalf("failed readiness query = %v; want readinessFailed", got)
 	}
 }
 
