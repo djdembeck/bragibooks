@@ -842,11 +842,11 @@
 				}
 				// A POST that finishes WITHOUT publishing its snapshot (the
 				// generation check above rejected it) must not leave the busy
-				// flag set when the retained status is terminal: the poller
-				// that owned it has already stopped, so nothing else clears it
-				// (review finding). An active retained status keeps the
-				// poller's busy state.
-				if (!applied && outputIndexStatus && !['queued', 'running'].includes(outputIndexStatus.status)) {
+				// flag set when nothing active is displayed — a retained
+				// terminal, or no status at all: the poller that owned it has
+				// already stopped, so nothing else clears it (review finding).
+				// An active retained status keeps the poller's busy state.
+				if (!applied && (!outputIndexStatus || !['queued', 'running'].includes(outputIndexStatus.status))) {
 					outputIndexRefreshing = false;
 				}
 			} else {

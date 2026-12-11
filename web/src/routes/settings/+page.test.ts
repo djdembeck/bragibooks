@@ -1117,6 +1117,64 @@ describe('settings output media index', () => {
 		expect(section.textContent).toContain('7 audio files indexed');
 		expect((refresh as HTMLButtonElement).disabled).toBe(false);
 	});
+
+	it('clears the busy flag when a rejected POST leaves no published status', async () => {
+		putMock.mockReset();
+		let statusReads = 0;
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings')
+				return { ...settingsFixture(), indexing_enabled: false, output_indexing_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/output-index') {
+				statusReads++;
+				if (statusReads === 1) throw new Error('initial status read failed');
+				if (statusReads === 2) return outputIndexStatus('running', 5);
+				throw new Error('status read failed');
+			}
+			return {};
+		});
+		await mountPage();
+		expect(target.textContent).toContain('Status is not available');
+
+		// The refresh POST is deferred.
+		const { promise: postPromise, resolve: resolvePost } =
+			Promise.withResolvers<OutputIndexStatus>();
+		postMock.mockImplementation(async (path: string) => {
+			if (path === '/output-index/refresh') return postPromise;
+			throw new Error(`Unexpected POST: ${path}`);
+		});
+		let refresh = [...target.querySelectorAll<HTMLButtonElement>('button')].find(
+			(b) => b.textContent?.trim() === 'Refresh now'
+		);
+		if (!refresh) throw new Error('output index Refresh now button not rendered');
+		refresh.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		// Toggling the draft off and back on restarts the effect read, which
+		// records generation 5 without publishing because the refresh owns the
+		// busy state.
+		const toggle = target.querySelector<HTMLInputElement>('#output_indexing_enabled');
+		if (!toggle) throw new Error('output indexing checkbox not rendered');
+		toggle.checked = false;
+		toggle.dispatchEvent(new Event('change', { bubbles: true }));
+		flushSync();
+		toggle.checked = true;
+		toggle.dispatchEvent(new Event('change', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+
+		// The delayed queued/4 is rejected by the applied generation and its
+		// confirmation GET fails. Nothing is published, so the retained state
+		// is "not available" and no poller can clear the busy flag.
+		resolvePost(outputIndexStatus('queued', 4));
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		refresh = [...target.querySelectorAll<HTMLButtonElement>('button')].find(
+			(b) => b.textContent?.trim() === 'Refresh now'
+		);
+		if (!refresh) throw new Error('output index Refresh now button not rendered');
+		expect(target.textContent).toContain('Status is not available');
+		expect((refresh as HTMLButtonElement).disabled).toBe(false);
+	});
 });
 
 // The metadata write selection (#518) must distinguish the three states the
