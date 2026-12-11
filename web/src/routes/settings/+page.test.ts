@@ -797,6 +797,131 @@ describe('settings output media index', () => {
 		flushSync();
 		expect(section.textContent).toContain('Index queued. Starting soon.');
 	});
+
+	it('does not restore an unconfirmed failed POST snapshot over a completion', async () => {
+		putMock.mockReset();
+		// Start from a running scan so the poller is armed.
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings')
+				return { ...settingsFixture(), indexing_enabled: false, output_indexing_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/output-index') return outputIndexStatus('running', 3);
+			return {};
+		});
+		await mountPage();
+		const section = target.querySelector<HTMLElement>('[aria-labelledby="settings-output-index"]');
+		if (!section) throw new Error('output media index section not rendered');
+		expect(section.textContent).toContain('Scanning output folders.');
+
+		// The refresh POST samples failed/0 during a transient root error but
+		// its response is deferred.
+		const { promise: postPromise, resolve: resolvePost } =
+			Promise.withResolvers<OutputIndexStatus>();
+		postMock.mockImplementation(async (path: string) => {
+			if (path === '/output-index/refresh') return postPromise;
+			throw new Error(`Unexpected POST: ${path}`);
+		});
+		const refresh = [...section.querySelectorAll<HTMLButtonElement>('button')].find(
+			(b) => b.textContent?.trim() === 'Refresh now'
+		);
+		if (!refresh) throw new Error('output index Refresh now button not rendered');
+		refresh.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		// The root recovers and the poller applies complete/3.
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings')
+				return { ...settingsFixture(), indexing_enabled: false, output_indexing_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/output-index') return outputIndexStatus('complete', 3);
+			return {};
+		});
+		await vi.advanceTimersByTimeAsync(1000);
+		flushSync();
+		expect(section.textContent).toContain('7 audio files indexed');
+
+		// The POST's failed/0 lands after the completion and the confirmation
+		// GET fails. The unconfirmed failure must not replace the completion.
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings')
+				return { ...settingsFixture(), indexing_enabled: false, output_indexing_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/output-index') throw new Error('status read failed');
+			return {};
+		});
+		resolvePost(outputIndexStatus('failed', 0));
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(section.textContent).toContain('7 audio files indexed');
+		expect(section.textContent).not.toContain('Last scan failed');
+	});
+
+	it('ignores a superseded refresh POST while a newer refresh is pending', async () => {
+		putMock.mockReset();
+		await mountPage();
+		const section = target.querySelector<HTMLElement>('[aria-labelledby="settings-output-index"]');
+		if (!section) throw new Error('output media index section not rendered');
+
+		// Both refresh POSTs are deferred.
+		const { promise: firstPost, resolve: resolveFirstPost } =
+			Promise.withResolvers<OutputIndexStatus>();
+		const { promise: secondPost } = Promise.withResolvers<OutputIndexStatus>();
+		let refreshCalls = 0;
+		postMock.mockImplementation(async (path: string) => {
+			if (path === '/output-index/refresh') {
+				refreshCalls++;
+				return refreshCalls === 1 ? firstPost : secondPost;
+			}
+			throw new Error(`Unexpected POST: ${path}`);
+		});
+		const refresh = [...section.querySelectorAll<HTMLButtonElement>('button')].find(
+			(b) => b.textContent?.trim() === 'Refresh now'
+		);
+		if (!refresh) throw new Error('output index Refresh now button not rendered');
+		refresh.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		// A save read applies complete/3 while the first POST is in flight.
+		const { promise: confirmation, resolve: resolveConfirmation } =
+			Promise.withResolvers<OutputIndexStatus>();
+		let statusReads = 0;
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/output-index') {
+				statusReads++;
+				if (statusReads === 1) return outputIndexStatus('complete', 3);
+				return confirmation;
+			}
+			if (path === '/settings')
+				return { ...settingsFixture(), indexing_enabled: false, output_indexing_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			return {};
+		});
+		const save = [...target.querySelectorAll<HTMLButtonElement>('button')].find(
+			(b) => b.textContent?.includes('Save settings')
+		);
+		if (!save) throw new Error('Save settings button not rendered');
+		save.click();
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(section.textContent).toContain('7 audio files indexed');
+
+		// The first POST resolves queued/4 and waits on the confirmation GET.
+		resolveFirstPost(outputIndexStatus('queued', 4));
+		await vi.advanceTimersByTimeAsync(0);
+
+		// A second refresh is dispatched while the confirmation is pending;
+		// it invalidates the confirmation and owns the state.
+		refresh.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		resolveConfirmation(outputIndexStatus('complete', 3));
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+
+		// The first POST's old queued snapshot must not publish over the
+		// pending second refresh.
+		expect(section.textContent).not.toContain('Index queued');
+	});
 });
 
 // The metadata write selection (#518) must distinguish the three states the

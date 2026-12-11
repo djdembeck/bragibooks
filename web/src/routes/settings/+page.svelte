@@ -702,6 +702,9 @@
 		// (dispatched before this refresh) are rejected when they carry a
 		// pre-refresh gen-0 failure.
 		outputIndexRefreshDispatchEpoch++;
+		// Capture the dispatch epoch so a newer refresh that starts while
+		// this POST awaits its confirmation owns the state.
+		const postEpoch = outputIndexRefreshDispatchEpoch;
 		// Capture the applied-status revision at dispatch: a status update
 		// applied while this POST is in flight makes its snapshot ambiguous.
 		const postRevision = outputIndexAppliedRevision;
@@ -730,6 +733,12 @@
 				// older snapshot replace the visible state (Mira review).
 				if (postRevision !== outputIndexAppliedRevision) {
 					const confirmed = await requestOutputIndexStatus(false);
+					// A newer refresh dispatched while the confirmation was in
+					// flight owns the state; this POST must not publish its old
+					// snapshot through the fallback.
+					if (postEpoch !== outputIndexRefreshDispatchEpoch) {
+						return;
+					}
 					if (confirmed) {
 						if (['queued', 'running'].includes(confirmed.status)) {
 							outputIndexRefreshing = true;
@@ -737,11 +746,14 @@
 						return;
 					}
 					// The confirmation failed. Never let this unconfirmed
-					// snapshot replace a visible gen-0 root failure; otherwise
-					// fall through to the normal reconciliation so a
-					// successful newer refresh still starts its poller instead
-					// of being discarded.
-					if (outputIndexStatus?.status === 'failed' && outputIndexStatus.generation === 0) {
+					// snapshot replace a status applied after dispatch: keep a
+					// visible gen-0 root failure, and keep a completion that an
+					// unconfirmed failed/0 POST snapshot would regress.
+					const postRootFailure = status.status === 'failed' && status.generation === 0;
+					if (
+						postRootFailure ||
+						(outputIndexStatus?.status === 'failed' && outputIndexStatus.generation === 0)
+					) {
 						return;
 					}
 				}
