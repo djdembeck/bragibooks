@@ -374,7 +374,7 @@ func (h *Handler) rewriteBookSource(ctx context.Context, bookID int64, updateQue
 // registration, and an expired intake probe must not then overwrite the
 // fresh row with a degraded one. Reports generation 0 when a probe or a
 // fresh row already covers the book.
-func (h *Handler) tryRegisterReuseProbe(bookID int64) uint64 {
+func (h *Handler) tryRegisterReuseProbe(ctx context.Context, bookID int64) uint64 {
 	// Non-blocking: this runs inside the intake critical section, and a
 	// stalled publish for this book already owns its metadata pass.
 	unlock, ok := h.svc.tryLockProbeBook(bookID)
@@ -389,13 +389,17 @@ func (h *Handler) tryRegisterReuseProbe(bookID int64) uint64 {
 		return 0
 	}
 	var hasSnapshot int
-	if err := h.svc.DB.QueryRow(
+	if err := h.svc.DB.QueryRowContext(ctx,
 		"SELECT COUNT(*) FROM book_source_metadata WHERE book_id = ?", bookID,
 	).Scan(&hasSnapshot); err != nil {
-		// The metadata table may be missing (a partial install): metadata
-		// failures stay LOG-ONLY so intake still commits the book row.
+		// A failed count does NOT prove the snapshot is absent. Metadata
+		// failures stay LOG-ONLY so intake still commits the book row,
+		// but no probe is registered: an unknown state must not authorize
+		// a degraded write over valid metadata.
 		log.Printf("check source metadata for book %d: %v", bookID, err)
-	} else if hasSnapshot != 0 {
+		return 0
+	}
+	if hasSnapshot != 0 {
 		return 0
 	}
 	h.svc.probeMu.Lock()
@@ -667,7 +671,7 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 				probedPath = resolved
 			}
 			pendingProbe = &probeTarget{id: bookID, srcPath: stalePath, probedPath: probedPath, waiterGen: waiterGen}
-		} else if _, err := h.svc.DB.Exec(query, args...); err != nil {
+		} else if _, err := h.svc.DB.ExecContext(r.Context(), query, args...); err != nil {
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf("update book: %v", err))
 			return
 		}
@@ -973,7 +977,7 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 				// a row whose metadata a concurrent save just stored, or
 				// whose probe is already in flight, keeps the immediate
 				// reuse behavior.
-				if reuseGen := h.tryRegisterReuseProbe(book.ID); reuseGen != 0 {
+				if reuseGen := h.tryRegisterReuseProbe(r.Context(), book.ID); reuseGen != 0 {
 					reusePath := intakeSrcPath
 					reuseProbed := reusePath
 					if resolved, rerr := filepath.EvalSymlinks(reusePath); rerr == nil {
@@ -1000,7 +1004,7 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 				h.svc.IntakeLookupPause()
 			}()
 		}
-		res, err := h.svc.DB.Exec(
+		res, err := h.svc.DB.ExecContext(r.Context(),
 			`INSERT INTO books (title, src_path, release_date, status, created_at, updated_at)
 			 VALUES (?, ?, '', 'pending', datetime('now'), datetime('now'))`,
 			title, intakeSrcPath,
@@ -1028,7 +1032,7 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 		// snapshot for the same path (the live-entry check alone would
 		// let a late, budget-expired intake probe overwrite that valid
 		// snapshot with a degraded row).
-		insertGen := h.tryRegisterReuseProbe(id)
+		insertGen := h.tryRegisterReuseProbe(r.Context(), id)
 		if h.svc.IntakePersistHook != nil {
 			h.svc.intakeHooks.Add(1)
 			go func() {

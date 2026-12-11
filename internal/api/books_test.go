@@ -3099,13 +3099,13 @@ func TestPersistSourceMetadataOutcomes(t *testing.T) {
 		t.Fatalf("seed book: %v", err)
 	}
 
-	gen := h.tryRegisterReuseProbe(1)
+	gen := h.tryRegisterReuseProbe(context.Background(), 1)
 	if gen == 0 {
 		t.Fatal("reuse registration skipped a book with no snapshot and no probe")
 	}
 	// The check and the registration share the per-book lock, so a live
 	// probe is never displaced by a delayed reuse registration.
-	if again := h.tryRegisterReuseProbe(1); again != 0 {
+	if again := h.tryRegisterReuseProbe(context.Background(), 1); again != 0 {
 		t.Fatalf("reuse registration over a live probe = %d; want 0", again)
 	}
 	if got := h.persistSourceMetadata(1, audio.DegradedSourceMetadata("current"), "/lib/a.m4b", gen); got != probePublishStored {
@@ -3120,7 +3120,7 @@ func TestPersistSourceMetadataOutcomes(t *testing.T) {
 	h.svc.waitProbeDone(1, superseding)
 	// A stored row alone now blocks a reuse registration: the count is
 	// rechecked under the same lock, not trusted from the intake scan.
-	if got := h.tryRegisterReuseProbe(1); got != 0 {
+	if got := h.tryRegisterReuseProbe(context.Background(), 1); got != 0 {
 		t.Fatalf("reuse registration over a stored snapshot = %d; want 0", got)
 	}
 	superseding = h.svc.registerProbeWaiter(1)
