@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1626,12 +1627,14 @@ func TestCreateBooksReAddWaitsForProbe(t *testing.T) {
 	}
 }
 
-// TestCreateBooksSupersededProbeCannotRestoreMetadata pins the ownership
-// contract of the probe registry: a PUT that probes the book's source while
-// an intake probe is still running supersedes that probe, and the superseded
-// probe must not publish its snapshot afterwards. The PUT keeps src_path
-// unchanged (a re-save of the same source), so the path guard alone accepts
-// the old probe's write; only the registration generation rejects it.
+// TestCreateBooksSupersededProbeCannotRestoreMetadata pins the handoff
+// between a captured intake waiter and a replacement probe: a PUT that
+// re-probes the same source path supersedes the held intake probe, the
+// superseded probe must not publish its snapshot, and the intake request
+// must keep waiting for the REPLACEMENT (not return when the old channel
+// closes). The PUT keeps src_path unchanged, so the path guard alone
+// accepts the old probe's write; only the registration generation rejects
+// it.
 func TestCreateBooksSupersededProbeCannotRestoreMetadata(t *testing.T) {
 	srcDir := t.TempDir()
 	src := filepath.Join(srcDir, "book.m4b")
@@ -1645,34 +1648,80 @@ func TestCreateBooksSupersededProbeCannotRestoreMetadata(t *testing.T) {
 		ProcessingSvc: NewProcessingService(db, &audio.Processor{}, 1),
 	}}
 
-	// The intake request is the only probe that can reach the hold before
-	// the PUT is issued, so the first holder is the intake probe. It
-	// signals from INSIDE the hold: waiting on the signal proves this
-	// probe (not the PUT's later probe) is the blocked one.
+	// The intake request is the only probe that can reach the first hold
+	// before the PUT is issued; the PUT's probe is the second. Both
+	// signal from INSIDE their hold, so a bounded wait proves WHICH probe
+	// is blocked. Cleanup releases both channels, so a failed setup or
+	// assertion cannot strand a probe goroutine.
 	intakeHeld := make(chan struct{})
+	replacementHeld := make(chan struct{})
 	releaseFirst := make(chan struct{})
+	releaseReplacement := make(chan struct{})
+	var releaseFirstOnce, releaseReplacementOnce sync.Once
+	release := func(once *sync.Once, ch chan struct{}) {
+		once.Do(func() { close(ch) })
+	}
+	t.Cleanup(func() {
+		release(&releaseFirstOnce, releaseFirst)
+		release(&releaseReplacementOnce, releaseReplacement)
+	})
+	waitClosed := func(ch <-chan struct{}, what string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(postBookGoroutineTimeout):
+			t.Fatalf("%s did not happen in time", what)
+		}
+	}
 	var calls atomic.Int32
 	h.svc.ProbeHold = func(bookID int64) <-chan struct{} {
 		ch := make(chan struct{})
-		if calls.Add(1) == 1 {
+		switch calls.Add(1) {
+		case 1:
 			close(intakeHeld)
 			go func() {
 				<-releaseFirst
 				close(ch)
 			}()
-		} else {
+		case 2:
+			close(replacementHeld)
+			go func() {
+				<-releaseReplacement
+				close(ch)
+			}()
+		default:
 			close(ch)
 		}
 		return ch
 	}
 
 	firstDone := postBookGoroutine(t, h, src)
-	<-intakeHeld
+	waitClosed(intakeHeld, "the intake probe reaching its hold")
 
 	// The newer save probes the same source path: it deletes the old
-	// snapshot and installs a fresh registration while the intake probe is
-	// still held.
-	putBook(t, h, 1, UpdateBookRequest{SrcPath: &src})
+	// snapshot and installs a fresh registration. The PUT waits for its
+	// own probe, so it runs on its own goroutine.
+	type putResult struct {
+		w   *httptest.ResponseRecorder
+		err error
+	}
+	putDone := make(chan putResult, 1)
+	go func() {
+		reqBody, err := json.Marshal(UpdateBookRequest{SrcPath: &src})
+		if err != nil {
+			putDone <- putResult{err: err}
+			return
+		}
+		ctx := chi.NewRouteContext()
+		ctx.URLParams.Keys = append(ctx.URLParams.Keys, "id")
+		ctx.URLParams.Values = append(ctx.URLParams.Values, "1")
+		req := httptest.NewRequest("PUT", "/api/books/1", bytes.NewReader(reqBody))
+		req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, ctx))
+		w := httptest.NewRecorder()
+		h.UpdateBook(w, req)
+		putDone <- putResult{w: w}
+	}()
+	waitClosed(replacementHeld, "the replacement probe reaching its hold")
 
 	// Stand in for the newer save's authoritative snapshot. The stale
 	// intake probe overwrites it if its publication is not rejected.
@@ -1682,19 +1731,51 @@ func TestCreateBooksSupersededProbeCannotRestoreMetadata(t *testing.T) {
 		t.Fatalf("seed newer snapshot: %v", err)
 	}
 
-	close(releaseFirst)
+	release(&releaseFirstOnce, releaseFirst)
+	// The intake request must NOT return when the displaced channel
+	// closes: its newest registration (the PUT's probe) is still running.
 	select {
 	case <-firstDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("intake did not complete after the held probe was released")
+		t.Fatal("intake returned while the replacement probe was still in flight")
+	case <-time.After(150 * time.Millisecond):
 	}
-
 	var payload string
 	if err := db.QueryRow("SELECT payload FROM book_source_metadata WHERE book_id = 1").Scan(&payload); err != nil {
 		t.Fatalf("read metadata row: %v", err)
 	}
 	if payload != sentinel {
 		t.Errorf("source metadata = %s; want the newer save's row %s (a superseded intake probe must not publish)", payload, sentinel)
+	}
+
+	release(&releaseReplacementOnce, releaseReplacement)
+	select {
+	case book, ok := <-firstDone:
+		if !ok {
+			t.Fatal("intake failed")
+		}
+		if book.ID != 1 {
+			t.Fatalf("intake returned book %d; want 1", book.ID)
+		}
+	case <-time.After(postBookGoroutineTimeout):
+		t.Fatal("intake did not complete after the replacement probe was released")
+	}
+	select {
+	case res := <-putDone:
+		if res.err != nil {
+			t.Fatalf("update request: %v", res.err)
+		}
+		if res.w.Code != http.StatusOK {
+			t.Fatalf("update status = %d; want 200 — body: %s", res.w.Code, res.w.Body.String())
+		}
+	case <-time.After(postBookGoroutineTimeout):
+		t.Fatal("update did not complete after the replacement probe was released")
+	}
+	var rows int
+	if err := db.QueryRow("SELECT COUNT(*) FROM book_source_metadata WHERE book_id = 1").Scan(&rows); err != nil {
+		t.Fatalf("count metadata rows: %v", err)
+	}
+	if rows != 1 {
+		t.Errorf("metadata rows = %d; want 1 (the replacement probe's snapshot)", rows)
 	}
 }
 
@@ -2733,6 +2814,33 @@ func TestBookStillAtProbedPath(t *testing.T) {
 	}
 	if h.bookStillAtProbedPath(1, filepath.Join(tmp, "other.m4b")) {
 		t.Error("unrelated path accepted; want the probe results discarded")
+	}
+}
+
+// TestPublishSnapshotWritesWhenPathStillMatches pins the fallback's
+// outcome contract: a matching stored path is NOT proof that the earlier
+// guarded write landed. With no row present, the fallback must perform the
+// idempotent write and report stored instead of assuming success.
+func TestPublishSnapshotWritesWhenPathStillMatches(t *testing.T) {
+	db := newTestDB(t)
+	h := &Handler{svc: &Services{DB: db}}
+	if _, err := db.Exec(
+		`INSERT INTO books (title, src_path, status) VALUES ('B', '/lib/a.m4b', 'pending')`,
+	); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+	gen := h.svc.registerProbeWaiter(1)
+	defer h.svc.waitProbeDone(1, gen)
+
+	if got := h.publishSnapshotUnderStoredPath(1, audio.DegradedSourceMetadata("retry"), "/lib/a.m4b", gen); got != probePublishStored {
+		t.Fatalf("fallback outcome = %v; want stored", got)
+	}
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM book_source_metadata WHERE book_id = 1").Scan(&count); err != nil {
+		t.Fatalf("count metadata rows: %v", err)
+	}
+	if count != 1 {
+		t.Errorf("metadata rows = %d; want 1 (a matching path alone must not skip the guarded write)", count)
 	}
 }
 

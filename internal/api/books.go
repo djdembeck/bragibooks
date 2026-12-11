@@ -339,10 +339,10 @@ func (h *Handler) rewriteBookSource(ctx context.Context, bookID int64, updateQue
 			_ = tx.Rollback()
 		}
 	}()
-	if _, err := tx.Exec(updateQuery, args...); err != nil {
+	if _, err := tx.ExecContext(ctx, updateQuery, args...); err != nil {
 		return 0, fmt.Errorf("update book: %w", err)
 	}
-	if _, err := tx.Exec("DELETE FROM book_source_metadata WHERE book_id = ?", bookID); err != nil {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM book_source_metadata WHERE book_id = ?", bookID); err != nil {
 		return 0, fmt.Errorf("invalidate source metadata: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -1921,7 +1921,11 @@ func (h *Handler) publishSnapshotUnderStoredPath(bookID int64, snap *audio.Sourc
 		return probePublishSuperseded // the row vanished
 	}
 	if current == probedPath {
-		return probePublishStored // the guarded statement already landed it
+		// Matching spellings are NOT proof the guarded write landed: the
+		// first persist may have failed with a database error while the
+		// row kept naming the probed path. Re-run the idempotent guarded
+		// upsert so a stored outcome always reflects a successful write.
+		return h.persistSourceMetadataLocked(bookID, snap, current, gen)
 	}
 	// The stored spelling must still name the source that was read. The
 	// symlink-aware comparison decides; a rewrite to ANOTHER file leaves
