@@ -441,8 +441,16 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	// The audnexus registry URL is an operator-supplied arbitrary URL (no
 	// trusted-origin allowlist, unlike AudiobookDB): validate scheme and
-	// host only, since audnexus is an arbitrary operator URL.
-	if req.AudnexusBaseURL != nil && *req.AudnexusBaseURL != "" {
+	// host only, since audnexus is an arbitrary operator URL. An empty
+	// submitted value is rejected: it would bypass validation yet still be
+	// copied into the live config and YAML (the DB writer substitutes the
+	// default only for its own column), leaving the running scanner — and
+	// the YAML-preferred value after restart — with an empty URL.
+	if req.AudnexusBaseURL != nil {
+		if strings.TrimSpace(*req.AudnexusBaseURL) == "" {
+			writeError(w, http.StatusBadRequest, "audnexus base URL must not be empty")
+			return
+		}
 		if err := validateAudnexusBaseURL(*req.AudnexusBaseURL); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
@@ -954,11 +962,21 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if h.svc.AsinRegionSvc != nil {
 		// Turning region normalization on enqueues one scan; a registry
 		// change schedules a forced-revalidation scan so the next pass
-		// re-probes even settled rows against the new registry.
+		// re-probes even settled rows against the new registry. The
+		// registry change is tracked even while the feature is disabled, so
+		// a later enable revalidates instead of skipping the settled rows
+		// that were mapped against the old registry.
 		enabledOn := !prev.RegionNormalization.Enabled && live.RegionNormalization.Enabled
 		registryChanged := live.RegionNormalization.AudnexusBaseURL != prev.RegionNormalization.AudnexusBaseURL
+		if registryChanged {
+			h.svc.AsinRegionSvc.NoteRegistryChange()
+		}
 		if enabledOn {
-			h.svc.AsinRegionSvc.RequestScan()
+			if h.svc.AsinRegionSvc.RegistryChangedSinceLastScan() {
+				h.svc.AsinRegionSvc.RequestRevalidate()
+			} else {
+				h.svc.AsinRegionSvc.RequestScan()
+			}
 		} else if registryChanged && live.RegionNormalization.Enabled {
 			h.svc.AsinRegionSvc.RequestRevalidate()
 		}

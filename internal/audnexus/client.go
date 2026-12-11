@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -103,7 +104,7 @@ func (c *Client) GetBook(ctx context.Context, asin, region string) (*Book, error
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "Bragibooks/1.0 (+https://github.com/djdembeck/bragibooks)")
 
-	body, status, err := c.do(req)
+	body, status, retryAfter, err := c.do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -126,7 +127,34 @@ func (c *Client) GetBook(ctx context.Context, asin, region string) (*Book, error
 		}
 		return nil, fmt.Errorf("audnexus: unexpected 404 for %s in %s", asin, region)
 	}
-	return nil, fmt.Errorf("audnexus: unexpected status %d for %s in %s", status, asin, region)
+	return nil, rateLimitError(status, retryAfter)
+}
+
+// RateLimitError is a 429 rate-limit response. RetryAfter carries the
+// registry's requested cooldown (zero when the header was absent or not a
+// valid duration), so the caller can honor it instead of a fixed wait.
+type RateLimitError struct {
+	RetryAfter time.Duration
+}
+
+func (e *RateLimitError) Error() string {
+	return fmt.Sprintf("audnexus: rate limited (429), retry-after %s", e.RetryAfter)
+}
+
+// IsRateLimit reports whether err is a *RateLimitError.
+func IsRateLimit(err error) bool {
+	_, ok := err.(*RateLimitError)
+	return ok
+}
+
+// rateLimitError builds the error for a non-200/non-404 response. A 429 is a
+// retryable rate limit carrying the registry's Retry-After; every other
+// status is a generic failure.
+func rateLimitError(status int, retryAfter time.Duration) error {
+	if status == http.StatusTooManyRequests {
+		return &RateLimitError{RetryAfter: retryAfter}
+	}
+	return fmt.Errorf("audnexus: unexpected status %d", status)
 }
 
 // Search runs a title/author search in the given region. It returns a bare
@@ -141,12 +169,12 @@ func (c *Client) Search(ctx context.Context, query, region string) ([]SearchResu
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "Bragibooks/1.0 (+https://github.com/djdembeck/bragibooks)")
 
-	body, status, err := c.do(req)
+	body, status, retryAfter, err := c.do(req)
 	if err != nil {
 		return nil, err
 	}
 	if status != http.StatusOK {
-		return nil, fmt.Errorf("audnexus: unexpected status %d for search %q", status, query)
+		return nil, rateLimitError(status, retryAfter)
 	}
 	var results []SearchResult
 	if err := json.Unmarshal(body, &results); err != nil {
@@ -156,8 +184,11 @@ func (c *Client) Search(ctx context.Context, query, region string) ([]SearchResu
 }
 
 // do executes the request under a bounded, cancelable deadline and returns
-// the (bounded) response body and status code.
-func (c *Client) do(req *http.Request) ([]byte, int, error) {
+// the (bounded) response body, status code, and the Retry-After header value
+// (empty when absent or not a valid duration). The Retry-After lets the
+// caller honor a registry-requested cooldown on a 429 instead of a fixed
+// wait.
+func (c *Client) do(req *http.Request) ([]byte, int, time.Duration, error) {
 	ctx := req.Context()
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
@@ -168,13 +199,28 @@ func (c *Client) do(req *http.Request) ([]byte, int, error) {
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
-		return nil, resp.StatusCode, fmt.Errorf("audnexus: read response: %w", err)
+		return nil, resp.StatusCode, 0, fmt.Errorf("audnexus: read response: %w", err)
 	}
-	return body, resp.StatusCode, nil
+	return body, resp.StatusCode, parseRetryAfter(resp.Header.Get("Retry-After")), nil
+}
+
+// parseRetryAfter converts a Retry-After header (seconds, per RFC 7231) to a
+// duration. An absent, non-numeric, or negative value yields zero (no
+// registry-requested cooldown).
+func parseRetryAfter(v string) time.Duration {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	secs, err := strconv.Atoi(v)
+	if err != nil || secs < 0 {
+		return 0
+	}
+	return time.Duration(secs) * time.Second
 }

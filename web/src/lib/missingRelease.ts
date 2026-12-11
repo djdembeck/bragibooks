@@ -174,14 +174,27 @@ export function missingReleaseInline(
 		return {
 			lead: 'Not the right book? ',
 			linkText: 'Add to AudiobookDB',
-			tail: view.state === 'present' ? '.' : ' manually.'
+			tail: view.state === 'present' ? '.' : ' manually.',
+			// Show both labeled ASINs when both are known, so the wrong-match
+			// editor handoff names the US ASIN and the source ASIN alike.
+			qualifier: missingReleaseBothAsinsQualifier(view)
 		};
 	}
 	return {
 		lead: 'Not finding it? ',
 		linkText: 'Add to AudiobookDB',
-		tail: '.'
+		tail: '.',
+		qualifier: missingReleaseBothAsinsQualifier(view)
 	};
+}
+
+// missingReleaseBothAsinsQualifier names both the source and US ASINs when
+// both are known; null otherwise (the handoff behaves exactly as today).
+function missingReleaseBothAsinsQualifier(view: MissingReleaseView): string | undefined {
+	if (view.state === 'present' && view.usAsin && view.sourceAsin) {
+		return `Source ASIN ${view.sourceAsin} · US ASIN ${view.usAsin} will be prefilled.`;
+	}
+	return undefined;
 }
 
 /** The accessible name must start with the visible link text (WCAG 2.5.3):

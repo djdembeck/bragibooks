@@ -858,7 +858,7 @@ func TestResolveASINReleaseScopedLink(t *testing.T) {
 		Book: &audiobookdb.Book{ID: "book-a", Title: "The Book"},
 		Release: &audiobookdb.Release{
 			ID:       "release-a",
-			External: []audiobookdb.ExternalRelation{{Type: "amazon", ItemID: "B0ABCDEF01"}},
+			External: []audiobookdb.ExternalRelation{{ItemID: "B0ABCDEF01", Category: audiobookdb.ExternalCategory{Title: "Audible"}}},
 		},
 	}
 	ids := buildIdentifiers(snap, catalog, evidenceSelection("book-a", "release-a"), true, "")
@@ -884,7 +884,7 @@ func TestResolveASINNormalizedSuppressesOnlyExplainedMismatch(t *testing.T) {
 		Book: &audiobookdb.Book{ID: "book-a", Title: "The Book"},
 		Release: &audiobookdb.Release{
 			ID:       "release-a",
-			External: []audiobookdb.ExternalRelation{{Type: "amazon", ItemID: "B0USCOUNTER"}},
+			External: []audiobookdb.ExternalRelation{{ItemID: "B0USCOUNTER", Category: audiobookdb.ExternalCategory{Title: "Audible"}}},
 		},
 	}
 	ids := buildIdentifiers(snap, catalog, evidenceSelection("book-a", "release-a"), true, "B0USCOUNTER")
@@ -913,7 +913,7 @@ func TestResolveASINIndependentConflictRemainsVisible(t *testing.T) {
 		Book: &audiobookdb.Book{ID: "book-a", Title: "The Book"},
 		Release: &audiobookdb.Release{
 			ID:       "release-a",
-			External: []audiobookdb.ExternalRelation{{Type: "amazon", ItemID: "B0OTHER0001"}},
+			External: []audiobookdb.ExternalRelation{{ItemID: "B0OTHER0001", Category: audiobookdb.ExternalCategory{Title: "Audible"}}},
 		},
 	}
 	ids := buildIdentifiers(snap, catalog, evidenceSelection("book-a", "release-a"), true, "B0USCOUNTER")
@@ -925,5 +925,32 @@ func TestResolveASINIndependentConflictRemainsVisible(t *testing.T) {
 	}
 	if ids[0].Normalized {
 		t.Errorf("normalized = %v; want false (not explained by the mapping)", ids[0].Normalized)
+	}
+}
+
+// TestResolveASINProductionAudibleCategory verifies the production release-
+// scoped Audible relation shape is recognized: an itemId under a category
+// titled "Audible" with NO flat type (Finding 10).
+func TestResolveASINProductionAudibleCategory(t *testing.T) {
+	snap := completeSourceSnap(map[string]audio.SourceField{
+		audio.FieldASIN: {Values: []string{"B0ABCDEF01"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
+	})
+	// The production shape: no `type`, itemId under category.title "Audible".
+	catalog := &matchCatalog{
+		Book: &audiobookdb.Book{ID: "book-a", Title: "The Book"},
+		Release: &audiobookdb.Release{
+			ID: "release-a",
+			External: []audiobookdb.ExternalRelation{{
+				ItemID:   "B0ABCDEF01",
+				Category: audiobookdb.ExternalCategory{Title: "Audible"},
+			}},
+		},
+	}
+	ids := buildIdentifiers(snap, catalog, evidenceSelection("book-a", "release-a"), true, "")
+	if len(ids) != 1 {
+		t.Fatalf("identifiers = %+v; want one", ids)
+	}
+	if ids[0].State != models.IdentifierVerified {
+		t.Errorf("state = %q; want verified (production Audible category recognized)", ids[0].State)
 	}
 }

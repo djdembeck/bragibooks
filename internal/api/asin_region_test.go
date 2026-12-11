@@ -558,3 +558,97 @@ func TestAttachASINRegionProjection(t *testing.T) {
 		t.Errorf("book2 region = %q; want empty (no stored variant)", books[1].SourceASIN.Region)
 	}
 }
+
+// TestAsinRegionScanFailedSearchPreservesExistingUSAsin verifies a failed
+// Search (Finding 3) does NOT overwrite an existing known-good us_asin during
+// revalidation: the row is preserved and the ASIN is marked failed.
+func TestAsinRegionScanFailedSearchPreservesExistingUSAsin(t *testing.T) {
+	// The JP ASIN resolves, but the US Search returns a 500 (failed).
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/books/search" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		// /books/{asin}
+		asin := strings.TrimPrefix(r.URL.Path, "/books/")
+		region := r.URL.Query().Get("region")
+		if asin == "B0JP000001" && region == "jp" {
+			_ = json.NewEncoder(w).Encode(audnexus.Book{ASIN: "B0JP000001", Title: "Wonderland", Authors: []string{"Alice"}, Region: "jp"})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":{"code":"REGION_UNAVAILABLE"}}`))
+	}))
+	defer srv.Close()
+
+	svc, db := newAsinRegionTestService(t, srv.URL)
+	// Pre-seed a known-good us_asin.
+	if _, err := db.Exec(
+		`INSERT INTO asin_region (asin, region, us_asin) VALUES ('B0JP000001', 'jp', 'B0USKNOWN')`,
+	); err != nil {
+		t.Fatal(err)
+	}
+	seedSourceASIN(t, db, 1, "B0JP000001")
+
+	// Manual refresh (revalidate) so the settled row is re-probed.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		svc.Run(ctx)
+		close(done)
+	}()
+	svc.RequestRevalidate()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		st := svc.Status().State
+		if st.Status == "done" || st.Status == "error" || st.Status == "interrupted" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	// The known-good us_asin must be preserved (the failed Search did not
+	// overwrite it).
+	_, usAsin, _ := readASINRegion(t, db, "B0JP000001")
+	if usAsin != "B0USKNOWN" {
+		t.Errorf("us_asin = %q; want the preserved B0USKNOWN (failed Search must not overwrite)", usAsin)
+	}
+}
+
+// TestAsinRegionScanTitleOnlyHitRejected verifies a title-only hit (no author
+// match, Finding 5) is NOT stored as the counterpart when the source carries
+// no author: a unique US result with the same title but a different author is
+// rejected.
+func TestAsinRegionScanTitleOnlyHitRejected(t *testing.T) {
+	books := map[string]*audnexus.Book{
+		// Source has NO authors.
+		"B0JP000001:jp": {ASIN: "B0JP000001", Title: "Wonderland", Authors: []string{}, Region: "jp"},
+		"B0US000001:us": {ASIN: "B0US000001", Title: "Wonderland", Authors: []string{"Different Author"}, Region: "us"},
+	}
+	searches := map[string][]audnexus.SearchResult{
+		"Wonderland|us": {{ASIN: "B0US000001", Title: "Wonderland", Authors: []string{"Different Author"}, Region: "us"}},
+	}
+	srv := stubRegistry(t, books, searches)
+	defer srv.Close()
+
+	svc, db := newAsinRegionTestService(t, srv.URL)
+	seedSourceASIN(t, db, 1, "B0JP000001")
+
+	runScanOnce(t, svc)
+
+	// The JP row settles with region jp but NO counterpart (author mismatch).
+	region, usAsin, found := readASINRegion(t, db, "B0JP000001")
+	if !found {
+		t.Fatal("B0JP000001 not settled")
+	}
+	if region != "jp" {
+		t.Errorf("region = %q; want jp", region)
+	}
+	if usAsin != "" {
+		t.Errorf("us_asin = %q; want empty (title-only hit with different author rejected)", usAsin)
+	}
+}

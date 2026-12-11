@@ -312,19 +312,20 @@ func (h *Handler) GetBook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	bookWithPeople := models.BookWithPeople{
-		Book:      *book,
-		Authors:   filterPeople(people, "author"),
-		Narrators: filterPeople(people, "narrator"),
-	}
-
 	// Attach the source-ASIN projection (with its stored US variant) so a
 	// late-result pickup — the Match page's Row Retry / Re-run lookups — can
 	// re-read one book's evidence without a full pending-list reload. The
-	// projection is best-effort: a missing row leaves it nil.
-	h.attachSourceProjections([]models.BookWithPeople{bookWithPeople})
+	// projection is best-effort: a missing row leaves it nil. attachSource-
+	// Projections enriches the slice ELEMENTS in place (element addresses are
+	// stable), so serialize the slice, not the pre-attach local copy.
+	books := []models.BookWithPeople{{
+		Book:      *book,
+		Authors:   filterPeople(people, "author"),
+		Narrators: filterPeople(people, "narrator"),
+	}}
+	h.attachSourceProjections(books)
 
-	writeJSON(w, http.StatusOK, bookWithPeople)
+	writeJSON(w, http.StatusOK, books[0])
 }
 
 // UpdateBook handles PUT /api/books/:id, updating the provided fields.
@@ -1544,6 +1545,8 @@ func (h *Handler) persistSourceMetadata(bookID int64, snap *audio.SourceMetadata
 			bookID, payload,
 		); insertErr != nil {
 			log.Printf("persist source metadata for book %d: %v", bookID, insertErr)
+		} else {
+			h.enqueueAsinRegionForSnapshot(snap)
 		}
 		return
 	}
@@ -1580,6 +1583,11 @@ func (h *Handler) persistSourceMetadata(bookID int64, snap *audio.SourceMetadata
 		log.Printf("persist source metadata for book %d: src_path moved before persist; snapshot kept for the old path only", bookID)
 		return
 	}
+	// The snapshot committed under the still-stored path: this is the shared
+	// successful publication point, so schedule a normalization scan for its
+	// ASIN. Covers intake AND the UpdateBook src_path-change path (both
+	// publish through here), including with source indexing off.
+	h.enqueueAsinRegionForSnapshot(snap)
 }
 
 // publishSnapshotUnderStoredPath re-publishes an extraction's snapshot
@@ -1611,15 +1619,17 @@ func (h *Handler) publishSnapshotUnderStoredPath(bookID int64, snap *audio.Sourc
 		log.Printf("persist source metadata for book %d: src_path moved before persist; snapshot kept for the old path only", bookID)
 		return
 	}
+	// persistSourceMetadata schedules the normalization scan on a committed
+	// snapshot, so the republish needs no separate trigger.
 	h.persistSourceMetadata(bookID, snap, current)
-	h.enqueueAsinRegionForSnapshot(snap)
 }
 
 // enqueueAsinRegionForSnapshot schedules one normalization scan when the
-// snapshot carries a present source ASIN. It is the shared successful
-// snapshot-publication trigger: intake AND the UpdateBook src_path-change
-// path both publish through publishSnapshotUnderStoredPath, so a committed
-// ASIN is always picked up (including with source indexing off). Non-blocking.
+// snapshot carries a present source ASIN. It is called from
+// persistSourceMetadata (the shared successful publication point), so a
+// committed ASIN is always picked up — intake, the UpdateBook src_path-change
+// path, and the guarded republish alike — including with source indexing off.
+// Non-blocking.
 func (h *Handler) enqueueAsinRegionForSnapshot(snap *audio.SourceMetadata) {
 	if h.svc.AsinRegionSvc == nil || !h.svc.AsinRegionSvc.Enabled() {
 		return

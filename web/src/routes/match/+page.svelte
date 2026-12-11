@@ -74,6 +74,10 @@
 		results?: number;
 		/** What the stage concluded. */
 		outcome: 'matched' | 'none' | 'rejected' | 'failed' | 'queued';
+		/** For an ASIN stage: true when the lookup used the stored US-region
+		 *  counterpart, not the raw source file's ASIN. The trail, status, and
+		 *  error text name the US-region ASIN instead of the source ASIN. */
+		normalized?: boolean;
 	}
 
 	interface MatchCandidate {
@@ -1098,16 +1102,18 @@
 			let hit: AudiobookDBBook | null = null;
 			for (const candidateAsin of lookupOrder) {
 				stageQuery = candidateAsin;
+				const isNormalized = candidateAsin === usAsin && usAsin !== sourceAsin;
 				const result = await searchByASIN(candidateAsin);
 				if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
 				recordAttempt(candidate, {
 					kind: 'asin',
 					query: candidateAsin,
-					outcome: result ? 'matched' : 'none'
+					outcome: result ? 'matched' : 'none',
+					normalized: isNormalized
 				});
 				if (result) {
 					asin = candidateAsin;
-					normalizedAsin = candidateAsin === usAsin && usAsin !== sourceAsin;
+					normalizedAsin = isNormalized;
 					hit = result;
 					break;
 				}
@@ -3428,9 +3434,13 @@
 			return { kind: 'loading', text: 'Loading edition…' };
 		}
 		if (candidate.manualPick) return { kind: 'manual', text: 'Chosen manually' };
-		return candidate.asinPick
-			? { kind: 'auto', text: 'Selected by source ASIN' }
-			: { kind: 'auto', text: 'Selected by title search' };
+		if (candidate.asinPick) {
+			return {
+				kind: 'auto',
+				text: candidate.normalizedAsin ? 'Selected by US-region ASIN' : 'Selected by source ASIN'
+			};
+		}
+		return { kind: 'auto', text: 'Selected by title search' };
 	}
 
 	/** Renders the attempt trail as one scannable sentence: the stages that
@@ -3442,10 +3452,13 @@
 		const parts: string[] = [];
 		for (const attempt of trail) {
 			if (attempt.kind === 'asin') {
+				// A normalized lookup names the US-region ASIN, not the source
+				// file's ASIN, so the trail matches the badge attribution.
+				const label = attempt.normalized ? 'US-region ASIN' : 'source ASIN';
 				parts.push(
 					attempt.outcome === 'matched'
-						? `source ASIN ${attempt.query} found a record`
-						: `source ASIN ${attempt.query}: no record`
+						? `${label} ${attempt.query} found a record`
+						: `${label} ${attempt.query}: no record`
 				);
 			} else if (attempt.kind === 'title-search') {
 				if (attempt.outcome === 'failed') {
@@ -3495,7 +3508,8 @@
 			return `Tried: title search “${last.query}”`;
 		}
 		if (last?.kind === 'asin' && last.outcome !== 'matched') {
-			return `Tried: source ASIN ${last.query}`;
+			const label = last.normalized ? 'US-region ASIN' : 'source ASIN';
+			return `Tried: ${label} ${last.query}`;
 		}
 		if (last?.kind === 'fetch' && last.outcome === 'failed') {
 			return 'Tried: loading the record';

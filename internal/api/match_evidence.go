@@ -456,21 +456,44 @@ func resolveASIN(
 
 var asinURLPattern = regexp.MustCompile(`(?:dp|gp/product)/([A-Za-z0-9]{10})`)
 
-// catalogBookASIN mirrors the UI's extractAsin: an amazon/asin external
-// relation first, then an ASIN embedded in its URL.
+// externalASIN mirrors the UI's extractAsin for one external relation. It
+// recognizes both identifier shapes upstream sends: a flat `id` on an
+// amazon/asin-typed relation, or an Audible relation (category.title
+// "Audible") whose `itemId` carries the ASIN. It falls back to an ASIN
+// embedded in the relation URL. This is the single reader both the book and
+// release extractors use, so a release-scoped Audible link (the production
+// shape) is recognized alongside the classic flat links.
+func externalASIN(external audiobookdb.ExternalRelation) string {
+	isAudibleCategory := strings.EqualFold(strings.TrimSpace(external.Category.Title), "Audible")
+	isTypedAmazon := external.Type == "amazon" || external.Type == "asin"
+	if !isTypedAmazon && !isAudibleCategory {
+		return ""
+	}
+	// A typed amazon/asin relation carries the ASIN in its flat `id`; an
+	// Audible-category relation carries it in `itemId` (its `id` is the
+	// relation's own storage key, not the ASIN).
+	if isTypedAmazon {
+		if id := strings.TrimSpace(external.ID); id != "" {
+			return id
+		}
+	} else if itemID := strings.TrimSpace(external.ItemID); itemID != "" {
+		return itemID
+	}
+	if match := asinURLPattern.FindStringSubmatch(external.URL); len(match) == 2 {
+		return match[1]
+	}
+	return ""
+}
+
+// catalogBookASIN reads the book-level Audible/ASIN relation, mirroring the
+// UI's extractAsin.
 func catalogBookASIN(book *audiobookdb.Book) string {
 	if book == nil {
 		return ""
 	}
 	for _, external := range book.External {
-		if external.Type != "amazon" && external.Type != "asin" {
-			continue
-		}
-		if strings.TrimSpace(external.ID) != "" {
-			return strings.TrimSpace(external.ID)
-		}
-		if match := asinURLPattern.FindStringSubmatch(external.URL); len(match) == 2 {
-			return match[1]
+		if asin := externalASIN(external); asin != "" {
+			return asin
 		}
 	}
 	return ""
@@ -479,24 +502,15 @@ func catalogBookASIN(book *audiobookdb.Book) string {
 // catalogReleaseASIN reads the SELECTED RELEASE's Audible relation as the
 // catalog ASIN. Production AudiobookDB Audible links are release-scoped
 // (category + itemId), so the release's `external` array is where the ASIN
-// lives when the book-level relation is absent. It mirrors catalogBookASIN's
-// shape (amazon/asin type, then itemId, then an ASIN embedded in the URL).
+// lives when the book-level relation is absent. It uses the same extractor
+// as the book so both identifier shapes are recognized.
 func catalogReleaseASIN(release *audiobookdb.Release) string {
 	if release == nil {
 		return ""
 	}
 	for _, external := range release.External {
-		if external.Type != "amazon" && external.Type != "asin" {
-			continue
-		}
-		if strings.TrimSpace(external.ID) != "" {
-			return strings.TrimSpace(external.ID)
-		}
-		if strings.TrimSpace(external.ItemID) != "" {
-			return strings.TrimSpace(external.ItemID)
-		}
-		if match := asinURLPattern.FindStringSubmatch(external.URL); len(match) == 2 {
-			return match[1]
+		if asin := externalASIN(external); asin != "" {
+			return asin
 		}
 	}
 	return ""
@@ -1282,8 +1296,11 @@ func (h *Handler) fetchMatchCatalog(ctx context.Context, catalogBookID, releaseI
 		return catalog
 	}
 	// The plural relation carries publisher credits; upstream leaves the
-	// singular `publisher` key null, so requesting it yields no value.
-	release, err := client.GetRelease(ctx, releaseID, "people,publishers,language")
+	// singular `publisher` key null, so requesting it yields no value. The
+	// `external` include is required: production AudiobookDB Audible links
+	// are release-scoped, so the release's external array is where the
+	// selected release's ASIN lives for the identifier comparison.
+	release, err := client.GetRelease(ctx, releaseID, "people,publishers,language,external")
 	if err != nil {
 		log.Printf("match evidence: audiobookdb release %q: %v", releaseID, err)
 		catalog.LookupErr = "AudiobookDB release lookup failed."

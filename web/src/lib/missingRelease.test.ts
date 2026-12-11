@@ -279,3 +279,30 @@ describe('nudge gates', () => {
 		expect(showEditorNudge({ ...settledEditor, releaseError: true })).toBe(false);
 	});
 });
+
+describe('missingReleaseInline both-ASIN qualifiers', () => {
+	it('names both ASINs in the editor and search handoffs when both are known', () => {
+		const view = missingReleaseView({
+			status: 'present',
+			value: 'B0JP000001',
+			count: 1,
+			us_asin: 'B0USCNTR01'
+		});
+		const editor = missingReleaseInline(view, 'editor');
+		expect(editor.qualifier).toContain('Source ASIN B0JP000001');
+		expect(editor.qualifier).toContain('US ASIN B0USCNTR01');
+		const search = missingReleaseInline(view, 'search');
+		expect(search.qualifier).toContain('Source ASIN B0JP000001');
+		expect(search.qualifier).toContain('US ASIN B0USCNTR01');
+	});
+
+	it('omits the both-ASIN qualifier when only the source ASIN is known', () => {
+		const view = missingReleaseView({
+			status: 'present',
+			value: 'B0DNRN1H54',
+			count: 1
+		});
+		expect(missingReleaseInline(view, 'editor').qualifier).toBeUndefined();
+		expect(missingReleaseInline(view, 'search').qualifier).toBeUndefined();
+	});
+});

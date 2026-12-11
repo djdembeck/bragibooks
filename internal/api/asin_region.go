@@ -84,6 +84,14 @@ type AsinRegionService struct {
 	nextGen    int64
 	revalidate bool // the pending/active generation must re-probe settled rows
 
+	// registryChanged records that the audnexus base URL changed since the
+	// last scan completed. A change while the feature is disabled is not
+	// acted on immediately (no scan is scheduled); the flag lets a later
+	// enable schedule a forced-revalidation scan instead of skipping the
+	// settled rows mapped against the old registry. Cleared when a scan is
+	// accepted.
+	registryChanged bool
+
 	last AsinRegionState // in-memory mirror of asin_region_state
 }
 
@@ -123,6 +131,12 @@ func (s *AsinRegionService) loadState() {
 		return
 	}
 	st.Generation = gen
+	// Resume the generation counter from the persisted state so a restart
+	// does not reset generations to 1: a Match-page poller still watching a
+	// higher prior generation would otherwise ignore the new status and stay
+	// stuck on the old scan state.
+	s.generation = gen
+	s.nextGen = gen
 	// Crash recovery: a process killed without a graceful shutdown can
 	// leave a non-terminal status persisted. Treat it as interrupted so the
 	// next refresh supersedes it instead of coalescing into the dead
@@ -165,6 +179,24 @@ func (s *AsinRegionService) RequestRevalidate() AsinRegionStatus {
 	return s.Status()
 }
 
+// NoteRegistryChange records that the audnexus base URL changed. A change
+// while the feature is disabled is not acted on immediately; the flag lets a
+// later enable schedule a forced-revalidation scan instead of skipping the
+// settled rows mapped against the old registry.
+func (s *AsinRegionService) NoteRegistryChange() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.registryChanged = true
+}
+
+// RegistryChangedSinceLastScan reports whether the audnexus base URL changed
+// since the last scan was accepted.
+func (s *AsinRegionService) RegistryChangedSinceLastScan() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.registryChanged
+}
+
 // queueScan marks the in-memory scan pending under s.mu and signals the
 // worker. It is the non-blocking request-side entry point.
 func (s *AsinRegionService) queueScan(revalidate bool) {
@@ -183,6 +215,10 @@ func (s *AsinRegionService) queueScan(revalidate bool) {
 	s.nextGen = s.generation
 	s.queued = true
 	s.revalidate = revalidate
+	// A scan accepted against the current registry clears the change flag:
+	// the next enable must not revalidate for a change this scan already
+	// covers.
+	s.registryChanged = false
 	s.last.Status = "queued"
 	s.last.Generation = s.nextGen
 	s.persistLocked()
@@ -381,7 +417,11 @@ func (s *AsinRegionService) scan(ctx context.Context, gen int64, revalidate bool
 	s.persistLocked()
 	s.mu.Unlock()
 
-	// Shared pacing bucket.
+	// Shared pacing bucket: EVERY registry request (each region probe, the
+	// US-counterpart search, and the release-evidence lookup) is paced, not
+	// just one request per ASIN. A non-US ASIN issues several requests, so
+	// pacing per ASIN would let a library of non-US ASINs exceed the
+	// registry's ~300 req/min budget.
 	var lastReq time.Time
 	pace := func() {
 		if !lastReq.IsZero() {
@@ -401,8 +441,7 @@ func (s *AsinRegionService) scan(ctx context.Context, gen int64, revalidate bool
 			s.markInterrupted(ctx)
 			return
 		}
-		pace()
-		ok := s.probeASIN(ctx, client, asin)
+		ok := s.probeASIN(ctx, client, asin, pace)
 		if ok {
 			normalized++
 		} else {
@@ -433,10 +472,38 @@ func (s *AsinRegionService) markInterrupted(ctx context.Context) {
 	s.persistLocked()
 }
 
+// counterpartOutcome is the result of US-counterpart discovery. It is a
+// tri-state so an inconclusive discovery (a Search failure or an empty Search
+// result) is NOT persisted as a settled empty counterpart: the caller
+// preserves any existing known-good us_asin and marks the ASIN failed.
+type counterpartOutcome int
+
+const (
+	// counterpartFound means a single valid, unambiguous US counterpart with
+	// release evidence was found; UsAsin names it.
+	counterpartFound counterpartOutcome = iota
+	// counterpartNone means a definitive "no counterpart": a non-empty
+	// Search result that yielded no title-and-author match, or a unique
+	// match whose release linkage could not be established. us_asin stays
+	// empty.
+	counterpartNone
+	// counterpartFailed means incomplete evidence (a Search failure or an
+	// empty Search result). The caller must NOT write us_asin='' and must
+	// preserve any existing known-good us_asin.
+	counterpartFailed
+)
+
+// counterpartResult carries the outcome and the discovered US ASIN.
+type counterpartResult struct {
+	outcome counterpartOutcome
+	usAsin  string
+}
+
 // probeASIN probes one ASIN against the registry and stores the result.
 // Returns true when the ASIN was settled (normalized), false when it failed
-// (incomplete evidence, row preserved).
-func (s *AsinRegionService) probeASIN(ctx context.Context, client *audnexus.Client, asin string) bool {
+// (incomplete evidence, row preserved). pace is called before EVERY registry
+// request so the shared budget is honored per request, not per ASIN.
+func (s *AsinRegionService) probeASIN(ctx context.Context, client *audnexus.Client, asin string, pace func()) bool {
 	// Probe regions in order. First 200 wins; record that region.
 	var winningRegion string
 	var winningBook *audnexus.Book
@@ -445,7 +512,8 @@ func (s *AsinRegionService) probeASIN(ctx context.Context, client *audnexus.Clie
 		if ctx.Err() != nil {
 			return false
 		}
-		book, err := s.getBookWithRetry(ctx, client, asin, region)
+		pace()
+		book, err := s.getBookWithRetry(ctx, client, asin, region, pace)
 		if err != nil {
 			if errors.Is(err, audnexus.ErrRegionUnavailable) || errors.Is(err, audnexus.ErrProductDelisted) {
 				// Definitive regional miss.
@@ -480,26 +548,33 @@ func (s *AsinRegionService) probeASIN(ctx context.Context, client *audnexus.Clie
 		return true
 	}
 
-	// Non-US winning region: find the US counterpart.
-	usAsin := s.findUSCounterpart(ctx, client, winningBook)
-	s.upsertASINRegion(asin, winningRegion, usAsin)
+	// Non-US winning region: find the US counterpart. A failed (inconclusive)
+	// discovery must NOT overwrite an existing known-good us_asin: preserve
+	// the previous mapping and mark the ASIN failed for retry.
+	res := s.findUSCounterpart(ctx, client, winningBook, pace)
+	if res.outcome == counterpartFailed {
+		return false
+	}
+	s.upsertASINRegion(asin, winningRegion, res.usAsin)
 	return true
 }
 
 // getBookWithRetry calls GetBook with up to asinRegionMaxRetries retries on
-// a 429, sharing one cooldown window across retries.
-func (s *AsinRegionService) getBookWithRetry(ctx context.Context, client *audnexus.Client, asin, region string) (*audnexus.Book, error) {
+// a 429, honoring the registry's Retry-After when present. pace is called
+// before each attempt.
+func (s *AsinRegionService) getBookWithRetry(ctx context.Context, client *audnexus.Client, asin, region string, pace func()) (*audnexus.Book, error) {
 	var lastErr error
 	for attempt := 0; attempt <= asinRegionMaxRetries; attempt++ {
+		pace()
 		book, err := client.GetBook(ctx, asin, region)
 		if err == nil {
 			return book, nil
 		}
 		// Only 429 (rate limit) is retried; sentinel errors and other
 		// errors are returned immediately.
-		if isRateLimit(err) {
+		if rl, ok := err.(*audnexus.RateLimitError); ok {
 			lastErr = err
-			s.cooldown(ctx)
+			s.cooldown(ctx, rl.RetryAfter)
 			continue
 		}
 		return nil, err
@@ -507,100 +582,111 @@ func (s *AsinRegionService) getBookWithRetry(ctx context.Context, client *audnex
 	return nil, lastErr
 }
 
-// cooldown opens one shared cancelable cooldown window.
-func (s *AsinRegionService) cooldown(ctx context.Context) {
+// cooldown opens one shared cancelable cooldown window. When the registry
+// supplied a Retry-After, it is honored (floored at a minimum so a zero or
+// tiny value still yields a bounded pause); otherwise the default cooldown
+// applies.
+func (s *AsinRegionService) cooldown(ctx context.Context, retryAfter time.Duration) {
+	d := asinRegionCooldown
+	if retryAfter > d {
+		d = retryAfter
+	}
 	select {
-	case <-time.After(asinRegionCooldown):
+	case <-time.After(d):
 	case <-ctx.Done():
 	}
 }
 
-// isRateLimit reports whether err represents a 429 rate-limit response.
-func isRateLimit(err error) bool {
-	if err == nil {
-		return false
-	}
-	// The audnexus client returns a generic error for non-200/non-404
-	// statuses; a 429 is treated as retryable.
-	return strings.Contains(err.Error(), "429")
-}
-
 // findUSCounterpart searches the US region for the book's title+author and
-// returns the US ASIN when a single valid, unambiguous counterpart with
-// release evidence is found; otherwise "".
-func (s *AsinRegionService) findUSCounterpart(ctx context.Context, client *audnexus.Client, book *audnexus.Book) string {
+// returns the counterpart outcome. A single valid, unambiguous counterpart
+// WITH release evidence is counterpartFound; a definitive "no counterpart"
+// is counterpartNone; a Search failure or empty Search result is
+// counterpartFailed (incomplete evidence).
+func (s *AsinRegionService) findUSCounterpart(ctx context.Context, client *audnexus.Client, book *audnexus.Book, pace func()) counterpartResult {
 	title := book.Title
 	author := ""
 	if len(book.Authors) > 0 {
 		author = book.Authors[0]
 	}
 	if title == "" {
-		return ""
+		return counterpartResult{outcome: counterpartNone}
 	}
 
-	results, err := s.searchWithRetry(ctx, client, title, "us")
+	pace()
+	results, err := s.searchWithRetry(ctx, client, title, "us", pace)
 	if err != nil {
 		// A Search failure is failed (incomplete evidence): do NOT write
 		// us_asin='' and do NOT overwrite an existing known-good us_asin.
-		return ""
+		return counterpartResult{outcome: counterpartFailed}
 	}
 	// An empty Search result is treated as failed (incomplete evidence),
-	// NOT as a definitive "no counterpart".
+	// NOT as a definitive "no counterpart": a Search cannot distinguish a
+	// definitive empty response from an empty array produced when every
+	// result fails to parse.
 	if len(results) == 0 {
-		return ""
+		return counterpartResult{outcome: counterpartFailed}
 	}
 
-	// Match by exact normalized title AND author.
+	// Match by exact normalized title AND author. When the source carries no
+	// author, a title-only hit is NOT accepted: a unique US result with the
+	// same title but a different author must not be stored as the
+	// counterpart.
 	normTitle := normalizeASINText(title)
+	normAuthor := normalizeASINText(author)
 	var matches []audnexus.SearchResult
 	for _, r := range results {
 		if normalizeASINText(r.Title) != normTitle {
 			continue
 		}
-		if author != "" {
-			rAuthor := ""
-			if len(r.Authors) > 0 {
-				rAuthor = r.Authors[0]
-			}
-			if normalizeASINText(rAuthor) != normalizeASINText(author) {
-				continue
-			}
+		rAuthor := ""
+		if len(r.Authors) > 0 {
+			rAuthor = r.Authors[0]
+		}
+		if normalizeASINText(rAuthor) != normAuthor {
+			continue
 		}
 		matches = append(matches, r)
 	}
 
 	// Require a UNIQUE title-and-author match.
 	if len(matches) != 1 {
-		return ""
+		return counterpartResult{outcome: counterpartNone}
 	}
 	candidate := matches[0]
 	if !audiobookdb.IsValidASIN(candidate.ASIN) {
-		return ""
+		return counterpartResult{outcome: counterpartNone}
 	}
 
-	// Release evidence: the candidate's US-region book record must carry a
-	// release whose ASIN resolves in the US region.
+	// Release evidence: the candidate's US-region book record must resolve in
+	// the US region (its region field is present and equal to "us"). This is
+	// the independent linkage that distinguishes the same release from a
+	// different recording sharing the title and author.
+	pace()
 	usBook, err := client.GetBook(ctx, candidate.ASIN, "us")
 	if err != nil {
-		return ""
+		// The linkage could not be established: inconclusive, store no
+		// counterpart.
+		return counterpartResult{outcome: counterpartNone}
 	}
 	if usBook.Region != "us" {
-		return ""
+		return counterpartResult{outcome: counterpartNone}
 	}
-	return candidate.ASIN
+	return counterpartResult{outcome: counterpartFound, usAsin: candidate.ASIN}
 }
 
-// searchWithRetry calls Search with retries on a 429.
-func (s *AsinRegionService) searchWithRetry(ctx context.Context, client *audnexus.Client, query, region string) ([]audnexus.SearchResult, error) {
+// searchWithRetry calls Search with retries on a 429, honoring Retry-After.
+// pace is called before each attempt.
+func (s *AsinRegionService) searchWithRetry(ctx context.Context, client *audnexus.Client, query, region string, pace func()) ([]audnexus.SearchResult, error) {
 	var lastErr error
 	for attempt := 0; attempt <= asinRegionMaxRetries; attempt++ {
+		pace()
 		results, err := client.Search(ctx, query, region)
 		if err == nil {
 			return results, nil
 		}
-		if isRateLimit(err) {
+		if rl, ok := err.(*audnexus.RateLimitError); ok {
 			lastErr = err
-			s.cooldown(ctx)
+			s.cooldown(ctx, rl.RetryAfter)
 			continue
 		}
 		return nil, err

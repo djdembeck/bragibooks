@@ -281,9 +281,30 @@ func loadWith(explicitPath string) (Config, string, error) {
 		}
 	}
 
+	// Region normalization is excluded from the env path entirely: the DB
+	// row and the YAML file are the sole readers (cmd/bragibooks
+	// loadSettingsFromDB + yamlKeysFromFile). Viper's AutomaticEnv would
+	// otherwise layer REGION_NORMALIZATION_* over the config at Unmarshal
+	// time, and a malformed boolean would fail the WHOLE decode (collapsing
+	// every other pin into defaults). Temporarily unset both keys around the
+	// Unmarshal so the env layer never sees them; restore after. The YAML
+	// override pass (overrideKey) carries the file values through, so a YAML
+	// key still wins over the DB row.
+	var regionEnvRestore []func()
+	for _, envKey := range []string{"REGION_NORMALIZATION_ENABLED", "REGION_NORMALIZATION_AUDNEXUS_BASE_URL"} {
+		if env, ok := os.LookupEnv(envKey); ok {
+			_ = os.Unsetenv(envKey)
+			key, value := envKey, env
+			regionEnvRestore = append(regionEnvRestore, func() { _ = os.Setenv(key, value) })
+		}
+	}
+
 	var cfg Config
 	unmarshalErr := v.Unmarshal(&cfg)
 	for _, restore := range indexingEnvRestore {
+		restore()
+	}
+	for _, restore := range regionEnvRestore {
 		restore()
 	}
 	if unmarshalErr != nil {
@@ -1085,6 +1106,14 @@ func overrideKey(target, yamlOnly *Config, key string) {
 		target.Processing.FileMode = yamlOnly.Processing.FileMode
 	case "processing.cover_resolution":
 		target.Processing.CoverResolution = yamlOnly.Processing.CoverResolution
+	// Region normalization is excluded from the env path (loadWith unsets
+	// REGION_NORMALIZATION_* around the Unmarshal), so the YAML value always
+	// stands here and the DB row is the fallback. No hasEnv guard: there is
+	// no env source for these keys.
+	case "region_normalization.enabled":
+		target.RegionNormalization.Enabled = yamlOnly.RegionNormalization.Enabled
+	case "region_normalization.audnexus_base_url":
+		target.RegionNormalization.AudnexusBaseURL = yamlOnly.RegionNormalization.AudnexusBaseURL
 	}
 }
 
