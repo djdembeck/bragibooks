@@ -523,6 +523,48 @@ describe('match ASIN fast path', () => {
 		expect(callsWith('/search?')).toHaveLength(1);
 	});
 
+	it('issues the US variant first when a stored US counterpart exists', async () => {
+		wireApi(
+			{},
+			{},
+			{ source_asin: { status: 'present', value: 'B0JP000001', us_asin: 'B0US000001', region: 'jp' } }
+		);
+		await mountAndSettle();
+		// The US variant is looked up FIRST (the operator is US-only).
+		expect(callsWith('/search/by-asin/')).toEqual(['/search/by-asin/B0US000001']);
+	});
+
+	it('falls through to the source ASIN when the US variant 404s', async () => {
+		wireApi(
+			{},
+			{},
+			{ source_asin: { status: 'present', value: 'B0JP000001', us_asin: 'B0US000001', region: 'jp' } },
+			(asin: string) => {
+				if (asin === 'B0US000001') throw new ApiError(404, 'no catalog record');
+				return { ...BOOK };
+			}
+		);
+		await mountAndSettle();
+		// US variant first (404), then the source ASIN.
+		expect(callsWith('/search/by-asin/')).toEqual([
+			'/search/by-asin/B0US000001',
+			'/search/by-asin/B0JP000001'
+		]);
+	});
+
+	it('names the US-region ASIN on the badge when the selection came from a normalized lookup', async () => {
+		wireApi(
+			{},
+			{},
+			{ source_asin: { status: 'present', value: 'B0JP000001', us_asin: 'B0US000001', region: 'jp' } }
+		);
+		await mountAndSettle();
+		await enterFocused();
+		const badge = mountTarget?.querySelector('button.match__origin');
+		expect(badge?.textContent).toContain('Selected by US-region ASIN');
+		expect(badge?.textContent).not.toContain('Selected by source ASIN');
+	});
+
 	it('stops on a failed ASIN lookup instead of guessing the title', async () => {
 		// Only a 404 means "not in the catalog". A 502 (or any other failure)
 		// says nothing about the title, so the row errors and the title search

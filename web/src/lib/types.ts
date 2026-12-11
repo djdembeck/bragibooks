@@ -69,6 +69,15 @@ export interface SourceASINEvidence {
 	count?: number;
 	source?: 'embedded' | 'filename' | string;
 	count_truncated?: boolean;
+	/** The stored US-region counterpart of `value`, populated from the
+	 *  asin_region registry when a normalization scan has settled this ASIN.
+	 *  Absent when the ASIN is already US, no US counterpart was found, or
+	 *  no mapping is stored. */
+	us_asin?: string;
+	/** The ASIN's own region (e.g. "jp"), populated from the asin_region
+	 *  registry when a normalization scan has settled this ASIN. Absent when
+	 *  no mapping is stored. */
+	region?: string;
 }
 
 /** Read-only edition evidence from the source, not from the selected catalog record. */
@@ -266,6 +275,10 @@ export interface Settings {
 	indexing_enabled?: boolean;
 	/** Independent opt-in index of finished audio for Queue's existing-media review. */
 	output_indexing_enabled?: boolean;
+	/** Opt-in background ASIN region normalization service. */
+	region_normalization_enabled?: boolean;
+	/** The audnexus registry endpoint the normalization service probes. */
+	audnexus_base_url?: string;
 	/** Per-field embedded-metadata write selection (#518); absent = all supported. */
 	metadata_fields?: string[];
 	/** Chapter write policy for the engine's chapter path (#518): write | preserve. */
@@ -355,6 +368,23 @@ export interface IndexState {
 export interface IndexStatus {
 	enabled: boolean;
 	state: IndexState;
+}
+
+/** Last completed (or in-flight) ASIN region normalization scan. */
+export interface AsinRegionState {
+	status: 'never' | 'queued' | 'running' | 'done' | 'interrupted' | 'error';
+	detail: string;
+	generation: number;
+	total: number;
+	normalized: number;
+	failed: number;
+	last_run_at: string; // "" if never
+}
+
+/** GET /api/asin-region response. */
+export interface AsinRegionStatus {
+	enabled: boolean;
+	state: AsinRegionState;
 }
 
 export type OutputIndexCoverageState =
@@ -777,6 +807,12 @@ function normalizeSourceASIN(value: unknown): SourceASINEvidence | undefined {
 	}
 	if (v.count_truncated === true) {
 		evidence.count_truncated = true;
+	}
+	if (typeof v.us_asin === 'string' && v.us_asin.trim()) {
+		evidence.us_asin = v.us_asin.trim().toUpperCase();
+	}
+	if (typeof v.region === 'string' && v.region.trim()) {
+		evidence.region = v.region.trim();
 	}
 	return evidence;
 }

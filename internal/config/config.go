@@ -18,12 +18,21 @@ import (
 
 // Config holds the application configuration.
 type Config struct {
-	Server      ServerConfig      `mapstructure:"server" yaml:"server" json:"server"`
-	Database    DatabaseConfig    `mapstructure:"database" yaml:"database" json:"database"`
-	M4bMerge    M4bMergeConfig    `mapstructure:"m4b_merge" yaml:"m4b_merge" json:"m4b_merge"`
-	APIKey      APIKeyConfig      `mapstructure:"api_key" yaml:"api_key" json:"api_key"`
-	Directories DirectoriesConfig `mapstructure:"directories" yaml:"directories" json:"directories"`
-	Processing  ProcessingConfig  `mapstructure:"processing" yaml:"processing" json:"processing"`
+	Server              ServerConfig              `mapstructure:"server" yaml:"server" json:"server"`
+	Database            DatabaseConfig            `mapstructure:"database" yaml:"database" json:"database"`
+	M4bMerge            M4bMergeConfig            `mapstructure:"m4b_merge" yaml:"m4b_merge" json:"m4b_merge"`
+	APIKey              APIKeyConfig              `mapstructure:"api_key" yaml:"api_key" json:"api_key"`
+	Directories         DirectoriesConfig         `mapstructure:"directories" yaml:"directories" json:"directories"`
+	Processing          ProcessingConfig          `mapstructure:"processing" yaml:"processing" json:"processing"`
+	RegionNormalization RegionNormalizationConfig `mapstructure:"region_normalization" yaml:"region_normalization" json:"region_normalization"`
+}
+
+// RegionNormalizationConfig holds the ASIN region normalization settings.
+type RegionNormalizationConfig struct {
+	// Enabled turns on the background ASIN region normalization service.
+	Enabled bool `mapstructure:"enabled" yaml:"enabled" json:"enabled"`
+	// AudnexusBaseURL is the audnexus registry endpoint the service probes.
+	AudnexusBaseURL string `mapstructure:"audnexus_base_url" yaml:"audnexus_base_url" json:"audnexus_base_url"`
 }
 
 // ServerConfig holds server-related configuration.
@@ -272,9 +281,30 @@ func loadWith(explicitPath string) (Config, string, error) {
 		}
 	}
 
+	// Region normalization is excluded from the env path entirely: the DB
+	// row and the YAML file are the sole readers (cmd/bragibooks
+	// loadSettingsFromDB + yamlKeysFromFile). Viper's AutomaticEnv would
+	// otherwise layer REGION_NORMALIZATION_* over the config at Unmarshal
+	// time, and a malformed boolean would fail the WHOLE decode (collapsing
+	// every other pin into defaults). Temporarily unset both keys around the
+	// Unmarshal so the env layer never sees them; restore after. The YAML
+	// override pass (overrideKey) carries the file values through, so a YAML
+	// key still wins over the DB row.
+	var regionEnvRestore []func()
+	for _, envKey := range []string{"REGION_NORMALIZATION_ENABLED", "REGION_NORMALIZATION_AUDNEXUS_BASE_URL"} {
+		if env, ok := os.LookupEnv(envKey); ok {
+			_ = os.Unsetenv(envKey)
+			key, value := envKey, env
+			regionEnvRestore = append(regionEnvRestore, func() { _ = os.Setenv(key, value) })
+		}
+	}
+
 	var cfg Config
 	unmarshalErr := v.Unmarshal(&cfg)
 	for _, restore := range indexingEnvRestore {
+		restore()
+	}
+	for _, restore := range regionEnvRestore {
 		restore()
 	}
 	if unmarshalErr != nil {
@@ -1076,6 +1106,14 @@ func overrideKey(target, yamlOnly *Config, key string) {
 		target.Processing.FileMode = yamlOnly.Processing.FileMode
 	case "processing.cover_resolution":
 		target.Processing.CoverResolution = yamlOnly.Processing.CoverResolution
+	// Region normalization is excluded from the env path (loadWith unsets
+	// REGION_NORMALIZATION_* around the Unmarshal), so the YAML value always
+	// stands here and the DB row is the fallback. No hasEnv guard: there is
+	// no env source for these keys.
+	case "region_normalization.enabled":
+		target.RegionNormalization.Enabled = yamlOnly.RegionNormalization.Enabled
+	case "region_normalization.audnexus_base_url":
+		target.RegionNormalization.AudnexusBaseURL = yamlOnly.RegionNormalization.AudnexusBaseURL
 	}
 }
 
@@ -1106,6 +1144,8 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("directories.completed_dir", "")
 	v.SetDefault("directories.indexing_enabled", false)
 	v.SetDefault("directories.output_indexing_enabled", false)
+	v.SetDefault("region_normalization.enabled", false)
+	v.SetDefault("region_normalization.audnexus_base_url", "https://api.audnex.us")
 	v.SetDefault("processing.num_cpus", 1)
 	v.SetDefault("processing.path_format", "{author}/{title}")
 	v.SetDefault("processing.region", "us")
@@ -1137,6 +1177,8 @@ func setDefaultsOnConfig(cfg *Config) {
 	cfg.Directories.CompletedDir = ""
 	cfg.Directories.IndexingEnabled = false
 	cfg.Directories.OutputIndexingEnabled = false
+	cfg.RegionNormalization.Enabled = false
+	cfg.RegionNormalization.AudnexusBaseURL = "https://api.audnex.us"
 	cfg.Processing.NumCPUs = 1
 	cfg.Processing.PathFormat = "{author}/{title}"
 	cfg.Processing.Region = "us"

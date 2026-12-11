@@ -1,0 +1,732 @@
+package api
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/bragibooks/bragibooks/internal/audio"
+	"github.com/bragibooks/bragibooks/internal/audiobookdb"
+	"github.com/bragibooks/bragibooks/internal/audnexus"
+	"github.com/bragibooks/bragibooks/internal/config"
+	"github.com/bragibooks/bragibooks/internal/models"
+)
+
+// asinRegionProbePattern matches the two ASIN shapes the registry probe
+// accepts: the canonical B-prefix form and the ten-uppercase-alphanumeric
+// legacy form. deriveSourceASIN already normalizes to canonical
+// B[A-Z0-9]{9}; the registry probe re-checks shape so a non-ASIN token is
+// filtered before any request.
+var asinRegionProbePattern = regexp.MustCompile(`^B[A-Z0-9]{8}$|^[A-Z0-9]{10}$`)
+
+// asinRegionScanPace is the minimum spacing between registry requests. One
+// shared token bucket (single worker) paces to stay under the registry's
+// ~300 req/min limit.
+const asinRegionScanPace = 220 * time.Millisecond
+
+// asinRegionCooldown is the shared cooldown window opened on a 429 when no
+// Retry-After is present.
+const asinRegionCooldown = 17 * time.Second
+
+// asinRegionMaxRetries is the number of retries for a 429-affected row.
+const asinRegionMaxRetries = 3
+
+// AsinRegionState describes the last (or in-flight) normalization scan.
+type AsinRegionState struct {
+	Status     string `json:"status"` // "never"|"queued"|"running"|"done"|"interrupted"|"error"
+	Detail     string `json:"detail"`
+	Generation int64  `json:"generation"`
+	Total      int    `json:"total"`
+	Normalized int    `json:"normalized"`
+	Failed     int    `json:"failed"`
+	LastRunAt  string `json:"last_run_at"`
+}
+
+// AsinRegionStatus is the wire shape of GET /api/asin-region.
+type AsinRegionStatus struct {
+	Enabled bool            `json:"enabled"`
+	State   AsinRegionState `json:"state"`
+}
+
+// asinRegionRow is one stored asin_region mapping.
+type asinRegionRow struct {
+	Asin   string
+	Region string
+	UsAsin string
+}
+
+// AsinRegionService is a single-goroutine, mutex-serialized scanner that
+// probes each library ASIN against the audnexus registry, records its real
+// region and US counterpart, and stores both in asin_region. It mirrors
+// IndexService's service shape (single goroutine, mutex-serialized,
+// coalesced requests, generation counter, persisted state) and uses
+// OutputIndexService's follow-up-coalescing pattern (a pending follow-up,
+// never coalescing into the active pass).
+type AsinRegionService struct {
+	db     *sql.DB
+	cfg    *config.ConfigManager
+	client *audnexus.Client
+
+	mu   sync.Mutex
+	req  chan struct{} // cap 1: signal the worker
+	done chan struct{} // closed when Run returns; Wait() blocks on it
+
+	queued     bool
+	running    bool
+	generation int64
+	nextGen    int64
+	revalidate bool // the pending/active generation must re-probe settled rows
+
+	// registryChanged records that the audnexus base URL changed since the
+	// last scan completed. A change while the feature is disabled is not
+	// acted on immediately (no scan is scheduled); the flag lets a later
+	// enable schedule a forced-revalidation scan instead of skipping the
+	// settled rows mapped against the old registry. Cleared when a scan is
+	// accepted.
+	registryChanged bool
+
+	last AsinRegionState // in-memory mirror of asin_region_state
+}
+
+// NewAsinRegionService builds the service and seeds the in-memory mirror
+// from the persisted asin_region_state row. A persisted queued/running state
+// is converted to interrupted ("previous run ended abruptly") in the SAME
+// constructor write, so a restart never coalesces into a dead generation.
+func NewAsinRegionService(db *sql.DB, cfg *config.ConfigManager) *AsinRegionService {
+	s := &AsinRegionService{
+		db:     db,
+		cfg:    cfg,
+		client: audnexus.NewClient(cfg.Config().RegionNormalization.AudnexusBaseURL),
+		req:    make(chan struct{}, 1),
+		done:   make(chan struct{}),
+		last:   AsinRegionState{Status: "never"},
+	}
+	s.loadState()
+	return s
+}
+
+// Enabled reports the live opt-in flag.
+func (s *AsinRegionService) Enabled() bool {
+	return s.cfg.Config().RegionNormalization.Enabled
+}
+
+// loadState seeds the in-memory mirror from the persisted row and converts
+// a persisted queued/running state to interrupted.
+func (s *AsinRegionService) loadState() {
+	var st AsinRegionState
+	var gen int64
+	err := s.db.QueryRow(`
+		SELECT status, detail, generation, total, normalized, failed, last_run_at
+		FROM asin_region_state WHERE id = 1
+	`).Scan(&st.Status, &st.Detail, &gen, &st.Total, &st.Normalized, &st.Failed, &st.LastRunAt)
+	if err != nil && err != sql.ErrNoRows {
+		log.Printf("asin-region: load state: %v", err)
+		return
+	}
+	st.Generation = gen
+	// Resume the generation counter from the persisted state so a restart
+	// does not reset generations to 1: a Match-page poller still watching a
+	// higher prior generation would otherwise ignore the new status and stay
+	// stuck on the old scan state.
+	s.generation = gen
+	s.nextGen = gen
+	// Crash recovery: a process killed without a graceful shutdown can
+	// leave a non-terminal status persisted. Treat it as interrupted so the
+	// next refresh supersedes it instead of coalescing into the dead
+	// generation.
+	if st.Status == "running" || st.Status == "queued" {
+		st.Status = "interrupted"
+		st.Detail = "previous run ended abruptly"
+		if _, err := s.db.Exec(
+			`INSERT INTO asin_region_state (id, status, detail, generation, total, normalized, failed, last_run_at)
+			 VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(id) DO UPDATE SET status = excluded.status, detail = excluded.detail`,
+			st.Status, st.Detail, st.Generation, st.Total, st.Normalized, st.Failed, st.LastRunAt,
+		); err != nil {
+			log.Printf("asin-region: persist crash-recovered state: %v", err)
+		}
+	}
+	s.last = st
+}
+
+// RequestScan enqueues an automatic (non-revalidating) scan. It coalesces
+// into a pending follow-up: if a scan is already queued, do nothing; if a
+// scan is RUNNING, set queued so ONE follow-up scan runs after the active
+// pass completes.
+func (s *AsinRegionService) RequestScan() AsinRegionStatus {
+	if !s.Enabled() {
+		return s.Status()
+	}
+	s.queueScan(false)
+	return s.Status()
+}
+
+// RequestRevalidate enqueues a forced-revalidation scan: it re-probes even
+// settled rows against the current registry. Used by a manual refresh and a
+// registry change.
+func (s *AsinRegionService) RequestRevalidate() AsinRegionStatus {
+	if !s.Enabled() {
+		return s.Status()
+	}
+	s.queueScan(true)
+	return s.Status()
+}
+
+// NoteRegistryChange records that the audnexus base URL changed. A change
+// while the feature is disabled is not acted on immediately; the flag lets a
+// later enable schedule a forced-revalidation scan instead of skipping the
+// settled rows mapped against the old registry.
+func (s *AsinRegionService) NoteRegistryChange() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.registryChanged = true
+}
+
+// RegistryChangedSinceLastScan reports whether the audnexus base URL changed
+// since the last scan was accepted.
+func (s *AsinRegionService) RegistryChangedSinceLastScan() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.registryChanged
+}
+
+// queueScan marks the in-memory scan pending under s.mu and signals the
+// worker. It is the non-blocking request-side entry point.
+func (s *AsinRegionService) queueScan(revalidate bool) {
+	s.mu.Lock()
+	if s.queued {
+		// A pending follow-up already exists. Promote it to revalidate so a
+		// manual refresh never returns 202 for a pass that skips every
+		// settled row.
+		if revalidate {
+			s.revalidate = true
+		}
+		s.mu.Unlock()
+		return
+	}
+	s.generation++
+	s.nextGen = s.generation
+	s.queued = true
+	s.revalidate = revalidate
+	// A scan accepted against the current registry clears the change flag:
+	// the next enable must not revalidate for a change this scan already
+	// covers.
+	s.registryChanged = false
+	s.last.Status = "queued"
+	s.last.Generation = s.nextGen
+	s.persistLocked()
+	select {
+	case s.req <- struct{}{}:
+	default:
+	}
+	s.mu.Unlock()
+}
+
+// Status returns the in-memory mirror.
+func (s *AsinRegionService) Status() AsinRegionStatus {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return AsinRegionStatus{Enabled: s.Enabled(), State: s.last}
+}
+
+// Run is the worker loop. Started as `go asinRegionSvc.Run(ctx)` from main.
+func (s *AsinRegionService) Run(ctx context.Context) {
+	defer close(s.done)
+	for {
+		select {
+		case <-ctx.Done():
+			s.mu.Lock()
+			s.queued = false
+			s.running = false
+			s.markInterruptedLocked("shutdown")
+			s.mu.Unlock()
+			return
+		case <-s.req:
+			s.mu.Lock()
+			s.queued = false
+			gen := s.nextGen
+			revalidate := s.revalidate
+			s.revalidate = false
+			s.running = true
+			s.last.Generation = gen
+			s.last.Status = "running"
+			s.last.Detail = ""
+			s.last.Total = 0
+			s.last.Normalized = 0
+			s.last.Failed = 0
+			s.persistLocked()
+			s.mu.Unlock()
+
+			s.scan(ctx, gen, revalidate)
+
+			s.mu.Lock()
+			s.running = false
+			s.mu.Unlock()
+		}
+	}
+}
+
+// Wait blocks until the worker loop has returned.
+func (s *AsinRegionService) Wait() { <-s.done }
+
+// markInterruptedLocked records the terminal state for an accepted
+// generation that ended by shutdown (or cancellation) instead of by scan
+// outcome. Must hold s.mu.
+func (s *AsinRegionService) markInterruptedLocked(detail string) {
+	if s.last.Status == "running" || s.last.Status == "queued" || s.last.Generation < s.nextGen {
+		s.last.Generation = s.nextGen
+		s.last.Status = "interrupted"
+		s.last.Detail = detail
+		s.persistLocked()
+	}
+}
+
+// setTerminal publishes a terminal state for the given generation.
+func (s *AsinRegionService) setTerminal(gen int64, status, detail string, total, normalized, failed int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.last.Generation > gen {
+		return // a newer generation already published a terminal
+	}
+	s.last.Generation = gen
+	s.last.Status = status
+	s.last.Detail = detail
+	s.last.Total = total
+	s.last.Normalized = normalized
+	s.last.Failed = failed
+	s.last.LastRunAt = time.Now().UTC().Format(time.RFC3339)
+	s.persistLocked()
+}
+
+// persistLocked writes the mirror to asin_region_state. Must hold s.mu.
+func (s *AsinRegionService) persistLocked() {
+	_, err := s.db.Exec(`
+		INSERT INTO asin_region_state (id, status, detail, generation, total, normalized, failed, last_run_at)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			status = excluded.status,
+			detail = excluded.detail,
+			generation = excluded.generation,
+			total = excluded.total,
+			normalized = excluded.normalized,
+			failed = excluded.failed,
+			last_run_at = COALESCE(NULLIF(excluded.last_run_at, ''), asin_region_state.last_run_at)`,
+		s.last.Status, s.last.Detail, s.last.Generation, s.last.Total, s.last.Normalized, s.last.Failed, s.last.LastRunAt)
+	if err != nil {
+		log.Printf("asin-region: persist state: %v", err)
+	}
+}
+
+// collectASINs reads every distinct ASIN from source_index and
+// book_source_metadata payloads. It decodes each payload as
+// audio.SourceMetadata, runs deriveSourceASIN, and collects ASINs with
+// status present (single value). Ambiguous/missing/unknown carry no ASIN
+// and are skipped.
+func (s *AsinRegionService) collectASINs(ctx context.Context) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(asin string) {
+		if asin != "" && !seen[asin] {
+			seen[asin] = true
+			out = append(out, asin)
+		}
+	}
+
+	// source_index payloads.
+	if rows, err := s.db.QueryContext(ctx, `SELECT payload FROM source_index`); err == nil {
+		for rows.Next() {
+			var payload string
+			if err := rows.Scan(&payload); err != nil {
+				continue
+			}
+			var snap audio.SourceMetadata
+			if json.Unmarshal([]byte(payload), &snap) != nil {
+				continue
+			}
+			if proj := deriveSourceASIN(&snap); proj != nil && proj.Status == models.SourceASINPresent && proj.Count == 1 {
+				add(proj.Value)
+			}
+		}
+		rows.Close()
+	} else {
+		log.Printf("asin-region: read source_index: %v", err)
+	}
+
+	// book_source_metadata payloads.
+	if rows, err := s.db.QueryContext(ctx, `SELECT payload FROM book_source_metadata`); err == nil {
+		for rows.Next() {
+			var payload string
+			if err := rows.Scan(&payload); err != nil {
+				continue
+			}
+			var snap audio.SourceMetadata
+			if json.Unmarshal([]byte(payload), &snap) != nil {
+				continue
+			}
+			if proj := deriveSourceASIN(&snap); proj != nil && proj.Status == models.SourceASINPresent && proj.Count == 1 {
+				add(proj.Value)
+			}
+		}
+		rows.Close()
+	} else {
+		log.Printf("asin-region: read book_source_metadata: %v", err)
+	}
+
+	return out
+}
+
+// scan performs one normalization pass. It probes each distinct unsettled
+// ASIN against the registry, records its region and US counterpart, and
+// persists progress. revalidate controls whether settled rows are
+// re-probed (automatic passes skip them; manual refresh and registry
+// changes revalidate).
+func (s *AsinRegionService) scan(ctx context.Context, gen int64, revalidate bool) {
+	// Rebuild the client from the live config at scan start so a registry
+	// change takes effect on the NEXT scan.
+	client := audnexus.NewClient(s.cfg.Config().RegionNormalization.AudnexusBaseURL)
+
+	asins := s.collectASINs(ctx)
+
+	// Determine which ASINs need probing.
+	var pending []string
+	for _, asin := range asins {
+		if !asinRegionProbePattern.MatchString(asin) {
+			continue // filter non-ASIN tokens
+		}
+		if !revalidate {
+			// Automatic pass: skip settled rows.
+			var exists int
+			if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM asin_region WHERE asin = ?`, asin).Scan(&exists); err == nil && exists > 0 {
+				continue
+			}
+		}
+		pending = append(pending, asin)
+	}
+
+	s.mu.Lock()
+	s.last.Total = len(pending)
+	s.last.Normalized = 0
+	s.last.Failed = 0
+	s.persistLocked()
+	s.mu.Unlock()
+
+	// Shared pacing bucket: EVERY registry request (each region probe, the
+	// US-counterpart search, and the release-evidence lookup) is paced, not
+	// just one request per ASIN. A non-US ASIN issues several requests, so
+	// pacing per ASIN would let a library of non-US ASINs exceed the
+	// registry's ~300 req/min budget.
+	var lastReq time.Time
+	pace := func() {
+		if !lastReq.IsZero() {
+			if d := time.Since(lastReq); d < asinRegionScanPace {
+				select {
+				case <-time.After(asinRegionScanPace - d):
+				case <-ctx.Done():
+				}
+			}
+		}
+		lastReq = time.Now()
+	}
+
+	normalized, failed := 0, 0
+	for _, asin := range pending {
+		if ctx.Err() != nil {
+			s.markInterrupted(ctx)
+			return
+		}
+		ok := s.probeASIN(ctx, client, asin, pace)
+		if ok {
+			normalized++
+		} else {
+			failed++
+		}
+		s.mu.Lock()
+		s.last.Normalized = normalized
+		s.last.Failed = failed
+		s.persistLocked()
+		s.mu.Unlock()
+	}
+
+	// Check if the feature was disabled mid-scan.
+	if !s.Enabled() {
+		s.setTerminal(gen, "interrupted", "disabled", len(pending), normalized, failed)
+		return
+	}
+	s.setTerminal(gen, "done", "", len(pending), normalized, failed)
+}
+
+// markInterrupted records an interrupted terminal when the context is
+// cancelled.
+func (s *AsinRegionService) markInterrupted(ctx context.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.last.Status = "interrupted"
+	s.last.Detail = "shutdown"
+	s.persistLocked()
+}
+
+// counterpartOutcome is the result of US-counterpart discovery. It is a
+// tri-state so an inconclusive discovery (a Search failure or an empty Search
+// result) is NOT persisted as a settled empty counterpart: the caller
+// preserves any existing known-good us_asin and marks the ASIN failed.
+type counterpartOutcome int
+
+const (
+	// counterpartFound means a single valid, unambiguous US counterpart with
+	// release evidence was found; UsAsin names it.
+	counterpartFound counterpartOutcome = iota
+	// counterpartNone means a definitive "no counterpart": a non-empty
+	// Search result that yielded no title-and-author match, or a unique
+	// match whose release linkage could not be established. us_asin stays
+	// empty.
+	counterpartNone
+	// counterpartFailed means incomplete evidence (a Search failure or an
+	// empty Search result). The caller must NOT write us_asin='' and must
+	// preserve any existing known-good us_asin.
+	counterpartFailed
+)
+
+// counterpartResult carries the outcome and the discovered US ASIN.
+type counterpartResult struct {
+	outcome counterpartOutcome
+	usAsin  string
+}
+
+// probeASIN probes one ASIN against the registry and stores the result.
+// Returns true when the ASIN was settled (normalized), false when it failed
+// (incomplete evidence, row preserved). pace is called before EVERY registry
+// request so the shared budget is honored per request, not per ASIN.
+func (s *AsinRegionService) probeASIN(ctx context.Context, client *audnexus.Client, asin string, pace func()) bool {
+	// Probe regions in order. First 200 wins; record that region.
+	var winningRegion string
+	var winningBook *audnexus.Book
+
+	for _, region := range audnexus.Regions {
+		if ctx.Err() != nil {
+			return false
+		}
+		pace()
+		book, err := s.getBookWithRetry(ctx, client, asin, region, pace)
+		if err != nil {
+			if errors.Is(err, audnexus.ErrRegionUnavailable) || errors.Is(err, audnexus.ErrProductDelisted) {
+				// Definitive regional miss.
+				continue
+			}
+			// Non-definitive failure (timeout/malformed/5xx/exhausted-429):
+			// the ASIN is failed; do NOT write a negative result. A US probe
+			// that fails does NOT settle the ASIN.
+			return false
+		}
+		// Availability signal: require the response's region field to be
+		// present and equal to the region probed.
+		if book.Region == "" || book.Region != region {
+			// Inconclusive: 200 with missing/mismatched region. Treat as
+			// failed, preserve existing row.
+			return false
+		}
+		winningRegion = region
+		winningBook = book
+		break
+	}
+
+	if winningRegion == "" {
+		// Every region was a definitive miss (REGION_UNAVAILABLE /
+		// PRODUCT_DELISTED): store region='', us_asin='' (resolves nowhere).
+		s.upsertASINRegion(asin, "", "")
+		return true
+	}
+
+	if winningRegion == "us" {
+		s.upsertASINRegion(asin, "us", "")
+		return true
+	}
+
+	// Non-US winning region: find the US counterpart. A failed (inconclusive)
+	// discovery must NOT overwrite an existing known-good us_asin: preserve
+	// the previous mapping and mark the ASIN failed for retry.
+	res := s.findUSCounterpart(ctx, client, winningBook, pace)
+	if res.outcome == counterpartFailed {
+		return false
+	}
+	s.upsertASINRegion(asin, winningRegion, res.usAsin)
+	return true
+}
+
+// getBookWithRetry calls GetBook with up to asinRegionMaxRetries retries on
+// a 429, honoring the registry's Retry-After when present. pace is called
+// before each attempt.
+func (s *AsinRegionService) getBookWithRetry(ctx context.Context, client *audnexus.Client, asin, region string, pace func()) (*audnexus.Book, error) {
+	var lastErr error
+	for attempt := 0; attempt <= asinRegionMaxRetries; attempt++ {
+		pace()
+		book, err := client.GetBook(ctx, asin, region)
+		if err == nil {
+			return book, nil
+		}
+		// Only 429 (rate limit) is retried; sentinel errors and other
+		// errors are returned immediately.
+		if rl, ok := err.(*audnexus.RateLimitError); ok {
+			lastErr = err
+			s.cooldown(ctx, rl.RetryAfter)
+			continue
+		}
+		return nil, err
+	}
+	return nil, lastErr
+}
+
+// cooldown opens one shared cancelable cooldown window. When the registry
+// supplied a Retry-After, it is honored (floored at a minimum so a zero or
+// tiny value still yields a bounded pause); otherwise the default cooldown
+// applies.
+func (s *AsinRegionService) cooldown(ctx context.Context, retryAfter time.Duration) {
+	d := asinRegionCooldown
+	if retryAfter > d {
+		d = retryAfter
+	}
+	select {
+	case <-time.After(d):
+	case <-ctx.Done():
+	}
+}
+
+// findUSCounterpart searches the US region for the book's title+author and
+// returns the counterpart outcome. A single valid, unambiguous counterpart
+// WITH release evidence is counterpartFound; a definitive "no counterpart"
+// is counterpartNone; a Search failure or empty Search result is
+// counterpartFailed (incomplete evidence).
+func (s *AsinRegionService) findUSCounterpart(ctx context.Context, client *audnexus.Client, book *audnexus.Book, pace func()) counterpartResult {
+	title := book.Title
+	author := ""
+	if len(book.Authors) > 0 {
+		author = book.Authors[0]
+	}
+	if title == "" {
+		return counterpartResult{outcome: counterpartNone}
+	}
+
+	pace()
+	results, err := s.searchWithRetry(ctx, client, title, "us", pace)
+	if err != nil {
+		// A Search failure is failed (incomplete evidence): do NOT write
+		// us_asin='' and do NOT overwrite an existing known-good us_asin.
+		return counterpartResult{outcome: counterpartFailed}
+	}
+	// An empty Search result is treated as failed (incomplete evidence),
+	// NOT as a definitive "no counterpart": a Search cannot distinguish a
+	// definitive empty response from an empty array produced when every
+	// result fails to parse.
+	if len(results) == 0 {
+		return counterpartResult{outcome: counterpartFailed}
+	}
+
+	// Match by exact normalized title AND author. When the source carries no
+	// author, a title-only hit is NOT accepted: a unique US result with the
+	// same title but a different author must not be stored as the
+	// counterpart.
+	normTitle := normalizeASINText(title)
+	normAuthor := normalizeASINText(author)
+	var matches []audnexus.SearchResult
+	for _, r := range results {
+		if normalizeASINText(r.Title) != normTitle {
+			continue
+		}
+		rAuthor := ""
+		if len(r.Authors) > 0 {
+			rAuthor = r.Authors[0]
+		}
+		if normalizeASINText(rAuthor) != normAuthor {
+			continue
+		}
+		matches = append(matches, r)
+	}
+
+	// Require a UNIQUE title-and-author match.
+	if len(matches) != 1 {
+		return counterpartResult{outcome: counterpartNone}
+	}
+	candidate := matches[0]
+	if !audiobookdb.IsValidASIN(candidate.ASIN) {
+		return counterpartResult{outcome: counterpartNone}
+	}
+
+	// Release evidence: the candidate's US-region book record must resolve in
+	// the US region (its region field is present and equal to "us"). This is
+	// the independent linkage that distinguishes the same release from a
+	// different recording sharing the title and author.
+	pace()
+	usBook, err := client.GetBook(ctx, candidate.ASIN, "us")
+	if err != nil {
+		// The linkage could not be established: inconclusive, store no
+		// counterpart.
+		return counterpartResult{outcome: counterpartNone}
+	}
+	if usBook.Region != "us" {
+		return counterpartResult{outcome: counterpartNone}
+	}
+	return counterpartResult{outcome: counterpartFound, usAsin: candidate.ASIN}
+}
+
+// searchWithRetry calls Search with retries on a 429, honoring Retry-After.
+// pace is called before each attempt.
+func (s *AsinRegionService) searchWithRetry(ctx context.Context, client *audnexus.Client, query, region string, pace func()) ([]audnexus.SearchResult, error) {
+	var lastErr error
+	for attempt := 0; attempt <= asinRegionMaxRetries; attempt++ {
+		pace()
+		results, err := client.Search(ctx, query, region)
+		if err == nil {
+			return results, nil
+		}
+		if rl, ok := err.(*audnexus.RateLimitError); ok {
+			lastErr = err
+			s.cooldown(ctx, rl.RetryAfter)
+			continue
+		}
+		return nil, err
+	}
+	return nil, lastErr
+}
+
+// normalizeASINText lowercases, trims, and collapses whitespace for a
+// title/author comparison.
+func normalizeASINText(s string) string {
+	return strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(s))), " ")
+}
+
+// upsertASINRegion stores one asin_region mapping.
+func (s *AsinRegionService) upsertASINRegion(asin, region, usAsin string) {
+	_, err := s.db.Exec(`
+		INSERT INTO asin_region (asin, region, us_asin, normalized_at)
+		VALUES (?, ?, ?, datetime('now'))
+		ON CONFLICT(asin) DO UPDATE SET
+			region = excluded.region,
+			us_asin = excluded.us_asin,
+			normalized_at = excluded.normalized_at`,
+		asin, region, usAsin)
+	if err != nil {
+		log.Printf("asin-region: upsert %s: %v", asin, err)
+	}
+}
+
+// GetAsinRegionStatus handles GET /api/asin-region. 200 even when disabled.
+func (h *Handler) GetAsinRegionStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, h.svc.AsinRegionSvc.Status())
+}
+
+// RefreshAsinRegion handles POST /api/asin-region/refresh. Returns 400 when
+// disabled, else 202 with the status to poll.
+func (h *Handler) RefreshAsinRegion(w http.ResponseWriter, r *http.Request) {
+	if !h.svc.AsinRegionSvc.Enabled() {
+		writeError(w, http.StatusBadRequest, "ASIN region normalization is disabled")
+		return
+	}
+	st := h.svc.AsinRegionSvc.RequestRevalidate()
+	writeJSON(w, http.StatusAccepted, st)
+}

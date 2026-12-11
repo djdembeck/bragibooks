@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -77,6 +78,8 @@ func (h *Handler) GetSettings(w http.ResponseWriter, r *http.Request) {
 		"api_endpoint_enabled":           cfg.Server.APIEndpoint.Enabled,
 		"indexing_enabled":               cfg.Directories.IndexingEnabled,
 		"output_indexing_enabled":        cfg.Directories.OutputIndexingEnabled,
+		"region_normalization_enabled":   cfg.RegionNormalization.Enabled,
+		"audnexus_base_url":              cfg.RegionNormalization.AudnexusBaseURL,
 		"api_endpoint_env_managed":       h.svc.Config.APIEndpointEnvManaged(),
 		"bragibooks_version":             version.Version,
 		"m4b_merge_version":              h.svc.Processor.ReadVersion(),
@@ -343,6 +346,13 @@ type UpdateSettingsRequest struct {
 	Region                *string `json:"region"`
 	IndexingEnabled       *bool   `json:"indexing_enabled"`
 	OutputIndexingEnabled *bool   `json:"output_indexing_enabled"`
+	// RegionNormalizationEnabled turns on the background ASIN region
+	// normalization service. Follows the same partial-update semantics as
+	// the other flags: an absent field leaves the saved value untouched.
+	RegionNormalizationEnabled *bool `json:"region_normalization_enabled"`
+	// AudnexusBaseURL is the audnexus registry endpoint the normalization
+	// service probes. An absent field leaves the saved value untouched.
+	AudnexusBaseURL *string `json:"audnexus_base_url"`
 	// MetadataFields is the per-field embedded-metadata write selection
 	// (#518): a present array (possibly empty = write nothing) is the
 	// explicit selection; an ABSENT field leaves the saved selection
@@ -425,6 +435,23 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	// trusted origin; anything else can exfiltrate the API key.
 	if req.AudiobookdbBaseURL != nil && *req.AudiobookdbBaseURL != "" {
 		if err := validateAudiobookdbBaseURL(*req.AudiobookdbBaseURL); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	// The audnexus registry URL is an operator-supplied arbitrary URL (no
+	// trusted-origin allowlist, unlike AudiobookDB): validate scheme and
+	// host only, since audnexus is an arbitrary operator URL. An empty
+	// submitted value is rejected: it would bypass validation yet still be
+	// copied into the live config and YAML (the DB writer substitutes the
+	// default only for its own column), leaving the running scanner — and
+	// the YAML-preferred value after restart — with an empty URL.
+	if req.AudnexusBaseURL != nil {
+		if strings.TrimSpace(*req.AudnexusBaseURL) == "" {
+			writeError(w, http.StatusBadRequest, "audnexus base URL must not be empty")
+			return
+		}
+		if err := validateAudnexusBaseURL(*req.AudnexusBaseURL); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -730,6 +757,14 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		snap.Directories.OutputIndexingEnabled = *req.OutputIndexingEnabled
 		changed["directories"] = mergeChangedMap(changed, "directories", "output_indexing_enabled", *req.OutputIndexingEnabled)
 	}
+	if req.RegionNormalizationEnabled != nil {
+		snap.RegionNormalization.Enabled = *req.RegionNormalizationEnabled
+		changed["region_normalization"] = mergeChangedMap(changed, "region_normalization", "enabled", *req.RegionNormalizationEnabled)
+	}
+	if req.AudnexusBaseURL != nil {
+		snap.RegionNormalization.AudnexusBaseURL = *req.AudnexusBaseURL
+		changed["region_normalization"] = mergeChangedMap(changed, "region_normalization", "audnexus_base_url", *req.AudnexusBaseURL)
+	}
 	// The rollback must restore the PREVIOUS DURABLE value, not the live
 	// config's effective value: prev carries the re-asserted
 	// DIRECTORIES_OUTPUT_INDEXING_ENABLED pin (the live config is exactly
@@ -924,6 +959,29 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if h.svc.AsinRegionSvc != nil {
+		// Turning region normalization on enqueues one scan; a registry
+		// change schedules a forced-revalidation scan so the next pass
+		// re-probes even settled rows against the new registry. The
+		// registry change is tracked even while the feature is disabled, so
+		// a later enable revalidates instead of skipping the settled rows
+		// that were mapped against the old registry.
+		enabledOn := !prev.RegionNormalization.Enabled && live.RegionNormalization.Enabled
+		registryChanged := live.RegionNormalization.AudnexusBaseURL != prev.RegionNormalization.AudnexusBaseURL
+		if registryChanged {
+			h.svc.AsinRegionSvc.NoteRegistryChange()
+		}
+		if enabledOn {
+			if h.svc.AsinRegionSvc.RegistryChangedSinceLastScan() {
+				h.svc.AsinRegionSvc.RequestRevalidate()
+			} else {
+				h.svc.AsinRegionSvc.RequestScan()
+			}
+		} else if registryChanged && live.RegionNormalization.Enabled {
+			h.svc.AsinRegionSvc.RequestRevalidate()
+		}
+	}
+
 	// Re-snapshot the m4b-merge version and pair its result with the live
 	// binary in the response: a second read here could observe the value
 	// stored by an overlapping update.
@@ -941,6 +999,8 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		// saved truth from this response, matching GET's shape.
 		"indexing_enabled":                live.Directories.IndexingEnabled,
 		"output_indexing_enabled":         live.Directories.OutputIndexingEnabled,
+		"region_normalization_enabled":    live.RegionNormalization.Enabled,
+		"audnexus_base_url":               live.RegionNormalization.AudnexusBaseURL,
 		"input_dir":                       live.Directories.InputDir,
 		"output_dir":                      live.Directories.OutputDir,
 		"completed_dir":                   live.Directories.CompletedDir,
@@ -1018,6 +1078,24 @@ func changedDottedKeys(changed map[string]any) []string {
 func validateAudiobookdbBaseURL(raw string) error {
 	_, err := audiobookdb.TrustedBaseURL(raw)
 	return err
+}
+
+// validateAudnexusBaseURL enforces the shape policy for the audnexus
+// registry URL: http/https scheme and a non-empty host. Unlike the
+// AudiobookDB proxy target there is no trusted-origin allowlist — audnexus
+// is an arbitrary operator URL — so only the scheme and host are checked.
+func validateAudnexusBaseURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return fmt.Errorf("invalid audnexus base URL: %v", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("audnexus base URL must use http or https")
+	}
+	if u.Host == "" {
+		return fmt.Errorf("audnexus base URL must include a host")
+	}
+	return nil
 }
 
 func (h *Handler) freezePinnedFileMode(snap *config.Config) error {
@@ -1386,6 +1464,14 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 	if cfg.Directories.OutputIndexingEnabled {
 		outputIndexingEnabled = 1
 	}
+	regionNormalizationEnabled := 0
+	if cfg.RegionNormalization.Enabled {
+		regionNormalizationEnabled = 1
+	}
+	audnexusBaseURL := cfg.RegionNormalization.AudnexusBaseURL
+	if strings.TrimSpace(audnexusBaseURL) == "" {
+		audnexusBaseURL = "https://api.audnex.us"
+	}
 	// settings update must preserve: the legacy-token one-shot marker, both
 	// independent index opt-ins, and metadata/write-policy selections.
 	metadataFieldsCol := ""
@@ -1439,8 +1525,8 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 		apiKey = storedAPIKey
 	}
 	_, err := h.svc.DB.Exec(`
-		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, output_indexing_enabled, metadata_fields, metadata_chapters, metadata_upstream_only, metadata_extra_atoms, file_mode, cover_resolution, updated_at)
-		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, output_indexing_enabled, region_normalization_enabled, audnexus_base_url, metadata_fields, metadata_chapters, metadata_upstream_only, metadata_extra_atoms, file_mode, cover_resolution, updated_at)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
 	`,
 		apiKey,
 		cfg.APIKey.BaseURL,
@@ -1456,6 +1542,8 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 		legacyMigrated,
 		indexingEnabled,
 		outputIndexingEnabled,
+		regionNormalizationEnabled,
+		audnexusBaseURL,
 		metadataFieldsCol,
 		metadataChaptersCol,
 		metadataUpstreamOnlyCol,

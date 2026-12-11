@@ -143,6 +143,7 @@ func buildMatchEvidence(
 	catalog *matchCatalog,
 	malformed bool,
 	selection models.MatchEvidenceSelection,
+	usVariant string,
 ) models.MatchEvidence {
 	if malformed {
 		report := matchEvidenceBase(models.SourceRead{
@@ -161,10 +162,20 @@ func buildMatchEvidence(
 	report := matchEvidenceBase(sourceReadForSnapshot(snap))
 	report.Selection = selection
 	complete := report.SourceRead.Status == models.SourceReadRead
-	report.Identifiers = buildIdentifiers(snap, catalog, selection, complete)
+	report.Identifiers = buildIdentifiers(snap, catalog, selection, complete, usVariant)
 	report.Origin = originFor(report.Identifiers)
 	if complete {
 		report.Comparisons = buildComparisons(snap, catalog)
+	}
+	// A normalized identifier explains a source-vs-catalog ASIN mismatch with
+	// the stored US-region mapping: surface it as a non-conflicting note. The
+	// normalized mapping is never treated as proof of edition identity.
+	for _, id := range report.Identifiers {
+		if id.Normalized {
+			report.NormalizedAsin = true
+			report.IdentifierNote = "The source ASIN's US-region counterpart matches the selected catalog record; the raw source identifier is kept in the evidence report."
+			break
+		}
 	}
 	return report
 }
@@ -220,6 +231,7 @@ func buildIdentifiers(
 	catalog *matchCatalog,
 	selection models.MatchEvidenceSelection,
 	complete bool,
+	usVariant string,
 ) []models.IdentifierEvidence {
 	out := make([]models.IdentifierEvidence, 0, 3)
 
@@ -246,7 +258,7 @@ func buildIdentifiers(
 				})
 			}
 		} else if len(values) == 1 {
-			out = append(out, resolveASIN(values[0], field, catalog, selection, complete, field.Truncated))
+			out = append(out, resolveASIN(values[0], field, catalog, selection, complete, field.Truncated, usVariant))
 		}
 	}
 	return out
@@ -390,6 +402,7 @@ func resolveASIN(
 	selection models.MatchEvidenceSelection,
 	complete bool,
 	truncated bool,
+	usVariant string,
 ) models.IdentifierEvidence {
 	evidence := models.IdentifierEvidence{
 		Identifier: value,
@@ -406,13 +419,31 @@ func resolveASIN(
 		evidence.Reason = "AudiobookDB lookup failed, so the ASIN could not be verified."
 		return evidence
 	}
-	catalogASIN := catalogBookASIN(catalog.Book)
+	// The catalog ASIN is the SELECTED RELEASE's Audible relation when the
+	// release carries one (production Audible links are release-scoped);
+	// otherwise the book-level relation. Retain the raw source ASIN (value)
+	// for the comparison.
+	catalogASIN := catalogReleaseASIN(catalog.Release)
+	if catalogASIN == "" {
+		catalogASIN = catalogBookASIN(catalog.Book)
+	}
 	if catalogASIN == "" {
 		evidence.State = models.IdentifierUnresolved
 		evidence.Reason = "The selected catalog book has no ASIN to check."
 		return evidence
 	}
 	if !strings.EqualFold(value, catalogASIN) {
+		// A mismatch explained by the stored US-region mapping: the catalog
+		// ASIN equals the source ASIN's stored US counterpart. Report it as a
+		// non-conflicting normalized signal, never treated as proof of edition
+		// identity. Independent conflicts remain visible.
+		if usVariant != "" && strings.EqualFold(catalogASIN, usVariant) {
+			evidence.State = models.IdentifierVerified
+			evidence.Normalized = true
+			evidence.BookID = selection.BookID
+			evidence.Reason = "The source ASIN's US-region counterpart matches the selected catalog record."
+			return evidence
+		}
 		evidence.State = models.IdentifierConflict
 		evidence.Reason = "The source ASIN points to a different catalog record."
 		return evidence
@@ -425,21 +456,61 @@ func resolveASIN(
 
 var asinURLPattern = regexp.MustCompile(`(?:dp|gp/product)/([A-Za-z0-9]{10})`)
 
-// catalogBookASIN mirrors the UI's extractAsin: an amazon/asin external
-// relation first, then an ASIN embedded in its URL.
+// externalASIN mirrors the UI's extractAsin for one external relation. It
+// recognizes both identifier shapes upstream sends: a flat `id` on an
+// amazon/asin-typed relation, or an Audible relation (category.title
+// "Audible") whose `itemId` carries the ASIN. It falls back to an ASIN
+// embedded in the relation URL. This is the single reader both the book and
+// release extractors use, so a release-scoped Audible link (the production
+// shape) is recognized alongside the classic flat links.
+func externalASIN(external audiobookdb.ExternalRelation) string {
+	isAudibleCategory := strings.EqualFold(strings.TrimSpace(external.Category.Title), "Audible")
+	isTypedAmazon := external.Type == "amazon" || external.Type == "asin"
+	if !isTypedAmazon && !isAudibleCategory {
+		return ""
+	}
+	// A typed amazon/asin relation carries the ASIN in its flat `id`; an
+	// Audible-category relation carries it in `itemId` (its `id` is the
+	// relation's own storage key, not the ASIN).
+	if isTypedAmazon {
+		if id := strings.TrimSpace(external.ID); id != "" {
+			return id
+		}
+	} else if itemID := strings.TrimSpace(external.ItemID); itemID != "" {
+		return itemID
+	}
+	if match := asinURLPattern.FindStringSubmatch(external.URL); len(match) == 2 {
+		return match[1]
+	}
+	return ""
+}
+
+// catalogBookASIN reads the book-level Audible/ASIN relation, mirroring the
+// UI's extractAsin.
 func catalogBookASIN(book *audiobookdb.Book) string {
 	if book == nil {
 		return ""
 	}
 	for _, external := range book.External {
-		if external.Type != "amazon" && external.Type != "asin" {
-			continue
+		if asin := externalASIN(external); asin != "" {
+			return asin
 		}
-		if strings.TrimSpace(external.ID) != "" {
-			return strings.TrimSpace(external.ID)
-		}
-		if match := asinURLPattern.FindStringSubmatch(external.URL); len(match) == 2 {
-			return match[1]
+	}
+	return ""
+}
+
+// catalogReleaseASIN reads the SELECTED RELEASE's Audible relation as the
+// catalog ASIN. Production AudiobookDB Audible links are release-scoped
+// (category + itemId), so the release's `external` array is where the ASIN
+// lives when the book-level relation is absent. It uses the same extractor
+// as the book so both identifier shapes are recognized.
+func catalogReleaseASIN(release *audiobookdb.Release) string {
+	if release == nil {
+		return ""
+	}
+	for _, external := range release.External {
+		if asin := externalASIN(external); asin != "" {
+			return asin
 		}
 	}
 	return ""
@@ -1068,6 +1139,10 @@ func (h *Handler) attachSourceProjections(books []models.BookWithPeople) {
 	}
 	defer rows.Close()
 
+	// Collect the present source ASINs so the asin_region registry can be
+	// batch-loaded once (enrichment is a separate step; deriveSourceASIN
+	// stays pure).
+	asinSet := make(map[string]bool)
 	for rows.Next() {
 		var bookID int64
 		var payload []byte
@@ -1089,6 +1164,9 @@ func (h *Handler) attachSourceProjections(books []models.BookWithPeople) {
 			continue
 		}
 		book.SourceASIN = deriveSourceASIN(&snap)
+		if book.SourceASIN != nil && book.SourceASIN.Status == models.SourceASINPresent && book.SourceASIN.Value != "" {
+			asinSet[book.SourceASIN.Value] = true
+		}
 		book.SourceAuthors = deriveSourceAuthors(&snap)
 		book.CatalogSearchQuery = deriveCatalogSearchQuery(&snap, book.Title)
 		book.SourceReleaseHints = deriveSourceReleaseHints(&snap, book.Title)
@@ -1097,6 +1175,18 @@ func (h *Handler) attachSourceProjections(books []models.BookWithPeople) {
 	}
 	if err := rows.Err(); err != nil {
 		log.Printf("attach source projections: read rows: %v", err)
+	}
+
+	// Enrich the projections with the stored US variant.
+	if len(asinSet) > 0 {
+		asins := make([]string, 0, len(asinSet))
+		for a := range asinSet {
+			asins = append(asins, a)
+		}
+		regions := attachASINRegion(h.svc.DB, asins)
+		for _, book := range books {
+			enrichSourceASINRegion(regions, book.SourceASIN)
+		}
 	}
 }
 
@@ -1136,8 +1226,32 @@ func (h *Handler) GetMatchEvidence(w http.ResponseWriter, r *http.Request) {
 		selection.ReleaseID = &releaseID
 	}
 
-	report := buildMatchEvidence(snap, h.fetchMatchCatalog(r.Context(), catalogBookID, releaseID), malformed, selection)
+	// The stored US-region variant of the source ASIN, when a normalization
+	// scan has settled it. It explains a source-vs-catalog ASIN mismatch:
+	// when the catalog ASIN equals the US counterpart, the mismatch is a
+	// non-conflicting normalized signal, not a conflict.
+	usVariant := h.lookupUSVariant(snap)
+
+	report := buildMatchEvidence(snap, h.fetchMatchCatalog(r.Context(), catalogBookID, releaseID), malformed, selection, usVariant)
 	writeJSON(w, http.StatusOK, report)
+}
+
+// lookupUSVariant returns the stored US-region counterpart of the snapshot's
+// source ASIN, or "" when the snapshot carries no present ASIN or no mapping
+// is stored.
+func (h *Handler) lookupUSVariant(snap *audio.SourceMetadata) string {
+	if snap == nil {
+		return ""
+	}
+	proj := deriveSourceASIN(snap)
+	if proj == nil || proj.Status != models.SourceASINPresent || proj.Value == "" {
+		return ""
+	}
+	regions := attachASINRegion(h.svc.DB, []string{proj.Value})
+	if row, ok := regions[proj.Value]; ok {
+		return row.UsAsin
+	}
+	return ""
 }
 
 // loadSourceMetadataSnapshot reads one book's stored snapshot. A missing
@@ -1182,8 +1296,11 @@ func (h *Handler) fetchMatchCatalog(ctx context.Context, catalogBookID, releaseI
 		return catalog
 	}
 	// The plural relation carries publisher credits; upstream leaves the
-	// singular `publisher` key null, so requesting it yields no value.
-	release, err := client.GetRelease(ctx, releaseID, "people,publishers,language")
+	// singular `publisher` key null, so requesting it yields no value. The
+	// `external` include is required: production AudiobookDB Audible links
+	// are release-scoped, so the release's external array is where the
+	// selected release's ASIN lives for the identifier comparison.
+	release, err := client.GetRelease(ctx, releaseID, "people,publishers,language,external")
 	if err != nil {
 		log.Printf("match evidence: audiobookdb release %q: %v", releaseID, err)
 		catalog.LookupErr = "AudiobookDB release lookup failed."

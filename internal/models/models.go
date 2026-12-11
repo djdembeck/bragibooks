@@ -95,6 +95,16 @@ type SourceASIN struct {
 	Count          int    `json:"count,omitempty"`
 	Source         string `json:"source,omitempty"` // "embedded" | "filename"
 	CountTruncated bool   `json:"count_truncated,omitempty"`
+	// USASIN is the stored US-region counterpart of Value, populated from
+	// the asin_region registry when a normalization scan has settled this
+	// ASIN. Empty when the ASIN is already US, when no US counterpart was
+	// found, or when no mapping is stored. It is a read-only enrichment:
+	// deriveSourceASIN stays pure and the projection is attached separately.
+	USASIN string `json:"us_asin,omitempty"`
+	// Region is the ASIN's own region (e.g. "jp"), populated from the
+	// asin_region registry when a normalization scan has settled this ASIN.
+	// Empty when no mapping is stored.
+	Region string `json:"region,omitempty"`
 }
 
 // SourceReleaseHints is the read-only projection of the source metadata's
@@ -185,7 +195,15 @@ type Settings struct {
 	APIKeyDigest       string `db:"api_key_digest" json:"-"`
 	// LegacyTokenMigrated marks that the one-time BRAGIBOOKS_ADMIN_TOKEN
 	// migration has run; it never changes again (finding: one-shot marker).
-	LegacyTokenMigrated bool   `db:"legacy_token_migrated" json:"-"`
-	CreatedAt           string `db:"created_at" json:"created_at"`
-	UpdatedAt           string `db:"updated_at" json:"updated_at"`
+	LegacyTokenMigrated bool `db:"legacy_token_migrated" json:"-"`
+	// RegionNormalizationEnabled turns on the background ASIN region
+	// normalization service. Follows the same YAML → DB → defaults
+	// precedence as IndexingEnabled (no env pin).
+	RegionNormalizationEnabled bool `db:"region_normalization_enabled" json:"region_normalization_enabled"`
+	// AudnexusBaseURL is the audnexus registry endpoint the normalization
+	// service probes. Defaults to the public api.audnex.us instance; the
+	// operator may point it at any other registry URL.
+	AudnexusBaseURL string `db:"audnexus_base_url" json:"audnexus_base_url"`
+	CreatedAt       string `db:"created_at" json:"created_at"`
+	UpdatedAt       string `db:"updated_at" json:"updated_at"`
 }

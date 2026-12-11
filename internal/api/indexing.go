@@ -114,6 +114,14 @@ type IndexService struct {
 	// writeFailedRoots. Seeded from the persisted column at boot, and
 	// grown by every successful guard persist.
 	durableWriteFailedRoots []string
+
+	// OnScanCommitted is an optional callback fired after a scan commits
+	// new/changed rows (upsertAll succeeded). It is the index-commit trigger
+	// for the ASIN region normalization service: a committed ASIN must be
+	// picked up even when the snapshot-publication path did not run (source
+	// indexing on, intake off). Set by main after both services are
+	// constructed. Non-blocking: the callback must not block the scan.
+	OnScanCommitted func()
 }
 
 // NewIndexService builds the service and seeds the in-memory state mirror
@@ -572,6 +580,13 @@ func (s *IndexService) scan(ctx context.Context) {
 	if err := s.upsertAll(append(unchanged, extract...)); err != nil {
 		s.setTerminal(gen, "error", fmt.Sprintf("persist index: %v", err), 0, s.last.Root, false)
 		return
+	}
+
+	// Index-commit trigger: a scan that committed new/changed rows may have
+	// introduced a source ASIN the normalization service has not seen. Fire
+	// the callback (non-blocking) so the ASIN region service picks it up.
+	if s.OnScanCommitted != nil && len(extract) > 0 {
+		s.OnScanCommitted()
 	}
 
 	status := "done"
@@ -1938,6 +1953,26 @@ func (h *Handler) listIndexedChildren(dir string) ([]IndexedDirectoryEntry, bool
 	// complete listing.)
 	if decodeFail > 0 {
 		log.Printf("index: %d entries with undecodable payloads in %s", decodeFail, dir)
+	}
+	// Enrich the derived source-ASIN projections with the stored US variant
+	// (batch-loaded once; deriveIndexEvidence stays pure).
+	asinSet := make(map[string]bool)
+	for _, ie := range out {
+		if ie.Evidence != nil && ie.Evidence.ASIN != nil && ie.Evidence.ASIN.Status == models.SourceASINPresent && ie.Evidence.ASIN.Value != "" {
+			asinSet[ie.Evidence.ASIN.Value] = true
+		}
+	}
+	if len(asinSet) > 0 {
+		asins := make([]string, 0, len(asinSet))
+		for a := range asinSet {
+			asins = append(asins, a)
+		}
+		regions := attachASINRegion(h.svc.DB, asins)
+		for i := range out {
+			if out[i].Evidence != nil {
+				enrichSourceASINRegion(regions, out[i].Evidence.ASIN)
+			}
+		}
 	}
 	// Mark entries whose source path has a completed book; the paths are
 	// already rebased onto the lexical display root the client sees.

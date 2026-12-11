@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
 	audiobookDbAddUrl,
+	missingReleaseAsinNote,
 	missingReleaseBody,
 	missingReleaseInline,
 	missingReleaseLinkLabel,
@@ -25,7 +26,9 @@ describe('missingReleaseView', () => {
 			count: 1,
 			countCapped: false,
 			provenance: 'embedded',
-			addUrl: 'https://audiobookdb.org/add?asin=B0DNRN1H54'
+			addUrl: 'https://audiobookdb.org/add?asin=B0DNRN1H54',
+			usAsin: null,
+			sourceAsin: 'B0DNRN1H54'
 		});
 	});
 
@@ -93,6 +96,65 @@ describe('missingReleaseView', () => {
 		expect(unknown.state).toBe('unknown');
 		expect(missingReleaseBody(unknown)).toContain('No source ASIN is available to prefill.');
 		expect(missingReleaseBody(unknown)).not.toContain('No ASIN was found');
+	});
+
+	it('prefills the US variant when a stored US counterpart exists', () => {
+		const view = missingReleaseView({
+			status: 'present',
+			value: 'B0JP000001',
+			count: 1,
+			source: 'embedded',
+			us_asin: 'B0USCNTR01',
+			region: 'jp'
+		});
+		expect(view.state).toBe('present');
+		// One chosen prefill: the US variant drives the URL, the accessible
+		// name, and the batch qualifier.
+		expect(view.asin).toBe('B0USCNTR01');
+		expect(view.addUrl).toBe('https://audiobookdb.org/add?asin=B0USCNTR01');
+		expect(view.usAsin).toBe('B0USCNTR01');
+		expect(view.sourceAsin).toBe('B0JP000001');
+		expect(missingReleaseLinkLabel(view, 'Add it')).toBe(
+			'Add it with ASIN B0USCNTR01 (opens in a new tab)'
+		);
+		const batch = missingReleaseInline(view, 'batch');
+		expect(batch.qualifier).toContain('US ASIN B0USCNTR01');
+		expect(batch.qualifier).toContain('source ASIN B0JP000001');
+	});
+
+	it('accepts a legacy US ASIN the widened prefill validator allows', () => {
+		const view = missingReleaseView({
+			status: 'present',
+			value: 'B0JP000001',
+			count: 1,
+			us_asin: '024145526X'
+		});
+		expect(view.asin).toBe('024145526X');
+		expect(view.addUrl).toBe('https://audiobookdb.org/add?asin=024145526X');
+		expect(view.usAsin).toBe('024145526X');
+	});
+
+	it('falls back to the source ASIN when no US variant is stored', () => {
+		const view = missingReleaseView({
+			status: 'present',
+			value: 'B0DNRN1H54',
+			count: 1,
+			source: 'embedded'
+		});
+		expect(view.asin).toBe('B0DNRN1H54');
+		expect(view.usAsin).toBeNull();
+		expect(view.sourceAsin).toBe('B0DNRN1H54');
+		expect(missingReleaseAsinNote(view)).toBeNull();
+	});
+
+	it('names both labeled ASINs when both are known', () => {
+		const view = missingReleaseView({
+			status: 'present',
+			value: 'B0JP000001',
+			count: 1,
+			us_asin: 'B0USCNTR01'
+		});
+		expect(missingReleaseAsinNote(view)).toBe('Source ASIN B0JP000001 · US ASIN B0USCNTR01');
 	});
 });
 
@@ -215,5 +277,32 @@ describe('nudge gates', () => {
 		expect(showEditorNudge({ ...settledEditor, error: true })).toBe(false);
 		expect(showEditorNudge({ ...settledEditor, releaseLoading: true })).toBe(false);
 		expect(showEditorNudge({ ...settledEditor, releaseError: true })).toBe(false);
+	});
+});
+
+describe('missingReleaseInline both-ASIN qualifiers', () => {
+	it('names both ASINs in the editor and search handoffs when both are known', () => {
+		const view = missingReleaseView({
+			status: 'present',
+			value: 'B0JP000001',
+			count: 1,
+			us_asin: 'B0USCNTR01'
+		});
+		const editor = missingReleaseInline(view, 'editor');
+		expect(editor.qualifier).toContain('Source ASIN B0JP000001');
+		expect(editor.qualifier).toContain('US ASIN B0USCNTR01');
+		const search = missingReleaseInline(view, 'search');
+		expect(search.qualifier).toContain('Source ASIN B0JP000001');
+		expect(search.qualifier).toContain('US ASIN B0USCNTR01');
+	});
+
+	it('omits the both-ASIN qualifier when only the source ASIN is known', () => {
+		const view = missingReleaseView({
+			status: 'present',
+			value: 'B0DNRN1H54',
+			count: 1
+		});
+		expect(missingReleaseInline(view, 'editor').qualifier).toBeUndefined();
+		expect(missingReleaseInline(view, 'search').qualifier).toBeUndefined();
 	});
 });
