@@ -797,8 +797,9 @@ func adoptInstalledSymlink(root *os.Root, dirName string, dirInfo os.FileInfo, s
 // its link text equals the rebased target recomputed from the still-present
 // published link; the target computation re-validates the rebased path against
 // the authorized root and source roots. The recovery directory is pinned by a
-// rooted Lstat, and both authorization paths use that resolved base, so the
-// authorization and the artifact inspection share one parent.
+// rooted Lstat, the resolved base is verified against that pin, and both
+// authorization paths use the verified base, so the authorization and the
+// artifact inspection share one parent.
 func resumeInterruptedSymlinkRelocation(src, dst, recoveryDir, authorizedRoot string, sourceRoots []string, published OutputFileIdentity) error {
 	rootHandle, err := openLifecycleRoot(authorizedRoot)
 	if err != nil {
@@ -825,6 +826,18 @@ func resumeInterruptedSymlinkRelocation(src, dst, recoveryDir, authorizedRoot st
 	resolvedRecoveryDir, err := filepath.EvalSymlinks(filepath.Clean(recoveryDir))
 	if err != nil {
 		return err
+	}
+	// The pinned rooted identity and the absolute resolved base are separate
+	// lookups. Bind them BEFORE the base authorizes anything, so an ancestor
+	// replaced between the two cannot make the authorization use one parent
+	// while adoption inspects another. Lstat never opens the entry, so a FIFO
+	// swapped in at the base cannot block synchronous startup recovery.
+	baseInfo, err := os.Lstat(resolvedRecoveryDir)
+	if err != nil {
+		return err
+	}
+	if !baseInfo.IsDir() || !os.SameFile(dirInfo, baseInfo) {
+		return errors.New("recovery directory changed before the target could be authorized")
 	}
 	srcName, err := rootedName(authorizedRoot, src)
 	if err != nil {
