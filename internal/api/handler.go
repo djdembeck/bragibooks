@@ -180,6 +180,28 @@ type Handler struct {
 	// unchanged client does not re-fire the cross-tab status-change signal.
 	keyIdentityMu   sync.Mutex
 	keyIdentitySeen string
+
+	// catalogCacheMu guards the lazy initialization of catalogCacheStore
+	// (the previewSlotsMu pattern): a test-built Handler (no NewHandler)
+	// gets a working cache on first use, so go test ./internal/api/ does
+	// not panic. The stored field is named catalogCacheStore (Go forbids a
+	// struct field and a method sharing an identifier).
+	catalogCacheMu    sync.Mutex
+	catalogCacheStore *catalogCache
+}
+
+// catalogCache returns the handler's in-memory catalog response cache,
+// creating it on first use. NEVER reassign the field from UpdateSettings
+// (that would be an unsynchronized data race AND a cross-source stale
+// window); a catalog-source change calls the cache's own locked clear()
+// through this accessor.
+func (h *Handler) catalogCache() *catalogCache {
+	h.catalogCacheMu.Lock()
+	defer h.catalogCacheMu.Unlock()
+	if h.catalogCacheStore == nil {
+		h.catalogCacheStore = &catalogCache{entries: map[string]catalogCacheEntry{}}
+	}
+	return h.catalogCacheStore
 }
 
 func (h *Handler) previewSemaphore() chan struct{} {
