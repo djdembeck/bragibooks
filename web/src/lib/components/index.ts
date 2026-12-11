@@ -1,5 +1,6 @@
 export { default as Logo } from './Logo.svelte';
 export { default as Nav } from './Nav.svelte';
+export { default as ThemeMenu } from './ThemeMenu.svelte';
 export { default as PageHeader } from './PageHeader.svelte';
 export { default as StatusBadge } from './StatusBadge.svelte';
 export { default as JobActionLabel } from './JobActionLabel.svelte';
@@ -16,3 +17,4 @@ export { default as Spinner } from './Spinner.svelte';
 export { default as CoverArt } from './CoverArt.svelte';
 export { default as OutputProfileSelector } from './OutputProfileSelector.svelte';
 export { default as IndexStatusBanner } from './IndexStatusBanner.svelte';
+export { default as RemoveBooksDialog } from './RemoveBooksDialog.svelte';

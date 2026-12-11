@@ -86,9 +86,10 @@ func (h *Handler) EnginePreview(w http.ResponseWriter, r *http.Request) {
 	// gives up, so a client holding its connection open would pin a
 	// slow/stuck engine for as long as it wished). The slot is released
 	// when the preview returns, even on the deadline path.
+	previewSlots := h.previewSemaphore()
 	select {
-	case h.previewSlots <- struct{}{}:
-		defer func() { <-h.previewSlots }()
+	case previewSlots <- struct{}{}:
+		defer func() { <-previewSlots }()
 	default:
 		writeError(w, http.StatusTooManyRequests, "too many concurrent engine previews; retry shortly")
 		return

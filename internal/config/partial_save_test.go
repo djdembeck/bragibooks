@@ -388,6 +388,33 @@ func TestLoadYAMLIndexingEnabledPrecedence(t *testing.T) {
 	}
 }
 
+// TestLoadYAMLOutputIndexingEnabledPrecedence keeps the output-media index
+// opt-in independent and on-only: only an exact "true" env value can
+// override its YAML or default value.
+func TestLoadYAMLOutputIndexingEnabledPrecedence(t *testing.T) {
+	tests := []struct {
+		name string
+		seed string
+		env  string
+		want bool
+	}{
+		{"yaml-enabled", "directories:\n  output_indexing_enabled: true\n", "", true},
+		{"yaml-disabled", "directories:\n  output_indexing_enabled: false\n", "", false},
+		{"exact-env-enables", "directories:\n  output_indexing_enabled: false\n", "true", true},
+		{"non-exact-env-keeps-yaml", "directories:\n  output_indexing_enabled: true\n", "false", true},
+		{"default-off", "", "on", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("DIRECTORIES_OUTPUT_INDEXING_ENABLED", tc.env)
+			m, _ := newTestManager(t, tc.seed)
+			if got := m.Config().Directories.OutputIndexingEnabled; got != tc.want {
+				t.Fatalf("OutputIndexingEnabled = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestMetadataFieldsEmptyListSurvivesFileReload pins the #518 none-selected
 // distinction across the YAML round trip: an explicit empty list in the file
 // (the operator's "write nothing" selection) must reload as a non-nil empty
@@ -533,6 +560,64 @@ func TestStoredMetadataSelectionShapes(t *testing.T) {
 						break
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestAPIKeyEnvManaged(t *testing.T) {
+	cm := NewConfigManager()
+	t.Setenv("API_KEY_API_KEY", "")
+	t.Setenv("AUDIOBOOKDB_API_KEY", "")
+	for _, tc := range []struct {
+		newEnv, legacyEnv string
+		want              bool
+	}{
+		{"", "", false},
+		{"   ", "", true}, // legacy-only: literal whitespace is a non-empty pin
+		{"key", "", true},
+		{"", "legacy-key", true}, // new empty: the legacy fallback wins
+		{"new-key", "legacy-key", true},
+	} {
+		t.Run("new="+tc.newEnv+",legacy="+tc.legacyEnv, func(t *testing.T) {
+			t.Setenv("API_KEY_API_KEY", tc.legacyEnv)
+			t.Setenv("AUDIOBOOKDB_API_KEY", tc.newEnv)
+			if got, want := cm.APIKeyEnvManaged(), tc.want; got != want {
+				t.Errorf("APIKeyEnvManaged() with AUDIOBOOKDB_API_KEY=%q, API_KEY_API_KEY=%q = %v, want %v", tc.newEnv, tc.legacyEnv, got, want)
+			}
+		})
+	}
+}
+
+// TestLoadAudiobookdbKeyEnvPrecedence pins the load-time precedence for the
+// AudiobookDB key pin: the preferred AUDIOBOOKDB_API_KEY wins when both are
+// set, the legacy API_KEY_API_KEY stands alone when the preferred one is
+// empty, and a pin (either var) outranks the YAML key so a saved file copy
+// never freezes over the deployment value.
+func TestLoadAudiobookdbKeyEnvPrecedence(t *testing.T) {
+	const yamlSeed = "api_key:\n  api_key: yaml-saved-key\n"
+	for _, tc := range []struct {
+		name    string
+		newEnv  string
+		legacy  string
+		want    string
+		managed bool
+	}{
+		{"new-only", "new-env-key", "", "new-env-key", true},
+		{"legacy-only", "", "legacy-env-key", "legacy-env-key", true},
+		{"both-set-new-wins", "new-env-key", "legacy-env-key", "new-env-key", true},
+		{"new-empty-falls-back-to-legacy", "", "legacy-env-key", "legacy-env-key", true},
+		{"no-env", "", "", "yaml-saved-key", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AUDIOBOOKDB_API_KEY", tc.newEnv)
+			t.Setenv("API_KEY_API_KEY", tc.legacy)
+			m, _ := newTestManager(t, yamlSeed)
+			if got := m.Config().APIKey.APIKey; got != tc.want {
+				t.Errorf("loaded API key = %q, want %q", got, tc.want)
+			}
+			if got := m.APIKeyEnvManaged(); got != tc.managed {
+				t.Errorf("APIKeyEnvManaged() = %v, want %v", got, tc.managed)
 			}
 		})
 	}

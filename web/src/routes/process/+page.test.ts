@@ -9,9 +9,11 @@ import { recordQueuedJobs } from '#lib/queueSession.js';
 // contracts under test live in the script (restoreJobs hydration,
 // hydrateRenderedHistory, loadBatchRows, renderedHistory/
 // hiddenHistoryCount), so the presentational components stub out.
-const { getMock, postMock, streamEventsMock, sseHandlers } = vi.hoisted(() => ({
+const { getMock, postMock, putMock, delMock, streamEventsMock, sseHandlers } = vi.hoisted(() => ({
 	getMock: vi.fn(),
 	postMock: vi.fn(),
+	putMock: vi.fn(),
+	delMock: vi.fn(),
 	// connectSSE stores the returned stop in cleanupMap (the unmount
 	// teardown calls every entry) and drives the terminal transition via
 	// the onMessage callback (a running job's pollJob returns early
@@ -29,8 +31,8 @@ const { getMock, postMock, streamEventsMock, sseHandlers } = vi.hoisted(() => ({
 vi.mock('#lib/api.js', () => ({
 	get: getMock,
 	post: postMock,
-	put: vi.fn(),
-	del: vi.fn(),
+	put: putMock,
+	del: delMock,
 	streamEvents: streamEventsMock,
 	ApiError: class ApiError extends Error {}
 }));
@@ -41,12 +43,17 @@ vi.mock('#lib/components/index.js', async () => {
 	// a not-yet-initialized binding.
 	const { default: Button } = await import('./ButtonStub.svelte');
 	const { default: Alert } = await import('./AlertStub.svelte');
+	const { default: Modal } = await import('./ModalStub.svelte');
+	const { default: RemoveBooksDialog } = await import('./RemoveBooksDialogStub.svelte');
 	const Null = () => null;
-	// Button and Alert are real stub components (the page's controls and
-	// banner actions are asserted in tests); every other stub is inert.
+	// Button, Alert, Modal, and RemoveBooksDialog are real stub components
+	// (the page's controls, banner actions, and removal dialog are asserted
+	// in tests); every other stub is inert.
 	return {
 		Button,
 		Alert,
+		Modal,
+		RemoveBooksDialog,
 		ErrorDetail: Null,
 		Skeleton: Null,
 		EmptyState: Null,
@@ -208,6 +215,8 @@ describe('queue page history hydration and render bound', () => {
 	beforeEach(() => {
 		getMock.mockReset();
 		postMock.mockReset();
+		putMock.mockReset();
+		delMock.mockReset();
 		streamEventsMock.mockClear();
 		sseHandlers.clear();
 		// The banner's visibility markers: the session's queued jobs and the
@@ -1210,5 +1219,1397 @@ describe('queue page history hydration and render bound', () => {
 			{ timeout: 4000 }
 		);
 		expect(getMock.mock.calls.filter((call) => String(call[0]).includes('offset=16'))).toHaveLength(1);
+	});
+});
+
+describe('queue page ready-row actions', () => {
+	let target: HTMLElement;
+	let component: Record<string, any>;
+
+	beforeEach(() => {
+		getMock.mockReset();
+		postMock.mockReset();
+		putMock.mockReset();
+		delMock.mockReset();
+		streamEventsMock.mockClear();
+		sseHandlers.clear();
+		sessionStorage.clear();
+		localStorage.clear();
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		unmount(component);
+		target.remove();
+	});
+
+	// Mount the page with one matched (ready) book and no jobs, so the
+	// ready list renders its row actions.
+	function mountReady() {
+		const readyBooks = [{ ...bookFixture(1), status: 'matched' }];
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				if (path.includes('status=matched')) return { books: readyBooks, total: 1, page: 0, limit: 100 };
+				return { books: [], total: 0, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/output-profiles')) return { profiles: [] };
+			if (path.startsWith('/jobs')) return { jobs: [], batch: null };
+			if (path.startsWith('/books/')) return bookFixture(Number(path.split('/').pop()));
+			return {};
+		});
+		component = mount(ProcessPage, { target });
+		flushSync();
+	}
+
+	// Mount the page with TWO matched (ready) books and no jobs, so a
+	// per-row action can be checked against the whole ready list.
+	function mountTwoReadyForScope() {
+		const readyBooks = [
+			{ ...bookFixture(1), status: 'matched' },
+			{ ...bookFixture(2), status: 'matched' }
+		];
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				if (path.includes('status=matched')) return { books: readyBooks, total: 2, page: 0, limit: 100 };
+				return { books: [], total: 0, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/output-profiles')) return { profiles: [] };
+			if (path.startsWith('/jobs')) return { jobs: [], batch: null };
+			if (path.startsWith('/books/')) return bookFixture(Number(path.split('/').pop()));
+			return {};
+		});
+		component = mount(ProcessPage, { target });
+		flushSync();
+	}
+
+	function findButton(text: string): HTMLButtonElement {
+		const button = Array.from(target.querySelectorAll('button')).find((b) =>
+			String(b.textContent).includes(text)
+		);
+		expect(button).not.toBeUndefined();
+		return button as HTMLButtonElement;
+	}
+
+	it('unqueues a ready book back to pending and refreshes the list', async () => {
+		mountReady();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		const unqueue = findButton('Unqueue');
+		unqueue.click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(putMock).toHaveBeenCalledWith('/books/1', { status: 'pending' });
+			},
+			{ timeout: 4000 }
+		);
+		// The book list reloads after the PUT.
+		await vi.waitFor(
+			() => {
+				expect(getMock.mock.calls.filter((call) => String(call[0]).includes('status=matched')).length).toBeGreaterThan(1);
+			},
+			{ timeout: 4000 }
+		);
+	});
+
+	it('skips the unqueue PUT for a book a queued job owns', async () => {
+		// Regression for the client-side Unqueue guard: a book whose id is
+		// in the active set (a queued/running job owns it) must NOT receive
+		// a PUT /books/{id} when Unqueue is triggered for it — the server's
+		// active-job guard refuses it (409), so it would surface as a
+		// spurious error. The guard lives in the shared runUnqueue path, so
+		// the per-row, bulk, and error-Retry entry points all honor it.
+		//
+		// The reachable race: the book's unqueue fails while it is Ready (the
+		// error alert's Retry is armed with it as the target), and a job for
+		// it becomes active before the Retry lands. The armed Retry must skip
+		// the PUT instead of racing the server's 409.
+		const readyBooks = [{ ...bookFixture(1), status: 'matched' }];
+		// The job's canonical status, read by the single-job poll. The test
+		// flips it through the job's live stream to drive the race.
+		let jobStatus: string = 'queued';
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				if (path.includes('status=matched')) return { books: readyBooks, total: 1, page: 0, limit: 100 };
+				return { books: [], total: 0, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/output-profiles')) return { profiles: [] };
+			// Single-job poll: the canonical state the page reads for the job.
+			if (path.startsWith('/jobs/')) {
+				return { ...jobFixture('job-active', 1, 1), status: jobStatus };
+			}
+			if (path.startsWith('/jobs')) {
+				return { jobs: [{ ...jobFixture('job-active', 1, 1), status: jobStatus }], batch: null };
+			}
+			if (path.startsWith('/books/')) return bookFixture(Number(path.split('/').pop()));
+			return {};
+		});
+		component = mount(ProcessPage, { target });
+		flushSync();
+		// The delayed load (200ms) gates the page body: wait for the
+		// initial jobs response AND the settled body (the queued job's
+		// active card renders) before driving the race.
+		await vi.waitFor(
+			() => {
+				expect(getMock.mock.calls.some((call) => String(call[0]) === '/jobs?limit=100')).toBe(true);
+				expect(target.querySelector('.queue-columns')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+		flushSync();
+
+		// The job is queued (active): the book's Ready row is excluded.
+		expect(target.querySelector('.queue-row')).toBeNull();
+
+		// Flip the job terminal through its live stream: the book re-enters
+		// the Ready list and its row renders.
+		jobStatus = 'done';
+		sseHandlers.get('/api/jobs/job-active/stream')?.('{"status":"done"}');
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		// Fail the unqueue for the book: the error alert's Retry is armed
+		// with the book as its target.
+		putMock.mockRejectedValueOnce(new Error('server refused'));
+		findButton('Unqueue').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.alert-retry')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		// Flip the job back to queued (active) through the stream: the book
+		// leaves the Ready list again, but the armed Retry still targets it.
+		jobStatus = 'queued';
+		sseHandlers.get('/api/jobs/job-active/stream')?.('{"status":"queued"}');
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		// The Retry must skip the PUT for the now-active book (the guard):
+		// no PUT /books/{id} is dispatched for the active-book's book.
+		putMock.mockClear();
+		(target.querySelector('.alert-retry') as HTMLButtonElement).click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(putMock).not.toHaveBeenCalledWith('/books/1', { status: 'pending' });
+			},
+			{ timeout: 2000 }
+		);
+	});
+
+	it('keeps the local view truthful when the post-unqueue refresh GET fails', async () => {
+		// runUnqueue applies the PUT's change to the local books array
+		// BEFORE calling loadBooks(); loadBooks swallows its errors and
+		// keeps the old list. If the refresh GET fails after the unqueue
+		// succeeded, the local view must still reflect the successful
+		// mutation: Book 1 leaves the ready list and shows as pending.
+		mountReady();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		// The PUT succeeds; the matched/pending list refresh is unavailable.
+		putMock.mockResolvedValue(undefined);
+		const original = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) throw new Error('book list unavailable');
+			return original(path);
+		});
+
+		findButton('Unqueue').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(putMock).toHaveBeenCalledWith('/books/1', { status: 'pending' });
+			},
+			{ timeout: 4000 }
+		);
+		await vi.waitFor(
+			() => {
+				// The local view reflects the successful unqueue even though
+				// the refresh GET failed: no ready row, and the book shows as
+				// pending in "Needs a metadata match".
+				expect(target.querySelector('.queue-row')).toBeNull();
+				expect(target.querySelector('.pending-row')!.textContent).toContain('Book 1');
+				expect(target.querySelector('.pending-row')!.textContent).toContain('Needs match');
+			},
+			{ timeout: 4000 }
+		);
+		// The refresh GET really did fail: the list calls went out, the
+		// mock threw, and the page kept its local list (no reconciliation).
+		expect(
+			getMock.mock.calls.filter((call) => String(call[0]).startsWith('/books?')).length
+		).toBeGreaterThan(0);
+	});
+
+	it('keeps the local view truthful when the post-removal refresh GET fails', async () => {
+		// confirmRemove removes each successfully deleted book from the
+		// local books array BEFORE calling loadBooks(), and loadBooks
+		// swallows its errors. When the refresh GET fails after the delete
+		// succeeded, the local view must still reflect the successful
+		// removal: the deleted book no longer shows as Ready.
+		mountReady();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		// The DELETE succeeds; the matched/pending list refresh is unavailable.
+		delMock.mockResolvedValue(undefined);
+		const original = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) throw new Error('book list unavailable');
+			return original(path);
+		});
+
+		findButton('Remove…').click();
+		flushSync();
+		findButton('Remove 1 book').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(delMock).toHaveBeenCalledWith('/books/1');
+			},
+			{ timeout: 4000 }
+		);
+		await vi.waitFor(
+			() => {
+				// The local view reflects the successful removal even though
+				// the refresh GET failed: the book is gone from the ready
+				// list (the empty state renders instead of a Ready row).
+				expect(target.querySelector('.queue-row')).toBeNull();
+				expect(target.querySelector('.queue-empty')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+		expect(
+			getMock.mock.calls.filter((call) => String(call[0]).startsWith('/books?')).length
+		).toBeGreaterThan(0);
+	});
+
+	it('discards a stale book-list response that a local mutation outlived', async () => {
+		// Regression for the stale-snapshot hazard: a refresh whose GET was
+		// dispatched BEFORE a local delete/unqueue mutation can settle AFTER
+		// that mutation's local update, overwriting `books` with its
+		// pre-mutation snapshot and putting the removed/unqueued book back.
+		// loadBooks() must discard a response whose generation is older than
+		// the latest local mutation.
+		//
+		// The mutation's OWN refresh is never the race: it runs after the
+		// generation bump, so its response captures the NEW generation and is
+		// applied. The race is a refresh dispatched BEFORE the mutation whose
+		// response lands AFTER it — e.g. a refresh in flight while a queued
+		// job's row goes terminal, outliving a removal started at the same
+		// instant.
+		//
+		// Drive the race through the job-terminal path: the book is matched
+		// while its job runs, so its Ready row is held out of the list by the
+		// active-job guard. Flipping the job terminal dispatches
+		// loadBooks() — the PRE-mutation refresh — held on a gate and
+		// resolving to the PRE-delete snapshot (the server still serves the
+		// book as matched). Once the book re-enters the Ready list, the
+		// removal runs: the local list drops the book and bumps the
+		// generation while the stale refresh is still held. Releasing the
+		// gate makes the stale (older-generation) response land; the
+		// generation guard must discard it — the removed book must NOT
+		// reappear.
+		const readyBooks = [{ ...bookFixture(1), status: 'matched' }];
+		// The running job's book: while it runs, the book's Ready row is
+		// held out of the list (the active set owns it).
+		const jobRunning = { ...jobFixture('job-running', 1, 1), status: 'running' };
+		// The job's canonical status, read by the single-job poll. The test
+		// flips it to terminal through the job's live stream.
+		let jobStatus: string = 'running';
+		// The server's book state: it still serves the book as matched until
+		// the DELETE lands.
+		let serverHasBook = true;
+		const gate = Promise.withResolvers<void>();
+		let gateArmed = false;
+		// The PRE-mutation refresh's settle: the page's loadBooks() awaits
+		// its GET, so capturing the armed matched GET's response promise is
+		// the deterministic signal that the (stale) refresh landed — no
+		// real-time guess.
+		let staleRefresh: Promise<unknown> | null = null;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				if (path.includes('status=matched')) {
+					// The armed matched GET is the PRE-mutation refresh: the
+					// page's own loadBooks(), dispatched by the job-terminal
+					// path. It resolves to its PRE-delete snapshot (the
+					// server still serves the book as matched when it was
+					// dispatched — the delete has not propagated yet).
+					if (gateArmed) {
+						gateArmed = false;
+						const response = (async () => {
+							await gate.promise;
+							return { books: readyBooks, total: 1, page: 0, limit: 100 };
+						})();
+						staleRefresh = response;
+						return response;
+					}
+					return {
+						books: serverHasBook ? readyBooks : [],
+						total: serverHasBook ? 1 : 0,
+						page: 0,
+						limit: 100
+					};
+				}
+				return { books: [], total: 0, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/output-profiles')) return { profiles: [] };
+			if (path.startsWith('/jobs/')) return { ...jobRunning, status: jobStatus };
+			if (path.startsWith('/jobs')) return { jobs: [jobRunning], batch: null };
+			if (path.startsWith('/books/')) return bookFixture(Number(path.split('/').pop()));
+			return {};
+		});
+		// The DELETE propagates: after it lands the server no longer serves
+		// the book, so a post-delete refresh serves the empty list.
+		delMock.mockImplementation(async () => {
+			serverHasBook = false;
+		});
+
+		component = mount(ProcessPage, { target });
+		flushSync();
+		// Wait for the initial load to settle: the body renders (the active
+		// job card and its live stream) and the book's Ready row is held out
+		// by the active-job guard while the job runs.
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.active-jobs')).not.toBeNull();
+				expect(sseHandlers.size).toBeGreaterThan(0);
+				expect(target.querySelector('.queue-row')).toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		// Arm the gate and flip the job terminal through its live stream: the
+		// page marks the row terminal, polls the canonical row, and once that
+		// lands refreshAfterTerminal dispatches loadBooks() — the
+		// PRE-mutation refresh, held on the gate (the armed matched GET).
+		gateArmed = true;
+		jobStatus = 'done';
+		sseHandlers.get('/api/jobs/job-running/stream')?.('{"status":"done"}');
+		flushSync();
+		// The armed refresh is in flight (dispatched, held on the gate). The
+		// job is now terminal, so the book re-enters the Ready list and its
+		// row renders (the held refresh has not overwritten the list).
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		// The pre-mutation refresh is held on the gate. Now run the removal:
+		// the local list drops the book and bumps the generation BEFORE the
+		// stale response lands.
+		findButton('Remove…').click();
+		flushSync();
+		findButton('Remove 1 book').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(delMock).toHaveBeenCalledWith('/books/1');
+			},
+			{ timeout: 4000 }
+		);
+		// The removal landed its local update: the book is gone from the
+		// list even though the stale refresh has not settled yet.
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		// Release the held PRE-mutation refresh: its response is the
+		// PRE-delete snapshot (the book still matched), dispatched BEFORE
+		// the mutation's generation bump. The generation guard must discard
+		// it — the removed book must NOT reappear.
+		gate.resolve();
+		// Await the stale refresh's own settle: the page's loadBooks()
+		// awaited this GET, so once it resolves the stale response has
+		// landed. Drain the microtask queue so the page's continuation
+		// (the guard's discard, or the apply) runs and flushSync sees the
+		// settled list — deterministic, no real-time guess.
+		await staleRefresh!;
+		await Promise.resolve();
+		await Promise.resolve();
+		await Promise.resolve();
+		flushSync();
+		// The book did NOT reappear: no ready row for it.
+		expect(target.querySelector('.queue-row')).toBeNull();
+	});
+
+	it('opens the removal dialog listing the ready books', async () => {
+		mountReady();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		findButton('Remove…').click();
+		flushSync();
+		const dialog = target.querySelector('.modal-stub');
+		expect(dialog).not.toBeNull();
+		// The dialog lists the ready book by title.
+		expect(dialog!.textContent).toContain('Book 1');
+		// Nothing is deleted before the operator confirms.
+		expect(delMock).not.toHaveBeenCalled();
+	});
+
+	it('scopes a per-row Remove to that row, not the whole ready list', async () => {
+		// Regression for the P0: a row's Remove… must delete only that
+		// row's book, never every ready book.
+		mountTwoReadyForScope();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelectorAll('.queue-row').length).toBe(2);
+			},
+			{ timeout: 4000 }
+		);
+
+		// Click the SECOND row's Remove… (Book 2), leaving Book 1 alone.
+		const removeButtons = Array.from(target.querySelectorAll('button')).filter((b) =>
+			String(b.textContent).includes('Remove…')
+		);
+		expect(removeButtons.length).toBe(2);
+		(removeButtons[1] as HTMLButtonElement).click();
+		flushSync();
+		const dialog = target.querySelector('.modal-stub');
+		expect(dialog).not.toBeNull();
+		// The dialog lists only Book 2 — not Book 1.
+		expect(dialog!.textContent).toContain('Book 2');
+		expect(dialog!.textContent).not.toContain('Book 1');
+		// The counted action names one book.
+		expect(findButton('Remove 1 book')).not.toBeUndefined();
+
+		findButton('Remove 1 book').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(delMock).toHaveBeenCalledWith('/books/2');
+			},
+			{ timeout: 4000 }
+		);
+		// Only the one book is deleted.
+		expect(delMock.mock.calls.map((c) => c[0])).toEqual(['/books/2']);
+	});
+
+	it('removes a book after confirming the dialog', async () => {
+		mountReady();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		findButton('Remove…').click();
+		flushSync();
+		const confirm = findButton('Remove 1 book');
+		confirm.click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(delMock).toHaveBeenCalledWith('/books/1');
+			},
+			{ timeout: 4000 }
+		);
+	});
+
+	it('keeps the dialog open and the book selected when a delete fails', async () => {
+		mountReady();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		delMock.mockRejectedValueOnce(new Error('server refused'));
+		findButton('Remove…').click();
+		flushSync();
+		findButton('Remove 1 book').click();
+		flushSync();
+		// The delete is asynchronous: the dialog opens synchronously, but the
+		// failure only surfaces (and the alert renders) once the rejected
+		// delete settles. Wait for that state, not merely the open dialog.
+		await vi.waitFor(
+			() => {
+				expect(delMock).toHaveBeenCalledTimes(1);
+				expect(target.querySelector('.modal-stub')!.querySelector('[role="alert"]')!.textContent).toContain(
+					'server refused'
+				);
+			},
+			{ timeout: 4000 }
+		);
+		// The failed delete surfaces the error and the dialog stays open
+		// with the survivor still listed for a Retry.
+		expect(target.querySelector('.modal-stub')!.textContent).toContain('Book 1');
+	});
+
+	it('keeps only the survivors in the dialog and re-deletes exactly the survivor on Retry', async () => {
+		// The findIndex+slice survivor branch is an identity for a one-book
+		// list: the first (and only) delete fails, so the "survivors" are
+		// the whole list. This drives a two-book list where the FIRST
+		// delete succeeds and the LATER one fails, so the dialog must list
+		// only the failed book (the survivor) and the Retry must re-delete
+		// exactly it — never the book that was already deleted.
+		const readyBooks = [
+			{ ...bookFixture(1), status: 'matched' },
+			{ ...bookFixture(2), status: 'matched' }
+		];
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				if (path.includes('status=matched'))
+					return { books: readyBooks, total: 2, page: 0, limit: 100 };
+				return { books: [], total: 0, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/output-profiles')) return { profiles: [] };
+			if (path.startsWith('/jobs')) return { jobs: [], batch: null };
+			if (path.startsWith('/books/')) return bookFixture(Number(path.split('/').pop()));
+			return {};
+		});
+		// Book 1 deletes fine; book 2 is refused (the loop breaks there).
+		delMock.mockResolvedValueOnce(undefined);
+		delMock.mockRejectedValueOnce(new Error('server refused'));
+		component = mount(ProcessPage, { target });
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelectorAll('.queue-row').length).toBe(2);
+			},
+			{ timeout: 4000 }
+		);
+
+		// Select both ready books and open the bulk removal dialog.
+		const boxes = target.querySelectorAll<HTMLInputElement>('.queue-check input');
+		for (const box of Array.from(boxes)) {
+			box.click();
+		}
+		flushSync();
+		findButton('Remove selected…').click();
+		flushSync();
+		expect(findButton('Remove 2 books')).not.toBeUndefined();
+
+		findButton('Remove 2 books').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(delMock).toHaveBeenCalledTimes(2);
+				expect(target.querySelector('.modal-stub')!.querySelector('[role="alert"]')!.textContent).toContain(
+					'server refused'
+				);
+			},
+			{ timeout: 4000 }
+		);
+
+		// The dialog stays open listing ONLY the survivor (Book 2, the
+		// failed book): Book 1 was deleted and must not be re-offered.
+		const dialog = target.querySelector('.modal-stub')!;
+		const listed = Array.from(dialog.querySelectorAll('li')).map((li) => li.textContent);
+		expect(listed).toEqual(['Book 2']);
+		expect(dialog.textContent).not.toContain('Book 1');
+
+		// The page alert's Retry re-opens the dialog for the survivors;
+		// confirming re-runs the real delete against exactly the survivor.
+		const retry = target.querySelector('.alert-retry') as HTMLButtonElement;
+		retry.click();
+		flushSync();
+		expect(findButton('Remove 1 book')).not.toBeUndefined();
+		findButton('Remove 1 book').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(delMock).toHaveBeenCalledTimes(3);
+			},
+			{ timeout: 4000 }
+		);
+		// Exactly one more DELETE, for the survivor: no re-delete of Book 1
+		// (already deleted).
+		expect(delMock.mock.calls.map((c) => c[0])).toEqual(['/books/1', '/books/2', '/books/2']);
+	});
+
+	it('re-runs the real removal on the alert Retry, not merely dismisses it', async () => {
+		mountReady();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		// The first delete fails; the survivor stays listed.
+		delMock.mockRejectedValueOnce(new Error('server refused'));
+		findButton('Remove…').click();
+		flushSync();
+		findButton('Remove 1 book').click();
+		flushSync();
+		// The delete is asynchronous: wait for the rejected delete to settle
+		// and the page alert (with its Retry) to render before acting on it.
+		await vi.waitFor(
+			() => {
+				expect(delMock).toHaveBeenCalledTimes(1);
+				expect(target.querySelector('.alert-retry')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		// The page alert's Retry re-opens the dialog for the survivors so
+		// the operator confirms the retry; confirming then re-runs the real
+		// delete against them.
+		const retry = target.querySelector('.alert-retry') as HTMLButtonElement;
+		retry.click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.modal-stub')!.textContent).toContain('Book 1');
+			},
+			{ timeout: 4000 }
+		);
+		findButton('Remove 1 book').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(delMock).toHaveBeenCalledTimes(2);
+			},
+			{ timeout: 4000 }
+		);
+		expect(delMock.mock.calls.map((c) => c[0])).toEqual(['/books/1', '/books/1']);
+	});
+
+	it('blocks the row-action Retry while a queue mutation is in flight', async () => {
+		// The queueBusy guard serializes every queue mutation. After a
+		// failed Unqueue the error alert's Retry is the one entry point that
+		// could fire a PUT /books/{id} while a POST /process is in flight —
+		// the exact overlap the guard forbids. This test drives that overlap:
+		// fail an Unqueue (the alert appears), select the book, start a batch
+		// (POST /process in flight), and assert the Retry is blocked while
+		// the mutation runs.
+		const readyBooks = [{ ...bookFixture(1), status: 'matched' }];
+		const { promise: postGate, resolve: resolvePost } = Promise.withResolvers<{
+			jobs: ProcessingJob[];
+			batch_id: string;
+		}>();
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				if (path.includes('status=matched')) return { books: readyBooks, total: 1, page: 0, limit: 100 };
+				return { books: [], total: 0, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/output-profiles')) return { profiles: [] };
+			if (path.startsWith('/jobs')) return { jobs: [], batch: null };
+			if (path.startsWith('/books/')) return bookFixture(Number(path.split('/').pop()));
+			return {};
+		});
+		postMock.mockImplementation((_path: string, _body: unknown) => postGate);
+		component = mount(ProcessPage, { target });
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		// Fail the row Unqueue so the error alert (with its Retry) appears.
+		putMock.mockRejectedValueOnce(new Error('server refused'));
+		findButton('Unqueue').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.alert-retry')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+		// The alert is live while the queue is idle.
+		expect((target.querySelector('.alert-retry') as HTMLButtonElement).disabled).toBe(false);
+
+		// Select the book and start a batch: POST /process is now in flight.
+		const checkbox = target.querySelector('.queue-check input') as HTMLInputElement;
+		checkbox.click();
+		flushSync();
+		findButton('Start processing').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(postMock).toHaveBeenCalled();
+			},
+			{ timeout: 4000 }
+		);
+
+		// While the POST is in flight the Retry is blocked, so a click can
+		// never issue the PUT /books/{id} that would race the batch.
+		expect((target.querySelector('.alert-retry') as HTMLButtonElement).disabled).toBe(true);
+		// Let the POST settle so the test tears down cleanly.
+		resolvePost({ jobs: [], batch_id: 'req-guard' });
+		await postGate;
+	});
+
+	it('clears the row-action error when a batch starts, so its Retry never replays stale targets', async () => {
+		// Regression for the stale-PUT hazard: a failed Unqueue leaves the
+		// book selected and the alert's Retry armed. Starting a batch that
+		// includes the book queues it, and a surviving stale error would
+		// re-arm a PUT /books/{id} against a book with a queued job. The
+		// successful start clears the row-action error state, so no Retry
+		// exists after the batch is queued.
+		const readyBooks = [{ ...bookFixture(1), status: 'matched' }];
+		const { promise: postGate, resolve: resolvePost } = Promise.withResolvers<{
+			jobs: ProcessingJob[];
+			batch_id: string;
+		}>();
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				if (path.includes('status=matched')) return { books: readyBooks, total: 1, page: 0, limit: 100 };
+				return { books: [], total: 0, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/output-profiles')) return { profiles: [] };
+			if (path.startsWith('/jobs')) return { jobs: [], batch: null };
+			if (path.startsWith('/books/')) return bookFixture(Number(path.split('/').pop()));
+			return {};
+		});
+		postMock.mockImplementation((_path: string, _body: unknown) => postGate);
+		component = mount(ProcessPage, { target });
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		// Fail the row Unqueue so the error alert (with its Retry) appears.
+		putMock.mockRejectedValueOnce(new Error('server refused'));
+		findButton('Unqueue').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.alert-retry')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+
+		// Select the book and start a batch that includes it.
+		const checkbox = target.querySelector('.queue-check input') as HTMLInputElement;
+		checkbox.click();
+		flushSync();
+		findButton('Start processing').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(postMock).toHaveBeenCalled();
+			},
+			{ timeout: 4000 }
+		);
+
+		// The batch is queued: the stale row-action error is cleared, so the
+		// alert is gone and no Retry can re-arm a PUT against the queued book.
+		resolvePost({ jobs: [], batch_id: 'req-stale-clear' });
+		await postGate;
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.alert-retry')).toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+		// No stale PUT was dispatched after the batch: the only PUT in this
+		// test is the failed Unqueue itself.
+		expect(putMock.mock.calls.map((c) => c[0])).toEqual(['/books/1']);
+	});
+});
+
+describe('queue page bulk bar', () => {
+	let target: HTMLElement;
+	let component: Record<string, any>;
+
+	beforeEach(() => {
+		getMock.mockReset();
+		postMock.mockReset();
+		putMock.mockReset();
+		delMock.mockReset();
+		streamEventsMock.mockClear();
+		sseHandlers.clear();
+		sessionStorage.clear();
+		localStorage.clear();
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		unmount(component);
+		target.remove();
+	});
+
+	// Mount the page with two matched (ready) books and no jobs.
+	function mountTwoReady() {
+		const readyBooks = [
+			{ ...bookFixture(1), status: 'matched' },
+			{ ...bookFixture(2), status: 'matched' }
+		];
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				if (path.includes('status=matched')) return { books: readyBooks, total: 2, page: 0, limit: 100 };
+				return { books: [], total: 0, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/output-profiles')) return { profiles: [] };
+			if (path.startsWith('/jobs')) return { jobs: [], batch: null };
+			if (path.startsWith('/books/')) return bookFixture(Number(path.split('/').pop()));
+			return {};
+		});
+		component = mount(ProcessPage, { target });
+		flushSync();
+	}
+
+	function findButton(text: string): HTMLButtonElement {
+		const button = Array.from(target.querySelectorAll('button')).find((b) =>
+			String(b.textContent).includes(text)
+		);
+		expect(button).not.toBeUndefined();
+		return button as HTMLButtonElement;
+	}
+
+	// The row checkboxes follow the select-all control in DOM order.
+	function selectAll() {
+		const boxes = target.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+		(boxes[0] as HTMLInputElement).click();
+		flushSync();
+	}
+
+	it('shows the bulk bar only when books are selected', async () => {
+		mountTwoReady();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+		expect(target.querySelector('.bulk-bar')).toBeNull();
+
+		selectAll();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.bulk-bar')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+		// The selection count lives in the bar's accessible label (the
+		// toolbar already shows the visible "N selected of M"), not a
+		// duplicated on-screen count.
+		expect(target.querySelector('.bulk-bar')!.getAttribute('aria-label')).toContain('2 selected');
+	});
+
+	it('unqueues every selected book from the bulk bar', async () => {
+		mountTwoReady();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+		selectAll();
+		findButton('Unqueue selected').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(putMock).toHaveBeenCalledWith('/books/1', { status: 'pending' });
+				expect(putMock).toHaveBeenCalledWith('/books/2', { status: 'pending' });
+			},
+			{ timeout: 4000 }
+		);
+	});
+
+	it('opens the removal dialog for the selected books', async () => {
+		mountTwoReady();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+		selectAll();
+		findButton('Remove selected…').click();
+		flushSync();
+		const dialog = target.querySelector('.modal-stub');
+		expect(dialog).not.toBeNull();
+		expect(dialog!.textContent).toContain('Book 1');
+		expect(dialog!.textContent).toContain('Book 2');
+		expect(delMock).not.toHaveBeenCalled();
+	});
+
+	it('clears the selection from the bulk bar', async () => {
+		mountTwoReady();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.queue-row')).not.toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+		selectAll();
+		findButton('Clear').click();
+		flushSync();
+		await vi.waitFor(
+			() => {
+				expect(target.querySelector('.bulk-bar')).toBeNull();
+			},
+			{ timeout: 4000 }
+		);
+	});
+});
+
+describe('queue upgrade review', () => {
+	let target: HTMLElement;
+	let component: Record<string, any> | null;
+
+	function configureApi(
+		review: unknown,
+		selectedBookCount = 1,
+		queuedJobs: { id: string; book_id: number }[] = [{ id: 'job-upgrade', book_id: 1 }]
+	) {
+		const books = Array.from({ length: selectedBookCount }, (_, index) => ({
+			...bookFixture(index + 1),
+			title: index === 0 ? 'The Hunger Games' : `Book ${index + 1}`,
+			status: 'matched'
+		}));
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?status=matched')) return { books, total: books.length, page: 0, limit: 100 };
+			if (path.startsWith('/books?status=pending')) return { books: [], total: 0, page: 0, limit: 100 };
+			if (path.startsWith('/output-profiles')) return { profiles: [] };
+			if (path.startsWith('/directories?')) {
+				const folder = new URLSearchParams(path.split('?')[1]).get('path');
+				return { path: folder, entries: folder === '/output' ? [{ name: 'New editions', path: '/output/New editions', type: 'dir' }] : [] };
+			}
+			if (path.startsWith('/jobs/')) {
+				const id = path.split('/').pop() || 'job-upgrade';
+				const bookId = id.endsWith('-2') ? 2 : 1;
+				return { ...jobFixture(id, bookId, bookId, 'batch-upgrade'), status: 'queued', started_at: null, completed_at: null };
+			}
+			if (path.startsWith('/jobs')) return { jobs: [], batch: null };
+			if (path.startsWith('/books/')) return books[0];
+			return {};
+		});
+		postMock.mockResolvedValueOnce({ jobs: [], upgrade_review: review });
+		postMock.mockResolvedValueOnce({
+			jobs: queuedJobs,
+			batch_id: 'batch-upgrade',
+			output_dir: '/output',
+			output_scheme: '{title}'
+		});
+	}
+
+	async function beginReview(
+		review: unknown,
+		selectedBookCount = 1,
+		queuedJobs?: { id: string; book_id: number }[]
+	): Promise<HTMLDialogElement> {
+		configureApi(review, selectedBookCount, queuedJobs);
+		component = mount(ProcessPage, { target });
+		flushSync();
+		await vi.waitFor(() => expect(target.querySelector('.queue-check input')).not.toBeNull(), { timeout: 4000 });
+		for (const input of Array.from(target.querySelectorAll('.queue-check input')).slice(0, selectedBookCount)) {
+			(input as HTMLInputElement).click();
+		}
+		flushSync();
+		const start = Array.from(target.querySelectorAll('button')).find((button) => button.textContent?.includes('Start processing'));
+		expect(start).toBeDefined();
+		start!.click();
+		flushSync();
+		await vi.waitFor(() => expect(target.querySelector('dialog')?.open).toBe(true), { timeout: 4000 });
+		return target.querySelector('dialog') as HTMLDialogElement;
+	}
+
+	beforeEach(() => {
+		getMock.mockReset();
+		postMock.mockReset();
+		streamEventsMock.mockClear();
+		sseHandlers.clear();
+		sessionStorage.clear();
+		localStorage.clear();
+		component = null;
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		if (component) unmount(component);
+		target.remove();
+	});
+
+	it('confirms exact replacement and optional retirement before queueing', async () => {
+		const review = {
+			token: 'review-token',
+			queueable_book_ids: [1],
+			coverage: { complete: true, state: 'complete' },
+			books: [{
+				book_id: 1,
+				title: 'The Hunger Games',
+				source: { title: 'The Hunger Games', authors: ['Suzanne Collins'], narrators: ['Tatiana Maslany'], codec: 'AAC', audio_bitrate_bps: 64000, duration_seconds: 38100, size_bytes: 180000000, quality_partial: true },
+				destination_path: '/output/The Hunger Games.m4b',
+				candidates: [
+					{ id: 'exact-output', path: '/output/The Hunger Games.m4b', exact_destination: true, evidence: ['ASIN match'], title: 'The Hunger Games: Special Edition', authors: ['Suzanne Collins'], narrators: ['Tatiana Maslany'], codec: 'AAC', audio_bitrate_bps: 256000, duration_seconds: 38100, size_bytes: 720000000 },
+					{ id: 'separate-copy', path: '/output/legacy-copy.m4b', exact_destination: false, evidence: ['Title-only suggestion'], title: 'The Hunger Games', authors: ['Suzanne Collins'], codec: 'AAC', audio_bitrate_bps: 128000, duration_seconds: 38100, size_bytes: 360000000 }
+				]
+			}]
+		};
+		const dialog = await beginReview(review);
+		expect(dialog.textContent).toContain('Review possible audiobook upgrades');
+		const changes = dialog.querySelector('[aria-label="Audio changes"]');
+		const bitrateChart = changes?.querySelector('[aria-label="Bitrate"]');
+		const sizeChart = changes?.querySelector('[aria-label="File size"]');
+		expect(Array.from(bitrateChart!.querySelectorAll('dd'), (row) => row.textContent?.trim())).toEqual(['256.0 kb/s', '64.0 kb/s']);
+		expect(Array.from(sizeChart!.querySelectorAll('dd'), (row) => row.textContent?.trim())).toEqual(['720.0 MB', '180.0 MB']);
+		expect(sizeChart?.textContent).toContain('−540.0 MB');
+		expect(changes?.textContent).toContain('No change');
+		const fileDetails = Array.from(dialog.querySelectorAll('details')).find((details) => details.textContent?.includes('256.0 kb/s'))!;
+		expect(fileDetails.textContent).toContain('The Hunger Games: Special Edition');
+		expect(fileDetails.open).toBe(false);
+		fileDetails.open = true;
+		expect(fileDetails.textContent).toContain('Some audio details are incomplete');
+		const radios = dialog.querySelectorAll<HTMLInputElement>('input[type="radio"]');
+		const retire = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]');
+		const skip = Array.from(radios).find((radio) => radio.labels?.[0].textContent?.trim() === 'Skip processing')!;
+		expect(skip.checked).toBe(true);
+		expect(retire?.getAttribute('aria-label')).toContain('legacy-copy.m4b');
+		expect(retire?.disabled).toBe(true);
+		radios[0].click();
+		flushSync();
+		expect(radios[0].checked).toBe(true);
+		expect(retire?.disabled).toBe(false);
+		retire?.click();
+		flushSync();
+		expect(retire?.closest('label')?.textContent).toContain('Will remove after processing');
+		skip.click();
+		flushSync();
+		expect(retire?.checked).toBe(false);
+		expect(retire?.disabled).toBe(true);
+		radios[0].click();
+		flushSync();
+		retire?.click();
+		flushSync();
+		const queue = Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent?.includes('Queue 1 book'));
+		expect(queue).toBeDefined();
+		queue!.click();
+		flushSync();
+		await vi.waitFor(() => expect(postMock).toHaveBeenCalledTimes(2), { timeout: 4000 });
+		const submitted = postMock.mock.calls[1][1] as Record<string, any>;
+		expect(submitted.upgrade_review_token).toBe('review-token');
+		expect(submitted.upgrade_decisions).toEqual([{
+			book_id: 1,
+			queue: true,
+			replace_candidate_id: 'exact-output',
+			retire_candidate_ids: ['separate-copy']
+		}]);
+	});
+
+	it('keeps both files at an exact collision without replacing or retiring media', async () => {
+		const alternatePath = '/output/The Hunger Games (new).m4b';
+		const dialog = await beginReview({
+			token: 'keep-both-token',
+			queueable_book_ids: [1],
+			coverage: { complete: true, state: 'complete' },
+			books: [{
+				book_id: 1,
+				title: 'The Hunger Games',
+				source: { title: 'The Hunger Games' },
+				destination_path: '/output/The Hunger Games.m4b',
+				keep_both_destination_path: alternatePath,
+				candidates: [
+					{ id: 'exact', path: '/output/The Hunger Games.m4b', exact_destination: true, evidence: ['ASIN match'] },
+					{ id: 'other', path: '/output/legacy.m4b', exact_destination: false, evidence: ['ASIN match'] }
+				]
+			}]
+		});
+		const options = Array.from(dialog.querySelectorAll<HTMLInputElement>('input[type="radio"]'));
+		const option = (name: string) => options.find((radio) => radio.labels?.[0].textContent?.trim() === name)!;
+		const removal = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+		option('Replace file').click();
+		flushSync();
+		removal.click();
+		flushSync();
+		expect(removal.checked).toBe(true);
+		option('Keep both').click();
+		flushSync();
+		const nameDialog = Array.from(target.querySelectorAll('dialog')).find((item) => item !== dialog)!;
+		expect(nameDialog.open).toBe(true);
+		Array.from(nameDialog.querySelectorAll('button')).find((button) => button.textContent?.trim() === 'Cancel')!.click();
+		flushSync();
+		expect(option('Replace file').checked).toBe(true);
+		expect(removal.checked).toBe(true);
+
+		option('Keep both').click();
+		flushSync();
+		const nameInput = nameDialog.querySelector('input')!;
+		expect(nameInput.value).toBe('The Hunger Games (new).m4b');
+		const changeName = (name: string) => {
+			nameInput.value = name;
+			nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+			flushSync();
+		};
+		const save = nameDialog.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+		changeName('  ');
+		expect(save.disabled).toBe(true);
+		changeName('The Hunger Games.m4b');
+		expect(save.disabled).toBe(true);
+		changeName('../Elsewhere.m4b');
+		expect(save.disabled).toBe(true);
+		changeName('The Hunger Games.m4b');
+		Array.from(nameDialog.querySelectorAll('button')).find((button) => button.textContent?.trim() === 'Browse')!.click();
+		flushSync();
+		const picker = Array.from(target.querySelectorAll('dialog')).find((item) => item.textContent?.includes('Choose output folder'))!;
+		const pick = (label: string) => Array.from(picker.querySelectorAll('button')).find((button) => button.textContent?.trim().includes(label));
+		await vi.waitFor(() => expect(pick('New editions')).toBeDefined());
+		pick('New editions')!.click();
+		flushSync();
+		await vi.waitFor(() => expect(getMock).toHaveBeenCalledWith('/directories?path=%2Foutput%2FNew%20editions'));
+		pick('Select this folder')!.click();
+		flushSync();
+		expect(nameInput.value).toBe('The Hunger Games.m4b');
+		expect(save.disabled).toBe(false);
+		save.click();
+		flushSync();
+		expect(nameDialog.open).toBe(false);
+		expect(removal.checked).toBe(false);
+		expect(removal.disabled).toBe(true);
+		const comparison = dialog.querySelector('details')!;
+		comparison.open = true;
+		expect(comparison.textContent).toContain('/output/New editions/The Hunger Games.m4b');
+		Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent?.trim() === 'Queue 1 book')!.click();
+		flushSync();
+		await vi.waitFor(() => expect(postMock).toHaveBeenCalledTimes(2), { timeout: 4000 });
+		expect(postMock.mock.calls[1][1].upgrade_decisions).toEqual([
+			{ book_id: 1, queue: true, keep_both: true, keep_both_name: 'The Hunger Games.m4b', keep_both_directory: '/output/New editions', retire_candidate_ids: [] }
+		]);
+	});
+
+	it('does not allow retiring suggestions when the output scan is incomplete', async () => {
+		const review = {
+			token: 'incomplete-token',
+			queueable_book_ids: [1],
+			coverage: { complete: false, state: 'partial', message: 'One output folder could not be scanned.' },
+			books: [{
+				book_id: 1,
+				title: 'The Hunger Games',
+				source: { title: 'The Hunger Games', authors: ['Suzanne Collins'] },
+				destination_path: '/output/The Hunger Games.m4b',
+				candidates: [{ id: 'suggestion', path: '/output/possible-copy.m4b', exact_destination: false, evidence: ['Title-only suggestion'], title: 'The Hunger Games', authors: ['Suzanne Collins'] }]
+			}]
+		};
+		const dialog = await beginReview(review);
+		expect(dialog.textContent).toContain('The output scan is incomplete.');
+		expect(dialog.querySelector('[aria-label="Audio changes"]')?.textContent).toContain('Not recorded');
+		expect(dialog.textContent).toContain('Optional file removal (1)');
+		expect(dialog.textContent).toContain('possible-copy.m4b');
+		const choiceNames = Array.from(dialog.querySelectorAll<HTMLInputElement>('input[type="radio"]'), (radio) => radio.labels?.[0].textContent?.trim());
+		expect(choiceNames).toEqual(['Process new file', 'Skip processing']);
+		const bitrate = Array.from(dialog.querySelectorAll('.metric-table tbody tr')).find((row) => row.querySelector('th')?.textContent === 'Bitrate');
+		expect(bitrate?.querySelector('td')?.textContent).toBe('Not recorded');
+		expect(bitrate?.querySelector('td:nth-of-type(2)')?.textContent).toContain('Not comparable');
+		const retire = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]');
+		expect(retire?.disabled).toBe(true);
+		const queue = Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent?.includes('Queue 1 book'));
+		expect(queue).toBeDefined();
+		queue!.click();
+		flushSync();
+		await vi.waitFor(() => expect(postMock).toHaveBeenCalledTimes(2), { timeout: 4000 });
+		const submitted = postMock.mock.calls[1][1] as Record<string, any>;
+		expect(submitted.upgrade_decisions).toEqual([{ book_id: 1, queue: true, retire_candidate_ids: [] }]);
+	});
+
+	it('can skip a separate-path match without skipping the rest of the batch', async () => {
+		const dialog = await beginReview({
+			token: 'separate-match-token',
+			queueable_book_ids: [1, 2],
+			coverage: { complete: true, state: 'complete' },
+			books: [{
+				book_id: 1,
+				title: 'Catching Fire',
+				source: { title: 'Catching Fire' },
+				destination_path: '/output/Catching Fire.m4b',
+				candidates: [{ id: 'separate', path: '/output/Catching Fire: Collector Edition.m4b', exact_destination: false, evidence: ['Title/narrator suggestion'] }]
+			}]
+		}, 2, [{ id: 'job-upgrade-2', book_id: 2 }]);
+		const choices = Array.from(dialog.querySelectorAll<HTMLInputElement>('input[type="radio"]'));
+		expect(choices.find((radio) => radio.checked)?.labels?.[0].textContent?.trim()).toBe('Process new file');
+		choices.find((radio) => radio.labels?.[0].textContent?.trim() === 'Skip processing')!.click();
+		flushSync();
+		expect(dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')?.disabled).toBe(true);
+		Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent?.trim() === 'Queue 1 book')!.click();
+		flushSync();
+		await vi.waitFor(() => expect(postMock).toHaveBeenCalledTimes(2), { timeout: 4000 });
+		expect(postMock.mock.calls[1][1].upgrade_decisions).toEqual([{ book_id: 1, queue: false, retire_candidate_ids: [] }]);
+	});
+
+	it('counts only queueable books when source-less selections are in the batch', async () => {
+		const review = {
+			token: 'source-less-token',
+			queueable_book_ids: [1, 2],
+			coverage: { complete: true, state: 'complete' },
+			books: [1, 2].map((bookId) => ({
+				book_id: bookId,
+				title: `Book ${bookId}`,
+				source: { title: `Book ${bookId}` },
+				destination_path: `/output/Book ${bookId}.m4b`,
+				candidates: [{ id: `exact-${bookId}`, path: `/output/Book ${bookId}.m4b`, exact_destination: true, evidence: ['ASIN match'], title: `Book ${bookId}` }]
+			}))
+		};
+		const dialog = await beginReview(review, 3, [{ id: 'job-upgrade-2', book_id: 2 }]);
+		const replaceSecond = Array.from(dialog.querySelectorAll<HTMLInputElement>('fieldset[aria-label="Processing choice for Book 2"] input')).find(
+			(radio) => radio.labels?.[0].textContent?.trim() === 'Replace file'
+		)!;
+		replaceSecond.click();
+		flushSync();
+		const queue = Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent?.includes('Queue 1 book'));
+		expect(queue).toBeDefined();
+		expect(Array.from(dialog.querySelectorAll('button')).some((button) => button.textContent?.includes('Queue 2 books'))).toBe(false);
+		queue!.click();
+		flushSync();
+		await vi.waitFor(() => expect(postMock).toHaveBeenCalledTimes(2), { timeout: 4000 });
+		const submitted = postMock.mock.calls[1][1] as Record<string, any>;
+		expect(submitted.upgrade_decisions).toHaveLength(2);
+		expect(submitted.upgrade_decisions).toEqual(expect.arrayContaining([
+			expect.objectContaining({ book_id: 1, queue: false, retire_candidate_ids: [] }),
+			expect.objectContaining({ book_id: 2, queue: true, replace_candidate_id: 'exact-2', retire_candidate_ids: [] })
+		]));
+	});
+
+	it('shows codec, bitrate, precise runtime, and file size for both editions', async () => {
+		const review = {
+			token: 'metrics-token',
+			queueable_book_ids: [1],
+			coverage: { complete: true, state: 'complete' },
+			books: [{
+				book_id: 1,
+				title: 'The Hunger Games',
+				source: { title: 'The Hunger Games', authors: ['Suzanne Collins'], narrators: ['Tatiana Maslany'], codec: 'aac', audio_bitrate_bps: 125600, duration_seconds: 38134.060, size_bytes: 605496400 },
+				destination_path: '/output/The Hunger Games.m4b',
+				candidates: [{ id: 'special-edition', path: '/output/special-edition.m4b', exact_destination: false, evidence: ['Title/author suggestion'], title: 'The Hunger Games: Special Edition', authors: ['Suzanne Collins'], narrators: ['Tatiana Maslany'], codec: 'aac', audio_bitrate_bps: 62800, duration_seconds: 38133.714, size_bytes: 305982915 }]
+			}]
+		};
+		const dialog = await beginReview(review);
+		const changes = dialog.querySelector('[aria-label="Audio changes"]');
+		expect(changes?.querySelector('[aria-label="File size"]')?.textContent).toContain('+299.5 MB');
+		expect(changes?.textContent).toContain('+0.3s');
+		const table = dialog.querySelector<HTMLTableElement>('.metric-table')!;
+		const pairedTitle = table.querySelector('.comparison-identity tr');
+		expect(Array.from(pairedTitle!.querySelectorAll('td'), (cell) => cell.textContent)).toEqual([
+			'The Hunger Games: Special Edition', 'The Hunger Games'
+		]);
+		expect(Array.from(table.querySelectorAll('tbody:last-child code'), (path) => path.textContent)).toEqual([
+			'/output/special-edition.m4b', '/output/The Hunger Games.m4b'
+		]);
+		const rows = Array.from(table.querySelectorAll('.comparison-audio tr'), (row) => [
+			row.querySelector('th')?.textContent,
+			row.querySelector('td')?.textContent,
+			row.querySelector('td:nth-of-type(2) > span:first-child')?.textContent,
+			row.querySelector('td:nth-of-type(2) > span:last-child')?.textContent?.replace(/^Change:\s*/, '')
+		]);
+		expect(rows).toEqual([
+			['Codec', 'aac', 'aac', 'Same codec'],
+			['Bitrate', '62.8 kb/s', '125.6 kb/s', '+62.8 kb/s'],
+			['Runtime', '10h 35m 33.7s', '10h 35m 34.1s', '+0.3s'],
+			['File size', '306.0 MB', '605.5 MB', '+299.5 MB']
+		]);
+	});
+
+	it('compares recorded processing history without guessing for unstamped files', async () => {
+		const dialog = await beginReview({
+			token: 'processing-history',
+			queueable_book_ids: [1, 2],
+			coverage: { complete: true, state: 'complete' },
+			books: [{
+				book_id: 1, title: 'Stamped book', destination_path: '/output/stamped.m4b', source: {},
+				candidates: [{ id: 'stamped', path: '/output/stamped.m4b', exact_destination: true, evidence: [],
+					processing_evidence: { bragibooks: true, audio_action: 'transcode' } }]
+			}, {
+				book_id: 2, title: 'Copied book', destination_path: '/output/copied.m4b',
+				source: { processing_evidence: { audio_action: 'stream_copy' } },
+				candidates: [{ id: 'copy', path: '/output/copied.m4b', exact_destination: true, evidence: [] }]
+			}]
+		});
+		for (const summary of dialog.querySelectorAll('summary')) {
+			if (summary.textContent === 'Full comparison') summary.click();
+		}
+		const rows = [...dialog.querySelectorAll('tr')].filter((row) => row.querySelector('th')?.getAttribute('aria-label') === 'Processing history');
+		const first = rows[0].querySelectorAll('td');
+		expect(first[0].textContent).toContain('Audio re-encoded');
+		expect(first[0].textContent).toContain('Processed by BragiBooks');
+		expect(first[1].textContent?.trim()).toBe('Not recorded');
+		const second = rows[1].querySelectorAll('td');
+		expect(second[0].textContent?.trim()).toBe('Not recorded');
+		expect(second[1].textContent?.trim()).toBe('Audio copied');
+	});
+
+	it('confirms a skip when every reviewed book is skipped', async () => {
+		const review = {
+			token: 'skip-token',
+			queueable_book_ids: [1],
+			coverage: { complete: true, state: 'complete' },
+			books: [{
+				book_id: 1,
+				title: 'The Hunger Games',
+				source: { title: 'The Hunger Games' },
+				destination_path: '/output/The Hunger Games.m4b',
+				candidates: [{ id: 'exact-output', path: '/output/The Hunger Games.m4b', exact_destination: true, evidence: ['ASIN match'], title: 'The Hunger Games', authors: ['Suzanne Collins'] }]
+			}]
+		};
+		const dialog = await beginReview(review, 1, []);
+		const confirm = Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent?.includes('Confirm skips'));
+		expect(confirm).toBeDefined();
+		expect((confirm as HTMLButtonElement).disabled).toBe(false);
+		confirm!.click();
+		flushSync();
+		await vi.waitFor(() => expect(postMock).toHaveBeenCalledTimes(2), { timeout: 4000 });
+		const submitted = postMock.mock.calls[1][1] as Record<string, any>;
+		expect(submitted.upgrade_decisions).toEqual([{ book_id: 1, queue: false, retire_candidate_ids: [] }]);
+		await vi.waitFor(() => expect(target.querySelector('dialog')).toBeNull(), { timeout: 4000 });
+	});
+
+	it('queues candidate-free books when every reviewed book is skipped', async () => {
+		const review = {
+			token: 'mixed-skip-token',
+			queueable_book_ids: [1, 2],
+			coverage: { complete: true, state: 'complete' },
+			books: [{
+				book_id: 1,
+				title: 'The Hunger Games',
+				source: { title: 'The Hunger Games' },
+				destination_path: '/output/The Hunger Games.m4b',
+				candidates: [{ id: 'exact-output', path: '/output/The Hunger Games.m4b', exact_destination: true, evidence: ['ASIN match'], title: 'The Hunger Games', authors: ['Suzanne Collins'] }]
+			}]
+		};
+		const dialog = await beginReview(review, 2, [{ id: 'job-upgrade-2', book_id: 2 }]);
+		const queue = Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent?.includes('Queue 1 book'));
+		expect(queue).toBeDefined();
+		expect((queue as HTMLButtonElement).disabled).toBe(false);
+		queue!.click();
+		flushSync();
+		await vi.waitFor(() => expect(postMock).toHaveBeenCalledTimes(2), { timeout: 4000 });
+		const submitted = postMock.mock.calls[1][1] as Record<string, any>;
+		expect(submitted.upgrade_decisions).toEqual([{ book_id: 1, queue: false, retire_candidate_ids: [] }]);
 	});
 });

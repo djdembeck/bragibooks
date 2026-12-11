@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -53,22 +54,23 @@ type CreateBooksResponse struct {
 
 // UpdateBookRequest is the JSON body accepted by PUT /api/books/:id.
 type UpdateBookRequest struct {
-	Title                *string `json:"title"`
-	ASIN                 *string `json:"asin"`
-	AudiobookdbBookID    *string `json:"audiobookdb_book_id"`
-	AudiobookdbReleaseID *string `json:"audiobookdb_release_id"`
-	Description          *string `json:"description"`
-	ReleaseDate          *string `json:"release_date"`
-	Series               *string `json:"series"`
-	Publisher            *string `json:"publisher"`
-	Language             *string `json:"language"`
-	RuntimeLengthMinutes *int    `json:"runtime_length_minutes"`
-	FormatType           *string `json:"format_type"`
-	SrcPath              *string `json:"src_path"`
-	DestPath             *string `json:"dest_path"`
-	Status               *string `json:"status"`
-	StatusMessage        *string `json:"status_message"`
-	CoverImageURL        *string `json:"cover_image_url"`
+	Title                *string         `json:"title"`
+	ASIN                 *string         `json:"asin"`
+	AudiobookdbBookID    *string         `json:"audiobookdb_book_id"`
+	AudiobookdbReleaseID *string         `json:"audiobookdb_release_id"`
+	Description          *string         `json:"description"`
+	ReleaseDate          *string         `json:"release_date"`
+	Series               *string         `json:"series"`
+	Publisher            *string         `json:"publisher"`
+	Language             *string         `json:"language"`
+	RuntimeLengthMinutes *int            `json:"runtime_length_minutes"`
+	FormatType           *string         `json:"format_type"`
+	SrcPath              *string         `json:"src_path"`
+	DestPath             *string         `json:"dest_path"`
+	Status               *string         `json:"status"`
+	StatusMessage        *string         `json:"status_message"`
+	CoverImageURL        *string         `json:"cover_image_url"`
+	UpstreamOverride     json.RawMessage `json:"upstream_override"`
 	// No omitempty: an empty list ([] = "clear this role") must survive
 	// JSON round-trips as distinct from an absent field (nil = "leave this
 	// role untouched"), which is the F11 replace-vs-keep contract.
@@ -78,7 +80,7 @@ type UpdateBookRequest struct {
 
 // booksColumns is the SELECT column list for the books table, shared by the
 // list and count helpers so the scan column set stays in one place.
-const booksColumns = "id, title, asin, audiobookdb_book_id, audiobookdb_release_id, description, release_date, series, publisher, language, runtime_length_minutes, format_type, src_path, dest_path, status, status_message, cover_image_url, created_at, updated_at"
+const booksColumns = "id, title, asin, audiobookdb_book_id, audiobookdb_release_id, description, release_date, series, publisher, language, runtime_length_minutes, format_type, src_path, dest_path, status, status_message, cover_image_url, created_at, updated_at, upstream_override"
 
 // validBookStatus reports whether s is an accepted book status filter value.
 func validBookStatus(s string) bool {
@@ -372,6 +374,25 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 		defer bookUnlock()
 	}
 
+	// A book with a queued or running processing job is refused with 409 for
+	// the same reason the delete refuses it: the worker owns the book's row
+	// until its job lands a terminal status, and a status write under that
+	// job (e.g. the bulk re-match's flip to pending) would be overwritten
+	// when the worker finishes. The per-book lock spans this check AND the
+	// enqueue's snapshot read, so a job queued after the check must win the
+	// lock and land with its own snapshot — never a frozen pre-update copy.
+	if req.Status != nil {
+		activeJobs, err := h.activeJobCount(bookID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("check active jobs: %v", err))
+			return
+		}
+		if activeJobs > 0 {
+			writeError(w, http.StatusConflict, busyBookMessage(bookID, activeJobs, "changing this book's status"))
+			return
+		}
+	}
+
 	// This ONE read (under the per-book lock) carries the current catalog
 	// selection: the effective book/release ids (request value when
 	// present, else the stored value) decide both the selectionChanged
@@ -497,6 +518,21 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 		setters = append(setters, "cover_image_url = ?")
 		args = append(args, *req.CoverImageURL)
 	}
+	if len(req.UpstreamOverride) > 0 {
+		var upstreamOverride *bool
+		if err := json.Unmarshal(req.UpstreamOverride, &upstreamOverride); err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid upstream_override: %v", err))
+			return
+		}
+		setters = append(setters, "upstream_override = ?")
+		if upstreamOverride == nil {
+			args = append(args, nil)
+		} else if *upstreamOverride {
+			args = append(args, 1)
+		} else {
+			args = append(args, 0)
+		}
+	}
 
 	// People fields are valid update fields even when they are the ONLY
 	// thing in the request: they have no SQL setter, so counting only the
@@ -516,6 +552,26 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf("update book: %v", err))
 			return
+		}
+		// A source-path rewrite names a DIFFERENT file, so the row's
+		// stored source snapshot (ASIN, authors, embedded title) belongs
+		// to the OLD path: Match reads book_source_metadata by book_id
+		// alone, so the stale evidence would surface under the new path.
+		// Delete it with the rewrite under the same per-book lock, and
+		// re-probe the new source so the row gains evidence for the file
+		// it now names (finding: a stored snapshot must not be shown for
+		// a book whose src_path no longer names the file that was probed).
+		if req.SrcPath != nil {
+			if _, derr := h.svc.DB.Exec("DELETE FROM book_source_metadata WHERE book_id = ?", bookID); derr != nil {
+				log.Printf("update book %d: src_path rewritten — invalidate source metadata: %v", bookID, derr)
+			}
+			h.svc.registerProbeWaiter(bookID)
+			stalePath := resolveSymlinkedDir(*req.SrcPath)
+			probedPath := stalePath
+			if resolved, rerr := filepath.EvalSymlinks(stalePath); rerr == nil {
+				probedPath = resolved
+			}
+			h.probeSource(r.Context(), probeTarget{id: bookID, srcPath: stalePath, probedPath: probedPath}, time.Now().Add(maxSourceMetadataBatchBudget))
 		}
 	}
 
@@ -653,63 +709,499 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	created := make([]models.Book, 0, len(req.Books))
+	// Prevalidate the whole batch BEFORE any write: a batch whose second
+	// entry is blank must return 400 with nothing committed, so an invalid
+	// request never leaves a partial import (the first entry inserted,
+	// probed, and audit-recorded with its ID unreturned).
+	for _, entry := range req.Books {
+		if strings.TrimSpace(entry.SrcPath) == "" {
+			writeError(w, http.StatusBadRequest, "src_path is required")
+			return
+		}
+	}
+
+	// The same source file must not become a second queue item: a re-add
+	// of an already-imported path reuses its existing book instead of
+	// inserting a duplicate row. The lookup compares the incoming path's
+	// CANONICAL spelling (cleaned with symlinked directory components
+	// resolved) against the stored path under the same canonical key, so a
+	// historical row stored with an uncleaned or symlinked spelling still
+	// matches. The lookup and the insert are atomic per source path: two
+	// overlapping POST /api/books requests for the same path must not both
+	// miss the lookup and insert duplicates, so the intake mutex (the same
+	// idiom the settings persistence uses) serializes the find-and-insert
+	// phase ONLY — the slow source probes (cover + metadata) run AFTER
+	// the unlock, so a slow batch cannot hold every unrelated import
+	// (even one that only reuses a previously imported row) behind it.
+	h.svc.intakeMu.Lock()
+
+	// The response is built from FINALIZED rows: the IDs are recorded in
+	// request order, then read back AFTER the probes (or the insert-error
+	// drain below). Two consequences the append shape lost:
+	//   - reused and fresh entries come back in request order, so
+	//     [new A, existing B] returns [A, B], never [B, A]; and
+	//   - a batch that lists the same path twice captures ONE row
+	//     (reused), so one ID can never appear with two different
+	//     cover_image_url values (a pre-probe copy and a post-probe copy).
+	var responseIDs []int64
+	// Freshly inserted books whose cover/metadata pass runs AFTER the
+	// unlock: the probes are the slow part of intake, and holding the
+	// service-wide lock across them blocks every unrelated import.
+	pendingProbes := make([]probeTarget, 0, len(req.Books))
 	// The metadata pass is best-effort: cap its wall clock per request so
 	// a large batch on slow storage cannot hold intake open for hours.
 	// Books after the deadline get a degraded row (the row contract holds).
 	metadataDeadline := time.Now().Add(maxSourceMetadataBatchBudget)
+	// runInsertFailure is the shared 500 path for EVERY intake-phase error
+	// (index load, getBook, insert, LastInsertId, survivor lookup): the
+	// rows committed BEFORE the failure finish their probes + audits (the
+	// pre-refactor shape probed each row right after its insert, so the
+	// 500 must not strand them), then the error is reported. Probes stay
+	// OUTSIDE the intake lock.
+	runInsertFailure := func(status int, format string, args ...any) {
+		h.svc.intakeHooks.Wait()
+		h.svc.intakeMu.Unlock()
+		for _, pb := range pendingProbes {
+			h.probeSource(r.Context(), pb, metadataDeadline)
+		}
+		writeError(w, status, fmt.Sprintf(format, args...))
+	}
+
+	// One historical-path mapping for the whole request (instead of one
+	// full-table scan per entry): a multi-file batch against a large
+	// library reads the books table once, and each insert keeps the map
+	// current so a later entry in the same batch still reuses the row.
+	var pathIndex *srcPathIndex
+	if h.svc.indexOverride != nil {
+		// A test-injected snapshot (the stale index the F3 scenario's
+		// race produces); production never sets it.
+		pathIndex = h.svc.indexOverride
+	} else {
+		var err error
+		pathIndex, err = h.loadSrcPathIndex()
+		if err != nil {
+			runInsertFailure(http.StatusInternalServerError, "index book paths: %v", err)
+			return
+		}
+	}
+	// The find-and-insert loop: every entry resolves to its response ID
+	// (reused or fresh) in REQUEST order; the response rows themselves are
+	// read back AFTER the probes.
 	for _, entry := range req.Books {
 		title := entry.Title
 		if title == "" {
 			title = deriveTitle(entry.SrcPath)
 		}
 
+		srcPath := filepath.Clean(entry.SrcPath)
+		// The path the intake DEDUPES and STORES: the cleaned spelling
+		// with every symlinked directory component resolved (finding R3).
+		// filepath.Clean collapses ".." BEFORE the symlinked components
+		// are seen, so a path through a symlink can resolve to a different
+		// file; the resolved form is the canonical spelling under which
+		// the row is stored, and the form a historical row is compared
+		// against. A symlinked FILENAME stays lexical (the basename is the
+		// entry's own name).
+		intakeSrcPath := resolveSymlinkedDir(srcPath)
+		existingID, found := pathIndex.lookup(intakeSrcPath)
+		if found {
+			book, err := h.getBook(existingID)
+			if err != nil {
+				runInsertFailure(http.StatusInternalServerError, "get existing book: %v", err)
+				return
+			}
+			stale := book != nil && !sameSrcPath(book.SrcPath, intakeSrcPath)
+			if book == nil || stale || book.Status != bookStatusPending {
+				// The row vanished between the lookup and the read (a
+				// concurrent delete), or its stored src_path was REWRITTEN
+				// since the index loaded (a concurrent UpdateBook), or the
+				// row COMPLETED or FAILED since the index loaded: the row
+				// no longer serves this entry's path (or no longer serves
+				// it as the pending source it was imported for), so it must
+				// not be reused. Drop the stale mapping and fall through
+				// to the fresh insert, which re-checks surviving duplicates
+				// — the completed/failed row stays behind as history and
+				// only its path spelling is claimed (finding R4).
+				pathIndex.remove(intakeSrcPath)
+				found = false
+				// A SURVIVING duplicate may still exist: the vanished
+				// row's removal dropped the mapping, but another row with
+				// the same src_path may share the spelling. The in-index
+				// re-check cannot see it — remove() dropped the byClean
+				// key, and under the intake lock only THIS request's own
+				// add() can repopulate it — so query the DB, the source of
+				// truth for surviving rows, and reuse the LOWEST surviving
+				// id instead of inserting a second duplicate. Compare both
+				// spellings the same way the index lookup does.
+				if survivor, ok, err := h.lookupSurvivingBook(intakeSrcPath); err != nil {
+					runInsertFailure(http.StatusInternalServerError, "find surviving book: %v", err)
+					return
+				} else if ok {
+					responseIDs = append(responseIDs, survivor.ID)
+					// Restore the index mapping: a LATER entry of the same
+					// batch (or a retry) must find the survivor through
+					// the index instead of missing the dropped key and
+					// inserting a duplicate — the validated row IS the
+					// mapping's source of truth.
+					pathIndex.add(intakeSrcPath, survivor.ID)
+					continue
+				}
+			} else {
+				// A REUSED pending row (the index still maps it, its
+				// stored path is unchanged, and it is still pending). A
+				// MIGRATED row can carry no book_source_metadata and no
+				// in-flight waiter: re-adding it would return the row's
+				// ID without probing it, and the import would open Match
+				// with no source ASIN or author evidence. Register one
+				// probe for that row before releasing the intake lock
+				// (finding: probe reused pending books with no snapshot);
+				// rows WITH a snapshot and rows whose probe is already in
+				// flight keep the immediate-reuse behavior.
+				var hasSnapshot int
+				if err := h.svc.DB.QueryRow(
+					"SELECT COUNT(*) FROM book_source_metadata WHERE book_id = ?", book.ID,
+				).Scan(&hasSnapshot); err != nil {
+					runInsertFailure(http.StatusInternalServerError, "count source metadata: %v", err)
+					return
+				}
+				if hasSnapshot == 0 && h.svc.probeWaitersFor([]int64{book.ID}) == nil {
+					h.svc.registerProbeWaiter(book.ID)
+					reusePath := intakeSrcPath
+					reuseProbed := reusePath
+					if resolved, rerr := filepath.EvalSymlinks(reusePath); rerr == nil {
+						reuseProbed = resolved
+					}
+					pendingProbes = append(pendingProbes, probeTarget{id: book.ID, srcPath: reusePath, probedPath: reuseProbed})
+				}
+				responseIDs = append(responseIDs, book.ID)
+				continue
+			}
+		}
+
+		if h.svc.IntakeLookupPause != nil {
+			// The pause runs in its OWN goroutine and NEVER touches the
+			// intake lock: the main goroutine keeps the lock (the pause
+			// holds the critical section open across the lookup→insert
+			// window) while the hook blocks, so the second request is
+			// observed against the window — the mutex closes the window
+			// only when the pause holds the section open across it
+			// (finding R2).
+			h.svc.intakeHooks.Add(1)
+			go func() {
+				defer h.svc.intakeHooks.Done()
+				h.svc.IntakeLookupPause()
+			}()
+		}
 		res, err := h.svc.DB.Exec(
 			`INSERT INTO books (title, src_path, release_date, status, created_at, updated_at)
 			 VALUES (?, ?, '', 'pending', datetime('now'), datetime('now'))`,
-			title, entry.SrcPath,
+			title, intakeSrcPath,
 		)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, fmt.Sprintf("create book: %v", err))
+			runInsertFailure(http.StatusInternalServerError, "create book: %v", err)
 			return
 		}
 		id, err := res.LastInsertId()
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, fmt.Sprintf("last insert id: %v", err))
+			runInsertFailure(http.StatusInternalServerError, "last insert id: %v", err)
 			return
 		}
-		// Intake is the only moment the source is known to exist untouched:
-		// read its own art now so Match can show the original cover beside
-		// catalog candidates instead of an empty placeholder.
-		h.attachSourceCover(r.Context(), id, entry.SrcPath)
-		// The deadline is the wall-clock cap, not just a start gate: an
-		// extraction begun just before it must not run its full per-book
-		// budget past it, so the context is bound to it and the probe pass
-		// is canceled when it expires.
-		extractCtx, cancel := context.WithDeadline(r.Context(), metadataDeadline)
-		if time.Now().Before(metadataDeadline) {
-			h.attachSourceMetadata(extractCtx, id, entry.SrcPath)
-		} else {
-			log.Printf("source metadata for book %d: batch budget exhausted, extraction skipped", id)
-			h.persistSourceMetadata(id, audio.DegradedSourceMetadata("batch wall-clock budget exhausted; extraction not run"))
+		pathIndex.add(intakeSrcPath, id)
+		// The probe waiter is registered HERE — before the intake lock
+		// releases — so a re-add that reuses the fresh row ALWAYS finds
+		// its waiter (finding R10): registering it only when the probe
+		// goroutine reaches its own registration let a batch re-add return
+		// 201 before the row's source metadata existed.
+		h.svc.registerProbeWaiter(id)
+		if h.svc.IntakePersistHook != nil {
+			h.svc.intakeHooks.Add(1)
+			go func() {
+				defer h.svc.intakeHooks.Done()
+				if h.svc.IntakePersistDelay != nil {
+					h.svc.IntakePersistDelay()
+				}
+				h.svc.IntakePersistHook()
+			}()
 		}
-		cancel()
-		h.svc.ProcessingSvc.RecordBookAction(id, "import", entry.SrcPath)
+		// The path the extraction reads: the probe resolves the stored
+		// spelling's symlinks (finding R3's probe side), so the publish
+		// guards compare the row's current src_path against THIS resolved
+		// form (finding R5).
+		probedPath := intakeSrcPath
+		if resolved, err := filepath.EvalSymlinks(intakeSrcPath); err == nil {
+			probedPath = resolved
+		}
+		pendingProbes = append(pendingProbes, probeTarget{id: id, srcPath: intakeSrcPath, probedPath: probedPath})
+		responseIDs = append(responseIDs, id)
+	}
+	// The find-and-insert phase is complete: the persist hook goroutines
+	// finish and the lock releases BEFORE the slow source probes run, so
+	// a slow batch never holds every unrelated import behind it.
+	h.svc.intakeHooks.Wait()
+	h.svc.intakeMu.Unlock()
+
+	// Probes run outside the critical section. The in-request pathIndex is
+	// per-request (not shared), so the batch's own later entries already
+	// saw its updates; concurrent intakes re-serialize only on their own
+	// find/insert. The bounded wait below pins each reused book's
+	// in-flight source pass OUTSIDE the lock, so a same-path re-add does
+	// not return 201 (and the client does not read the Match page) before
+	// the book's source metadata (ASIN, authors) is readable.
+	probeWaiters := h.svc.probeWaitersFor(responseIDs)
+	for _, pb := range pendingProbes {
+		h.probeSource(r.Context(), pb, metadataDeadline)
+	}
+	for _, waiter := range probeWaiters {
+		<-waiter
+	}
+
+	// The response is built from the FINALIZED rows, in request order:
+	// reused entries and fresh inserts both appear once, post-probe. A
+	// fresh row a concurrent DeleteBook removed between its insert and
+	// this read is simply absent — the response lists what survived, not
+	// a phantom entry.
+	finalized := make([]models.Book, 0, len(responseIDs))
+	for _, id := range responseIDs {
 		book, err := h.getBook(id)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf("get created book: %v", err))
 			return
 		}
-		created = append(created, *book)
+		if book != nil {
+			finalized = append(finalized, *book)
+		}
 	}
 
-	enriched, err := h.enrichBooks(created)
+	enriched, err := h.enrichBooks(finalized)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("enrich books: %v", err))
 		return
 	}
 
 	writeJSON(w, http.StatusCreated, CreateBooksResponse{Books: enriched})
+}
+
+// probeTarget is one freshly inserted book's slow source pass: the id and
+// the stored src_path (the cleaned spelling) the cover + metadata
+// extraction reads, plus the resolved probedPath the extraction ACTUALLY
+// reads. CreateBooks collects these under the intake lock and probes them
+// AFTER the unlock. probedPath exists for the publish guard: the cover
+// extraction resolves the stored path's symlinks, and the published
+// results belong to the RESOLVED path — if an UpdateBook rewrites the
+// stored src_path before the publish, the stored spelling no longer names
+// the probed file and the results are discarded (finding R5).
+type probeTarget struct {
+	id         int64
+	srcPath    string
+	probedPath string
+}
+
+// acquireProbeSlot takes one unit of the shared probe semaphore, creating
+// it on first use: a test-built Services (no NewHandler) still gets the
+// bound, and the creation happens once under the lock. The wait honors the
+// ctx: a request whose batch deadline has expired (or whose client
+// canceled) must not occupy a slot the moment one opens — a backlog of
+// expired probes would otherwise keep every slot busy with rows whose
+// extraction was never going to run (finding R13).
+// acquireProbeSlot takes one unit of the shared probe semaphore, creating
+// it on first use. It reports whether it TOOK the token: a canceled wait
+// (client disconnect, expired request) takes nothing, so the caller must
+// not release one it never acquired (finding R13).
+func (s *Services) acquireProbeSlot(ctx context.Context) bool {
+	s.probeMu.Lock()
+	if s.probeSem == nil {
+		s.probeSem = make(chan struct{}, intakeProbeConcurrency)
+	}
+	sem := s.probeSem
+	s.probeMu.Unlock()
+	select {
+	case sem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// releaseProbeSlot returns one unit to the shared probe semaphore.
+func (s *Services) releaseProbeSlot() {
+	s.probeMu.Lock()
+	sem := s.probeSem
+	s.probeMu.Unlock()
+	if sem != nil {
+		<-sem
+	}
+}
+
+// probeSlotsFor returns the probe semaphore's capacity: 0 when no probe
+// has run yet (the semaphore is created on first acquisition).
+func (s *Services) probeSlotsFor() int {
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+	if s.probeSem == nil {
+		return 0
+	}
+	return cap(s.probeSem)
+}
+
+// probeWaitersFor returns the wait channels of the given book IDs whose
+// source pass is still in flight. A book with no registered waiter (an
+// inserted row whose waiter was already closed, or a reused book whose
+// probe finished or never ran) is skipped: the 201 must wait for the
+// metadata pass, not for a book that is already readable.
+func (s *Services) probeWaitersFor(ids []int64) []chan struct{} {
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+	if s.probeWaiters == nil {
+		return nil
+	}
+	waiters := make([]chan struct{}, 0, len(ids))
+	for _, id := range ids {
+		ch, ok := s.probeWaiters[id]
+		if !ok {
+			continue
+		}
+		waiters = append(waiters, ch)
+	}
+	return waiters
+}
+
+// registerProbeWaiter installs a fresh wait channel for an inserted book
+// BEFORE the intake lock releases: a re-add that reuses the row always
+// finds its waiter, not only one installed when the probe goroutine
+// reaches its registration (finding R10 — a batch re-add of B could
+// otherwise return 201 before B's source metadata existed).
+func (s *Services) registerProbeWaiter(id int64) {
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+	if s.probeWaiters == nil {
+		s.probeWaiters = make(map[int64]chan struct{})
+	}
+	s.probeWaiters[id] = make(chan struct{})
+}
+
+// waitProbeDone closes a book's wait channel once its probe completes.
+func (s *Services) waitProbeDone(id int64) {
+	if s.probeWaiters == nil {
+		return
+	}
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+	if ch, ok := s.probeWaiters[id]; ok {
+		close(ch)
+		delete(s.probeWaiters, id)
+	}
+}
+
+// probeSource runs one inserted book's slow source pass (cover extraction +
+// metadata snapshot) OUTSIDE the intake critical section, so a slow batch
+// never holds every unrelated import behind the service-wide lock. The
+// deadline is the batch wall-clock cap, not just a start gate: an
+// extraction begun just before it must not run its full per-book budget
+// past it, so the context is bound to it and the probe pass is canceled
+// when it expires. Books after the deadline get a degraded row (the row
+// contract holds).
+func (h *Handler) probeSource(ctx context.Context, target probeTarget, metadataDeadline time.Time) {
+	// The book's waiter was registered at INSERT time (registerProbeWaiter),
+	// so a re-add that reuses this row always finds it before the intake
+	// lock releases (finding R10). Close it when the pass ends.
+	defer h.svc.waitProbeDone(target.id)
+	// The service-wide bound the intake lock once gave every subprocess:
+	// concurrent imports with distinct paths must not each start a cover/
+	// metadata pass at once. The slot wait honors the ctx (finding R13):
+	// a backlog of expired probes must not occupy a slot whose extraction
+	// was never going to run — an expired batch (or a canceled request)
+	// writes its degraded row and its audit record WITHOUT taking a slot,
+	// so a backlog cannot keep every slot busy with dead rows.
+	//
+	// The wait is bounded by the batch deadline itself (finding: the
+	// deadline must apply while waiting): a probe that joins the wait just
+	// before the deadline must not occupy a slot past it and start a fresh
+	// 30-second extraction. A canceled or deadline-exhausted wait takes
+	// nothing, so the degraded path runs WITHOUT releasing a token it
+	// never acquired.
+	slotCtx, stopSlot := context.WithDeadline(ctx, metadataDeadline)
+	acquired := h.svc.acquireProbeSlot(slotCtx)
+	stopSlot()
+	if acquired {
+		defer h.svc.releaseProbeSlot()
+	}
+	if h.svc.ProbeStarted != nil {
+		h.svc.ProbeStarted(target.id)
+	}
+	if h.svc.ProbeHold != nil {
+		<-h.svc.ProbeHold(target.id)
+	}
+	if !acquired || !time.Now().Before(metadataDeadline) {
+		log.Printf("source metadata for book %d: batch budget exhausted, extraction skipped", target.id)
+		h.persistSourceMetadata(target.id, audio.DegradedSourceMetadata("batch wall-clock budget exhausted; extraction not run"), target.probedPath)
+		h.svc.ProcessingSvc.RecordBookAction(target.id, "import", target.srcPath)
+		return
+	}
+	// Intake is the only moment the source is known to exist untouched:
+	// read its own art now so Match can show the original cover beside
+	// catalog candidates instead of an empty placeholder. The stored and
+	// probed path are the SAME spelling (finding 12): a path whose
+	// cleaned form differs lexically from its raw form (a symlink before
+	// a "..") would otherwise have intake snapshot one file while the
+	// stored path identifies another. The publish guard below re-checks
+	// the row's CURRENT src_path against the probed spelling (finding
+	// R5): a rewrite landing before the publish invalidates the results.
+	h.attachSourceCover(ctx, target.id, target.srcPath, target.probedPath)
+	extractCtx, cancel := context.WithDeadline(ctx, metadataDeadline)
+	snap := h.attachSourceMetadata(extractCtx, target.id, target.srcPath, target.probedPath)
+	cancel()
+	// Re-publish under the row's stored spelling: the guarded statement
+	// above binds the probed spelling, and an unchanged symlink
+	// (link.m4b → real.m4b) validates the pre-check (EvalSymlinks agrees)
+	// yet misses the statement's exact-match WHERE — zero rows land and
+	// Match has no source ASIN or author evidence. Re-read the row's
+	// current src_path and bind THAT to the same guarded write: the
+	// pre-check already proved the stored spelling names the source that
+	// was read, and a later rewrite still fails the WHERE.
+	h.publishSnapshotUnderStoredPath(target.id, snap, target.probedPath)
+	h.svc.ProcessingSvc.RecordBookAction(target.id, "import", target.srcPath)
+}
+
+// bookStillAtProbedPath reports whether the book's CURRENT src_path still
+// names the path the probe read: the stored spelling matches the probed
+// spelling (raw or cleaned), OR it resolves to the same file through its
+// symlinks (an UpdateBook rewrite to a symlinked equivalent names the
+// same source). A rewrite to ANOTHER file invalidates the probe results
+// (finding R5): the cover and metadata belong to the OLD path. The read
+// is a separate statement from the cover/metadata publish, so the two are
+// guarded SEPARATELY: attachSourceCover checks under the cover lock (the
+// sweep it races is the sweep), and persistSourceMetadata re-validates
+// through the atomic statement below (finding R14).
+func (h *Handler) bookStillAtProbedPath(bookID int64, probedPath string) bool {
+	var current string
+	if err := h.svc.DB.QueryRow("SELECT src_path FROM books WHERE id = ?", bookID).Scan(&current); err != nil {
+		return false
+	}
+	return stillAtProbedPath(current, probedPath)
+}
+
+// stillAtProbedPath is the path comparison bookStillAtProbedPath runs
+// against a loaded src_path: the stored spelling matches the probed
+// spelling (raw or cleaned), OR both resolve to the same file through
+// their symlinks. persistSourceMetadata's guarded statement re-checks
+// the probed spelling EXACTLY, so the symlink branch never decides
+// there (a symlinked-equivalent rewrite misses the statement's WHERE);
+// the branch serves the symlink-aware comparisons instead — the pre-check
+// and cover guard (via bookStillAtProbedPath) and the persist's
+// belt-and-braces post-write re-check.
+func stillAtProbedPath(current, probedPath string) bool {
+	if current == probedPath || filepath.Clean(current) == probedPath {
+		return true
+	}
+	currentResolved, err := filepath.EvalSymlinks(current)
+	if err != nil {
+		return false
+	}
+	probedResolved, err := filepath.EvalSymlinks(probedPath)
+	if err != nil {
+		return false
+	}
+	return currentResolved == probedResolved
 }
 
 // sourceCoverTimeout bounds the ffmpeg run per ingested book: cover art is
@@ -725,8 +1217,14 @@ var maxSourceMetadataBatchBudget = 10 * time.Minute
 // attachSourceCover extracts the art the source already carries into the
 // covers directory and records its served URL on the book. Best-effort:
 // sources without art keep the empty placeholder, and an extraction failure
-// never fails intake.
-func (h *Handler) attachSourceCover(ctx context.Context, bookID int64, srcPath string) {
+// never fails intake. The publish is guarded: the row's CURRENT src_path
+// must still name the probed spelling (or a symlinked equivalent) — an
+// UpdateBook rewrite landing before the publish moves the book to another
+// source and the art belongs to the OLD path (finding R5).
+func (h *Handler) attachSourceCover(ctx context.Context, bookID int64, srcPath, probedPath string) {
+	if h.svc.CoverStarted != nil {
+		h.svc.CoverStarted(bookID)
+	}
 	if h.svc.CoversDir == "" || h.svc.FFmpeg == "" {
 		return
 	}
@@ -734,10 +1232,46 @@ func (h *Handler) attachSourceCover(ctx context.Context, bookID int64, srcPath s
 	dest := filepath.Join(h.svc.CoversDir, name)
 	extractCtx, cancel := context.WithTimeout(ctx, sourceCoverTimeout)
 	defer cancel()
-	if err := audio.ExtractCover(extractCtx, h.svc.FFmpeg, srcPath, dest); err != nil {
+	// Read the CAPTURED TARGET (probedPath), not the mutable name: a
+	// rewrite of the name to a different target mid-extraction would
+	// otherwise open the wrong file while the publish guards compare the
+	// captured spelling.
+	if err := audio.ExtractCover(extractCtx, h.svc.FFmpeg, probedPath, dest); err != nil {
 		if !errors.Is(err, audio.ErrNoCover) {
 			log.Printf("extract source cover for book %d: %v", bookID, err)
 		}
+		os.Remove(dest)
+		return
+	}
+	// Publish under the per-book cover lock: DeleteBook sweeps the book's
+	// cover files while holding the SAME lock, so an UPDATE that ran after
+	// the sweep could resurrect the URL of a row the delete just
+	// invalidated. The lock serializes the publish against the sweep, and
+	// the row's existence AND current src_path are checked UNDER the lock:
+	// a row deleted before the lock was acquired publishes nothing, and a
+	// row whose src_path was rewritten to another source publishes
+	// nothing — both leave the file they just wrote removed.
+	var coverUnlock func()
+	if h.svc.ProcessingSvc != nil {
+		coverUnlock = h.svc.ProcessingSvc.lockBookCover(bookID)
+	}
+	defer func() {
+		if coverUnlock != nil {
+			coverUnlock()
+		}
+	}()
+	var exists int
+	if err := h.svc.DB.QueryRow("SELECT COUNT(*) FROM books WHERE id = ?", bookID).Scan(&exists); err != nil {
+		log.Printf("record source cover for book %d: check row: %v", bookID, err)
+		os.Remove(dest)
+		return
+	}
+	if exists == 0 {
+		os.Remove(dest)
+		return
+	}
+	if !h.bookStillAtProbedPath(bookID, probedPath) {
+		log.Printf("record source cover for book %d: src_path moved before publish; cover kept for the old path only", bookID)
 		os.Remove(dest)
 		return
 	}
@@ -753,8 +1287,20 @@ func (h *Handler) attachSourceCover(ctx context.Context, bookID int64, srcPath s
 // attachSourceMetadata reads the source's own tags, IDs, and durations and
 // persists an independent per-book snapshot. Every outcome writes a row
 // (including ffprobe-missing hosts, which persist a degraded row with
-// explicit error states); an INSERT failure never fails intake.
-func (h *Handler) attachSourceMetadata(ctx context.Context, bookID int64, srcPath string) {
+// explicit error states); an INSERT failure never fails intake. The
+// persist is guarded: the row's CURRENT src_path must still name the
+// probed spelling (or a symlinked equivalent) — an UpdateBook rewrite
+// landing before the persist moves the book to another source and the
+// snapshot belongs to the OLD path (finding R5).
+//
+// It returns the snapshot it produced (nil only when nothing was read),
+// so the caller can re-publish the SAME snapshot under the row's stored
+// spelling when the guarded statement's exact-match WHERE rejects the
+// probed spelling — an unchanged symlink link.m4b → real.m4b validates
+// the pre-check (EvalSymlinks agrees) yet misses the WHERE and would
+// otherwise leave Match with no source ASIN or author evidence (finding:
+// unchanged symlink sources persist their metadata).
+func (h *Handler) attachSourceMetadata(ctx context.Context, bookID int64, srcPath, probedPath string) *audio.SourceMetadata {
 	// Fast path: an indexed folder's snapshot is already stored in the
 	// source index — reuse it and skip the ffprobe pass entirely. Gated on
 	// the LIVE flag: after a toggle-off the rows survive, so the live
@@ -763,8 +1309,8 @@ func (h *Handler) attachSourceMetadata(ctx context.Context, bookID int64, srcPat
 	if h.svc.IndexSvc != nil && h.svc.IndexSvc.Enabled() {
 		if snap := h.storedIndexMetadata(srcPath); snap != nil {
 			log.Printf("attach source metadata for book %d: reusing indexed snapshot for %s", bookID, srcPath)
-			h.persistSourceMetadata(bookID, snap)
-			return
+			h.persistSourceMetadata(bookID, snap, probedPath)
+			return snap
 		}
 	}
 	var snap *audio.SourceMetadata
@@ -772,13 +1318,20 @@ func (h *Handler) attachSourceMetadata(ctx context.Context, bookID int64, srcPat
 	if h.svc.FFprobe == "" {
 		snap = audio.DegradedSourceMetadata("ffprobe binary unavailable; extraction not run")
 	} else {
-		snap, err = audio.ExtractSourceMetadata(ctx, h.svc.FFprobe, srcPath, srcPath, "unknown", nil, nil)
+		// Read the CAPTURED TARGET (probedPath), not the mutable name:
+		// intake recorded probedPath as the spelling the guards validate,
+		// and a rewrite of the name to a different target mid-extraction
+		// would otherwise read the wrong file while the publish guards
+		// compare the captured spelling. srcName stays the source's
+		// identity (the ASIN filename fallback and naming evidence).
+		snap, err = audio.ExtractSourceMetadata(ctx, h.svc.FFprobe, srcPath, probedPath, "unknown", nil, nil)
 		if err != nil || snap == nil {
 			log.Printf("extract source metadata for book %d: %v", bookID, err)
 			snap = audio.DegradedSourceMetadata(fmt.Sprintf("extraction failed: %v", err))
 		}
 	}
-	h.persistSourceMetadata(bookID, snap)
+	h.persistSourceMetadata(bookID, snap, probedPath)
+	return snap
 }
 
 // storedIndexMetadata returns the index's stored snapshot for srcPath when
@@ -954,19 +1507,105 @@ func (h *Handler) folderPayloadFilesStored(dirPath string, files []audio.SourceF
 }
 
 // persistSourceMetadata writes one book's snapshot row; failures are
-// log-only so the row never fails intake.
-func (h *Handler) persistSourceMetadata(bookID int64, snap *audio.SourceMetadata) {
+// log-only so the row never fails intake. The write is guarded by
+// probedPath: the row's src_path must still name the probed spelling
+// (or a symlinked equivalent) — a rewrite landing before the persist
+// moves the book to another source and the snapshot belongs to the OLD
+// path (finding R5). The check is ATOMIC with the publish (finding R14):
+// the guarded write is one statement —
+//
+//	INSERT ... SELECT ... WHERE id = ? AND src_path = ? ... DO UPDATE
+//
+// — so a rewrite landing between the row's last load and this write is
+// re-read by SQLite and the snapshot publishes only under the still
+// stored path. The pre-check (bookStillAtProbedPath) keeps the common
+// moved case off the write; the statement's own guard is the atomicity.
+// probedPath "" writes unguarded.
+func (h *Handler) persistSourceMetadata(bookID int64, snap *audio.SourceMetadata, probedPath string) {
+	unguarded := probedPath == ""
+	if !unguarded && !h.bookStillAtProbedPath(bookID, probedPath) {
+		log.Printf("persist source metadata for book %d: src_path moved before persist; snapshot kept for the old path only", bookID)
+		return
+	}
 	payload, marshalErr := json.Marshal(snap)
 	if marshalErr != nil {
 		log.Printf("marshal source metadata for book %d: %v", bookID, marshalErr)
 		return
 	}
-	if _, insertErr := h.svc.DB.Exec(
-		"INSERT INTO book_source_metadata (book_id, payload) VALUES (?, ?)",
-		bookID, payload,
-	); insertErr != nil {
-		log.Printf("persist source metadata for book %d: %v", bookID, insertErr)
+	if unguarded {
+		if _, insertErr := h.svc.DB.Exec(
+			"INSERT INTO book_source_metadata (book_id, payload) VALUES (?, ?)",
+			bookID, payload,
+		); insertErr != nil {
+			log.Printf("persist source metadata for book %d: %v", bookID, insertErr)
+		}
+		return
 	}
+	// The guarded statement re-checks the row's CURRENT src_path inside
+	// the write: the INSERT..SELECT's WHERE (id = ? AND src_path = the
+	// probed spelling) admits only a row that still names the probed
+	// spelling EXACTLY. A row whose src_path changed to ANOTHER path (or
+	// was deleted) fails the WHERE: the upsert is a no-op and the
+	// snapshot never lands under the moved book.
+	const guardedQuery = `INSERT INTO book_source_metadata (book_id, payload)
+		SELECT ?, ?
+		WHERE EXISTS (SELECT 1 FROM books WHERE id = ? AND src_path = ?)
+		ON CONFLICT(book_id) DO UPDATE SET payload = excluded.payload`
+	if _, err := h.svc.DB.Exec(guardedQuery, bookID, payload, bookID, probedPath); err != nil {
+		log.Printf("persist source metadata for book %d: %v", bookID, err)
+		return
+	}
+	// belt-and-braces: the guarded statement above admits the PROBED
+	// spelling EXACTLY, so it lands only for a row whose src_path MATCHES
+	// probedPath — a row rewritten to a SYMLINKED equivalent (EvalSymlinks
+	// agrees it names the same file) misses the statement's WHERE and
+	// keeps the old-path snapshot unpersisted. This re-check re-runs the
+	// symlink-aware comparison the pre-check ran against the row the
+	// statement left behind: it re-reads and re-validates, but it cannot
+	// un-write the statement (a landed snapshot stays landed, a rejected
+	// one was never written), so it is a guard against a regression in
+	// the statement's WHERE, not a second decider.
+	var current string
+	if err := h.svc.DB.QueryRow("SELECT src_path FROM books WHERE id = ?", bookID).Scan(&current); err != nil {
+		log.Printf("persist source metadata for book %d: verify current path: %v", bookID, err)
+		return
+	}
+	if !stillAtProbedPath(current, probedPath) {
+		log.Printf("persist source metadata for book %d: src_path moved before persist; snapshot kept for the old path only", bookID)
+		return
+	}
+}
+
+// publishSnapshotUnderStoredPath re-publishes an extraction's snapshot
+// under the row's CURRENT stored spelling (finding: unchanged symlink
+// sources). persistSourceMetadata's guarded statement binds the PROBED
+// spelling, and an unchanged symlink row (link.m4b → real.m4b) validates
+// the pre-check (EvalSymlinks agrees) yet misses the statement's
+// exact-match WHERE — zero rows land and Match has no source ASIN or
+// author evidence. This variant re-reads the row's current src_path and
+// binds THAT to the same guarded write: the pre-check already proved the
+// stored spelling names the source that was read, and a later rewrite
+// still fails the WHERE.
+func (h *Handler) publishSnapshotUnderStoredPath(bookID int64, snap *audio.SourceMetadata, probedPath string) {
+	if snap == nil {
+		return
+	}
+	var current string
+	if err := h.svc.DB.QueryRow("SELECT src_path FROM books WHERE id = ?", bookID).Scan(&current); err != nil {
+		log.Printf("persist source metadata for book %d: read stored path: %v", bookID, err)
+		return
+	}
+	if current == "" || current == probedPath {
+		return // the row vanished, or the guarded statement already landed it
+	}
+	// The stored spelling must still name the source that was read. The
+	// symlink-aware comparison decides; a rewrite to ANOTHER file leaves
+	// the snapshot unpersisted (the old-path result).
+	if !stillAtProbedPath(current, probedPath) {
+		log.Printf("persist source metadata for book %d: src_path moved before persist; snapshot kept for the old path only", bookID)
+		return
+	}
+	h.persistSourceMetadata(bookID, snap, current)
 }
 
 // audioExtensions are the containers a single-file source may use. Only these
@@ -988,11 +1627,28 @@ var audioExtensions = map[string]bool{
 	".mka":  true,
 }
 
+// trailingASINBracket matches an Audible ASIN in a trailing bracket pair,
+// e.g. "Warlock [B0FSN4SLRG]" or "Warlock {B0FSN4SLRG}". It is applied to the
+// raw basename, before separator normalization, so it only drops a token that
+// audio.findASINs also extracts from that same raw name: the derived title
+// never discards an identifier the snapshot did not capture.
+var trailingASINBracket = regexp.MustCompile(`(?i)\s*(?:\[\s*B[A-Z0-9]{9}\s*\]|\{\s*B[A-Z0-9]{9}\s*\})\s*$`)
+
 func deriveTitle(path string) string {
 	base := filepath.Base(path)
 	if ext := filepath.Ext(base); audioExtensions[strings.ToLower(ext)] {
 		base = strings.TrimSuffix(base, ext)
 	}
+	// Strip the ASIN bracket before separators are normalized: replacing "_"
+	// or "-" first could turn a token findASINs rejects into one this pattern
+	// accepts, dropping an identifier the snapshot never stored. Trailing
+	// padding is trimmed first so a valid bracket stays end-anchored when only
+	// characters that normalization discards follow it
+	// ("Warlock [B0FSN4SLRG]_").
+	base = strings.TrimRightFunc(base, func(r rune) bool {
+		return r == '_' || r == '.' || r == '-' || unicode.IsSpace(r)
+	})
+	base = trailingASINBracket.ReplaceAllString(base, "")
 	name := strings.ReplaceAll(base, "_", " ")
 	name = strings.ReplaceAll(name, ".", " ")
 	name = strings.ReplaceAll(name, "-", " ")
@@ -1130,7 +1786,7 @@ func (h *Handler) DeleteBook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if activeJobs > 0 {
-		writeError(w, http.StatusConflict, busyBookMessage(bookID, activeJobs))
+		writeError(w, http.StatusConflict, busyBookMessage(bookID, activeJobs, "deleting"))
 		return
 	}
 
@@ -1168,7 +1824,7 @@ func (h *Handler) DeleteBook(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if remaining > 0 {
-			writeError(w, http.StatusConflict, busyBookMessage(bookID, remaining))
+			writeError(w, http.StatusConflict, busyBookMessage(bookID, remaining, "deleting"))
 			return
 		}
 		// No active job blocks it, so a surviving row means the book still
@@ -1250,18 +1906,18 @@ func (h *Handler) activeJobCount(bookID int64) (int, error) {
 	return activeJobs, err
 }
 
-// busyBookMessage is the delete refusal's operator-facing text: it names
-// the remedy, since the client cannot cancel the job from the delete flow.
-func busyBookMessage(bookID int64, activeJobs int) string {
+// busyBookMessage is the refusal's operator-facing text: it names the
+// remedy, since the client cannot cancel the job from the current flow.
+func busyBookMessage(bookID int64, activeJobs int, operation string) string {
 	return fmt.Sprintf(
-		"book %d has %d queued or running processing job(s); cancel them before deleting",
-		bookID, activeJobs)
+		"book %d has %d queued or running processing job(s); cancel them before %s",
+		bookID, activeJobs, operation)
 }
 
 // getBook returns a single book by ID, or nil if not found.
 func (h *Handler) getBook(id int64) (*models.Book, error) {
 	rows, err := h.svc.DB.Query(
-		"SELECT id, title, asin, audiobookdb_book_id, audiobookdb_release_id, description, release_date, series, publisher, language, runtime_length_minutes, format_type, src_path, dest_path, status, status_message, cover_image_url, created_at, updated_at FROM books WHERE id = ?",
+		"SELECT id, title, asin, audiobookdb_book_id, audiobookdb_release_id, description, release_date, series, publisher, language, runtime_length_minutes, format_type, src_path, dest_path, status, status_message, cover_image_url, created_at, updated_at, upstream_override FROM books WHERE id = ?",
 		id,
 	)
 	if err != nil {
@@ -1304,17 +1960,176 @@ func (h *Handler) getPeopleByBookID(bookID int64) ([]models.Person, error) {
 	return people, rows.Err()
 }
 
+// srcPathIndex is the per-request historical-path mapping the queue dedupe
+// reads: one load of (id, src_path) for the whole batch, updated as entries
+// are inserted so a later entry in the same batch still reuses the row.
+// The index stores every row under its CANONICAL path spelling (findSrcKey:
+// cleaned with symlinked directory components resolved), and the lookup
+// matches the incoming entry's canonical spelling against it — a historical
+// row saved with an uncleaned or symlinked spelling still matches a re-add
+// that sends the cleaned (or symlinked) form. The comparison is done in Go
+// because the SQL driver has no filepath function. found is false when no
+// row matches. The FIRST matching row wins (the map keeps the lowest id,
+// the order the rows load in), so a pre-existing duplicate is never
+// replaced by a newer one.
+type srcPathIndex struct {
+	// byKey maps a canonical path spelling to its first (lowest) id.
+	byKey map[string]int64
+}
+
+// loadSrcPathIndex builds the index from the current books rows.
+func (h *Handler) loadSrcPathIndex() (*srcPathIndex, error) {
+	rows, err := h.svc.DB.Query("SELECT id, src_path FROM books ORDER BY id")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	index := &srcPathIndex{byKey: map[string]int64{}}
+	for rows.Next() {
+		var id int64
+		var stored string
+		if err := rows.Scan(&id, &stored); err != nil {
+			return nil, err
+		}
+		key := findSrcKey(stored)
+		if _, exists := index.byKey[key]; !exists {
+			index.byKey[key] = id
+		}
+	}
+	return index, rows.Err()
+}
+
+// lookup returns the existing book id for the incoming entry's canonical
+// path spelling, or false when no row matches.
+func (ix *srcPathIndex) lookup(canonicalSrc string) (int64, bool) {
+	if id, ok := ix.byKey[canonicalSrc]; ok {
+		return id, true
+	}
+	return 0, false
+}
+
+// add records an inserted book so a later entry in the same batch (or a
+// later request reusing the index) matches the fresh row.
+func (ix *srcPathIndex) add(canonicalSrc string, id int64) {
+	if _, exists := ix.byKey[canonicalSrc]; !exists {
+		ix.byKey[canonicalSrc] = id
+	}
+}
+
+// remove drops a vanished row so a fresh insert is not shadowed by its
+// stale id.
+func (ix *srcPathIndex) remove(canonicalSrc string) {
+	delete(ix.byKey, canonicalSrc)
+}
+
+// resolveSymlinkedDir returns the cleaned path with every SYMLINKED
+// DIRECTORY component resolved: Clean first (so ".." components collapse
+// lexically), then the longest existing ancestor directory of the result
+// is EvalSymlinks'd and the remaining components are appended. Clean
+// collapses ".." BEFORE the symlinked components are seen, so a path whose
+// ".." crosses a symlinked directory ("real/other/../book.m4b") resolves to
+// a different file than the lexical spelling; resolving the directory
+// portion makes the two spellings agree on the canonical file. The
+// basename is NEVER resolved (a symlinked filename stays the entry's own
+// name). An unresolvable ancestor leaves the path unchanged.
+func resolveSymlinkedDir(clean string) string {
+	dir := filepath.Dir(clean)
+	if dir == "." || dir == clean {
+		// No directory component (or a root): nothing to resolve.
+		return clean
+	}
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil && resolved != dir {
+		return filepath.Join(resolved, filepath.Base(clean))
+	}
+	return clean
+}
+
+// findSrcKey is the canonical path spelling the dedupe keys and stores
+// under: filepath.Clean then the symlinked-directory resolution above.
+func findSrcKey(p string) string {
+	return resolveSymlinkedDir(filepath.Clean(p))
+}
+
+// sameSrcPath reports whether a stored src_path still names the incoming
+// entry's canonical path. An UpdateBook rewrite of the row's src_path
+// between the index load and the lookup makes the snapshot stale; this
+// revalidation keeps the dedupe from reusing the moved row for the entry's
+// path.
+func sameSrcPath(stored, canonicalSrc string) bool {
+	return findSrcKey(stored) == canonicalSrc
+}
+
+// bookStatusPending is the only status an existing row at the entry's
+// path is REUSED for: a completed or failed row keeps its history, and a
+// re-add of the same path starts a fresh pending row (finding R4).
+const bookStatusPending = "pending"
+
+// lookupSurvivingBook queries the books table for the LOWEST surviving row
+// whose src_path matches the entry's canonical path AND is still a pending
+// source (a completed/failed duplicate at the same path is history, not a
+// reuse — finding R4) and returns the row IT checked. The selection and
+// the returned row are ONE database snapshot: the cursor's own row values
+// (id, src_path, status) are the version checked AND the version returned
+// — no second query. A separate full-row re-read by getBook would race a
+// concurrent UpdateBook rewrite: it hand-backs a LATER row version whose
+// path is revalidated, while the checked version's status could have gone
+// completed/failed in between without a path change — the caller would
+// reuse the finished history row instead of finding another pending match
+// or inserting one (finding R15). The revalidation below re-checks the
+// row's path against the cursor's OWN selection (finding R11), so the
+// rewrite shape the hook simulates still skips the moved row. The DB is
+// the source of truth for surviving rows, so a duplicate row that outlives
+// the index mapping is still found. The caller consumes the survivor's ID
+// only; nothing else in the request needs the full row.
+func (h *Handler) lookupSurvivingBook(canonicalSrc string) (*models.Book, bool, error) {
+	if h.svc.SurvivorRewriteHook != nil {
+		// The hook simulates the WAL rewrite landing between the cursor's
+		// selection and the revalidation; it runs BEFORE the cursor opens
+		// (a shared-cache DB cannot write while a read cursor is open), so
+		// the cursor's read sees the REWRITTEN row — the version the
+		// fallback compares and returns.
+		h.svc.SurvivorRewriteHook(canonicalSrc)
+	}
+	rows, err := h.svc.DB.Query("SELECT id, src_path, status FROM books ORDER BY id")
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var stored, status string
+		if err := rows.Scan(&id, &stored, &status); err != nil {
+			return nil, false, err
+		}
+		if status != bookStatusPending || !sameSrcPath(stored, canonicalSrc) {
+			continue
+		}
+		// The RETURNED row IS the cursor's own checked row (finding R15):
+		// a worker that finished the book between the selection and this
+		// return never touched its path, and the pre-fix second query
+		// would have returned the COMPLETED row as a live survivor. The
+		// path was compared against the entry's canonical spelling ABOVE,
+		// so a rewrite landing before the cursor's read makes the moved
+		// row fail sameSrcPath and skip here (finding R11 — the
+		// pre-fix shape revalidated the row's path in a SECOND query).
+		return &models.Book{ID: id, SrcPath: stored, Status: status}, true, nil
+	}
+	return nil, false, rows.Err()
+}
+
 // scanBooks reads rows from a book query and returns a slice of books.
 func scanBooks(rows *sql.Rows) ([]models.Book, error) {
 	var books []models.Book
 	for rows.Next() {
 		var b models.Book
 		var asin, audiobookdbBookID, audiobookdbReleaseID sql.NullString
+		var upstreamOverride sql.NullInt64
 		err := rows.Scan(
 			&b.ID, &b.Title, &asin, &audiobookdbBookID, &audiobookdbReleaseID,
 			&b.Description, &b.ReleaseDate, &b.Series, &b.Publisher, &b.Language,
 			&b.RuntimeLengthMinutes, &b.FormatType, &b.SrcPath, &b.DestPath,
 			&b.Status, &b.StatusMessage, &b.CoverImageURL, &b.CreatedAt, &b.UpdatedAt,
+			&upstreamOverride,
 		)
 		if err != nil {
 			return nil, err
@@ -1322,6 +2137,10 @@ func scanBooks(rows *sql.Rows) ([]models.Book, error) {
 		b.ASIN = asin
 		b.AudiobookdbBookID = audiobookdbBookID
 		b.AudiobookdbReleaseID = audiobookdbReleaseID
+		if upstreamOverride.Valid {
+			value := upstreamOverride.Int64 != 0
+			b.UpstreamOverride = &value
+		}
 		books = append(books, b)
 	}
 	return books, rows.Err()

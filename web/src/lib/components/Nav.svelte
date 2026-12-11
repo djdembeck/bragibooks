@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { page } from '$app/state';
-	import { Logo } from '#lib/components/index.js';
+	import { Logo, ThemeMenu } from '#lib/components/index.js';
 
 	// One familiar topnav for every route. No polling, no count badges:
 	// batch counts live in the workspace that owns the data.
@@ -100,5 +100,7 @@
 		>
 			Settings
 		</a>
+
+		<ThemeMenu />
 	</div>
 </header>

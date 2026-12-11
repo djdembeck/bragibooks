@@ -567,6 +567,36 @@ func TestLoadSettingsFromDBIndexingEnabledGate(t *testing.T) {
 	}
 }
 
+// TestLoadSettingsFromDBOutputIndexingEnabledGate keeps the output index
+// preference independent from the input index and verifies its exact on-only
+// deployment pin.
+func TestLoadSettingsFromDBOutputIndexingEnabledGate(t *testing.T) {
+	tests := []struct {
+		name  string
+		env   string
+		saved int
+		want  bool
+	}{
+		{"stored-enabled", "", 1, true},
+		{"env-false-keeps-stored", "false", 1, true},
+		{"env-true-enables", "true", 0, true},
+		{"uppercase-is-not-pin", "TRUE", 0, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("DIRECTORIES_OUTPUT_INDEXING_ENABLED", tc.env)
+			dbh, cm := newStartupTestEnv(t)
+			if _, err := dbh.Exec("UPDATE settings SET output_indexing_enabled = ? WHERE id = 1", tc.saved); err != nil {
+				t.Fatal(err)
+			}
+			loadSettingsFromDB(dbh, cm)
+			if got := cm.Config().Directories.OutputIndexingEnabled; got != tc.want {
+				t.Fatalf("OutputIndexingEnabled = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestLoadSettingsFromDBMetadataFieldsNullKeepsDefault guards the corrupt-
 // row rule in loadSettingsFromDB: a stored `null` unmarshals to a nil
 // slice WITHOUT a JSON error, and taking its address would make it a
@@ -671,7 +701,7 @@ func TestStartupSettingsRowRewritesPreserveIndexingEnabled(t *testing.T) {
 	seed := func(t *testing.T, enabled int, digest string, marker int) *sql.DB {
 		t.Helper()
 		dbh, _ := newStartupTestEnv(t)
-		if _, err := dbh.Exec("UPDATE settings SET indexing_enabled = ? WHERE id = 1", 1); err != nil {
+		if _, err := dbh.Exec("UPDATE settings SET indexing_enabled = 1, output_indexing_enabled = 1 WHERE id = 1"); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := dbh.Exec("UPDATE settings SET api_enabled = ?, api_key_digest = ?, legacy_token_migrated = ? WHERE id = 1",
@@ -683,12 +713,15 @@ func TestStartupSettingsRowRewritesPreserveIndexingEnabled(t *testing.T) {
 
 	assertEnabled := func(t *testing.T, dbh *sql.DB) {
 		t.Helper()
-		var enabled int
-		if err := dbh.QueryRow("SELECT indexing_enabled FROM settings WHERE id = 1").Scan(&enabled); err != nil {
+		var enabled, outputEnabled int
+		if err := dbh.QueryRow("SELECT indexing_enabled, output_indexing_enabled FROM settings WHERE id = 1").Scan(&enabled, &outputEnabled); err != nil {
 			t.Fatal(err)
 		}
 		if enabled != 1 {
 			t.Fatalf("indexing_enabled = %d after startup rewrite, want 1 (whole-row rewrite reset the opt-in)", enabled)
+		}
+		if outputEnabled != 1 {
+			t.Fatalf("output_indexing_enabled = %d after startup rewrite, want 1 (whole-row rewrite reset the opt-in)", outputEnabled)
 		}
 	}
 
@@ -734,6 +767,56 @@ func TestStartupSettingsRowRewritesPreserveIndexingEnabled(t *testing.T) {
 			t.Fatalf("no-op path migrated=%v err=%v", migrated, err)
 		}
 		assertEnabled(t, dbh)
+	})
+
+	t.Run("fresh-seed-rewrite-preserves-metadata-prefs", func(t *testing.T) {
+		t.Setenv("BRAGIBOOKS_ADMIN_TOKEN", legacy)
+		dbh, _ := newStartupTestEnv(t)
+		if _, err := dbh.Exec("UPDATE settings SET metadata_upstream_only = ?, metadata_extra_atoms = ?, api_enabled = 0, api_key_digest = '', legacy_token_migrated = 0 WHERE id = 1",
+			"false", "clear"); err != nil {
+			t.Fatal(err)
+		}
+
+		migrated, _, err := migrateLegacyAdminToken(dbh)
+		if err != nil {
+			t.Fatalf("fresh seed returned an error: %v", err)
+		}
+		if !migrated {
+			t.Fatal("fresh seed did not migrate — the rewrite path was not exercised")
+		}
+		var upstream, extra string
+		if err := dbh.QueryRow("SELECT metadata_upstream_only, metadata_extra_atoms FROM settings WHERE id = 1").Scan(&upstream, &extra); err != nil {
+			t.Fatal(err)
+		}
+		if upstream != "false" || extra != "clear" {
+			t.Fatalf("metadata prefs after fresh-seed rewrite = (%q, %q), want (\"false\", \"clear\") — the row rewrite reset them", upstream, extra)
+		}
+	})
+
+	t.Run("observation-marker-consumption-preserves-metadata-prefs", func(t *testing.T) {
+		t.Setenv("BRAGIBOOKS_ADMIN_TOKEN", legacy)
+		// A populated row (api state present, marker unconsumed): the
+		// observation consumes the marker, rewriting the whole row.
+		dbh, _ := newStartupTestEnv(t)
+		if _, err := dbh.Exec("UPDATE settings SET metadata_upstream_only = ?, metadata_extra_atoms = ?, api_enabled = 1, api_key_digest = ?, legacy_token_migrated = 0 WHERE id = 1",
+			"true", "clear", sha256hex("preexistingkey")); err != nil {
+			t.Fatal(err)
+		}
+
+		migrated, _, err := migrateLegacyAdminToken(dbh)
+		if err != nil {
+			t.Fatalf("observation returned an error: %v", err)
+		}
+		if migrated {
+			t.Fatal("observation seeded the token — wrong path")
+		}
+		var upstream, extra string
+		if err := dbh.QueryRow("SELECT metadata_upstream_only, metadata_extra_atoms FROM settings WHERE id = 1").Scan(&upstream, &extra); err != nil {
+			t.Fatal(err)
+		}
+		if upstream != "true" || extra != "clear" {
+			t.Fatalf("metadata prefs after observation rewrite = (%q, %q), want (\"true\", \"clear\") — the row rewrite reset them", upstream, extra)
+		}
 	})
 }
 
@@ -803,5 +886,91 @@ func TestLoadSettingsFromFileModeYAMLOverride(t *testing.T) {
 	loadSettingsFromDB(dbh, cm)
 	if got := cm.Config().Processing.FileMode; got != "symlink" {
 		t.Fatalf("FileMode = %q, want the YAML key's 'symlink'", got)
+	}
+}
+
+func TestLoadAudiobookDBKeyPrecedenceAfterPinnedWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name, yamlContent, dbKey, want string
+	}{
+		{name: "preserved YAML key", yamlContent: "api_key:\n  api_key: yaml-saved-key\n", dbKey: "db-saved-key", want: "yaml-saved-key"},
+		{name: "preserved DB key without YAML key", yamlContent: "processing:\n  num_cpus: 1\n", dbKey: "db-saved-key", want: "db-saved-key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("API_KEY_API_KEY", "")
+			t.Setenv("AUDIOBOOKDB_API_KEY", "")
+			dbh, cm := newStartupTestEnv(t)
+			yamlPath := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(yamlPath, []byte(tc.yamlContent), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := cm.LoadFrom(yamlPath); err != nil {
+				t.Fatalf("load YAML: %v", err)
+			}
+			if _, err := dbh.Exec("UPDATE settings SET audiobookdb_api_key = ? WHERE id = 1", tc.dbKey); err != nil {
+				t.Fatal(err)
+			}
+			loadSettingsFromDB(dbh, cm)
+			if got := cm.Config().APIKey.APIKey; got != tc.want {
+				t.Fatalf("startup API key = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestLoadAudiobookDBKeyEnvPrecedence pins the startup precedence for the
+// deployment key pin across both env names: the preferred
+// AUDIOBOOKDB_API_KEY wins when both are set, the legacy API_KEY_API_KEY
+// stands alone, and ANY pin suppresses the DB row (the gate reads
+// APIKeyEnvManaged, so the legacy name pins too).
+func TestLoadAudiobookDBKeyEnvPrecedence(t *testing.T) {
+	for _, tc := range []struct {
+		name, newEnv, legacyEnv, want string
+	}{
+		{"new-only", "new-env-key", "", "new-env-key"},
+		{"legacy-only", "", "legacy-env-key", "legacy-env-key"},
+		{"both-set-new-wins", "new-env-key", "legacy-env-key", "new-env-key"},
+		{"new-empty-falls-back-to-legacy", "", "legacy-env-key", "legacy-env-key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AUDIOBOOKDB_API_KEY", tc.newEnv)
+			t.Setenv("API_KEY_API_KEY", tc.legacyEnv)
+			dbh, cm := newStartupTestEnv(t)
+			if _, err := dbh.Exec("UPDATE settings SET audiobookdb_api_key = ? WHERE id = 1", "db-saved-key"); err != nil {
+				t.Fatal(err)
+			}
+			loadSettingsFromDB(dbh, cm)
+			if got := cm.Config().APIKey.APIKey; got != tc.want {
+				t.Fatalf("startup API key = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestLoadAudiobookDBKeyDBRecoveryOnRestart pins the pin-less restart
+// recovery: a key saved to the settings row (the durable store) is
+// restored into the live config at the next startup when no deployment pin
+// stands above it and the YAML file does not manage the key — a lost
+// recovery would kill a user-saved key on every restart.
+func TestLoadAudiobookDBKeyDBRecoveryOnRestart(t *testing.T) {
+	t.Setenv("API_KEY_API_KEY", "")
+	t.Setenv("AUDIOBOOKDB_API_KEY", "")
+	dbh, cm := newStartupTestEnv(t)
+	// The user-saved key in the durable store.
+	if _, err := dbh.Exec("UPDATE settings SET audiobookdb_api_key = ? WHERE id = 1", "user-saved-key"); err != nil {
+		t.Fatal(err)
+	}
+	// A config file that does NOT manage the key: its other settings must
+	// not shadow the saved key.
+	yamlPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(yamlPath, []byte("processing:\n  num_cpus: 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cm.LoadFrom(yamlPath); err != nil {
+		t.Fatalf("load YAML: %v", err)
+	}
+	loadSettingsFromDB(dbh, cm)
+	if got := cm.Config().APIKey.APIKey; got != "user-saved-key" {
+		t.Fatalf("restart recovery API key = %q, want user-saved-key", got)
 	}
 }

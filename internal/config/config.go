@@ -69,6 +69,9 @@ type DirectoriesConfig struct {
 	// source evidence served by the Import page). Default off; the DB
 	// settings row is the runtime preference, env/YAML pin the deployment.
 	IndexingEnabled bool `mapstructure:"indexing_enabled" yaml:"indexing_enabled" json:"indexing_enabled"`
+	// OutputIndexingEnabled independently opts into indexing finished media
+	// for Queue's existing-output review. Default off.
+	OutputIndexingEnabled bool `mapstructure:"output_indexing_enabled" yaml:"output_indexing_enabled" json:"output_indexing_enabled"`
 }
 
 // ProcessingConfig holds audiobook processing configuration.
@@ -93,6 +96,18 @@ type ProcessingConfig struct {
 	// "preserve" (no chapter mutation; the engine enforces the single
 	// natively-copyable input requirement with a diagnosed error).
 	MetadataChapters string `mapstructure:"metadata_chapters" yaml:"metadata_chapters" json:"metadata_chapters"`
+	// MetadataUpstreamOnly makes the matched AudiobookDB metadata
+	// authoritative: the finished file carries the upstream metadata and
+	// any embedded tag the upstream record does not carry is removed.
+	// Nil is the documented default (ON); a present false is OFF; a
+	// present true is ON. When ON, the per-field selection (MetadataFields)
+	// is inactive.
+	MetadataUpstreamOnly *bool `mapstructure:"metadata_upstream_only" yaml:"metadata_upstream_only" json:"metadata_upstream_only"`
+	// MetadataExtraAtoms is the engine's non-core atom policy: "" or
+	// "preserve" (the default; every mp4ameta-named atom the engine does
+	// not own is untouched) or "clear" (remove them all, keeping the
+	// freeform processing stamps).
+	MetadataExtraAtoms string `mapstructure:"metadata_extra_atoms" yaml:"metadata_extra_atoms" json:"metadata_extra_atoms"`
 	// FileMode is the output file mode (#523): how the finished .m4b
 	// relates to the source file. "copy" (default) — fresh file, source
 	// kept; "move" — source consumed, no duplicate data; "hardlink" —
@@ -101,6 +116,12 @@ type ProcessingConfig struct {
 	// (one .m4a/.m4b input); multi-input and transcoding runs fall back
 	// to copy.
 	FileMode string `mapstructure:"file_mode" yaml:"file_mode" json:"file_mode"`
+	// CoverResolution is the resolution of the catalog cover embedded
+	// into the output. "original" (default) embeds the full-resolution
+	// AudiobookDB original (sourceUrl); "detail"/"large"/"medium"/"small"
+	// embed the matching AudiobookDB derivative (1200/768/384/192px).
+	// The empty value is the documented default ("original").
+	CoverResolution string `mapstructure:"cover_resolution" yaml:"cover_resolution" json:"cover_resolution"`
 }
 
 // ConfigManager manages thread-safe config updates and persistence.
@@ -239,22 +260,22 @@ func loadWith(explicitPath string) (Config, string, error) {
 		}
 	}
 
-	// DIRECTORIES_INDEXING_ENABLED is on-only and exact: a non-exact
-	// value ("false", "TRUE", "1", "on", ...) must never override the
-	// YAML/default preference, and an unparseable value ("on", "yes")
-	// would also fail the whole decode. Unset it for Unmarshal so
-	// Viper's env layering cannot layer it over file/default; the exact
-	// "true" pin is re-asserted by applyEnvPriority after the load.
-	var indexingEnvRestore func()
-	if env := os.Getenv("DIRECTORIES_INDEXING_ENABLED"); env != "" && env != "true" {
-		_ = os.Unsetenv("DIRECTORIES_INDEXING_ENABLED")
-		indexingEnvRestore = func() { _ = os.Setenv("DIRECTORIES_INDEXING_ENABLED", env) }
+	// Both directory indexes are on-only and exact: a non-exact value
+	// must not override the YAML/default preference, and an unparseable
+	// value would fail the whole decode. Re-assert exact true after load.
+	var indexingEnvRestore []func()
+	for _, envKey := range []string{"DIRECTORIES_INDEXING_ENABLED", "DIRECTORIES_OUTPUT_INDEXING_ENABLED"} {
+		if env := os.Getenv(envKey); env != "" && env != "true" {
+			_ = os.Unsetenv(envKey)
+			key, value := envKey, env
+			indexingEnvRestore = append(indexingEnvRestore, func() { _ = os.Setenv(key, value) })
+		}
 	}
 
 	var cfg Config
 	unmarshalErr := v.Unmarshal(&cfg)
-	if indexingEnvRestore != nil {
-		indexingEnvRestore()
+	for _, restore := range indexingEnvRestore {
+		restore()
 	}
 	if unmarshalErr != nil {
 		setLoadError(fmt.Errorf("failed to unmarshal config: %w", unmarshalErr))
@@ -366,6 +387,28 @@ func (cm *ConfigManager) Store(cfg *Config) {
 	cm.cfg.Store(cfg)
 }
 
+// audiobookdbKeyEnv returns the effective deployment pin for the AudiobookDB
+// API key: AUDIOBOOKDB_API_KEY (preferred) wins when set to a non-empty
+// value, and the legacy API_KEY_API_KEY is the fallback. An empty string
+// means no pin. This is the single source for the pin's presence and
+// value: the load overlays (hasEnv, applyEnvPriority), APIKeyEnvManaged,
+// and the DB hydration gate in cmd/bragibooks/main.go all derive from it.
+func audiobookdbKeyEnv() string {
+	if v := os.Getenv("AUDIOBOOKDB_API_KEY"); v != "" {
+		return v
+	}
+	return os.Getenv("API_KEY_API_KEY")
+}
+
+// APIKeyEnvManaged reports whether the AudiobookDB API key is
+// deployment-managed by environment: AUDIOBOOKDB_API_KEY (preferred) or,
+// when it is empty, the legacy API_KEY_API_KEY — a non-empty value,
+// literal whitespace included, counts as a pin. When true, the key is
+// deployment-managed and settings saves cannot replace it.
+func (cm *ConfigManager) APIKeyEnvManaged() bool {
+	return audiobookdbKeyEnv() != ""
+}
+
 // APIEndpointEnvManaged reports whether the SERVER_API_ENDPOINT_ENABLED
 // env var is set (to any non-empty value). When true the enabled flag is
 // deployment-managed: the UI enable/disable endpoints must refuse and the
@@ -381,9 +424,11 @@ func (cm *ConfigManager) APIEndpointEnvManaged() bool {
 // save ignores the pinned keys, and ReassertMetadataPins keeps the pinned
 // values authoritative in the live config until the operator removes the
 // pin. Mirrors APIEndpointEnvManaged.
-func (cm *ConfigManager) MetadataEnvManaged() (fields, chapters bool) {
+func (cm *ConfigManager) MetadataEnvManaged() (fields, chapters, upstreamOnly, extraAtoms bool) {
 	fields = os.Getenv("PROCESSING_METADATA_FIELDS") != ""
 	chapters = os.Getenv("PROCESSING_METADATA_CHAPTERS") != ""
+	upstreamOnly = os.Getenv("PROCESSING_METADATA_UPSTREAM_ONLY") != ""
+	extraAtoms = os.Getenv("PROCESSING_METADATA_EXTRA_ATOMS") != ""
 	return
 }
 
@@ -396,6 +441,43 @@ func (cm *ConfigManager) FileModeEnvManaged() bool {
 func ReassertFileModePin(cfg *Config) {
 	if v := os.Getenv("PROCESSING_FILE_MODE"); v != "" {
 		cfg.Processing.FileMode = strings.TrimSpace(v)
+	}
+}
+
+// CoverResolutionEnvManaged reports whether PROCESSING_COVER_RESOLUTION sets
+// the live cover resolution.
+func (cm *ConfigManager) CoverResolutionEnvManaged() bool {
+	return os.Getenv("PROCESSING_COVER_RESOLUTION") != ""
+}
+
+// OutputIndexingEnvManaged reports whether the exact
+// DIRECTORIES_OUTPUT_INDEXING_ENABLED=true deployment pin force-enables the
+// output index. Matching the load-time on-only contract (applyEnvPriority),
+// ONLY the exact value "true" pins; any other value is not a pin. The
+// settings-save pin freeze uses this to keep the pin out of the durable row
+// (F1): an unrelated save must not copy the live re-asserted true into the
+// saved settings, or the pin leaks into the saved settings once the operator
+// removes it.
+func (cm *ConfigManager) OutputIndexingEnvManaged() bool {
+	return os.Getenv("DIRECTORIES_OUTPUT_INDEXING_ENABLED") == "true"
+}
+
+// ReassertCoverResolutionPin keeps PROCESSING_COVER_RESOLUTION active after a
+// settings save, mirroring ReassertFileModePin.
+func ReassertCoverResolutionPin(cfg *Config) {
+	if v := os.Getenv("PROCESSING_COVER_RESOLUTION"); v != "" {
+		cfg.Processing.CoverResolution = strings.TrimSpace(v)
+	}
+}
+
+// ReassertOutputIndexingPin keeps the DIRECTORIES_OUTPUT_INDEXING_ENABLED=true
+// deployment pin active after a settings save, mirroring the load-time
+// on-only re-assertion in applyEnvPriority: a settings save stores a freshly
+// merged config that would otherwise drop the pin from the live state (C19).
+// Only the exact "true" value pins; any other value is not a pin.
+func ReassertOutputIndexingPin(cfg *Config) {
+	if os.Getenv("DIRECTORIES_OUTPUT_INDEXING_ENABLED") == "true" {
+		cfg.Directories.OutputIndexingEnabled = true
 	}
 }
 
@@ -413,6 +495,13 @@ func ReassertMetadataPins(cfg *Config) {
 	}
 	if v := os.Getenv("PROCESSING_METADATA_CHAPTERS"); v != "" {
 		cfg.Processing.MetadataChapters = strings.TrimSpace(v)
+	}
+	if v := os.Getenv("PROCESSING_METADATA_UPSTREAM_ONLY"); v != "" {
+		b := strings.TrimSpace(v) == "true"
+		cfg.Processing.MetadataUpstreamOnly = &b
+	}
+	if v := os.Getenv("PROCESSING_METADATA_EXTRA_ATOMS"); v != "" {
+		cfg.Processing.MetadataExtraAtoms = strings.TrimSpace(v)
 	}
 }
 
@@ -460,6 +549,73 @@ func (cm *ConfigManager) StoredMetadataSelection() (fields *[]string, chapters s
 	return
 }
 
+// StoredMetadataUpstreamExtra reads the durable config file's
+// metadata_upstream_only and metadata_extra_atoms values (the same store
+// the Settings save persists through). A nil pointer / empty string means
+// "the file says nothing about the key" (the settings row is the durable
+// value); a present value is authoritative over a stale row. upstreamOK /
+// extraOK report that the file's value is valid (ABSENT counts as OK: an
+// absent key is the documented default, not an unreadable value); a
+// present malformed value leaves the value at its default AND its OK flag
+// false, so a caller that freezes a pinned key can preserve the durable
+// row's current value instead of writing a silently converted one.
+func (cm *ConfigManager) StoredMetadataUpstreamExtra() (upstream *bool, extra string, extraPresent bool, upstreamOK, extraOK bool) {
+	upstream = nil
+	extra = ""
+	extraPresent = false
+	upstreamOK = true
+	extraOK = true
+	path := cm.configPath
+	if path == "" {
+		return
+	}
+	m := parseYAMLMap(mustReadFile(path))
+	if m == nil {
+		return
+	}
+	if proc, ok := m["processing"].(map[string]any); ok {
+		if v, present := proc["metadata_upstream_only"]; present {
+			switch b := v.(type) {
+			case bool:
+				upstream = &b
+			case string:
+				switch strings.TrimSpace(b) {
+				case "true":
+					t := true
+					upstream = &t
+				case "false":
+					f := false
+					upstream = &f
+				default:
+					upstreamOK = false
+				}
+			default:
+				upstreamOK = false
+			}
+		}
+		if v, present := proc["metadata_extra_atoms"]; present {
+			extraPresent = true
+			if s, ok := v.(string); ok {
+				// Recognize only the supported policies: an explicit ""
+				// is the documented preserve default, and a typo must not
+				// overwrite a valid row (it leaves extraOK false so the
+				// caller freezes the durable value instead).
+				switch strings.TrimSpace(s) {
+				case "", "preserve":
+					extra = strings.TrimSpace(s)
+				case "clear":
+					extra = "clear"
+				default:
+					extraOK = false
+				}
+			} else {
+				extraOK = false
+			}
+		}
+	}
+	return
+}
+
 // StoredMetadataKeyPresent reports whether the durable config file
 // carries a value for each metadata key at all (a present MALFORMED
 // value is "present": the typed loader discarded it, so the file has
@@ -468,19 +624,21 @@ func (cm *ConfigManager) StoredMetadataSelection() (fields *[]string, chapters s
 // (no fields key: the settings row is the durable selection) from "the
 // file actively manages the selection" (fields key present: its value,
 // default included, is authoritative over a stale row).
-func (cm *ConfigManager) StoredMetadataKeyPresent() (fields, chapters bool) {
+func (cm *ConfigManager) StoredMetadataKeyPresent() (fields, chapters, upstreamOnly, extraAtoms bool) {
 	path := cm.configPath
 	if path == "" {
-		return false, false
+		return false, false, false, false
 	}
 	m := parseYAMLMap(mustReadFile(path))
 	if m == nil {
-		return false, false
+		return false, false, false, false
 	}
 	proc, _ := m["processing"].(map[string]any)
 	_, f := proc["metadata_fields"]
 	_, c := proc["metadata_chapters"]
-	return f, c
+	_, u := proc["metadata_upstream_only"]
+	_, e := proc["metadata_extra_atoms"]
+	return f, c, u, e
 }
 
 // mustReadFile reads a file's raw bytes; missing files return nil. It is
@@ -695,6 +853,9 @@ func hasEnv(key string) bool {
 	if key == "processing.region" {
 		return os.Getenv("REGION") != "" || os.Getenv("PROCESSING_REGION") != ""
 	}
+	if key == "api_key.api_key" {
+		return audiobookdbKeyEnv() != ""
+	}
 	return os.Getenv(strings.ReplaceAll(strings.ToUpper(key), ".", "_")) != ""
 }
 
@@ -765,10 +926,16 @@ func applyEnvPriority(cfg *Config) {
 	if os.Getenv("DIRECTORIES_INDEXING_ENABLED") == "true" {
 		cfg.Directories.IndexingEnabled = true
 	}
+	if os.Getenv("DIRECTORIES_OUTPUT_INDEXING_ENABLED") == "true" {
+		cfg.Directories.OutputIndexingEnabled = true
+	}
 	if v := envVal("m4b_merge.binary"); v != "" {
 		cfg.M4bMerge.Binary = v
 	}
-	if v := envVal("api_key.api_key"); v != "" {
+	// The AudiobookDB key pin resolves through audiobookdbKeyEnv (preferred
+	// var first, legacy fallback) so this overlay and the YAML override
+	// guard above it apply the same effective value.
+	if v := audiobookdbKeyEnv(); v != "" {
 		cfg.APIKey.APIKey = v
 	}
 	if v := envVal("api_key.base_url"); v != "" {
@@ -786,8 +953,18 @@ func applyEnvPriority(cfg *Config) {
 	if v := envVal("processing.metadata_chapters"); v != "" {
 		cfg.Processing.MetadataChapters = strings.TrimSpace(v)
 	}
+	if v := envVal("processing.metadata_upstream_only"); v != "" {
+		b := strings.TrimSpace(v) == "true"
+		cfg.Processing.MetadataUpstreamOnly = &b
+	}
+	if v := envVal("processing.metadata_extra_atoms"); v != "" {
+		cfg.Processing.MetadataExtraAtoms = strings.TrimSpace(v)
+	}
 	if v := envVal("processing.file_mode"); v != "" {
 		cfg.Processing.FileMode = strings.TrimSpace(v)
+	}
+	if v := envVal("processing.cover_resolution"); v != "" {
+		cfg.Processing.CoverResolution = strings.TrimSpace(v)
 	}
 }
 
@@ -834,12 +1011,13 @@ func isEmptyListValue(v any) bool {
 // config is never silently frozen by a settings save).
 func overrideKey(target, yamlOnly *Config, key string) {
 	if key == "directories.indexing_enabled" {
-		// On-only contract: the YAML value always stands — a non-exact
-		// env value must not pin the flag (loadWith reset the env layer
-		// over the default, so restoring the YAML preference here keeps
-		// it). The exact "true" pin is re-asserted by applyEnvPriority
-		// after this pass.
+		// On-only contract: the YAML value always stands; the exact "true"
+		// pin is re-asserted by applyEnvPriority after this pass.
 		target.Directories.IndexingEnabled = yamlOnly.Directories.IndexingEnabled
+		return
+	}
+	if key == "directories.output_indexing_enabled" {
+		target.Directories.OutputIndexingEnabled = yamlOnly.Directories.OutputIndexingEnabled
 		return
 	}
 	if hasEnv(key) {
@@ -862,7 +1040,8 @@ func overrideKey(target, yamlOnly *Config, key string) {
 	case "m4b_merge.binary":
 		target.M4bMerge.Binary = yamlOnly.M4bMerge.Binary
 	// APIKey — the API key persists to the YAML file via settings saves,
-	// so it is honored here (env BRAGI_API_KEY_API_KEY keeps priority).
+	// so it is honored here (the deployment pin, resolved by
+	// audiobookdbKeyEnv, keeps priority via hasEnv).
 	case "api_key.api_key":
 		target.APIKey.APIKey = yamlOnly.APIKey.APIKey
 	case "api_key.base_url":
@@ -889,8 +1068,14 @@ func overrideKey(target, yamlOnly *Config, key string) {
 		target.Processing.MetadataFields = yamlOnly.Processing.MetadataFields
 	case "processing.metadata_chapters":
 		target.Processing.MetadataChapters = yamlOnly.Processing.MetadataChapters
+	case "processing.metadata_upstream_only":
+		target.Processing.MetadataUpstreamOnly = yamlOnly.Processing.MetadataUpstreamOnly
+	case "processing.metadata_extra_atoms":
+		target.Processing.MetadataExtraAtoms = yamlOnly.Processing.MetadataExtraAtoms
 	case "processing.file_mode":
 		target.Processing.FileMode = yamlOnly.Processing.FileMode
+	case "processing.cover_resolution":
+		target.Processing.CoverResolution = yamlOnly.Processing.CoverResolution
 	}
 }
 
@@ -920,6 +1105,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("directories.output_dir", "")
 	v.SetDefault("directories.completed_dir", "")
 	v.SetDefault("directories.indexing_enabled", false)
+	v.SetDefault("directories.output_indexing_enabled", false)
 	v.SetDefault("processing.num_cpus", 1)
 	v.SetDefault("processing.path_format", "{author}/{title}")
 	v.SetDefault("processing.region", "us")
@@ -950,6 +1136,7 @@ func setDefaultsOnConfig(cfg *Config) {
 	cfg.Directories.OutputDir = ""
 	cfg.Directories.CompletedDir = ""
 	cfg.Directories.IndexingEnabled = false
+	cfg.Directories.OutputIndexingEnabled = false
 	cfg.Processing.NumCPUs = 1
 	cfg.Processing.PathFormat = "{author}/{title}"
 	cfg.Processing.Region = "us"

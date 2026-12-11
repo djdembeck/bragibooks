@@ -44,7 +44,7 @@ export function currentEvidence(
 	report: MatchEvidenceReport | undefined,
 	selection: EvidenceSelection
 ): MatchEvidenceReport | undefined {
-	if (!report || !selection.ready || !selection.bookId) return undefined;
+	if (!report || !selection.ready || !selection.bookId || !report.selection) return undefined;
 	return report.selection.bookId === selection.bookId &&
 		report.selection.releaseId === selection.releaseId &&
 		selection.loadedBookId === selection.bookId &&
@@ -82,15 +82,20 @@ export function evidenceBadge(
 	label: string;
 	kind: 'neutral' | 'verified' | 'conflict';
 	identityScope?: 'book' | 'edition';
+	/** The selection's origin, kept as its OWN axis: a conflict or a verified
+	 *  identity never replaces HOW the record was proposed. */
+	origin: string;
 } {
+	const origin = manual ? 'Chosen manually' : asin ? 'Selected by source ASIN' : 'Title suggestion';
 	const fallback = {
-		label: manual ? 'Chosen manually' : asin ? 'Selected by source ASIN' : 'Title suggestion',
-		kind: 'neutral' as const
+		label: origin,
+		kind: 'neutral' as const,
+		origin
 	};
 	if (!report || report.sourceRead.status === 'not_read' || report.sourceRead.status === 'failed') return fallback;
 	if (report.identifiers.some((id) => id.state === 'conflict') ||
 		Object.entries(report.comparisons).some(([field, comparison]) => comparisonMark(comparison, field as EvidenceField) === 'different')) {
-		return { label: 'Conflicting evidence', kind: 'conflict' };
+		return { label: 'Conflicting evidence', kind: 'conflict', origin };
 	}
 	const allResolved = report.identifiers.every((id) => id.state === 'verified');
 	const verified = report.identifiers.filter((id) => id.state === 'verified' && id.identifier?.trim() &&
@@ -101,10 +106,10 @@ export function evidenceBadge(
 	const asinAttribution = asin && !manual ? 'Selected by source ASIN' : undefined;
 	if (report.sourceRead.status === 'read' && allResolved && report.origin === 'edition_id' && report.selection.releaseId &&
 		verified.some((id) => id.scope === 'edition' && id.releaseId === report.selection.releaseId)) {
-		return { label: asinAttribution ?? 'Exact edition ID', kind: 'verified', identityScope: 'edition' };
+		return { label: asinAttribution ?? 'Exact edition ID', kind: 'verified', identityScope: 'edition', origin };
 	}
 	if (allResolved && report.origin === 'book_id' && verified.some((id) => id.scope === 'book')) {
-		return { label: asinAttribution ?? 'Exact book ID · edition unverified', kind: 'neutral', identityScope: 'book' };
+		return { label: asinAttribution ?? 'Exact book ID · edition unverified', kind: 'neutral', identityScope: 'book', origin };
 	}
 	return fallback;
 }

@@ -442,6 +442,232 @@ func TestListBooksPendingIncludesSourceASIN(t *testing.T) {
 	}
 }
 
+// TestDeriveSourceAuthors pins the projection: a complete pass with a
+// present credit field splits its multi-credit tag into ordered distinct
+// normalized names; an incomplete pass, a missing field, or a truncated
+// credit list carries no claim and returns nil.
+func TestDeriveSourceAuthors(t *testing.T) {
+	authorSnap := func(values []string, status string, truncated bool) *audio.SourceMetadata {
+		snap := asinSnap([]string{"B123456789"}, audio.StatusPresent, audio.SourceEmbedded)
+		snap.Fields[audio.FieldAuthor] = audio.SourceField{
+			Values: values, Source: audio.SourceEmbedded, Status: status, Truncated: truncated,
+		}
+		return snap
+	}
+
+	got := deriveSourceAuthors(authorSnap([]string{"Jim Swanson, Raya Kane"}, audio.StatusPresent, false))
+	want := []string{"jim swanson", "raya kane"}
+	if len(got) != len(want) {
+		t.Fatalf("authors = %v; want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("authors[%d] = %q; want %q", i, got[i], want[i])
+		}
+	}
+
+	// A single credit stays a single value.
+	if got := deriveSourceAuthors(authorSnap([]string{"Sole Author"}, audio.StatusPresent, false)); len(got) != 1 || got[0] != "sole author" {
+		t.Errorf("single author = %v; want [sole author]", got)
+	}
+	// An incomplete pass cannot claim the field at all.
+	incomplete := authorSnap([]string{"Someone"}, audio.StatusPresent, false)
+	incomplete.Degraded = true
+	if got := deriveSourceAuthors(incomplete); got != nil {
+		t.Errorf("incomplete pass authors = %v; want nil", got)
+	}
+	// A truncated credit list is not complete evidence.
+	if got := deriveSourceAuthors(authorSnap([]string{"Someone"}, audio.StatusPresent, true)); got != nil {
+		t.Errorf("truncated authors = %v; want nil", got)
+	}
+	// A missing author field carries no claim.
+	noAuthor := authorSnap(nil, audio.StatusMissing, false)
+	delete(noAuthor.Fields, audio.FieldAuthor)
+	if got := deriveSourceAuthors(noAuthor); got != nil {
+		t.Errorf("missing-field authors = %v; want nil", got)
+	}
+}
+
+// TestListBooksPendingIncludesSourceAuthors pins the wire projection: a
+// pending book's source_authors carries the split, distinct credit names.
+func TestListBooksPendingIncludesSourceAuthors(t *testing.T) {
+	h := newTestHandler(t)
+	snap := asinSnap([]string{"B123456789"}, audio.StatusPresent, audio.SourceEmbedded)
+	snap.Fields[audio.FieldAuthor] = audio.SourceField{
+		Values: []string{"Jim Swanson, Raya Kane"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent,
+	}
+	seedBookWithASINMetadata(t, h, 1, "pending", "", snap)
+
+	w := httptest.NewRecorder()
+	h.ListBooks(w, httptest.NewRequest("GET", "/api/books?status=pending", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("list status = %d; want 200 — body: %s", w.Code, w.Body.String())
+	}
+	var resp ListBooksResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Books) != 1 {
+		t.Fatalf("books = %d; want 1", len(resp.Books))
+	}
+	got := resp.Books[0].SourceAuthors
+	want := []string{"jim swanson", "raya kane"}
+	if len(got) != len(want) {
+		t.Fatalf("source_authors = %v; want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("source_authors[%d] = %q; want %q", i, got[i], want[i])
+		}
+	}
+}
+
+// querySnap builds a complete single-file snapshot carrying the title,
+// author, and narrator fields at the given values/status. An empty value
+// slice with a present status models a present-but-empty field.
+func querySnap(title, author, narrator audio.SourceField) *audio.SourceMetadata {
+	snap := asinSnap(nil, audio.StatusMissing, audio.SourceEmbedded)
+	snap.Fields[audio.FieldTitle] = title
+	snap.Fields[audio.FieldAuthor] = author
+	snap.Fields[audio.FieldNarrator] = narrator
+	return snap
+}
+
+// TestDeriveCatalogSearchQuery pins the composition: the embedded title,
+// author, and narrator join in that order, one value per part, deduped
+// case-insensitively, with a credit that equals the title skipped, and the
+// filename-derived title standing in when the source carries no title.
+func TestDeriveCatalogSearchQuery(t *testing.T) {
+	present := func(values ...string) audio.SourceField {
+		return audio.SourceField{Values: values, Source: audio.SourceEmbedded, Status: audio.StatusPresent}
+	}
+	missing := func(values ...string) audio.SourceField {
+		return audio.SourceField{Values: values, Source: audio.SourceEmbedded, Status: audio.StatusMissing}
+	}
+	empty := audio.SourceField{Values: []string{}, Source: audio.SourceEmbedded, Status: audio.StatusPresent}
+
+	t.Run("title only", func(t *testing.T) {
+		snap := querySnap(present("Winter's Lament"), missing(), missing())
+		if got := deriveCatalogSearchQuery(snap, "Book 7"); got != "Winter's Lament" {
+			t.Errorf("query = %q; want %q", got, "Winter's Lament")
+		}
+	})
+
+	t.Run("title plus author", func(t *testing.T) {
+		snap := querySnap(present("Winter's Lament"), present("Jane Doe"), missing())
+		if got := deriveCatalogSearchQuery(snap, "Book 7"); got != "Winter's Lament Jane Doe" {
+			t.Errorf("query = %q; want %q", got, "Winter's Lament Jane Doe")
+		}
+	})
+
+	t.Run("title plus author and narrator", func(t *testing.T) {
+		snap := querySnap(present("Winter's Lament"), present("Jane Doe"), present("John Smith"))
+		if got := deriveCatalogSearchQuery(snap, "Book 7"); got != "Winter's Lament Jane Doe John Smith" {
+			t.Errorf("query = %q; want %q", got, "Winter's Lament Jane Doe John Smith")
+		}
+	})
+
+	t.Run("missing title falls back to the filename title", func(t *testing.T) {
+		snap := querySnap(missing("Winter's Lament"), present("Jane Doe"), missing())
+		if got := deriveCatalogSearchQuery(snap, "Book 7"); got != "Book 7 Jane Doe" {
+			t.Errorf("query = %q; want %q", got, "Book 7 Jane Doe")
+		}
+	})
+
+	t.Run("present-but-empty title falls back to the filename title", func(t *testing.T) {
+		snap := querySnap(empty, present("Jane Doe"), missing())
+		if got := deriveCatalogSearchQuery(snap, "Book 7"); got != "Book 7 Jane Doe" {
+			t.Errorf("query = %q; want %q", got, "Book 7 Jane Doe")
+		}
+	})
+
+	t.Run("missing status or empty values are ignored", func(t *testing.T) {
+		// A present-but-empty author carries no claim.
+		snap := querySnap(present("Winter's Lament"), empty, missing())
+		if got := deriveCatalogSearchQuery(snap, "Book 7"); got != "Winter's Lament" {
+			t.Errorf("query = %q; want %q", got, "Winter's Lament")
+		}
+		// A missing author field carries no claim.
+		snap = querySnap(present("Winter's Lament"), missing("Jane Doe"), missing())
+		if got := deriveCatalogSearchQuery(snap, "Book 7"); got != "Winter's Lament" {
+			t.Errorf("query = %q; want %q", got, "Winter's Lament")
+		}
+	})
+
+	t.Run("multiple values use the first value per part", func(t *testing.T) {
+		snap := querySnap(present("First Title", "Second Title"), present("First Author", "Second Author"), present("First Narrator", "Second Narrator"))
+		if got := deriveCatalogSearchQuery(snap, "Book 7"); got != "First Title First Author First Narrator" {
+			t.Errorf("query = %q; want %q", got, "First Title First Author First Narrator")
+		}
+	})
+
+	t.Run("author equal to the title is skipped", func(t *testing.T) {
+		snap := querySnap(present("Winter's Lament"), present("Winter's Lament"), missing())
+		if got := deriveCatalogSearchQuery(snap, "Book 7"); got != "Winter's Lament" {
+			t.Errorf("query = %q; want %q", got, "Winter's Lament")
+		}
+	})
+
+	t.Run("narrator equal to the title is skipped", func(t *testing.T) {
+		snap := querySnap(present("Winter's Lament"), missing(), present("Winter's Lament"))
+		if got := deriveCatalogSearchQuery(snap, "Book 7"); got != "Winter's Lament" {
+			t.Errorf("query = %q; want %q", got, "Winter's Lament")
+		}
+	})
+
+	t.Run("author and narrator resolving to the same credit appear once", func(t *testing.T) {
+		// FieldAuthor and FieldNarrator both accept the "artist" alias, so a
+		// source that carries only "artist" yields the same credit in both
+		// parts. The query must name it once, not twice.
+		snap := querySnap(present("Winter's Lament"), present("Same Credit"), present("Same Credit"))
+		if got := deriveCatalogSearchQuery(snap, "Book 7"); got != "Winter's Lament Same Credit" {
+			t.Errorf("query = %q; want %q", got, "Winter's Lament Same Credit")
+		}
+	})
+
+	t.Run("nil snapshot falls back to the filename title", func(t *testing.T) {
+		if got := deriveCatalogSearchQuery(nil, "Book 7"); got != "Book 7" {
+			t.Errorf("query = %q; want %q", got, "Book 7")
+		}
+	})
+}
+
+// TestListBooksPendingIncludesCatalogSearchQuery pins the wire projection:
+// a pending book's catalog_search_query carries the composed string, and a
+// book whose source carries no title falls back to its own title.
+func TestListBooksPendingIncludesCatalogSearchQuery(t *testing.T) {
+	h := newTestHandler(t)
+	snap := asinSnap(nil, audio.StatusMissing, audio.SourceEmbedded)
+	snap.Fields[audio.FieldTitle] = audio.SourceField{Values: []string{"Winter's Lament"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent}
+	snap.Fields[audio.FieldAuthor] = audio.SourceField{Values: []string{"Jane Doe"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent}
+	seedBookWithASINMetadata(t, h, 1, "pending", "", snap)
+	// Book 2's source carries no title: its query falls back to its title.
+	seedBookWithASINMetadata(t, h, 2, "pending", "", asinSnap(nil, audio.StatusMissing, audio.SourceEmbedded))
+
+	w := httptest.NewRecorder()
+	h.ListBooks(w, httptest.NewRequest("GET", "/api/books?status=pending", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("list status = %d; want 200 — body: %s", w.Code, w.Body.String())
+	}
+	var resp ListBooksResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Books) != 2 {
+		t.Fatalf("books = %d; want 2", len(resp.Books))
+	}
+	byID := map[int64]string{}
+	for _, book := range resp.Books {
+		byID[book.ID] = book.CatalogSearchQuery
+	}
+	if got := byID[1]; got != "Winter's Lament Jane Doe" {
+		t.Errorf("book 1 catalog_search_query = %q; want %q", got, "Winter's Lament Jane Doe")
+	}
+	if got := byID[2]; got != "Book 2" {
+		t.Errorf("book 2 catalog_search_query = %q; want %q", got, "Book 2")
+	}
+}
+
 func TestListBooksDoneOmitsSourceASIN(t *testing.T) {
 	h := newTestHandler(t)
 	seedBookWithASINMetadata(t, h, 1, "done", "",
@@ -685,6 +911,719 @@ func TestSourceMetadataSchemaTwoFlagsRoundTrip(t *testing.T) {
 	expectASIN(t, got, models.SourceASINUnknown)
 	if got.Value != "" {
 		t.Errorf("decoded snapshot must not prefill; got value %q", got.Value)
+	}
+}
+
+// TestDeriveSourceReleaseHintsComplete pins the projection: a complete
+// snapshot with narrator/date/publisher/language fields produces the
+// expected hints. Incomplete snapshots or missing fields carry no claim.
+func TestDeriveSourceReleaseHintsComplete(t *testing.T) {
+	snap := &audio.SourceMetadata{
+		Schema: audio.SourceMetadataSchema,
+		Fields: map[string]audio.SourceField{
+			audio.FieldNarrator: {
+				Values: []string{"Tatiana Maslany", "Sisay Demesse"},
+				Source: audio.SourceEmbedded,
+				Status: audio.StatusPresent,
+			},
+			audio.FieldDate: {
+				Values: []string{"2019-09-10"},
+				Source: audio.SourceEmbedded,
+				Status: audio.StatusPresent,
+			},
+			audio.FieldPublisher: {
+				Values: []string{"Scholastic"},
+				Source: audio.SourceEmbedded,
+				Status: audio.StatusPresent,
+			},
+			audio.FieldLanguage: {
+				Values: []string{"eng"},
+				Source: audio.SourceEmbedded,
+				Status: audio.StatusPresent,
+			},
+			audio.FieldTitle: {
+				Values: []string{"The Hunger Games"},
+				Source: audio.SourceEmbedded,
+				Status: audio.StatusPresent,
+			},
+		},
+		DurationSeconds: 46800, // 13 hours
+		FilesTotal:      1,
+		FilesProbed:     1,
+	}
+
+	got := deriveSourceReleaseHints(snap, "")
+	if got == nil {
+		t.Fatal("deriveSourceReleaseHints returned nil; want hints")
+	}
+	if len(got.Narrators) != 2 || got.Narrators[0] != "tatiana maslany" || got.Narrators[1] != "sisay demesse" {
+		t.Errorf("narrators = %v; want [tatiana maslany sisay demesse]", got.Narrators)
+	}
+	if got.RuntimeMs != 46800000 {
+		t.Errorf("runtime_ms = %d; want 46800000", got.RuntimeMs)
+	}
+	if got.Date != "2019-09-10" {
+		t.Errorf("date = %q; want 2019-09-10", got.Date)
+	}
+	if got.Publisher != "Scholastic" {
+		t.Errorf("publisher = %q; want Scholastic", got.Publisher)
+	}
+	if got.Language != "eng" {
+		t.Errorf("language = %q; want eng", got.Language)
+	}
+	if got.Volume != 0 {
+		t.Errorf("volume = %d; want 0 (no volume in title)", got.Volume)
+	}
+}
+
+// TestDeriveSourceReleaseHintsVolumeFromTitle pins the volume read from
+// title text: 'Book 3' in the title asserts volume 3.
+func TestDeriveSourceReleaseHintsVolumeFromTitle(t *testing.T) {
+	snap := &audio.SourceMetadata{
+		Schema: audio.SourceMetadataSchema,
+		Fields: map[string]audio.SourceField{
+			audio.FieldTitle: {
+				Values: []string{"Warlock Book 3"},
+				Source: audio.SourceEmbedded,
+				Status: audio.StatusPresent,
+			},
+		},
+		FilesTotal:  1,
+		FilesProbed: 1,
+	}
+
+	got := deriveSourceReleaseHints(snap, "")
+	if got == nil {
+		t.Fatal("deriveSourceReleaseHints returned nil")
+	}
+	if got.Volume != 3 {
+		t.Errorf("volume = %d; want 3 (from 'Book 3' in title)", got.Volume)
+	}
+}
+
+// TestDeriveSourceReleaseHintsVolumeFromRawPart pins the volume read from
+// the raw `part` tag when `track` is present (track has precedence in
+// tagPrecedence, so `part=Volume 3` with `track=1/12` would otherwise be
+// lost).
+func TestDeriveSourceReleaseHintsVolumeFromRawPart(t *testing.T) {
+	snap := &audio.SourceMetadata{
+		Schema: audio.SourceMetadataSchema,
+		Fields: map[string]audio.SourceField{
+			audio.FieldSeriesPart: {
+				Values: []string{"1"},
+				Source: audio.SourceEmbedded,
+				Status: audio.StatusPresent,
+			},
+		},
+		RawTags: []audio.SourceFileTags{
+			{
+				File: "01.m4b",
+				Tags: map[string]string{
+					"track": "1/12",
+					"part":  "Volume 3",
+				},
+			},
+		},
+		FilesTotal:  1,
+		FilesProbed: 1,
+	}
+
+	got := deriveSourceReleaseHints(snap, "")
+	if got == nil {
+		t.Fatal("deriveSourceReleaseHints returned nil")
+	}
+	if got.Volume != 3 {
+		t.Errorf("volume = %d; want 3 (from 'Volume 3' in raw part tag)", got.Volume)
+	}
+}
+
+// TestDeriveSourceReleaseHintsConflictingPartValues pins the conflict
+// rule: conflicting volume-style part values across files yield NO
+// assertion (volume = 0).
+func TestDeriveSourceReleaseHintsConflictingPartValues(t *testing.T) {
+	snap := &audio.SourceMetadata{
+		Schema: audio.SourceMetadataSchema,
+		Fields: map[string]audio.SourceField{},
+		RawTags: []audio.SourceFileTags{
+			{
+				File: "01.m4b",
+				Tags: map[string]string{
+					"part": "Volume 3",
+				},
+			},
+			{
+				File: "02.m4b",
+				Tags: map[string]string{
+					"part": "Volume 4",
+				},
+			},
+		},
+		FilesTotal:  2,
+		FilesProbed: 2,
+	}
+
+	got := deriveSourceReleaseHints(snap, "")
+	if got == nil {
+		t.Fatal("deriveSourceReleaseHints returned nil")
+	}
+	if got.Volume != 0 {
+		t.Errorf("volume = %d; want 0 (conflicting part values yield none)", got.Volume)
+	}
+}
+
+// TestDeriveSourceReleaseHintsIncompleteSnapshotOmitsClaims pins that an
+// incomplete snapshot carries no claims: all fields are zero/empty.
+func TestDeriveSourceReleaseHintsIncompleteSnapshotOmitsClaims(t *testing.T) {
+	snap := &audio.SourceMetadata{
+		Schema: audio.SourceMetadataSchema,
+		Fields: map[string]audio.SourceField{
+			audio.FieldNarrator: {
+				Values: []string{"Someone"},
+				Source: audio.SourceEmbedded,
+				Status: audio.StatusPresent,
+			},
+			audio.FieldDate: {
+				Values: []string{"2020-01-01"},
+				Source: audio.SourceEmbedded,
+				Status: audio.StatusPresent,
+			},
+		},
+		DurationSeconds: 3600,
+		FilesTotal:      2,
+		FilesProbed:     1, // Incomplete: not all files probed
+	}
+
+	got := deriveSourceReleaseHints(snap, "")
+	if got == nil {
+		t.Fatal("deriveSourceReleaseHints returned nil")
+	}
+	if got.Narrators != nil {
+		t.Errorf("narrators = %v; want nil (incomplete snapshot)", got.Narrators)
+	}
+	if got.RuntimeMs != 0 {
+		t.Errorf("runtime_ms = %d; want 0 (incomplete snapshot)", got.RuntimeMs)
+	}
+	if got.Date != "" {
+		t.Errorf("date = %q; want empty (incomplete snapshot)", got.Date)
+	}
+}
+
+// TestDeriveSourceReleaseHintsBareNumberIsNeverVolume pins that a bare
+// number in a part tag is NEVER a volume assertion.
+func TestDeriveSourceReleaseHintsBareNumberIsNeverVolume(t *testing.T) {
+	snap := &audio.SourceMetadata{
+		Schema: audio.SourceMetadataSchema,
+		Fields: map[string]audio.SourceField{},
+		RawTags: []audio.SourceFileTags{
+			{
+				File: "01.m4b",
+				Tags: map[string]string{
+					"part": "3",
+				},
+			},
+		},
+		FilesTotal:  1,
+		FilesProbed: 1,
+	}
+
+	got := deriveSourceReleaseHints(snap, "")
+	if got == nil {
+		t.Fatal("deriveSourceReleaseHints returned nil")
+	}
+	if got.Volume != 0 {
+		t.Errorf("volume = %d; want 0 (bare number is never a volume)", got.Volume)
+	}
+}
+
+// TestDeriveSourceReleaseHintsNilSnapshot pins the nil guard.
+func TestDeriveSourceReleaseHintsNilSnapshot(t *testing.T) {
+	got := deriveSourceReleaseHints(nil, "Fallback Title")
+	if got != nil {
+		t.Errorf("deriveSourceReleaseHints(nil, ...) = %+v; want nil", got)
+	}
+}
+
+// TestDeriveSourceReleaseHintsFallbackTitleCarriesVolume pins the production
+// path where the snapshot's title field carries no value but the book title
+// (fallbackTitle) asserts the position: the volume must still be read from
+// the fallback. attachSourceProjections calls deriveSourceReleaseHints with
+// book.Title, so dropping this path would silently zero the volume for every
+// such book.
+func TestDeriveSourceReleaseHintsFallbackTitleCarriesVolume(t *testing.T) {
+	snap := &audio.SourceMetadata{
+		Schema:      audio.SourceMetadataSchema,
+		Fields:      map[string]audio.SourceField{},
+		FilesTotal:  1,
+		FilesProbed: 1,
+	}
+
+	got := deriveSourceReleaseHints(snap, "Warlock Book 3")
+	if got == nil {
+		t.Fatal("deriveSourceReleaseHints returned nil")
+	}
+	if got.Volume != 3 {
+		t.Errorf("volume = %d; want 3 (fallback title asserts Book 3)", got.Volume)
+	}
+}
+
+// TestDeriveSourceReleaseHintsNoClaimTitleValueDoesNotConflict pins that a
+// retained title value with no position assertion (0) carries no claim and
+// never conflicts with a positive one: only positive assertions are compared.
+func TestDeriveSourceReleaseHintsNoClaimTitleValueDoesNotConflict(t *testing.T) {
+	snap := &audio.SourceMetadata{
+		Schema: audio.SourceMetadataSchema,
+		Fields: map[string]audio.SourceField{
+			audio.FieldTitle: {
+				Values: []string{"Warlock Unabridged", "Warlock Book 3"},
+				Source: audio.SourceEmbedded,
+				Status: audio.StatusPresent,
+			},
+		},
+		FilesTotal:  2,
+		FilesProbed: 2,
+	}
+
+	got := deriveSourceReleaseHints(snap, "")
+	if got == nil {
+		t.Fatal("deriveSourceReleaseHints returned nil")
+	}
+	if got.Volume != 3 {
+		t.Errorf("volume = %d; want 3 (no-claim value carries no claim, must not conflict)", got.Volume)
+	}
+}
+
+// TestDeriveSourceReleaseHintsTitleAndRawPartConflict pins that when both
+// title and raw part yield assertions and they CONFLICT, yield none.
+func TestDeriveSourceReleaseHintsTitleAndRawPartConflict(t *testing.T) {
+	snap := &audio.SourceMetadata{
+		Schema: audio.SourceMetadataSchema,
+		Fields: map[string]audio.SourceField{
+			audio.FieldTitle: {
+				Values: []string{"Book 5"},
+				Source: audio.SourceEmbedded,
+				Status: audio.StatusPresent,
+			},
+		},
+		RawTags: []audio.SourceFileTags{
+			{
+				File: "01.m4b",
+				Tags: map[string]string{
+					"part": "Volume 3",
+				},
+			},
+		},
+		FilesTotal:  1,
+		FilesProbed: 1,
+	}
+
+	got := deriveSourceReleaseHints(snap, "")
+	if got == nil {
+		t.Fatal("deriveSourceReleaseHints returned nil")
+	}
+	if got.Volume != 0 {
+		t.Errorf("volume = %d; want 0 (title says 5, raw part says 3, conflict yields none)", got.Volume)
+	}
+}
+
+// TestDeriveSourceReleaseHintsTitleAndRawPartAgree pins that when both
+// title and raw part yield the same assertion, the volume is set.
+func TestDeriveSourceReleaseHintsTitleAndRawPartAgree(t *testing.T) {
+	snap := &audio.SourceMetadata{
+		Schema: audio.SourceMetadataSchema,
+		Fields: map[string]audio.SourceField{
+			audio.FieldTitle: {
+				Values: []string{"Book 3"},
+				Source: audio.SourceEmbedded,
+				Status: audio.StatusPresent,
+			},
+		},
+		RawTags: []audio.SourceFileTags{
+			{
+				File: "01.m4b",
+				Tags: map[string]string{
+					"part": "Volume 3",
+				},
+			},
+		},
+		FilesTotal:  1,
+		FilesProbed: 1,
+	}
+
+	got := deriveSourceReleaseHints(snap, "")
+	if got == nil {
+		t.Fatal("deriveSourceReleaseHints returned nil")
+	}
+	if got.Volume != 3 {
+		t.Errorf("volume = %d; want 3 (title and raw part agree)", got.Volume)
+	}
+}
+
+// TestDeriveSourceReleaseHintsWordFormVolume pins that word forms like
+// "Book Three" are read as volume assertions.
+func TestDeriveSourceReleaseHintsWordFormVolume(t *testing.T) {
+	snap := &audio.SourceMetadata{
+		Schema: audio.SourceMetadataSchema,
+		Fields: map[string]audio.SourceField{
+			audio.FieldTitle: {
+				Values: []string{"The Hobbit Book Two"},
+				Source: audio.SourceEmbedded,
+				Status: audio.StatusPresent,
+			},
+		},
+		FilesTotal:  1,
+		FilesProbed: 1,
+	}
+
+	got := deriveSourceReleaseHints(snap, "")
+	if got == nil {
+		t.Fatal("deriveSourceReleaseHints returned nil")
+	}
+	if got.Volume != 2 {
+		t.Errorf("volume = %d; want 2 (from 'Book Two' in title)", got.Volume)
+	}
+}
+
+// TestDeriveSourceReleaseHintsHashVolume pins that #N form is read as a
+// volume assertion.
+func TestDeriveSourceReleaseHintsHashVolume(t *testing.T) {
+	snap := &audio.SourceMetadata{
+		Schema: audio.SourceMetadataSchema,
+		Fields: map[string]audio.SourceField{
+			audio.FieldTitle: {
+				Values: []string{"Dune #4"},
+				Source: audio.SourceEmbedded,
+				Status: audio.StatusPresent,
+			},
+		},
+		FilesTotal:  1,
+		FilesProbed: 1,
+	}
+
+	got := deriveSourceReleaseHints(snap, "")
+	if got == nil {
+		t.Fatal("deriveSourceReleaseHints returned nil")
+	}
+	if got.Volume != 4 {
+		t.Errorf("volume = %d; want 4 (from '#4' in title)", got.Volume)
+	}
+}
+
+// TestDeriveSourceReleaseHintsFourDigitYearNotVolume pins that a 4-digit
+// number is a year, not a position.
+func TestDeriveSourceReleaseHintsFourDigitYearNotVolume(t *testing.T) {
+	snap := &audio.SourceMetadata{
+		Schema: audio.SourceMetadataSchema,
+		Fields: map[string]audio.SourceField{
+			audio.FieldTitle: {
+				Values: []string{"Dune 2021"},
+				Source: audio.SourceEmbedded,
+				Status: audio.StatusPresent,
+			},
+		},
+		FilesTotal:  1,
+		FilesProbed: 1,
+	}
+
+	got := deriveSourceReleaseHints(snap, "")
+	if got == nil {
+		t.Fatal("deriveSourceReleaseHints returned nil")
+	}
+	if got.Volume != 0 {
+		t.Errorf("volume = %d; want 0 (4-digit number is a year, not a position)", got.Volume)
+	}
+}
+
+// TestDeriveSourceReleaseHintsRangeNotVolume pins that a range like
+// "Books 1-3" reads no volume assertion.
+func TestDeriveSourceReleaseHintsRangeNotVolume(t *testing.T) {
+	snap := &audio.SourceMetadata{
+		Schema: audio.SourceMetadataSchema,
+		Fields: map[string]audio.SourceField{
+			audio.FieldTitle: {
+				Values: []string{"Books 1-3 Collection"},
+				Source: audio.SourceEmbedded,
+				Status: audio.StatusPresent,
+			},
+		},
+		FilesTotal:  1,
+		FilesProbed: 1,
+	}
+
+	got := deriveSourceReleaseHints(snap, "")
+	if got == nil {
+		t.Fatal("deriveSourceReleaseHints returned nil")
+	}
+	if got.Volume != 0 {
+		t.Errorf("volume = %d; want 0 (range 'Books 1-3' reads no volume)", got.Volume)
+	}
+}
+
+// TestDeriveSourceReleaseHintsIncompleteSnapshotNoVolume pins that an
+// incomplete snapshot carries NO volume claim: an unprobed file may hide a
+// disagreeing title or part tag, so a partial pass publishes nothing.
+func TestDeriveSourceReleaseHintsIncompleteSnapshotNoVolume(t *testing.T) {
+	snap := &audio.SourceMetadata{
+		Schema: audio.SourceMetadataSchema,
+		Fields: map[string]audio.SourceField{
+			audio.FieldTitle: {
+				Values: []string{"Warlock Book 3"},
+				Source: audio.SourceEmbedded,
+				Status: audio.StatusPresent,
+			},
+		},
+		RawTags: []audio.SourceFileTags{
+			{
+				File: "01.m4b",
+				Tags: map[string]string{"part": "Volume 3"},
+			},
+		},
+		FilesTotal:  2,
+		FilesProbed: 1, // Incomplete: one file unprobed
+	}
+
+	got := deriveSourceReleaseHints(snap, "")
+	if got == nil {
+		t.Fatal("deriveSourceReleaseHints returned nil")
+	}
+	if got.Volume != 0 {
+		t.Errorf("volume = %d; want 0 (incomplete snapshot carries no volume claim)", got.Volume)
+	}
+}
+
+// TestDeriveSourceReleaseHintsConflictingTitleValues pins the cross-file
+// title-volume rule: a folder whose retained title values disagree ("Warlock
+// Book 3" + "Warlock Book 4") carries no volume claim.
+func TestDeriveSourceReleaseHintsConflictingTitleValues(t *testing.T) {
+	snap := &audio.SourceMetadata{
+		Schema: audio.SourceMetadataSchema,
+		Fields: map[string]audio.SourceField{
+			audio.FieldTitle: {
+				Values: []string{"Warlock Book 3", "Warlock Book 4"},
+				Source: audio.SourceEmbedded,
+				Status: audio.StatusPresent,
+			},
+		},
+		FilesTotal:  2,
+		FilesProbed: 2,
+	}
+
+	got := deriveSourceReleaseHints(snap, "")
+	if got == nil {
+		t.Fatal("deriveSourceReleaseHints returned nil")
+	}
+	if got.Volume != 0 {
+		t.Errorf("volume = %d; want 0 (conflicting title values yield none)", got.Volume)
+	}
+}
+
+// TestDeriveSourceReleaseHintsTitleConflictSuppressesRawVolume pins that a
+// title CONFLICT suppresses the raw-part fallback: titles "Book 4" + "Book 3"
+// with part tags that both read Volume 3 publish NO volume. The titles
+// contradict each other, so the raw tags are not one-volume evidence either —
+// the pre-change code published 3 here.
+func TestDeriveSourceReleaseHintsTitleConflictSuppressesRawVolume(t *testing.T) {
+	snap := &audio.SourceMetadata{
+		Schema: audio.SourceMetadataSchema,
+		Fields: map[string]audio.SourceField{
+			audio.FieldTitle: {
+				Values: []string{"Warlock Book 4", "Warlock Book 3"},
+				Source: audio.SourceEmbedded,
+				Status: audio.StatusPresent,
+			},
+		},
+		RawTags: []audio.SourceFileTags{
+			{
+				File: "01.m4b",
+				Tags: map[string]string{"part": "Volume 3"},
+			},
+			{
+				File: "02.m4b",
+				Tags: map[string]string{"part": "Volume 3"},
+			},
+		},
+		FilesTotal:  2,
+		FilesProbed: 2,
+	}
+
+	got := deriveSourceReleaseHints(snap, "")
+	if got == nil {
+		t.Fatal("deriveSourceReleaseHints returned nil")
+	}
+	if got.Volume != 0 {
+		t.Errorf("volume = %d; want 0 (conflicting titles suppress the raw-part fallback)", got.Volume)
+	}
+}
+
+// TestDeriveSourceReleaseHintsTruncatedTitleCarriesNoClaim pins the
+// truncation rule: a TRUNCATED title field yields no title-derived claim,
+// even when the fallback title asserts one — the retained values may
+// contradict discarded ones, and the fallback describes the book, not the
+// cut-short field. The sibling helpers (deriveSourceAuthors, narrators)
+// suppress truncated values the same way. A raw-part assertion still
+// applies.
+func TestDeriveSourceReleaseHintsTruncatedTitleCarriesNoClaim(t *testing.T) {
+	snap := &audio.SourceMetadata{
+		Schema: audio.SourceMetadataSchema,
+		Fields: map[string]audio.SourceField{
+			audio.FieldTitle: {
+				Values:    []string{"Warlock Book 3"},
+				Source:    audio.SourceEmbedded,
+				Status:    audio.StatusPresent,
+				Truncated: true,
+			},
+		},
+		FilesTotal:  1,
+		FilesProbed: 1,
+	}
+
+	// The fallback title asserts Book 3, but the truncated field carries no
+	// claim: the fallback must not stand in for a cut-short field.
+	if got := deriveSourceReleaseHints(snap, "Warlock Book 3"); got == nil || got.Volume != 0 {
+		t.Errorf("volume = %d; want 0 (truncated title field carries no claim)", got.Volume)
+	}
+
+	// A raw-part assertion still applies on the same snapshot.
+	snap.RawTags = []audio.SourceFileTags{
+		{
+			File: "01.m4b",
+			Tags: map[string]string{"part": "Volume 3"},
+		},
+	}
+	if got := deriveSourceReleaseHints(snap, ""); got == nil || got.Volume != 3 {
+		t.Errorf("volume = %d; want 3 (raw part tag still applies)", got.Volume)
+	}
+}
+
+// TestDeriveSourceReleaseHintsRawConflictSuppressesTitleFallback pins that a
+// raw-part CONFLICT suppresses the title fallback: title "Book 3" with part
+// tags "Volume 3" + "Volume 4" publishes no volume.
+func TestDeriveSourceReleaseHintsRawConflictSuppressesTitleFallback(t *testing.T) {
+	snap := &audio.SourceMetadata{
+		Schema: audio.SourceMetadataSchema,
+		Fields: map[string]audio.SourceField{
+			audio.FieldTitle: {
+				Values: []string{"Book 3"},
+				Source: audio.SourceEmbedded,
+				Status: audio.StatusPresent,
+			},
+		},
+		RawTags: []audio.SourceFileTags{
+			{
+				File: "01.m4b",
+				Tags: map[string]string{"part": "Volume 3"},
+			},
+			{
+				File: "02.m4b",
+				Tags: map[string]string{"part": "Volume 4"},
+			},
+		},
+		FilesTotal:  2,
+		FilesProbed: 2,
+	}
+
+	got := deriveSourceReleaseHints(snap, "")
+	if got == nil {
+		t.Fatal("deriveSourceReleaseHints returned nil")
+	}
+	if got.Volume != 0 {
+		t.Errorf("volume = %d; want 0 (raw conflict suppresses the title fallback)", got.Volume)
+	}
+}
+
+// TestDeriveSourceReleaseHintsNonVolumePartNoAssertion pins the sentinel
+// contract: raw tags with no volume-style `part` value ("Disc 1") yield no
+// assertion (volume 0) — never a negative sentinel — and the title still
+// falls back when it asserts one.
+func TestDeriveSourceReleaseHintsNonVolumePartNoAssertion(t *testing.T) {
+	snap := &audio.SourceMetadata{
+		Schema: audio.SourceMetadataSchema,
+		Fields: map[string]audio.SourceField{
+			audio.FieldTitle: {
+				Values: []string{"Warlock Book 3"},
+				Source: audio.SourceEmbedded,
+				Status: audio.StatusPresent,
+			},
+		},
+		RawTags: []audio.SourceFileTags{
+			{
+				File: "01.m4b",
+				Tags: map[string]string{"part": "Disc 1"},
+			},
+		},
+		FilesTotal:  1,
+		FilesProbed: 1,
+	}
+
+	got := deriveSourceReleaseHints(snap, "")
+	if got == nil {
+		t.Fatal("deriveSourceReleaseHints returned nil")
+	}
+	// The title asserts 3; the non-volume part tag carries no claim, so the
+	// title stands.
+	if got.Volume != 3 {
+		t.Errorf("volume = %d; want 3 (non-volume part tag carries no claim)", got.Volume)
+	}
+	// Same snapshot without the title: no assertion anywhere means 0, not a
+	// sentinel.
+	snap.Fields = map[string]audio.SourceField{}
+	got = deriveSourceReleaseHints(snap, "")
+	if got == nil {
+		t.Fatal("deriveSourceReleaseHints returned nil")
+	}
+	if got.Volume != 0 {
+		t.Errorf("volume = %d; want 0 (no assertion anywhere)", got.Volume)
+	}
+}
+
+// TestDeriveSourceReleaseHintsColonSegmentNotScanned pins that the colon
+// segment is NOT scanned for position.
+func TestDeriveSourceReleaseHintsColonSegmentNotScanned(t *testing.T) {
+	snap := &audio.SourceMetadata{
+		Schema: audio.SourceMetadataSchema,
+		Fields: map[string]audio.SourceField{
+			audio.FieldTitle: {
+				Values: []string{"Tigress 3: 24 Hours to Escape"},
+				Source: audio.SourceEmbedded,
+				Status: audio.StatusPresent,
+			},
+		},
+		FilesTotal:  1,
+		FilesProbed: 1,
+	}
+
+	got := deriveSourceReleaseHints(snap, "")
+	if got == nil {
+		t.Fatal("deriveSourceReleaseHints returned nil")
+	}
+	// The "3" before the colon is in the first segment, so it should be
+	// read. The "24" after the colon is not scanned.
+	if got.Volume != 3 {
+		t.Errorf("volume = %d; want 3 (from '3' before colon)", got.Volume)
+	}
+}
+
+// TestDeriveSourceReleaseHintsLastAssertionWins pins that scanning
+// right-to-left means the LAST assertion wins.
+func TestDeriveSourceReleaseHintsLastAssertionWins(t *testing.T) {
+	snap := &audio.SourceMetadata{
+		Schema: audio.SourceMetadataSchema,
+		Fields: map[string]audio.SourceField{
+			audio.FieldTitle: {
+				Values: []string{"Warlock, Book 3"},
+				Source: audio.SourceEmbedded,
+				Status: audio.StatusPresent,
+			},
+		},
+		FilesTotal:  1,
+		FilesProbed: 1,
+	}
+
+	got := deriveSourceReleaseHints(snap, "")
+	if got == nil {
+		t.Fatal("deriveSourceReleaseHints returned nil")
+	}
+	if got.Volume != 3 {
+		t.Errorf("volume = %d; want 3 (last assertion wins: 'Book 3')", got.Volume)
 	}
 }
 

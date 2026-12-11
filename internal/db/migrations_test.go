@@ -604,6 +604,81 @@ func TestRunMigrationsV21ToV22PinsTheSnapshotASIN(t *testing.T) {
 	}
 }
 
+// TestRunMigrationsV24ToV25BackfillsPublisher pins the snapshot
+// publisher backfill: a book row whose publisher is NULL (the legacy
+// Django import can leave NULL even though the column defaults to ”)
+// makes the backfill subquery yield NULL — a plain assignment would
+// violate book_snapshots.publisher NOT NULL and abort the whole
+// migration. The COALESCE wrap must complete it with ”.
+func TestRunMigrationsV24ToV25BackfillsPublisher(t *testing.T) {
+	// v24 shape: apply the production migrations up to (excluding) v25.
+	old := migrations
+	migrations = migrations[:24]
+	defer func() { migrations = old }()
+
+	db := openTestDB(t)
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations to v24: %v", err)
+	}
+	if hasColumn(t, db, "book_snapshots", "publisher") {
+		t.Fatal("v24 fixture already has the publisher column")
+	}
+	// A book whose publisher is NULL — the plain backfill subquery yields
+	// NULL for it and the NOT NULL column rejects the row.
+	if _, err := db.Exec(`INSERT INTO books (id, title, status, publisher) VALUES (1, 'NULL Pub Book', 'matched', NULL)`); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO book_snapshots (book_id, title, authors, narrators) VALUES (1, 'NULL Pub Book', '[]', '[]')`); err != nil {
+		t.Fatalf("seed snapshot: %v", err)
+	}
+	// A second book carrying a real publisher AND a selected release: its
+	// snapshot backfills (the release filter admits it).
+	if _, err := db.Exec(`INSERT INTO books (id, title, status, publisher) VALUES (2, 'Pub Book', 'matched', 'Royal Guard Publishing LLC')`); err != nil {
+		t.Fatalf("seed book 2: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO book_snapshots (book_id, title, authors, narrators, audiobookdb_release_id) VALUES (2, 'Pub Book', '[]', '[]', 'rel-2')`); err != nil {
+		t.Fatalf("seed snapshot 2: %v", err)
+	}
+	// A third book with a real publisher but NO selected release: its
+	// snapshot stays '' — new captures leave release-less snapshots blank,
+	// so the backfill must not copy a stale book-row publisher into them.
+	if _, err := db.Exec(`INSERT INTO books (id, title, status, publisher) VALUES (3, 'No Release Book', 'matched', 'Stale Publisher')`); err != nil {
+		t.Fatalf("seed book 3: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO book_snapshots (book_id, title, authors, narrators) VALUES (3, 'No Release Book', '[]', '[]')`); err != nil {
+		t.Fatalf("seed snapshot 3: %v", err)
+	}
+
+	// Upgrade: restore the full list; only v25 is pending.
+	migrations = old
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations v24->v25: %v", err)
+	}
+
+	if !hasColumn(t, db, "book_snapshots", "publisher") {
+		t.Fatal("publisher missing after v25")
+	}
+	var pub string
+	if err := db.QueryRow(`SELECT publisher FROM book_snapshots WHERE book_id = 1`).Scan(&pub); err != nil {
+		t.Fatalf("read snapshot publisher: %v", err)
+	}
+	if pub != "" {
+		t.Errorf("NULL-publisher book snapshot publisher = %q, want '' (COALESCE wrap)", pub)
+	}
+	if err := db.QueryRow(`SELECT publisher FROM book_snapshots WHERE book_id = 2`).Scan(&pub); err != nil {
+		t.Fatalf("read snapshot publisher: %v", err)
+	}
+	if pub != "Royal Guard Publishing LLC" {
+		t.Errorf("snapshot publisher = %q, want 'Royal Guard Publishing LLC' (backfilled from the book row)", pub)
+	}
+	if err := db.QueryRow(`SELECT publisher FROM book_snapshots WHERE book_id = 3`).Scan(&pub); err != nil {
+		t.Fatalf("read snapshot 3 publisher: %v", err)
+	}
+	if pub != "" {
+		t.Errorf("release-less snapshot publisher = %q, want '' (the backfill must not copy a stale book-row publisher)", pub)
+	}
+}
+
 // TestMigrationV23FileModeDefault pins the output file mode column (#523):
 // a fresh-DB settings row defaults to 'copy', and a pre-v23 row (no
 // file_mode column) is backfilled to 'copy' on upgrade.
@@ -655,6 +730,51 @@ func TestMigrationV23FileModeDefault(t *testing.T) {
 	}
 	if fm != "copy" {
 		t.Errorf("fresh row file_mode = %q, want 'copy'", fm)
+	}
+}
+
+// TestMigrationV24OutputIndexDefaults checks the independent opt-in flag and
+// the tables used to store compact metadata and per-root scan coverage.
+func TestMigrationV24OutputIndexDefaults(t *testing.T) {
+	old := migrations
+	migrations = migrations[:23]
+	defer func() { migrations = old }()
+
+	dbh := openTestDB(t)
+	if err := RunMigrations(dbh); err != nil {
+		t.Fatalf("RunMigrations to v23: %v", err)
+	}
+	if _, err := dbh.Exec(`INSERT INTO settings (id) VALUES (1)`); err != nil {
+		t.Fatalf("seed pre-v24 settings: %v", err)
+	}
+
+	migrations = old
+	if err := RunMigrations(dbh); err != nil {
+		t.Fatalf("RunMigrations v23->v24: %v", err)
+	}
+	if !hasColumn(t, dbh, "settings", "output_indexing_enabled") {
+		t.Fatal("settings missing output_indexing_enabled")
+	}
+	var enabled int
+	if err := dbh.QueryRow(`SELECT output_indexing_enabled FROM settings WHERE id = 1`).Scan(&enabled); err != nil {
+		t.Fatalf("read output_indexing_enabled: %v", err)
+	}
+	if enabled != 0 {
+		t.Fatalf("upgraded output_indexing_enabled = %d, want disabled default 0", enabled)
+	}
+	for _, table := range []string{"output_index", "output_index_state"} {
+		var count int
+		if err := dbh.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&count); err != nil {
+			t.Fatalf("check table %s: %v", table, err)
+		}
+		if count != 1 {
+			t.Errorf("table %s count = %d, want 1", table, count)
+		}
+	}
+	for _, col := range []string{"candidate_id", "root", "path", "size", "modtime", "file_identity", "payload"} {
+		if !hasColumn(t, dbh, "output_index", col) {
+			t.Errorf("output_index missing column %s", col)
+		}
 	}
 }
 
@@ -746,8 +866,12 @@ func TestRunMigrationsAtomicRollback(t *testing.T) {
 // while column d exists. Re-run must succeed as a no-op for v2.
 func TestRunMigrationsHealsMissingLogRow(t *testing.T) {
 	// Fresh copy: sibling tests may have appended failing statements to
-	// the shared testMigrations vars.
+	// the shared testMigrations vars. The shared var is restored on exit
+	// (defer), or later tests in the same run see the 3-entry test list
+	// instead of the production list.
+	old := migrations
 	migrations = append([]migration(nil), testMigrations...)
+	defer func() { migrations = old }()
 	db := openTestDB(t)
 
 	if err := RunMigrations(db); err != nil {
@@ -795,4 +919,123 @@ func columnCount(t *testing.T, db *sql.DB, table string) int {
 		t.Fatalf("pragma_table_info: %v", err)
 	}
 	return n
+}
+
+// indexExists reports whether the named index is present in sqlite_master.
+func indexExists(t *testing.T, db *sql.DB, name string) bool {
+	t.Helper()
+	var n int
+	if err := db.QueryRow(
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, name,
+	).Scan(&n); err != nil {
+		t.Fatalf("query index %s: %v", name, err)
+	}
+	return n > 0
+}
+
+// TestRunMigrationsV27V28Converge pins the v27/v28 convergence (finding: a
+// database that ran the previous PR revision's v27 — the cover_resolution
+// column only — has v27 in migration_log but no idx_books_status_src_path,
+// and v28's column add is skipped because the column already exists, so the
+// completion index was never created). Both v27 histories must converge on
+// the index: the old-path DB (v27 logged, column present, index absent)
+// converges through v28, the both-logged DB (v27 AND v28 logged, index
+// absent) converges through v29 (RunMigrations skips v27 and v28 by name),
+// and the current-path DB (v27 ran the index) is unaffected because the
+// index statements are IF NOT EXISTS.
+func TestRunMigrationsV27V28Converge(t *testing.T) {
+	// The package's migrations var is shared and earlier tests truncate it
+	// (the [:20]-[:24] fixtures); capture and restore so this test always
+	// runs the FULL production list, independent of in-file order.
+	old := migrations
+	t.Cleanup(func() { migrations = old })
+
+	t.Run("old v27 path converges through v28", func(t *testing.T) {
+		db := openTestDB(t)
+		// Simulate the old-path history: every migration through v27 has
+		// run, but v27 was the cover_resolution column, NOT the index.
+		if err := RunMigrations(db); err != nil {
+			t.Fatalf("RunMigrations: %v", err)
+		}
+		if !hasColumn(t, db, "settings", "cover_resolution") {
+			t.Fatal("settings.cover_resolution missing: the fixture is not the old-path shape")
+		}
+		// Remove the index v28 created and un-log v28 so the upgrade path
+		// re-runs exactly what the old-path DB sees: v27 logged, column
+		// present, index absent, v28 pending.
+		if _, err := db.Exec("DROP INDEX IF EXISTS idx_books_status_src_path"); err != nil {
+			t.Fatalf("drop index: %v", err)
+		}
+		if _, err := db.Exec("DELETE FROM migration_log WHERE name = 'v28'"); err != nil {
+			t.Fatalf("delete v28 log row: %v", err)
+		}
+		if indexExists(t, db, "idx_books_status_src_path") {
+			t.Fatal("index still present after the drop: the fixture is not the old-path shape")
+		}
+
+		if err := RunMigrations(db); err != nil {
+			t.Fatalf("RunMigrations convergence: %v", err)
+		}
+		if !indexExists(t, db, "idx_books_status_src_path") {
+			t.Error("idx_books_status_src_path missing after convergence: v28 must create it for both v27 histories")
+		}
+		if !hasColumn(t, db, "settings", "cover_resolution") {
+			t.Error("settings.cover_resolution missing after convergence")
+		}
+	})
+
+	t.Run("both-logged path converges through v29", func(t *testing.T) {
+		db := openTestDB(t)
+		// Simulate the both-logged history: every migration through v28
+		// has run (v27 AND v28 logged), but the completion index is
+		// absent — the previous PR revision's v27 was the cover_resolution
+		// column only and its v28 was the column add only. RunMigrations
+		// skips v27 and v28 by name, so only v29 can create the index.
+		if err := RunMigrations(db); err != nil {
+			t.Fatalf("RunMigrations: %v", err)
+		}
+		if _, err := db.Exec("DROP INDEX IF EXISTS idx_books_status_src_path"); err != nil {
+			t.Fatalf("drop index: %v", err)
+		}
+		// v27 and v28 stay logged (both-logged history); v29 is un-logged
+		// so the upgrade path re-runs exactly what that DB sees.
+		if _, err := db.Exec("DELETE FROM migration_log WHERE name = 'v29'"); err != nil {
+			t.Fatalf("delete v29 log row: %v", err)
+		}
+		if indexExists(t, db, "idx_books_status_src_path") {
+			t.Fatal("index still present after the drop: the fixture is not the both-logged shape")
+		}
+
+		if err := RunMigrations(db); err != nil {
+			t.Fatalf("RunMigrations convergence: %v", err)
+		}
+		if !indexExists(t, db, "idx_books_status_src_path") {
+			t.Error("idx_books_status_src_path missing after convergence: v29 must create it for the both-logged history")
+		}
+	})
+
+	t.Run("current v27 path is unaffected", func(t *testing.T) {
+		db := openTestDB(t)
+		if err := RunMigrations(db); err != nil {
+			t.Fatalf("RunMigrations: %v", err)
+		}
+		// The current-path v27 already created the index; v28's IF NOT
+		// EXISTS statement must not fail or duplicate it.
+		if !indexExists(t, db, "idx_books_status_src_path") {
+			t.Error("idx_books_status_src_path missing after a fresh run")
+		}
+		var n int
+		if err := db.QueryRow(
+			`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_books_status_src_path'`,
+		).Scan(&n); err != nil {
+			t.Fatalf("count index: %v", err)
+		}
+		if n != 1 {
+			t.Errorf("idx_books_status_src_path count = %d, want exactly 1", n)
+		}
+		// Re-applying is a no-op.
+		if err := RunMigrations(db); err != nil {
+			t.Fatalf("RunMigrations re-apply: %v", err)
+		}
+	})
 }

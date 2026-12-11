@@ -1,0 +1,1139 @@
+package api
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+func upgradeDestination(action *upgradeJobAction) string {
+	if action == nil {
+		return ""
+	}
+	return action.DestinationPath
+}
+
+func sameUpgradePath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	return resolveOutputPath(filepath.Clean(a)) == resolveOutputPath(filepath.Clean(b))
+}
+
+type mediaRecoveryBackup struct {
+	Original string
+	Dir      string
+	Path     string
+	// Root is the authorized output root that pinned this backup's path at
+	// pin time. Every lifecycle mutation on the backup re-opens this root and
+	// re-validates containment before the operation, so a principal with
+	// write access to the output tree cannot rename a parent component
+	// between operations and redirect the file operation outside the
+	// authorized tree (N08).
+	Root string
+	// Identity is the stat snapshot of the retired candidate, re-checked
+	// before restore so a changed recovery copy is never moved back over
+	// live media.
+	Identity OutputFileIdentity
+}
+
+// openBackupAnchor opens the backup's authorized output root and re-validates
+// that the recovery copy and its original path are still contained by it. A
+// backup without a recorded root anchor (an older job record) cannot be
+// re-anchored, so the mutation refuses rather than proceeding unanchored.
+func (b *mediaRecoveryBackup) openBackupAnchor() (*os.Root, error) {
+	if b == nil || b.Root == "" || b.Original == "" {
+		return nil, errors.New("recovery copy has no authorized output root anchor")
+	}
+	if !filepath.IsAbs(b.Root) {
+		return nil, fmt.Errorf("output root %q is not absolute", b.Root)
+	}
+	descriptor, err := openLifecycleRoot(filepath.Clean(b.Root))
+	if err != nil {
+		return nil, fmt.Errorf("open output root %s: %w", b.Root, err)
+	}
+	// The caller that proceeds with a mutation MUST defer descriptor.Close()
+	// on the returned handle (D20/D31): the handle is the binding the
+	// rooted operations below use, and the lifecycle operations run through
+	// root-relative names so a renamed or symlink-swapped ancestor cannot
+	// re-resolve a path outside the authorized tree (D21).
+	for _, path := range []string{b.Original, b.Path} {
+		if path == "" {
+			continue
+		}
+		if !outputPathContains(filepath.Clean(b.Root), filepath.Clean(path)) {
+			descriptor.Close()
+			return nil, fmt.Errorf("path %q is outside the output root %s", path, b.Root)
+		}
+	}
+	return descriptor, nil
+}
+
+// rootedName converts an absolute path under root to the root-relative name
+// the os.Root operations accept. A path outside root is refused: the rooted
+// operations are the D21 binding for every backup/restore/retirement mutation,
+// so an absolute path that re-resolves a renamed or symlink-swapped ancestor
+// never reaches them.
+func rootedName(root, path string) (string, error) {
+	root = filepath.Clean(root)
+	path = filepath.Clean(path)
+	if !filepath.IsAbs(path) {
+		return "", fmt.Errorf("path %q is not absolute", path)
+	}
+	if !outputPathContains(root, path) {
+		return "", fmt.Errorf("path %q is outside the output root %s", path, root)
+	}
+	rel, err := filepath.Rel(root, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("path %q escapes the output root %s", path, root)
+	}
+	if rel == "." {
+		return "", errors.New("path is the output root itself")
+	}
+	return filepath.ToSlash(rel), nil
+}
+
+// rootedRemove removes an absolute path through the opened root handle, so
+// the removal is bound to the authorized tree instead of re-resolving a
+// renamed ancestor by name (D21). A recovery-directory removal failure is a
+// cleanup report, never a failure of the operation that preceded it (D24).
+func rootedRemove(root *os.Root, path string) error {
+	name, err := rootedName(root.Name(), path)
+	if err != nil {
+		return err
+	}
+	return root.Remove(name)
+}
+
+// rootedRenameNoReplace moves src to dst through the opened root handle with
+// the platform's atomic no-replace primitive (D21, D38): both endpoints are
+// resolved root-relative, so a renamed or symlink-swapped ancestor cannot
+// re-resolve either path outside the authorized tree, and the kernel refuses
+// an occupied destination instead of the fallback overwriting it. The handle
+// must be the one openBackupAnchor returned and validated.
+func rootedRenameNoReplace(root *os.Root, src, dst string) error {
+	srcName, err := rootedName(root.Name(), src)
+	if err != nil {
+		return err
+	}
+	dstName, err := rootedName(root.Name(), dst)
+	if err != nil {
+		return err
+	}
+	return renameNoReplaceRooted(root, srcName, dstName)
+}
+
+// rootedLstat inspects an absolute path through the opened root handle: the
+// descriptor binds the stat to the authorized tree, so a path that a writer
+// redirected outside the root is refused instead of followed (D21).
+func rootedLstat(root *os.Root, path string) (os.FileInfo, error) {
+	name, err := rootedName(root.Name(), path)
+	if err != nil {
+		return nil, err
+	}
+	return root.Lstat(name)
+}
+
+func upgradeCandidateRecoveryPath(jobID string, candidate candidateIdentity, index int) string {
+	dir := fmt.Sprintf(".bragibooks-upgrade-recovery-%s-%d", jobID, index)
+	return filepath.Join(filepath.Dir(filepath.Clean(candidate.Path)), dir, "media")
+}
+
+func upgradeOutputRecoveryPath(jobID, destination string) string {
+	dir := fmt.Sprintf(".bragibooks-upgrade-recovery-%s-output", jobID)
+	return filepath.Join(filepath.Dir(filepath.Clean(destination)), dir, "new-output")
+}
+
+func assignUpgradeRecoveryPaths(jobID string, action *upgradeJobAction) {
+	if action == nil {
+		return
+	}
+	action.OutputRecoveryPath = upgradeOutputRecoveryPath(jobID, action.DestinationPath)
+	if action.Replace != nil {
+		action.Replace.RecoveryPath = upgradeCandidateRecoveryPath(jobID, *action.Replace, 0)
+	}
+	for i := range action.Retire {
+		action.Retire[i].RecoveryPath = upgradeCandidateRecoveryPath(jobID, action.Retire[i], i+1)
+	}
+}
+
+func backupUpgradeCandidate(root string, candidate candidateIdentity) (*mediaRecoveryBackup, error) {
+	path, err := pinUpgradePath(root, candidate.Path)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, fmt.Errorf("candidate %q is unavailable: %w", candidate.Path, err)
+	}
+	if !info.Mode().IsRegular() || !sameOutputIdentity(candidate.Identity, outputFileIdentity(info)) {
+		return nil, fmt.Errorf("candidate %q changed before it could be retired", candidate.Path)
+	}
+	if candidate.RecoveryPath == "" || filepath.Dir(filepath.Clean(candidate.RecoveryPath)) == filepath.Dir(path) {
+		return nil, fmt.Errorf("candidate %q has no valid job-scoped recovery path", candidate.Path)
+	}
+	recoveryPath, err := pinUpgradePath(root, candidate.RecoveryPath)
+	if err != nil {
+		return nil, err
+	}
+	dir := filepath.Dir(recoveryPath)
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("create recovery directory %q: %w", dir, err)
+	}
+	backup := &mediaRecoveryBackup{Original: path, Dir: dir, Path: recoveryPath, Root: root, Identity: candidate.Identity}
+	if err := os.Rename(path, backup.Path); err != nil {
+		_ = os.Remove(dir)
+		return nil, fmt.Errorf("move candidate %q into recovery: %w", candidate.Path, err)
+	}
+	moved, err := os.Lstat(backup.Path)
+	if err != nil || !moved.Mode().IsRegular() || !sameOutputIdentity(candidate.Identity, outputFileIdentity(moved)) {
+		cause := "moved candidate identity changed"
+		if err != nil {
+			cause = err.Error()
+		}
+		// The rename succeeded but the moved file is not what the candidate
+		// recorded: restore the original path by rename (no hard links) when
+		// it is free; keep the recovery copy visible otherwise.
+		if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
+			if err != nil {
+				return nil, fmt.Errorf("candidate %q changed while moving (%s); recoverable media remains at %s", candidate.Path, cause, backup.Path)
+			}
+			if restoreErr := restoreBackupNoReplace(backup, path, moved); restoreErr != nil {
+				return nil, fmt.Errorf("candidate %q changed while moving (%s); %v", candidate.Path, cause, restoreErr)
+			}
+			return nil, fmt.Errorf("candidate %q changed while moving; original path restored", candidate.Path)
+		}
+		return nil, fmt.Errorf("candidate %q changed while moving (%s); recoverable media remains at %s", candidate.Path, cause, backup.Path)
+	}
+	return backup, nil
+}
+
+// pinUpgradePath resolves path and refuses a symlink anywhere below its
+// configured root. The recovery directory is created inside the root, so a
+// renamed component would let an external writer redirect every lifecycle
+// operation (backup, restore, retire) to a file outside the authorized tree.
+func pinUpgradePath(root, path string) (string, error) {
+	root = filepath.Clean(root)
+	path = filepath.Clean(path)
+	if !filepath.IsAbs(root) || !filepath.IsAbs(path) {
+		return "", fmt.Errorf("path %q is not absolute", path)
+	}
+	if !outputPathContains(root, path) {
+		return "", fmt.Errorf("path %q is outside the configured output root %s", path, root)
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", fmt.Errorf("resolve output root %s: %w", root, err)
+	}
+	canonical := resolveOutputPath(path)
+	if !outputPathContains(resolvedRoot, canonical) {
+		return "", fmt.Errorf("path %q escapes output root %s through a symlink", path, root)
+	}
+	return canonical, nil
+}
+
+// restoreBackupNoReplace moves the recovery copy back to the original path
+// without following symlinks and without hard links, so a volume that
+// refuses link(2) can still restore prior media. An occupied or changed
+// destination is refused and the recovery copy is kept. The move is an
+// ATOMIC no-replace rename performed through the opened root handle
+// (rootedRenameNoReplace), not a check-then-rename: a concurrent writer
+// that creates the destination between the absence check below and the move
+// cannot have its file overwritten — the kernel refuses the move and the
+// recovery copy stays put. Both endpoints are resolved root-relative
+// (D21, D38): the rename cannot re-resolve a renamed ancestor or follow a
+// symlink-swapped component outside the authorized tree.
+func restoreBackupNoReplace(backup *mediaRecoveryBackup, destination string, info os.FileInfo) error {
+	if backup == nil {
+		return errors.New("cannot restore prior media without a recovery copy")
+	}
+	// Re-validate containment through the authorized root anchor before any
+	// mutation: a renamed parent component must not redirect the restore
+	// outside the authorized tree (N08). The opened handle is the binding
+	// for the rooted operations below (D20/D31).
+	root, err := backup.openBackupAnchor()
+	if err != nil {
+		return fmt.Errorf("cannot re-validate the authorized output root before restoring %s: %w; recovery copy remains at %s", destination, err, backup.Path)
+	}
+	defer root.Close()
+	if _, err := rootedLstat(root, destination); err == nil {
+		return fmt.Errorf("cannot restore prior media to occupied path %s; recovery copy remains at %s", destination, backup.Path)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("cannot inspect restore path %s: %w; recovery copy remains at %s", destination, err, backup.Path)
+	}
+	if err := rootedRenameNoReplace(root, backup.Path, destination); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return fmt.Errorf("cannot restore prior media to occupied path %s; recovery copy remains at %s", destination, backup.Path)
+		}
+		return fmt.Errorf("restore prior media to %s: %w; recovery copy remains at %s", destination, err, backup.Path)
+	}
+	moved, err := rootedLstat(root, destination)
+	if err != nil || !moved.Mode().IsRegular() || !os.SameFile(info, moved) {
+		return fmt.Errorf("restored media at %s changed identity during restore; recovery copy is gone", destination)
+	}
+	// The prior media is restored at this point. Recovery-directory cleanup
+	// is separated from the restore result (E2/D24): the restore SUCCEEDED,
+	// so a cleanup failure must never turn it into a failure. It is logged
+	// and the restore is reported as successful; the caller's own
+	// new-output report covers the retained artifact path.
+	if err := rootedRemove(root, backup.Dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("upgrade recovery: prior media restored to %s but recovery directory %s could not be removed: %v", destination, backup.Dir, err)
+	}
+	return nil
+}
+
+func (b *mediaRecoveryBackup) restore() error {
+	if b == nil {
+		return nil
+	}
+	info, err := os.Lstat(b.Path)
+	if err != nil {
+		return fmt.Errorf("cannot inspect recovery copy %s: %w; prior media was not restored", b.Path, err)
+	}
+	if !info.Mode().IsRegular() || !sameOutputIdentity(b.Identity, outputFileIdentity(info)) {
+		return fmt.Errorf("recovery copy %s no longer matches the retired candidate; prior media was not restored", b.Path)
+	}
+	if err := restoreBackupNoReplace(b, b.Original, info); err != nil {
+		return err
+	}
+	return nil
+}
+
+// retire removes a recovery copy after the replacement has completed. The
+// removal runs through the opened root handle (D21), so a renamed ancestor
+// cannot redirect it outside the authorized tree. If cleanup fails, the old
+// media remains hidden at the reported recovery path; it is never discarded
+// as part of rollback.
+func (b *mediaRecoveryBackup) retire() error {
+	if b == nil {
+		return nil
+	}
+	// Re-validate containment through the authorized root anchor before the
+	// retire removes anything: a renamed parent component must not redirect
+	// the removal outside the authorized tree (N08).
+	root, err := b.openBackupAnchor()
+	if err != nil {
+		return fmt.Errorf("cannot re-validate the authorized output root before retiring %s: %w; retired media remains recoverable at %s", b.Path, err, b.Path)
+	}
+	defer root.Close()
+	if err := rootedRemove(root, b.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("retired media remains recoverable at %s: %w", b.Path, err)
+	}
+	if err := rootedRemove(root, b.Dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("retired media recovery directory remains at %s: %w", b.Dir, err)
+	}
+	return nil
+}
+
+func validateCandidateForJob(ctx context.Context, index *OutputIndexService, expected candidateIdentity) error {
+	if index == nil {
+		return errors.New("output index is unavailable for confirmed media action")
+	}
+	current, err := index.RevalidateCandidate(ctx, expected.ID)
+	if err != nil {
+		return fmt.Errorf("candidate %q is no longer safe to use: %w", expected.ID, err)
+	}
+	if current.Path != expected.Path || current.Root != expected.Root || !sameOutputIdentity(current.Identity, expected.Identity) {
+		return fmt.Errorf("candidate %q changed before use", expected.ID)
+	}
+	return nil
+}
+
+func pathMatchesUpgradeInputs(path string, inputs []string) bool {
+	for _, input := range inputs {
+		if abs, err := filepath.Abs(input); err == nil && sameUpgradePath(abs, path) {
+			return true
+		}
+	}
+	return false
+}
+
+func prepareUpgradeLifecycle(ctx context.Context, index *OutputIndexService, jobID string, action *upgradeJobAction, inputs []string) (*mediaRecoveryBackup, error) {
+	if action == nil {
+		return nil, nil
+	}
+	destination := filepath.Clean(action.DestinationPath)
+	if !filepath.IsAbs(destination) {
+		return nil, errors.New("confirmed output destination is not absolute")
+	}
+	if action.OutputRecoveryPath != upgradeOutputRecoveryPath(jobID, destination) {
+		return nil, errors.New("confirmed output recovery path does not match its job")
+	}
+	allInputs := append(append([]string(nil), inputs...), action.BatchInputs...)
+	if pathMatchesUpgradeInputs(destination, allInputs) {
+		return nil, fmt.Errorf("cannot publish output over an input source at %s", destination)
+	}
+	candidates := make([]candidateIdentity, 0, len(action.Retire)+1)
+	if action.Replace != nil {
+		candidate := *action.Replace
+		if !candidate.Exact || !sameUpgradePath(candidate.Path, destination) {
+			return nil, errors.New("replacement candidate does not match the confirmed exact destination")
+		}
+		if candidate.RecoveryPath != upgradeCandidateRecoveryPath(jobID, candidate, 0) {
+			return nil, errors.New("replacement recovery path does not match its job")
+		}
+		candidates = append(candidates, candidate)
+	}
+	for i, candidate := range action.Retire {
+		if candidate.Exact {
+			return nil, fmt.Errorf("exact destination candidate %q must be selected for replacement", candidate.ID)
+		}
+		if candidate.RecoveryPath != upgradeCandidateRecoveryPath(jobID, candidate, i+1) {
+			return nil, fmt.Errorf("retirement recovery path for candidate %q does not match its job", candidate.ID)
+		}
+		candidates = append(candidates, candidate)
+	}
+	for _, candidate := range candidates {
+		if pathMatchesUpgradeInputs(candidate.Path, allInputs) {
+			return nil, fmt.Errorf("cannot replace or retire an input source at %s", candidate.Path)
+		}
+	}
+
+	if len(action.Retire) > 0 && index == nil {
+		return nil, errors.New("cannot retire separate copies because output index is unavailable")
+	}
+	if action.Replace != nil || len(action.Retire) > 0 {
+		if index == nil {
+			return nil, errors.New("output index is unavailable for confirmed media action")
+		}
+		for _, candidate := range candidates {
+			if err := validateCandidateForJob(ctx, index, candidate); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if action.Replace == nil {
+		if _, err := os.Lstat(destination); err == nil {
+			return nil, fmt.Errorf("planned destination %q appeared after review and was not explicitly selected for replacement", destination)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("inspect planned destination %q: %w", destination, err)
+		}
+		return nil, nil
+	}
+	root, err := candidateOutputRoot(index, *action.Replace)
+	if err != nil {
+		return nil, err
+	}
+	return backupUpgradeCandidate(root, *action.Replace)
+}
+
+// candidateOutputRoot resolves the configured output root that authorizes a
+// lifecycle operation on candidate. A candidate without a pinned root falls
+// back to the index's current root lookup; an unresolvable root refuses the
+// operation instead of guessing (C23).
+func candidateOutputRoot(index *OutputIndexService, candidate candidateIdentity) (string, error) {
+	if candidate.OutputRoot != "" {
+		return candidate.OutputRoot, nil
+	}
+	if index == nil {
+		return "", fmt.Errorf("output index is unavailable to pin candidate %q", candidate.Path)
+	}
+	root := index.outputRootForPath(candidate.Path)
+	if root == "" {
+		return "", fmt.Errorf("candidate %q is outside every configured output root", candidate.Path)
+	}
+	return root, nil
+}
+
+func retireUpgradeCopies(ctx context.Context, index *OutputIndexService, action *upgradeJobAction) ([]*mediaRecoveryBackup, error) {
+	if action == nil || len(action.Retire) == 0 {
+		return nil, nil
+	}
+	backups := make([]*mediaRecoveryBackup, 0, len(action.Retire))
+	if index == nil {
+		return backups, errors.New("cannot retire separate copies because output index is unavailable")
+	}
+	for _, candidate := range action.Retire {
+		if err := validateCandidateForJob(ctx, index, candidate); err != nil {
+			return backups, err
+		}
+		root, err := candidateOutputRoot(index, candidate)
+		if err != nil {
+			return backups, err
+		}
+		backup, err := backupUpgradeCandidate(root, candidate)
+		if err != nil {
+			return backups, err
+		}
+		backups = append(backups, backup)
+	}
+	return backups, nil
+}
+
+func restoreUpgradeBackups(backups []*mediaRecoveryBackup) []string {
+	var failures []string
+	for i := len(backups) - 1; i >= 0; i-- {
+		if err := backups[i].restore(); err != nil {
+			failures = append(failures, err.Error())
+		}
+	}
+	return failures
+}
+
+// preserveProducedOutput moves a produced output file to its durable
+// recovery path. root is the configured output root that authorizes the
+// move (candidateOutputRoot for the job's action): the recovery path sits
+// under that root, and the rooted operations resolve the endpoints through
+// the root handle instead of re-resolving absolute paths that a renamed
+// ancestor could redirect outside the tree (D21). An empty root refuses the
+// operation instead of guessing (C23).
+//
+// published is the job's publication evidence for the opened recovery source:
+// the stat identity captured at publication. The opened file MUST match it
+// before the move, so a relocation never moves a file the job did not
+// publish (finding 4849278887). A nil or mismatched identity refuses the
+// operation; the caller without publication evidence cannot preserve.
+func preserveProducedOutput(path, recoveryPath, root string, published *OutputFileIdentity) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	if recoveryPath == "" {
+		return "", errors.New("produced output has no durable recovery path")
+	}
+	if root == "" {
+		return "", fmt.Errorf("produced output %s has no authorized output root anchor", path)
+	}
+	if published == nil {
+		return "", fmt.Errorf("produced output %s has no publication evidence; refusing to relocate it", path)
+	}
+	// The produced output is opened through the ROOTED handle with the rooted
+	// nonblocking no-follow open (openVerifiedInput): the descriptor binds the
+	// file the move will relocate, and a FIFO swapped in at the name after the
+	// scan opens without blocking the worker. The detached pre-check Lstat is
+	// gone: the open's own errors cover it (a missing source surfaces as
+	// ErrNotExist from the open below, reported as-is).
+	rootHandle, err := openLifecycleRoot(filepath.Clean(root))
+	if err != nil {
+		return "", fmt.Errorf("open output root %s: %w", root, err)
+	}
+	defer rootHandle.Close()
+	dir := filepath.Dir(filepath.Clean(recoveryPath))
+	created := false
+	dirName, err := rootedName(rootHandle.Name(), dir)
+	if err != nil {
+		return "", err
+	}
+	if err := rootHandle.Mkdir(dirName, 0o700); err != nil {
+		if !errors.Is(err, fs.ErrExist) {
+			return "", fmt.Errorf("create output recovery directory %s: %w", dir, err)
+		}
+		info, statErr := rootHandle.Lstat(dirName)
+		if statErr != nil || !info.IsDir() {
+			return "", fmt.Errorf("output recovery path %s is occupied", dir)
+		}
+	} else {
+		created = true
+	}
+	srcName, err := rootedName(rootHandle.Name(), path)
+	if err != nil {
+		if created {
+			_ = rootedRemove(rootHandle, dir)
+		}
+		return "", err
+	}
+	dstName, err := rootedName(rootHandle.Name(), recoveryPath)
+	if err != nil {
+		if created {
+			_ = rootedRemove(rootHandle, dir)
+		}
+		return "", err
+	}
+	if _, err := rootHandle.Lstat(dstName); err == nil {
+		if created {
+			_ = rootedRemove(rootHandle, dir)
+		}
+		return "", fmt.Errorf("output recovery path %s is already occupied", recoveryPath)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		if created {
+			_ = rootedRemove(rootHandle, dir)
+		}
+		return "", fmt.Errorf("inspect output recovery path %s: %w", recoveryPath, err)
+	}
+	// Open the source through the verified root with the rooted nonblocking
+	// no-follow open (openVerifiedInput) and keep the descriptor OPEN through
+	// the move: a FIFO swapped in at the name opens without blocking the
+	// worker, and the descriptor's own type is what the check below refuses.
+	// A missing source is reported as the caller expects (ErrNotExist).
+	srcFile, openErr := openVerifiedInput(rootHandle, srcName)
+	if openErr != nil {
+		if created {
+			_ = rootedRemove(rootHandle, dir)
+		}
+		if errors.Is(openErr, fs.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("inspect produced output %s: %w", path, openErr)
+	}
+	defer srcFile.Close()
+	srcInfo, statErr := srcFile.Stat()
+	if statErr != nil {
+		if created {
+			_ = rootedRemove(rootHandle, dir)
+		}
+		return "", fmt.Errorf("inspect produced output %s: %w", path, statErr)
+	}
+	if !srcInfo.Mode().IsRegular() {
+		if created {
+			_ = rootedRemove(rootHandle, dir)
+		}
+		return "", fmt.Errorf("produced output %s is not a regular file", path)
+	}
+	// The opened file must match the job's publication evidence: the helper
+	// verifies the entry at srcName is STILL the file the open descriptor
+	// refers to, but that only proves the descriptor and the name agree — it
+	// does NOT prove the file is the one this job published. Require the
+	// publication identity to match the opened descriptor before the move, so
+	// a relocation never moves a file the job did not publish (finding
+	// 4849278887).
+	if !sameOutputIdentity(outputFileIdentity(srcInfo), *published) {
+		if created {
+			_ = rootedRemove(rootHandle, dir)
+		}
+		return "", fmt.Errorf("produced output %s does not match the job's publication evidence; refusing to relocate it", path)
+	}
+	// The rename re-resolves the source basename, so immediately before the
+	// move re-verify that the entry at srcName is STILL the file the open
+	// descriptor refers to. A concurrent writer that swapped the entry after
+	// the verification above is refused instead of having its replacement
+	// relocated as this job's output (finding 4849278887).
+	entryInfo, statErr := rootHandle.Lstat(srcName)
+	if statErr != nil || !entryInfo.Mode().IsRegular() || !sameOutputIdentity(outputFileIdentity(entryInfo), outputFileIdentity(srcInfo)) {
+		if created {
+			_ = rootedRemove(rootHandle, dir)
+		}
+		return "", fmt.Errorf("produced output %s changed before it could be preserved", path)
+	}
+	if err := renameNoReplaceRooted(rootHandle, srcName, dstName); err != nil {
+		if created {
+			_ = rootedRemove(rootHandle, dir)
+		}
+		if errors.Is(err, fs.ErrExist) {
+			return "", fmt.Errorf("output recovery path %s is already occupied", recoveryPath)
+		}
+		return "", fmt.Errorf("move produced output to recovery path %s: %w", recoveryPath, err)
+	}
+	return filepath.Clean(recoveryPath), nil
+}
+
+func rollbackUpgradeLifecycle(exact *mediaRecoveryBackup, retire []*mediaRecoveryBackup, destination string) error {
+	return rollbackUpgradeLifecycleWithEvidence(exact, retire, destination, "", nil)
+}
+
+// publishedEvidence returns the durable publication evidence recorded on a
+// confirmed action: the path the engine published at, or "" when the job
+// never reached publication (C04).
+func publishedEvidence(action *upgradeJobAction) string {
+	if action == nil {
+		return ""
+	}
+	return action.PublishedOutput
+}
+
+// publishedIdentity returns the stat identity captured at publication, or
+// nil when the job never reached publication or the identity could not be
+// captured (D26). A rollback relocates the destination occupant only when
+// the evidence identifies it as this job's output by BOTH path and identity.
+func publishedIdentity(action *upgradeJobAction) *OutputFileIdentity {
+	if action == nil || action.PublishedIdentity == nil {
+		return nil
+	}
+	identity := *action.PublishedIdentity
+	return &identity
+}
+
+// persistPublicationEvidence records the job's publication evidence (path +
+// identity) on the RUNNING job row as part of publication, BEFORE retirement
+// or terminal writes (D18): a crash after publication otherwise leaves the
+// running row without identity, and the restart recovery cannot distinguish
+// this job's output from a later occupant. argsJSON is the full serialized
+// job args carrying the evidence. The returned error reports a failed
+// persistence: the caller must then abort the job instead of continuing,
+// because a crash before the terminal write would strand the prior media —
+// the restart recovery refuses to relocate the published occupant without
+// the identity evidence this row records.
+func persistPublicationEvidence(db *sql.DB, jobID string, argsJSON []byte) error {
+	if db == nil || jobID == "" || len(argsJSON) == 0 {
+		return nil
+	}
+	if _, err := db.Exec("UPDATE processing_jobs SET m4b_merge_args = ? WHERE id = ? AND status = ?", string(argsJSON), jobID, jobStatusRunning); err != nil {
+		return fmt.Errorf("persist job %s publication evidence: %w", jobID, err)
+	}
+	return nil
+}
+
+// rollbackUpgradeLifecycleWithEvidence rolls back a confirmed media action.
+// published is the durable publication evidence for this job's output: the
+// destination occupant is only relocated to the recovery path when that
+// evidence identifies it as this job's output (C04). publishedIdentity is
+// the stat identity captured at publication: the occupant must match BOTH
+// the path and the identity before it is relocated, so an occupant replaced
+// since publication is left in place (D26). An unverified occupant stays in
+// place and is reported, so a rollback never moves a file the job did not
+// publish.
+func rollbackUpgradeLifecycleWithEvidence(exact *mediaRecoveryBackup, retire []*mediaRecoveryBackup, destination, published string, publishedIdentity *OutputFileIdentity) error {
+	failures := restoreUpgradeBackups(retire)
+	if exact != nil {
+		if published != "" && sameUpgradePath(destination, published) && rollbackOccupantVerified(destination, publishedIdentity) {
+			if preserved, err := preserveProducedOutput(destination, filepath.Join(exact.Dir, "new-output"), exact.Root, publishedIdentity); err != nil {
+				failures = append(failures, err.Error())
+			} else if preserved != "" {
+				// Report the ACTUAL artifact location after the rollback:
+				// the new output was moved out of PublishedOutput to its
+				// recovery path, so saying it "remains at PublishedOutput"
+				// would name a path the job's output no longer occupies
+				// (finding 4849278865).
+				failures = append(failures, "new output retained at "+preserved)
+			}
+		} else if info, err := os.Lstat(destination); err == nil && info.Mode().IsRegular() {
+			failures = append(failures, fmt.Sprintf("unverified file at %s was left in place; the job has no publishing record for it", destination))
+		}
+		if err := exact.restore(); err != nil {
+			failures = append(failures, err.Error())
+		}
+		// No second recovery-path message here: the "new output retained at
+		// <path>" line above already names where the relocated output
+		// actually is. Appending a second message (and the persistence-
+		// failure caller still saying the output "remains at PublishedOutput")
+		// would report the OLD publication path after a successful relocation
+		// (finding 4849278865).
+	}
+	if len(failures) == 0 {
+		return nil
+	}
+	return errors.New(strings.Join(failures, "; "))
+}
+
+// rollbackOccupantVerified reports whether the file at destination is the
+// file this job published: the publication identity must be present AND
+// match the occupant's current stat (D26). Missing or mismatched evidence
+// refuses the relocation — the occupant and the prior backup stay in place.
+func rollbackOccupantVerified(destination string, publishedIdentity *OutputFileIdentity) bool {
+	if publishedIdentity == nil {
+		return false
+	}
+	info, err := os.Lstat(destination)
+	if err != nil {
+		return false
+	}
+	return info.Mode().IsRegular() && sameOutputIdentity(outputFileIdentity(info), *publishedIdentity)
+}
+
+// recoverUpgradeCandidate restores a retired candidate's prior media from its
+// job-scoped recovery copy. The verified recovery copy is the durable
+// evidence that this job's lifecycle ran, so the occupant at the candidate
+// path is relocated as the output that appeared after the backup; an
+// unverified occupant (no matching recovery copy) is never moved. published
+// binds the occupant to this job's published file by identity: a restart
+// recovery only relocates an occupant when the published evidence matches it,
+// so a later occupant that the job did not publish is left in place and
+// reported (N06). Restore uses rename, never a hard link, so a volume without
+// hard-link support still restores (C03, C11).
+// recoverUpgradeCandidate restores a retired candidate's prior media from its
+// job-scoped recovery copy. It reports three things separately: the retained
+// new-output path (when the published occupant was relocated), a cleanup note
+// (when the recovery directory could not be removed AFTER a successful
+// restore — reported, never a failure), and the error (when the restore or
+// relocation itself failed). E2: cleanup is reported separately from a
+// successful media restore so an ordinary error return never precedes the
+// new-output report; in exact-replacement recovery the preserved new output
+// makes the directory nonempty, so treating cleanup as a failure would
+// misreport success as failure.
+func recoverUpgradeCandidate(jobID string, candidate candidateIdentity, index int, exact bool, published *OutputFileIdentity) (string, string, error) {
+	if candidate.RecoveryPath == "" {
+		info, err := os.Lstat(candidate.Path)
+		if err == nil && info.Mode().IsRegular() && sameOutputIdentity(candidate.Identity, outputFileIdentity(info)) {
+			return "", "", nil
+		}
+		return "", "", fmt.Errorf("candidate %q has no durable recovery mapping; original media cannot be located safely", candidate.Path)
+	}
+	if candidate.RecoveryPath != upgradeCandidateRecoveryPath(jobID, candidate, index) {
+		return "", "", fmt.Errorf("candidate %q recovery mapping does not match job %s", candidate.Path, jobID)
+	}
+	backupPath := filepath.Clean(candidate.RecoveryPath)
+	backupInfo, err := os.Lstat(backupPath)
+	if errors.Is(err, os.ErrNotExist) {
+		originalInfo, originalErr := os.Lstat(candidate.Path)
+		if originalErr == nil && originalInfo.Mode().IsRegular() && sameOutputIdentity(candidate.Identity, outputFileIdentity(originalInfo)) {
+			return "", "", nil
+		}
+		return "", "", fmt.Errorf("candidate %q and its matching job recovery copy are unavailable", candidate.Path)
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("inspect job recovery copy %s: %w", backupPath, err)
+	}
+	if !backupInfo.Mode().IsRegular() || !sameOutputIdentity(candidate.Identity, outputFileIdentity(backupInfo)) {
+		return "", "", fmt.Errorf("job recovery copy %s no longer matches candidate %q; it was left untouched", backupPath, candidate.Path)
+	}
+	dir := filepath.Dir(backupPath)
+	// The restart-recovery root anchor: the candidate's STORED authorized
+	// output root, validated BEFORE any mutation so a changed canonical root
+	// (D39) or a path outside the root refuses the recovery instead of
+	// authorizing its new target. The re-resolved root is compared against
+	// the stored root; a mismatch refuses the relocation and leaves the
+	// recovery copy untouched, reporting its location (D39).
+	restoreRoot := strings.TrimSpace(candidate.OutputRoot)
+	if restoreRoot == "" {
+		return "", "", fmt.Errorf("candidate %q has no authorized output root anchor; recovery copy remains at %s", candidate.Path, backupPath)
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(filepath.Clean(restoreRoot))
+	if err != nil {
+		return "", "", fmt.Errorf("cannot re-resolve the authorized output root %s: %w; recovery copy remains at %s", restoreRoot, err, backupPath)
+	}
+	// E1: compare the re-resolved root against the STORED path as recorded,
+	// not against a second current resolution. sameUpgradePath resolves BOTH
+	// operands, so if the stored root now points elsewhere (its old path is
+	// a symlink to a new location), both operands would resolve to the new
+	// location and the guard would accept it. Comparing the current resolution
+	// against the stored lexical path catches a retargeted root: the stored
+	// path no longer resolves to itself, so the recovery refuses and leaves
+	// the recovery copy untouched.
+	if resolvedRoot != filepath.Clean(restoreRoot) {
+		return "", "", fmt.Errorf("the authorized output root %s no longer resolves to itself; recovery copy remains at %s", restoreRoot, backupPath)
+	}
+	// retained is the new-output path once the first rename has moved the
+	// published file there; it is reported alongside any later restore error
+	// so the operator still gets the artifact path (N03).
+	var retained string
+	if originalInfo, originalErr := os.Lstat(candidate.Path); originalErr == nil {
+		if !originalInfo.Mode().IsRegular() {
+			return "", "", fmt.Errorf("cannot preserve non-regular occupant at %s; prior media remains at %s", candidate.Path, backupPath)
+		}
+		if !exact {
+			return "", "", fmt.Errorf("cannot restore prior media to occupied path %s; recovery copy remains at %s", candidate.Path, backupPath)
+		}
+		if os.SameFile(originalInfo, backupInfo) {
+			if err := os.Remove(backupPath); err != nil {
+				return "", "", fmt.Errorf("prior media already exists at %s but duplicate recovery copy remains at %s: %w", candidate.Path, backupPath, err)
+			}
+			if err := os.Remove(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+				newOutput := filepath.Join(dir, "new-output")
+				if _, statErr := os.Lstat(newOutput); statErr == nil {
+					return newOutput, "", nil
+				}
+				return "", "", fmt.Errorf("prior media already exists at %s but recovery directory remains at %s: %w", candidate.Path, dir, err)
+			}
+			return "", "", nil
+		}
+		// The recovery copy at backupPath was verified to match the
+		// candidate above: it is the durable evidence that this job's
+		// lifecycle ran, so the occupant at candidate.Path is the output that
+		// appeared after the backup. The relocation requires AFFIRMATIVE
+		// publication evidence: the job must have recorded both the published
+		// path AND its identity, and the occupant must match that identity
+		// (D22). Missing evidence leaves the occupant and the backup in place
+		// and reports them, so an interrupted running job (whose row predates
+		// the evidence persistence) never relocates an occupant on a guess.
+		if published == nil {
+			return "", "", fmt.Errorf("cannot restore prior media to %s: the job recorded no publication evidence for the occupant; prior media remains at %s", candidate.Path, backupPath)
+		}
+		if !sameOutputIdentity(outputFileIdentity(originalInfo), *published) {
+			return "", "", fmt.Errorf("cannot restore prior media to %s: the occupant there is not the file this job published (no publication evidence matches it); prior media remains at %s", candidate.Path, backupPath)
+		}
+		// Validate the recovery root BEFORE the relocation mutates anything
+		// (D37): the exact-replacement branch below must not remove or rename
+		// anything when the anchor cannot be validated.
+		resolvedBackup, err := filepath.EvalSymlinks(filepath.Clean(backupPath))
+		if err != nil {
+			return "", "", fmt.Errorf("cannot re-resolve recovery copy %s: %w; recovery copy remains at %s", backupPath, err, backupPath)
+		}
+		if !outputPathContains(resolvedRoot, resolvedBackup) {
+			return "", "", fmt.Errorf("recovery copy %s resolves outside the authorized output root %s; it was left untouched at %s", backupPath, restoreRoot, backupPath)
+		}
+		newOutput := filepath.Join(dir, "new-output")
+		if _, err := os.Lstat(newOutput); err == nil {
+			return "", "", fmt.Errorf("cannot preserve output at %s because recovery path %s is occupied; prior media remains at %s", candidate.Path, newOutput, backupPath)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", "", fmt.Errorf("inspect output recovery path %s: %w", newOutput, err)
+		}
+		// The relocation is bound to the authorized root (D38): both the
+		// source (the occupant) and the destination (new-output) are resolved
+		// through the root handle, so the atomic no-replace rename cannot
+		// re-resolve either endpoint outside the validated tree.
+		rootHandle, err := openLifecycleRoot(resolvedRoot)
+		if err != nil {
+			return "", "", fmt.Errorf("open output root %s: %w; prior media remains at %s", resolvedRoot, err, backupPath)
+		}
+		defer rootHandle.Close()
+		srcName, err := rootedName(resolvedRoot, candidate.Path)
+		if err != nil {
+			return "", "", fmt.Errorf("cannot bind the occupant to the authorized output root: %w; prior media remains at %s", err, backupPath)
+		}
+		dstName, err := rootedName(resolvedRoot, newOutput)
+		if err != nil {
+			return "", "", fmt.Errorf("cannot bind the recovery path to the authorized output root: %w; prior media remains at %s", err, backupPath)
+		}
+		// Open the occupant through the verified root with the rooted
+		// nonblocking no-follow open (openVerifiedInput): a FIFO swapped in at
+		// the name after the earlier Lstat opens WITHOUT blocking — the restart
+		// recovery runs synchronously during processing-service construction,
+		// so a blocking read-open of a writerless FIFO would stall service
+		// startup — and the descriptor's own type is what the checks below
+		// refuse. The descriptor is kept OPEN through the move.
+		srcFile, openErr := openVerifiedInput(rootHandle, srcName)
+		if openErr != nil {
+			return "", "", fmt.Errorf("cannot re-verify the published occupant %s: %w; prior media remains at %s", candidate.Path, openErr, backupPath)
+		}
+		defer srcFile.Close()
+		srcInfo, statErr := srcFile.Stat()
+		if statErr != nil {
+			return "", "", fmt.Errorf("cannot re-verify the published occupant %s: %w; prior media remains at %s", candidate.Path, statErr, backupPath)
+		}
+		if !srcInfo.Mode().IsRegular() || !sameOutputIdentity(outputFileIdentity(srcInfo), *published) {
+			return "", "", fmt.Errorf("cannot preserve output at %s: the occupant changed after publication verification (no publication evidence matches it); prior media remains at %s", candidate.Path, backupPath)
+		}
+		// The rename re-resolves the source basename, so bind the move to the
+		// verified file object: the rename API takes root-relative names, not
+		// handles, so immediately before the move re-verify that the entry at
+		// srcName is STILL the file the open descriptor refers to. A concurrent
+		// writer that swapped the entry after the verification above is refused
+		// instead of having its replacement relocated as this job's published
+		// output.
+		entryInfo, statErr := rootHandle.Lstat(srcName)
+		if statErr != nil || !entryInfo.Mode().IsRegular() || !sameOutputIdentity(outputFileIdentity(entryInfo), outputFileIdentity(srcInfo)) {
+			return "", "", fmt.Errorf("cannot preserve output at %s: the occupant changed before the move (no publication evidence matches it); prior media remains at %s", candidate.Path, backupPath)
+		}
+		if err := renameNoReplaceRooted(rootHandle, srcName, dstName); err != nil {
+			if errors.Is(err, fs.ErrExist) {
+				return "", "", fmt.Errorf("cannot preserve output at %s because recovery path %s is occupied; prior media remains at %s", candidate.Path, newOutput, backupPath)
+			}
+			return "", "", fmt.Errorf("preserve output at %s: %w; prior media remains at %s", candidate.Path, err, backupPath)
+		}
+		// The rename succeeded: the published file now lives at new-output.
+		// Record the retained path so a later restore failure can still
+		// report it (N03).
+		retained = newOutput
+	} else if !errors.Is(originalErr, os.ErrNotExist) {
+		return "", "", fmt.Errorf("inspect restore path %s: %w; prior media remains at %s", candidate.Path, originalErr, backupPath)
+	}
+	// The restore is anchored to the candidate's STORED authorized output
+	// root, re-resolved and re-validated against the filesystem before any
+	// move. Deriving the anchor from the candidate's parent directory (the
+	// old lexical approach) never re-resolves the configured root: if the
+	// directory holding the recovery copy was moved outside its root while
+	// the service was stopped and its old path left as a symlink, the lexical
+	// parent would still contain the copy and the rename would follow the
+	// symlink outside the authorized tree. Using the durable root anchor and
+	// letting the anchor re-open and contain-check it refuses the restore and
+	// leaves the recovery copy untouched in that case (N08, R8).
+	if err := restoreBackupNoReplace(&mediaRecoveryBackup{Original: candidate.Path, Dir: dir, Path: backupPath, Root: restoreRoot, Identity: candidate.Identity}, candidate.Path, backupInfo); err != nil {
+		// The first rename above moved the published file to new-output, so
+		// the retained path is known to exist even though the restore that
+		// follows failed. Return it alongside the error so the operator gets
+		// the artifact path; when the rename did not run, retained stays "".
+		return retained, "", err
+	}
+	// E2: the prior media is restored at this point — the restore SUCCEEDED.
+	// Recovery-dir cleanup is reported SEPARATELY from that success: a
+	// removal failure must not turn the successful restore into a failure
+	// (which would misreport the directory as nonempty/failed when the
+	// preserved new output makes it nonempty). The retained new-output path
+	// (when it exists) and a cleanup note are returned as SEPARATE reports,
+	// never as an error, so the operator gets the artifact path even though
+	// cleanup failed (N03).
+	if err := os.Remove(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		newOutput := filepath.Join(dir, "new-output")
+		if _, statErr := os.Lstat(newOutput); statErr == nil {
+			return newOutput, "", nil
+		}
+		return "", fmt.Sprintf("prior media restored to %s but recovery directory remains at %s: %v", candidate.Path, dir, err), nil
+	}
+	return "", "", nil
+}
+
+func recoverUpgradeJobMedia(jobID string, args *jobArgs, ran bool) (string, error) {
+	if args == nil || args.Upgrade == nil {
+		return "", nil
+	}
+	action := args.Upgrade
+	if action.OutputRecoveryPath != "" && action.OutputRecoveryPath != upgradeOutputRecoveryPath(jobID, action.DestinationPath) {
+		return "", fmt.Errorf("output recovery mapping does not match job %s", jobID)
+	}
+	var notes []string
+	var failures []string
+	// published binds a restart-recovery relocation to the file this job
+	// published: only the exact replacement occupant matching this identity is
+	// relocated; a later occupant stays in place and is reported (N06).
+	var published *OutputFileIdentity
+	if action.PublishedOutput != "" && action.PublishedIdentity != nil {
+		identity := *action.PublishedIdentity
+		published = &identity
+	}
+	for i := len(action.Retire) - 1; i >= 0; i-- {
+		path, cleanup, err := recoverUpgradeCandidate(jobID, action.Retire[i], i+1, false, published)
+		if path != "" {
+			notes = append(notes, "new output retained at "+path)
+		}
+		if cleanup != "" {
+			notes = append(notes, cleanup)
+		}
+		if err != nil {
+			failures = append(failures, err.Error())
+		}
+	}
+	if action.Replace != nil {
+		path, cleanup, err := recoverUpgradeCandidate(jobID, *action.Replace, 0, true, published)
+		if path != "" {
+			notes = append(notes, "new output retained at "+path)
+		}
+		if cleanup != "" {
+			notes = append(notes, cleanup)
+		}
+		if err != nil {
+			failures = append(failures, err.Error())
+		}
+	}
+	if action.OutputRecoveryPath != "" {
+		if _, err := os.Lstat(action.OutputRecoveryPath); err == nil {
+			notes = append(notes, "produced output retained at "+action.OutputRecoveryPath)
+		}
+	}
+	// A keep-both or retire-only job publishes at DestinationPath and has no
+	// exact prior file to restore. A running job may have left a file there,
+	// but the job does not record publication. Report the file without
+	// claiming this job produced it.
+	if ran && action.Replace == nil && action.DestinationPath != "" {
+		recoveryExists := false
+		if action.OutputRecoveryPath != "" {
+			if _, err := os.Lstat(action.OutputRecoveryPath); err == nil {
+				recoveryExists = true
+			}
+		}
+		if !recoveryExists {
+			if info, err := os.Lstat(action.DestinationPath); err == nil && info.Mode().IsRegular() {
+				notes = append(notes, "unverified file at "+action.DestinationPath+"; the job has no publishing record")
+			}
+		}
+	}
+	if len(failures) > 0 {
+		return strings.Join(notes, "; "), errors.New(strings.Join(failures, "; "))
+	}
+	return strings.Join(notes, "; "), nil
+}
+
+func retireUpgradeJobBackups(jobID string, args *jobArgs) error {
+	if args == nil || args.Upgrade == nil {
+		return nil
+	}
+	action := args.Upgrade
+	candidates := make([]candidateIdentity, 0, len(action.Retire)+1)
+	if action.Replace != nil {
+		candidates = append(candidates, *action.Replace)
+	}
+	candidates = append(candidates, action.Retire...)
+	for i, candidate := range candidates {
+		index := i
+		if action.Replace == nil {
+			index++
+		}
+		if candidate.RecoveryPath == "" {
+			continue
+		}
+		if candidate.RecoveryPath != upgradeCandidateRecoveryPath(jobID, candidate, index) {
+			return fmt.Errorf("candidate %q recovery mapping does not match job %s", candidate.Path, jobID)
+		}
+		info, err := os.Lstat(candidate.RecoveryPath)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("inspect retired media %s: %w", candidate.RecoveryPath, err)
+		}
+		if !info.Mode().IsRegular() || !sameOutputIdentity(candidate.Identity, outputFileIdentity(info)) {
+			return fmt.Errorf("retired media at %s no longer matches candidate %q; it was left untouched", candidate.RecoveryPath, candidate.Path)
+		}
+		// The reconstructed backup carries the persisted candidate root
+		// (D19/D32): openBackupAnchor refuses a backup without an authorized
+		// root, so an unrooted reconstruction would make restart cleanup
+		// fail for every leftover backup. A candidate with no persisted root
+		// stays unanchored and the cleanup refuses it, as before.
+		backup := &mediaRecoveryBackup{Original: candidate.Path, Dir: filepath.Dir(candidate.RecoveryPath), Path: candidate.RecoveryPath, Root: candidate.OutputRoot, Identity: candidate.Identity}
+		if err := backup.retire(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// reconcileRecoveredUpgradeArgs re-verifies the recovery provenance of a
+// job whose run was rolled back: the rollback can move the consumed input
+// back to its recorded location, so the pre-rollback MovedSource/
+// ArchivedInputs/ReprocessInput records may name a stale identity. Each
+// record is re-verified against the filesystem; a record that no longer
+// verifies is left untouched (the next reprocess fails closed, exactly as
+// before). ok reports whether any record was re-pointed. (C29)
+func reconcileRecoveredUpgradeArgs(args *jobArgs) (jobArgs, []string, bool) {
+	if args == nil {
+		return jobArgs{}, nil, false
+	}
+	reconciled := *args
+	changed := false
+	if args.MovedSource != nil {
+		if path, identity, err := verifyMovedSource(*args.MovedSource); err == nil {
+			reconciled.MovedSource = &movedSourceProvenance{Root: args.MovedSource.Root, Relative: args.MovedSource.Relative, Identity: identity}
+			reconciled.MovedSourcePath = path
+			changed = true
+		}
+	}
+	if args.ReprocessInput != nil {
+		if path, identity, err := verifyMovedSource(*args.ReprocessInput); err == nil {
+			reconciled.ReprocessInput = &movedSourceProvenance{Root: args.ReprocessInput.Root, Relative: args.ReprocessInput.Relative, Identity: identity}
+			changed = true
+			if len(args.SrcPaths) == 1 && filepath.Clean(path) != filepath.Clean(args.SrcPaths[0]) {
+				reconciled.SrcPaths = []string{path}
+			}
+		}
+	}
+	if args.ArchivedInputs != nil && len(args.ArchivedInputs.Inputs) == len(args.SrcPaths) {
+		inputs := append([]movedSourceProvenance(nil), args.ArchivedInputs.Inputs...)
+		paths := append([]string(nil), args.SrcPaths...)
+		recordChanged := false
+		for i, in := range args.ArchivedInputs.Inputs {
+			path, identity, err := verifyMovedSource(in)
+			if err != nil {
+				continue
+			}
+			inputs[i] = movedSourceProvenance{Root: in.Root, Relative: in.Relative, Identity: identity}
+			paths[i] = path
+			recordChanged = true
+		}
+		if recordChanged {
+			reconciled.ArchivedInputs = &archivedInputs{SourcePath: args.ArchivedInputs.SourcePath, Inputs: inputs}
+			reconciled.SrcPaths = paths
+			changed = true
+		}
+	}
+	return reconciled, reconciled.SrcPaths, changed
+}
+
+// recordCancelledOutput keeps the verified published output of a cancelled
+// job discoverable: the job row carries the path, so an operator or a later
+// recovery pass can find the media instead of it sitting at the destination
+// with no job artifact (C31).
+func recordCancelledOutput(db *sql.DB, jobID, path string) {
+	if db == nil || jobID == "" || path == "" {
+		return
+	}
+	if _, err := db.Exec("UPDATE processing_jobs SET output_file = ? WHERE id = ?", path, jobID); err != nil {
+		log.Printf("record cancelled job %s output %s: %v", jobID, path, err)
+	}
+}
+
+func finishUpgradeLifecycle(exact *mediaRecoveryBackup, retire []*mediaRecoveryBackup) []string {
+	var warnings []string
+	all := append([]*mediaRecoveryBackup(nil), retire...)
+	if exact != nil {
+		all = append(all, exact)
+	}
+	for _, backup := range all {
+		if err := backup.retire(); err != nil {
+			warnings = append(warnings, err.Error())
+		}
+	}
+	return warnings
+}

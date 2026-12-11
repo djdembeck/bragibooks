@@ -34,6 +34,89 @@ type Services struct {
 	// save landing after an enable clears the freshly stored key digest).
 	settingsMu sync.Mutex
 
+	// intakeMu serializes the CreateBooks find-and-insert per source
+	// path: the lookup and the INSERT are separate statements, so two
+	// overlapping POST /api/books requests for the same path can both
+	// miss the lookup before either inserts, and the queue would hold a
+	// duplicate row for one file.
+	intakeMu sync.Mutex
+
+	// indexOverride replaces the per-request path index snapshot with a
+	// test-supplied one (nil in production): the F3 scenario needs an
+	// index loaded BEFORE a row is deleted, so the entry's lookup sees
+	// the vanished row. Only the test sets it.
+	indexOverride *srcPathIndex
+
+	// IntakePersistHook is a test hook called inside the intake critical
+	// section after each book is inserted — it widens the window between
+	// the lookup and the insert so an unsynchronized overlapping pair
+	// becomes deterministic. The hook goroutines finish (intakeHooks.Wait)
+	// BEFORE the lock releases and the slow source probes run, so the
+	// critical section's end is observable. Production wiring leaves it nil.
+	IntakePersistHook func()
+
+	// IntakePersistDelay is a test hook run INSIDE the hook's goroutine,
+	// before the hook: the blocking wait in a hook then holds the intake
+	// critical section open until the hook is released. Production wiring
+	// leaves it nil.
+	IntakePersistDelay func()
+
+	// IntakeLookupPause is a test hook run INSIDE the intake critical
+	// section when a batch entry's lookup misses, BEFORE its insert: a
+	// blocking hook then holds the critical section open across the
+	// lookup→insert window, so a competing request's find-and-insert can
+	// be observed against the window (the R2 race shape). Production
+	// wiring leaves it nil.
+	IntakeLookupPause func()
+
+	// CoverStarted (test-only, production nil) fires at the TOP of
+	// attachSourceCover, before the cover extraction: a blocking hook
+	// pins the cover pass, so a rewrite landing while it is held is
+	// observed against the publish guard (finding R5). Production wiring
+	// leaves it nil.
+	CoverStarted func(bookID int64)
+
+	// SurvivorRewriteHook is a test hook run in lookupSurvivingBook BEFORE
+	// the cursor opens: a test rewrites the candidate row's src_path there,
+	// simulating the WAL commit that lands between the cursor's selection
+	// and the revalidation (finding R11 — the fallback must compare the
+	// same row version it returns). Production wiring leaves it nil.
+	SurvivorRewriteHook func(canonicalSrc string)
+
+	// ProbeStarted (test-only, production nil) fires when a source probe
+	// begins, BEFORE its extraction work: the F14 scenario blocks the
+	// first request inside the probe, so the test can assert an unrelated
+	// import completes while the probe is held. Production wiring leaves
+	// it nil.
+	ProbeStarted func(bookID int64)
+
+	// ProbeHold (test-only, production nil) blocks INSIDE the probe right
+	// after ProbeStarted, until the channel it returns is closed: the
+	// first request's probe is pinned mid-flight so a second request can
+	// be observed against it. Production wiring leaves it nil.
+	ProbeHold func(bookID int64) <-chan struct{}
+
+	// intakeHooks tracks the hook goroutines the critical section opened,
+	// so the request waits for them before releasing the lock (and before
+	// asserting).
+	intakeHooks sync.WaitGroup
+
+	// probeMu guards the probe coordination below.
+	probeMu sync.Mutex
+	// probeWaiters is the per-book in-flight probe registry. A re-add
+	// that reuses a book whose source pass is still running waits on the
+	// registry's channel OUTSIDE the intake lock, so the 201 does not
+	// return before the book's source metadata (ASIN, authors) is
+	// readable — Match reads it once.
+	probeWaiters map[int64]chan struct{}
+
+	// probeSem bounds concurrent source probes service-wide: the probes
+	// run outside the intake lock, so without the shared channel every
+	// concurrent import with distinct paths could start an ffmpeg/ffprobe
+	// subprocess. Created on first acquisition so a test-built Services
+	// (no NewHandler) still gets the bound.
+	probeSem chan struct{}
+
 	// SettingsPersistDelay is a test hook called, under the settings
 	// lock, inside the pre-commit window of the settings persistence
 	// flows — between the flow's boundaries, either just before the
@@ -65,6 +148,9 @@ type Services struct {
 	// Empty disables source metadata extraction (ffprobe is not installed).
 	FFprobe string
 
+	// OutputIndexSvc is the opt-in read-only finished-media index used to
+	// find likely existing outputs for Queue review.
+	OutputIndexSvc *OutputIndexService
 	// IndexSvc is the opt-in input-directory index (pre-extracted source
 	// evidence served by the Import page). Always wired; its Enabled() gate
 	// reads the live config flag, so a disabled deployment never touches it.
@@ -74,16 +160,45 @@ type Services struct {
 // Handler wraps services and registers routes.
 type Handler struct {
 	svc *Services
-	// previewSlots bounds concurrent engine PREVIEW subprocesses. The preview
+	// upgradeReviews contains short-lived, single-confirmation Queue review
+	// sessions. The token binds the operator's response to the validated
+	// sources, destination profile, and candidate identities.
+	upgradeReviewsMu sync.Mutex
+	upgradeReviews   map[string]*upgradeReviewState
+	// previewSlotsMu supports handlers built directly in tests as well as
+	// NewHandler without racing lazy initialization of the preview cap.
+	previewSlotsMu sync.Mutex
+	// previewSlots bounds concurrent engine PREVIEW subprocesses.
 	// endpoint is outside the processing worker limit, and each request can
 	// launch an engine process immediately: without a cap a caller with API
 	// access (including the LAN path) can exhaust process/memory resources
 	// with concurrent previews, especially while the engine is slow or stuck.
 	previewSlots chan struct{}
+
+	// keyIdentityMu guards keyIdentitySeen: the last key-identity signal
+	// this handler reported on GET /api/settings, so a repeated read of an
+	// unchanged client does not re-fire the cross-tab status-change signal.
+	keyIdentityMu   sync.Mutex
+	keyIdentitySeen string
+}
+
+func (h *Handler) previewSemaphore() chan struct{} {
+	h.previewSlotsMu.Lock()
+	defer h.previewSlotsMu.Unlock()
+	if h.previewSlots == nil {
+		h.previewSlots = make(chan struct{}, enginePreviewConcurrency)
+	}
+	return h.previewSlots
 }
 
 // enginePreviewConcurrency bounds the in-flight engine preview subprocesses.
 const enginePreviewConcurrency = 4
+
+// intakeProbeConcurrency bounds the concurrent source probes (cover +
+// metadata subprocesses) across all intake requests: the probes run
+// outside the service-wide intake lock, so without this shared channel
+// concurrent imports with distinct paths could each start a subprocess.
+const intakeProbeConcurrency = 4
 
 // enginePreviewDeadline bounds a single preview's server-side execution
 // independent of the client's connection: r.Context() only fires when the
@@ -96,15 +211,37 @@ var enginePreviewDeadline = 30 * time.Second
 
 // NewHandler creates a new Handler with the given services.
 func NewHandler(svc *Services) *Handler {
-	return &Handler{
+	h := &Handler{
 		svc:          svc,
 		previewSlots: make(chan struct{}, enginePreviewConcurrency),
 	}
+	if svc != nil && svc.ProcessingSvc != nil && svc.OutputIndexSvc != nil {
+		svc.ProcessingSvc.setOutputIndexService(svc.OutputIndexSvc)
+	}
+	return h
 }
 
 // getAudiobookDB returns the current audiobookdb.Client from the atomic value.
 func (h *Handler) getAudiobookDB() *audiobookdb.Client {
 	return h.svc.AudiobookDB.Load().(*audiobookdb.Client)
+}
+
+// getAudiobookDBNilSafe returns the current audiobookdb.Client, or nil when
+// the atomic is unset or holds no client (the capture tests build a handler
+// without one). The cover fetch reads the client only for its trusted base
+// URL; a nil client yields an empty base URL, which trusts nothing.
+func (h *Handler) getAudiobookDBNilSafe() *audiobookdb.Client {
+	if h.svc.AudiobookDB == nil {
+		return nil
+	}
+	v := h.svc.AudiobookDB.Load()
+	if v == nil {
+		return nil
+	}
+	if c, ok := v.(*audiobookdb.Client); ok {
+		return c
+	}
+	return nil
 }
 
 // RegisterRoutes mounts all API routes on the given chi router behind the
@@ -160,6 +297,8 @@ func (h *Handler) RegisterRoutes(r chi.Router, auth func(http.Handler) http.Hand
 
 		// Settings
 		r.Get("/settings", h.GetSettings)
+		// On-demand quota check for the active AudiobookDB key.
+		r.Post("/settings/audiobookdb/quota", h.GetAudiobookdbQuota)
 		r.Put("/settings", h.UpdateSettings)
 		r.Post("/settings/api-endpoint/enable", h.EnableAPIEndpoint)
 		r.Post("/settings/api-endpoint/disable", h.DisableAPIEndpoint)
@@ -169,6 +308,10 @@ func (h *Handler) RegisterRoutes(r chi.Router, auth func(http.Handler) http.Hand
 		r.Get("/directories", h.ListDirectories)
 		r.Get("/directories/stream", h.StreamDirectories)
 		r.Get("/directories/tree", h.GetDirectoryTree)
+
+		// Output-media index for Queue's existing-output review.
+		r.Get("/output-index", h.GetOutputIndexStatus)
+		r.Post("/output-index/refresh", h.RefreshOutputIndex)
 
 		// Input-directory index
 		r.Get("/index", h.GetIndexStatus)
@@ -212,6 +355,18 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 // writeError writes a JSON error response with the given status and message.
 func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+// writeErrorWithHeaders writes a JSON error response and sets any extra
+// response headers (for example Retry-After, forwarded from upstream)
+// before writing the status.
+func writeErrorWithHeaders(w http.ResponseWriter, status int, msg string, headers map[string]string) {
+	for k, v := range headers {
+		if v != "" {
+			w.Header().Set(k, v)
+		}
+	}
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 

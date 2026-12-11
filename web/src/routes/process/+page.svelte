@@ -1,16 +1,23 @@
 <script lang="ts">
-	import { get, post, streamEvents } from '#lib/api.js';
+	import type { ComponentProps } from 'svelte';
+	import { get, post, put, del, streamEvents } from '#lib/api.js';
+	import UpgradeReviewModal from './UpgradeReviewModal.svelte';
 	import type { BatchAggregate, BookWithPeople, BooksListResponse, ProcessingResponse, ProcessingJob, JobsListResponse, OutputProfile, OutputProfilesResponse } from '#lib/types.js';
-	import { Button, Alert, ErrorDetail, Skeleton, EmptyState, StatusBadge, CoverArt, OutputProfileSelector, JobActionLabel } from '#lib/components/index.js';
+	import { Button, Alert, ErrorDetail, Skeleton, EmptyState, StatusBadge, CoverArt, OutputProfileSelector, JobActionLabel, RemoveBooksDialog } from '#lib/components/index.js';
 	import { delayedLoad, type DelayedLoadState } from '#lib/delayedLoad.svelte.js';
-	import { cleanAdbError, toCleanedError } from '#lib/adbError.js';
+	import { cleanAdbError, toCleanedError, type CleanedAdbError } from '#lib/adbError.js';
 	import { formatJobTime, formatElapsed, elapsedLabel } from '#lib/datetime.js';
 	import { createJobLogTracker, type JobLogTracker } from '#lib/jobDestination.js';
 	import { mergeOutputEvent } from '#lib/jobOutput.js';
 	import { liveNow } from '#lib/liveNow.svelte.js';
 	import { summarizeLegacyRun, summarizeRun, type BatchSummary, type LegacyJob } from '#lib/jobBatch.js';
 	import { recordQueuedJobs, runQueuedThisSession } from '#lib/queueSession.js';
-	import { CheckCircle, Clock, ArrowRight, FileText, X } from '@lucide/svelte';
+	import { CheckCircle, Clock, ArrowRight, FileText, X, Undo2, Trash } from '@lucide/svelte';
+
+	type UpgradeReviewModel = NonNullable<ComponentProps<typeof UpgradeReviewModal>['review']>;
+	type UpgradeReviewDecision = NonNullable<ComponentProps<typeof UpgradeReviewModal>['decisions']>[number];
+	type QueuePayload = { book_ids: number[]; src_dirs: string[]; output_profile_id?: number };
+	type QueueResponse = ProcessingResponse & { upgrade_review?: UpgradeReviewModel };
 
 	interface JobItem {
 		id: string;
@@ -63,7 +70,52 @@
 	let profilesError = $state<string | null>(null);
 	// null = "Global settings"; set only when the user picks a saved profile.
 	let selectedProfileId = $state<number | null>(null);
+	let upgradeReviewOpen = $state(false);
+	let upgradeReview = $state<UpgradeReviewModel | null>(null);
+	let upgradeReviewDecisions = $state<UpgradeReviewDecision[]>([]);
+	let upgradeReviewRequest = $state<{ payload: QueuePayload; selected: BookWithPeople[] } | null>(null);
+	let upgradeReviewError = $state<string | null>(null);
+	const upgradeReviewUnreviewedCount = $derived.by(() => {
+		if (!upgradeReview) return 0;
+		const reviewedBookIds = new Set(upgradeReview.books.map((book) => book.book_id));
+		return upgradeReview.queueable_book_ids.filter((bookId) => !reviewedBookIds.has(bookId)).length;
+	});
 	let selectAllControl = $state<HTMLInputElement>();
+
+	// Per-row actions on the ready list. "Unqueue" bounces a book back to
+	// the previous stage (pending → it needs a metadata match again);
+	// "Remove…" opens the confirmation dialog that deletes the record
+	// (files on disk stay untouched; the book must be re-imported to
+	// return). A ready book never has an active job — the active set is
+	// derived out of matchedBooks — so the server's active-job guard
+	// cannot refuse either action; a refusal would surface as the error
+	// alert below.
+	let unqueueingId = $state<number | null>(null);
+	// Monotonic generation over the book list: every local `books` mutation
+	// (delete/unqueue) and every loadBooks() call bumps it. A loadBooks()
+	// response carries the generation it was dispatched with and is applied
+	// only if it is still the latest — a background refresh whose GET was
+	// captured BEFORE a local delete/unqueue mutation must not overwrite the
+	// list with its pre-delete snapshot (the removed/unqueued book would
+	// reappear).
+	let booksGen = 0;
+	let rowActionError = $state<CleanedAdbError | null>(null);
+	// Which operation produced rowActionError, so the alert's Retry re-runs
+	// the real handler instead of merely dismissing (as Books does).
+	let rowErrorAction = $state<'unqueue' | 'bulk-unqueue' | 'remove'>('unqueue');
+	// The books the failed operation still has to act on (the removal
+	// survivors), captured when the error is set.
+	let rowErrorTargets = $state<BookWithPeople[]>([]);
+	let removeDialogOpen = $state(false);
+	let removeList = $state<BookWithPeople[]>([]);
+	let removing = $state(false);
+	// Bulk actions over the selected ready books: the bar appears when at
+	// least one book is checked. "Unqueue selected" sends every selected
+	// book back a stage; "Remove selected…" opens the confirm dialog for
+	// the selected set. Both reuse the per-row paths.
+	let bulkUnqueueing = $state(false);
+	let bulkProgress = $state(0);
+	let bulkTotal = $state(0);
 	const dl: DelayedLoadState = delayedLoad({ delay: 200 });
 	let loading = $state(true);
 	let starting = $state(false);
@@ -178,11 +230,16 @@
 	}
 
 	async function loadBooks() {
+		// The generation this response was dispatched with: a local
+		// mutation (delete/unqueue) or a newer refresh has since bumped it,
+		// so this (older) snapshot must not overwrite the current list.
+		const gen = ++booksGen;
 		try {
 			const [matched, pending] = await Promise.all([
 				get<BooksListResponse>('/books?status=matched&limit=100'),
 				get<BooksListResponse>('/books?status=pending&limit=100'),
 			]);
+			if (gen !== booksGen) return;
 			books = [...(matched.books || []), ...(pending.books || [])];
 		} catch {
 			// Keep the current job view when the book-list refresh is unavailable.
@@ -613,57 +670,318 @@
 		selectedIds = next;
 	}
 
+	/** Bounce a ready book back to the previous stage: pending, so it needs
+	 *  a metadata match again. The same PUT the record page's Re-match
+	 *  action uses; the book leaves the ready list and lands in "Needs a
+	 *  metadata match". */
+	function unqueueBook(book: BookWithPeople) {
+		if (queueBusy) return;
+		void runUnqueue([book], false);
+	}
+
+	/** Open the removal confirmation for ONE ready book. The dialog lists
+	 *  just that book; nothing is deleted until the operator confirms. The
+	 *  selected-set path lives in openBulkRemoveDialog(). */
+	function openRemoveDialog(book: BookWithPeople) {
+		if (queueBusy) return;
+		removeList = [book];
+		removeDialogOpen = true;
+		rowActionError = null;
+	}
+
+	/** Delete the confirmed books one at a time. A failed delete keeps that
+	 *  book and every book after it in the list, so Retry re-runs exactly
+	 *  the survivors. Files on disk are never touched. */
+	async function confirmRemove() {
+		if (removing || removeList.length === 0 || queueBusy) return;
+		removing = true;
+		rowActionError = null;
+		let failed: CleanedAdbError | null = null;
+		let done = 0;
+		const deletedIds = new Set<number>();
+		try {
+			for (const book of removeList) {
+				try {
+					await del(`/books/${book.id}`);
+					done++;
+					deletedIds.add(book.id);
+				} catch (e) {
+					failed = toCleanedError(e);
+					// Surface the failure on the active surface: the dialog's
+					// inline error and the page alert's Retry both read
+					// rowActionError, so assign it here, not just locally.
+					rowActionError = failed;
+					rowErrorAction = 'remove';
+					break;
+				}
+			}
+			for (const id of deletedIds) selectedIds.delete(id);
+			// Apply each successful delete to the local list before the
+			// refresh: a failed loadBooks() must not leave a deleted book
+			// showing as Ready. A successful GET still reconciles. The
+			// generation bump invalidates any in-flight loadBooks() snapshot.
+			books = books.filter((b) => !deletedIds.has(b.id));
+			booksGen++;
+			// A partial failure keeps the survivors (the failed book and
+			// everything after it) selected and listed for a Retry; a full
+			// success closes the dialog.
+			if (failed) {
+				const failedIndex = removeList.findIndex((b) => deletedIds.has(b.id) === false);
+				const survivors = removeList.slice(Math.max(0, failedIndex));
+				removeList = survivors;
+				rowErrorTargets = survivors;
+			} else {
+				removeDialogOpen = false;
+				removeList = [];
+			}
+			await loadBooks();
+		} finally {
+			removing = false;
+		}
+	}
+
+	/** Send every selected ready book back a stage, one PUT at a time, with
+	 *  a live "n of m" count. A failure stops the loop and surfaces the
+	 *  error; the books already sent stay sent. */
+	function bulkUnqueue() {
+		const targets = selectedReadyBooks;
+		if (targets.length === 0 || queueBusy) return;
+		void runUnqueue(targets, true);
+	}
+
+	/** Open the removal confirmation for the selected ready books. */
+	function openBulkRemoveDialog() {
+		if (selectedReadyBooks.length === 0 || queueBusy) return;
+		removeList = [...selectedReadyBooks];
+		removeDialogOpen = true;
+		rowActionError = null;
+	}
+
+	/** Clear the selection (the bar's Clear action). */
+	function clearSelection() {
+		selectedIds = new Set();
+	}
+
+	/** Re-run the operation that produced the current row-action error
+	 *  against its captured targets, instead of merely dismissing it (as
+	 *  Books' onBulkErrorRetry does). A stale error with no targets left is
+	 *  cleared. */
+	function retryRowAction() {
+		// The retry re-runs a queue mutation, so it must respect the same
+		// serialization the other entry points do: a retry must never fire a
+		// PUT /books/{id} while a POST /process (or another mutation) is in
+		// flight. Guard before clearing the targets so they survive a busy
+		// click and the operator can retry once the queue settles.
+		if (queueBusy) return;
+		const action = rowErrorAction;
+		const targets = rowErrorTargets;
+		rowActionError = null;
+		rowErrorTargets = [];
+		if (targets.length === 0) return;
+		if (action === 'remove') {
+			// Re-open the dialog for the survivors so the operator confirms
+			// the retry; the delete loop itself is confirm-gated.
+			removeList = targets;
+			removeDialogOpen = true;
+			return;
+		}
+		void runUnqueue(targets, action === 'bulk-unqueue');
+	}
+
+	/** Send the given books back a stage, one PUT at a time. Shared by the
+	 *  per-row and bulk Unqueue actions and the error Retry. A book a
+	 *  queued/running job owns (activeBookIds) is skipped without a PUT —
+	 *  the server's active-job guard refuses it (409), so it would surface
+	 *  as a spurious error. */
+	async function runUnqueue(targets: BookWithPeople[], bulk: boolean) {
+		const pendingTargets = targets.filter((book) => !activeBookIds.has(book.id));
+		if (pendingTargets.length === 0) return;
+		if (bulk) {
+			if (bulkUnqueueing) return;
+			bulkUnqueueing = true;
+			bulkProgress = 0;
+			bulkTotal = pendingTargets.length;
+		} else {
+			if (unqueueingId !== null) return;
+			unqueueingId = pendingTargets[0].id;
+		}
+		rowActionError = null;
+		try {
+			for (const book of pendingTargets) {
+				try {
+					await put(`/books/${book.id}`, { status: 'pending' });
+					selectedIds.delete(book.id);
+					// Apply the change to the local list before the refresh
+					// (a failed loadBooks() must not leave the book showing
+					// as Ready); a successful GET still reconciles. The
+					// generation bump invalidates any in-flight loadBooks()
+					// snapshot (a background refresh that captured the list
+					// before this mutation must not overwrite it).
+					books = books.map((b) => (b.id === book.id ? { ...b, status: 'pending' } : b));
+					booksGen++;
+				} catch (e) {
+					rowActionError = toCleanedError(e);
+					rowErrorAction = bulk ? 'bulk-unqueue' : 'unqueue';
+					// The retry targets the books that still need the mutation
+					// (the skipped active-job books are not retried).
+					const remaining = pendingTargets.slice(pendingTargets.indexOf(book));
+					rowErrorTargets = remaining;
+					break;
+				}
+				if (bulk) bulkProgress++;
+			}
+			await loadBooks();
+		} finally {
+			if (bulk) {
+				bulkUnqueueing = false;
+				bulkProgress = 0;
+				bulkTotal = 0;
+			} else {
+				unqueueingId = null;
+			}
+		}
+	}
+
+	/** One queue-mutation state covers Start, per-row Unqueue, bulk
+	 *  Unqueue, and removal, so a second mutation can never race the first
+	 *  (the same book must not be PUT to pending and POSTed to /process at
+	 *  once). */
+	const queueBusy = $derived(
+		starting || unqueueingId !== null || bulkUnqueueing || removing
+	);
+
+	function openUpgradeReview(
+		review: UpgradeReviewModel,
+		payload: QueuePayload,
+		selected: BookWithPeople[],
+		error: string | null = null
+	) {
+		upgradeReview = review;
+		upgradeReviewRequest = { payload, selected };
+		upgradeReviewDecisions = review.books.map((book) => ({
+			book_id: book.book_id,
+			queue: !book.candidates.some((candidate) => candidate.exact_destination),
+			retire_candidate_ids: []
+		}));
+		upgradeReviewError = error;
+		upgradeReviewOpen = true;
+	}
+
+	function clearUpgradeReview() {
+		upgradeReviewOpen = false;
+		upgradeReview = null;
+		upgradeReviewRequest = null;
+		upgradeReviewDecisions = [];
+		upgradeReviewError = null;
+	}
+
+	$effect(() => {
+		if (!upgradeReviewOpen && upgradeReview) clearUpgradeReview();
+	});
+
+	async function acceptQueuedJobs(response: ProcessingResponse, selected: BookWithPeople[]) {
+		// This session queued these jobs: the completion banner may
+		// announce their run after a reload or a navigation away.
+		recordQueuedJobs(response.jobs.map((job) => job.id));
+		for (const job of response.jobs) {
+			const selectedBook = selected.find((book) => book.id === job.book_id);
+			const item = $state<JobItem>({
+				id: job.id,
+				bookId: job.book_id,
+				bookTitle: selectedBook?.title,
+				coverUrl: selectedBook?.cover_image_url,
+				authorNames: selectedBook ? authorLabel(selectedBook) : undefined,
+				status: 'queued',
+				action: 'merge',
+				detail: null,
+				output: '',
+				outputOffset: null,
+				outputFile: null,
+				error: null,
+				startedAt: null,
+				completedAt: null,
+				createdAt: null,
+				queueOrder: ++queueSequence,
+				batchId: response.batch_id ?? null,
+				cancelRequested: false,
+				outputDir: job.output_dir ?? response.output_dir,
+				outputScheme: job.output_scheme ?? response.output_scheme,
+			});
+			jobs = [item, ...jobs];
+			connectSSE(item);
+			void pollJob(item);
+		}
+		// The previous run's terminal aggregate must not keep its
+		// "Batch complete" banner up for the new run: the new batch
+		// owns the banner, and its own terminal rows will re-fetch
+		// the aggregate via refreshAfterTerminal.
+		batchAggregate = null;
+		selectedIds = new Set();
+		selectedProfileId = null; // Batch queued with this choice; back to Global settings.
+		await loadBooks();
+	}
+
+	async function confirmUpgradeReview(decisions: UpgradeReviewDecision[]) {
+		const request = upgradeReviewRequest;
+		const review = upgradeReview;
+		if (!request || !review || starting) return;
+		starting = true;
+		upgradeReviewError = null;
+		try {
+			const response = await post<QueueResponse>('/process', {
+				...request.payload,
+				upgrade_review_token: review.token,
+				upgrade_decisions: decisions,
+			});
+			if (response.upgrade_review) {
+				openUpgradeReview(
+					response.upgrade_review,
+					request.payload,
+					request.selected,
+					'Existing media changed during review. Check the updated details before continuing.'
+				);
+				return;
+			}
+			// Same cleanup as the immediate queue path: a queued batch
+			// supersedes a failed row action (its targets may be inside the
+			// batch, and a queued job rejects a re-PUT), so the stale Retry
+			// must not point at them.
+			rowActionError = null;
+			rowErrorTargets = [];
+			rowErrorAction = 'unqueue';
+			await acceptQueuedJobs(response, request.selected);
+			clearUpgradeReview();
+		} catch (e) {
+			upgradeReviewError = toCleanedError(e).message;
+		} finally {
+			starting = false;
+		}
+	}
+
 	async function start() {
-		if (selectedReadyCount === 0) return;
+		if (selectedReadyCount === 0 || queueBusy) return;
 		starting = true;
 		dl.setError(null);
 		try {
 			const selected = matchedBooks.filter((b) => selectedIds.has(b.id));
-			const payload: { book_ids: number[]; src_dirs: string[]; output_profile_id?: number } = {
+			const payload: QueuePayload = {
 				book_ids: selected.map((b) => b.id),
 				src_dirs: selected.map((b) => b.src_path),
 			};
 			if (selectedProfileId !== null) payload.output_profile_id = selectedProfileId;
-			const response = await post<ProcessingResponse>('/process', payload);
-			// This session queued these jobs: the completion banner may
-			// announce their run after a reload or a navigation away.
-			recordQueuedJobs(response.jobs.map((job) => job.id));
-			for (const job of response.jobs) {
-				const selectedBook = selected.find((book) => book.id === job.book_id);
-				const item = $state<JobItem>({
-					id: job.id,
-					bookId: job.book_id,
-					bookTitle: selectedBook?.title,
-					coverUrl: selectedBook?.cover_image_url,
-					authorNames: selectedBook ? authorLabel(selectedBook) : undefined,
-					status: 'queued',
-					action: 'merge',
-					detail: null,
-					output: '',
-					outputOffset: null,
-					outputFile: null,
-					error: null,
-					startedAt: null,
-					completedAt: null,
-					createdAt: null,
-					queueOrder: ++queueSequence,
-					batchId: response.batch_id ?? null,
-					cancelRequested: false,
-					outputDir: response.output_dir,
-					outputScheme: response.output_scheme,
-				});
-				jobs = [item, ...jobs];
-				connectSSE(item);
-				void pollJob(item);
+			const response = await post<QueueResponse>('/process', payload);
+			if (response.upgrade_review) {
+				openUpgradeReview(response.upgrade_review, payload, selected);
+				return;
 			}
-			// The previous run's terminal aggregate must not keep its
-			// "Batch complete" banner up for the new run: the new batch
-			// owns the banner, and its own terminal rows will re-fetch
-			// the aggregate via refreshAfterTerminal.
-			batchAggregate = null;
-			selectedIds = new Set();
-			selectedProfileId = null; // Batch queued with this choice; back to Global settings.
-			await loadBooks();
+			// A queued batch supersedes a failed row action: its targets may
+			// be inside the batch (queued jobs reject a re-PUT), so a stale
+			// error must not linger with its Retry pointing at them. Clear
+			// the row-action state with the selection.
+			rowActionError = null;
+			rowErrorTargets = [];
+			rowErrorAction = 'unqueue';
+			await acceptQueuedJobs(response, selected);
 		} catch (e) {
 			dl.setError(toCleanedError(e));
 		} finally {
@@ -698,6 +1016,10 @@
 	);
 	const selectedReadyCount = $derived(
 		matchedBooks.reduce((count, book) => count + Number(selectedIds.has(book.id)), 0)
+	);
+	/** The selected ready books, in list order: the bulk bar's target set. */
+	const selectedReadyBooks = $derived(
+		matchedBooks.filter((book) => selectedIds.has(book.id))
 	);
 	$effect(() => {
 		if (selectAllControl) {
@@ -1090,6 +1412,9 @@
 		</p>
 	</header>
 
+	{#if rowActionError}
+		<Alert variant="error" onretry={retryRowAction} retryDisabled={queueBusy}>{rowActionError.message}<ErrorDetail raw={rowActionError.raw} needsSettings={rowActionError.needsSettings} /></Alert>
+	{/if}
 	{#if dl.error}
 		<Alert variant="error" onretry={load}>{dl.error.message}<ErrorDetail raw={dl.error.raw} needsSettings={dl.error.needsSettings} /></Alert>
 	{/if}
@@ -1116,7 +1441,7 @@
 						<div class="section-heading"><div><h2 id="ready-title">Ready to process <span>{matchedBooks.length}</span></h2><p>Metadata matched. Select the books to include in this batch.</p></div></div>
 						<div class="selection-toolbar">
 							<div class="toolbar-lead">
-								<label class="select-all"><input bind:this={selectAllControl} type="checkbox" checked={matchedBooks.length > 0 && selectedReadyCount === matchedBooks.length} onchange={(event) => {
+								<label class="select-all"><input bind:this={selectAllControl} type="checkbox" disabled={queueBusy} checked={matchedBooks.length > 0 && selectedReadyCount === matchedBooks.length} onchange={(event) => {
 									const checked = event.currentTarget.checked;
 									const next = new Set(selectedIds);
 									matchedBooks.forEach((book) => { if (checked) next.add(book.id); else next.delete(book.id); });
@@ -1133,14 +1458,61 @@
 									</div>
 								{/if}
 							</div>
-							<Button loading={starting} disabled={selectedReadyCount === 0} onclick={start}>Start processing <ArrowRight size={16} aria-hidden="true" /></Button>
+							<Button loading={starting} disabled={selectedReadyCount === 0 || queueBusy} onclick={start}>Start processing <ArrowRight size={16} aria-hidden="true" /></Button>
 						</div>
+						{#if selectedReadyCount > 0}
+							<div class="bulk-bar" role="region" aria-label="{selectedReadyCount} selected — bulk actions" aria-live="polite">
+								<div class="bulk-bar__actions">
+									<Button
+										variant="secondary"
+										loading={bulkUnqueueing}
+										disabled={queueBusy}
+										onclick={bulkUnqueue}
+									>
+										{bulkUnqueueing ? `Unqueuing ${bulkProgress} of ${bulkTotal}…` : 'Unqueue selected'}
+									</Button>
+									<Button
+										variant="danger"
+										disabled={queueBusy}
+										onclick={openBulkRemoveDialog}
+									>
+										Remove selected…
+									</Button>
+									<Button variant="ghost" disabled={queueBusy} onclick={clearSelection}>Clear</Button>
+								</div>
+							</div>
+						{/if}
 						<div class="ready-rows">
 							{#each matchedBooks as book (book.id)}
 								<div class="queue-row" class:queue-row--selected={selectedIds.has(book.id)}>
-									<label class="queue-check"><input type="checkbox" checked={selectedIds.has(book.id)} onchange={() => toggleBook(book.id)} aria-label="Select {book.title} for processing" /></label>
+									<label class="queue-check"><input type="checkbox" disabled={queueBusy} checked={selectedIds.has(book.id)} onchange={() => toggleBook(book.id)} aria-label="Select {book.title} for processing" /></label>
 									<CoverArt url={book.cover_image_url} title={book.title} size="sm" />
 									<div class="book-identity"><a href="/books/{book.id}">{book.title}</a><p>{book.authors.map((author) => author.name).join(', ') || 'Unknown author'}</p><a class="ready-edit" href="/books/{book.id}#manual-metadata">Edit metadata</a></div>
+									<div class="queue-row__actions">
+										<Button
+											variant="ghost"
+											class="row-action"
+											loading={unqueueingId === book.id}
+											disabled={queueBusy}
+											aria-label={unqueueingId === book.id ? `Unqueuing ${book.title}` : `Unqueue ${book.title} — send it back for a metadata match`}
+											onclick={() => unqueueBook(book)}
+										>
+											{#if unqueueingId !== book.id}
+												<Undo2 size={14} aria-hidden="true" />
+											{/if}
+											{unqueueingId === book.id ? 'Unqueuing…' : 'Unqueue'}
+										</Button>
+										<Button
+											variant="ghost"
+											class="row-action row-action--danger"
+											disabled={queueBusy}
+											aria-label={`Remove ${book.title} from the library`}
+											onclick={() => openRemoveDialog(book)}
+										>
+											<Trash size={14} aria-hidden="true" />
+											Remove…
+										</Button>
+									</div>
 									<span class="ready-state"><CheckCircle size={14} aria-hidden="true" />Ready</span>
 								</div>
 							{/each}
@@ -1182,6 +1554,26 @@
 		</div>
 	{/if}
 </div>
+
+<RemoveBooksDialog
+	bind:open={removeDialogOpen}
+	books={removeList}
+	busy={removing}
+	error={removeDialogOpen && rowErrorAction === 'remove' ? rowActionError?.message : null}
+	note="To restore a removed book, re-import its source and match its metadata again."
+	onconfirm={confirmRemove}
+/>
+
+<UpgradeReviewModal
+	bind:open={upgradeReviewOpen}
+	review={upgradeReview}
+	bind:decisions={upgradeReviewDecisions}
+	busy={starting}
+	error={upgradeReviewError}
+	unreviewedCount={upgradeReviewUnreviewedCount}
+	onConfirm={confirmUpgradeReview}
+	onCancel={clearUpgradeReview}
+/>
 
 {#snippet batchActions()}
 	{#if batchAction?.review}
@@ -1284,7 +1676,7 @@
 	.queue-banner-wrap { margin-top: 0.5rem; }
 	.batch-detail { margin: 0.25rem 0 0; font-size: 0.8125rem; color: var(--text-secondary); }
 	.batch-action { display: inline-flex; align-items: center; gap: 0.35rem; min-height: 2.75rem; min-width: 2.75rem; padding: 0 0.5rem; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--workspace-action); font-size: 0.8125rem; font-weight: 600; cursor: pointer; }
-	.batch-action:hover { background: rgb(41 41 35 / 0.06); }
+	.batch-action:hover { background: var(--surface-hover); }
 	.batch-action--icon { justify-content: center; color: var(--text-muted); padding: 0; }
 	.batch-action--icon:hover { color: var(--text); }
 	.batch-action:focus-visible { outline: 3px solid var(--focus-ring); outline-offset: 2px; }
@@ -1298,14 +1690,24 @@
 	.section-heading h2 span, .count { color: var(--text-muted); font-size: 0.8125rem; font-weight: 500; font-variant-numeric: tabular-nums; }
 	.section-heading p { color: var(--text-muted); font-size: 0.8125rem; margin-top: 0.35rem; text-wrap: pretty; }
 	.selection-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.75rem 1rem; padding: 0.75rem 1.5rem; background: var(--surface); border-top: 1px solid var(--border-subtle); border-bottom: 1px solid var(--border-subtle); }
+	.bulk-bar { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 0.75rem 1rem; padding: 0.75rem 1.5rem; background: var(--workspace-selected); border-bottom: 1px solid var(--border-subtle); }
+	.bulk-bar__actions { display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem; }
 	.toolbar-lead { display: flex; align-items: center; flex-wrap: nowrap; gap: 0.75rem 1rem; flex: 1 1 24rem; min-width: 0; }
 	.select-all { display: flex; align-items: center; gap: 0.75rem; flex: 0 0 auto; min-height: 2.75rem; font-size: 0.8125rem; color: var(--text-secondary); font-variant-numeric: tabular-nums; white-space: nowrap; }
 	.profile-pick { flex: 0 1 22rem; min-width: 0; max-width: 22rem; }
 	.selection-toolbar :global(.btn) { margin-left: auto; }
-	.queue-row { display: grid; grid-template-columns: 2.75rem 3rem minmax(0, 1fr) auto; align-items: center; gap: 0.75rem; padding: 0.875rem 1.5rem 0.875rem 0.75rem; border-bottom: 1px solid var(--border-subtle); }
+	.queue-row { display: grid; grid-template-columns: 2.75rem 3rem minmax(0, 1fr) auto auto; align-items: center; gap: 0.75rem; padding: 0.875rem 1.5rem 0.875rem 0.75rem; border-bottom: 1px solid var(--border-subtle); }
 	.queue-row:last-child { border-bottom: 0; }
 	.queue-row:hover { background: var(--surface); }
+	.queue-row--selected { --text-muted: var(--text-secondary); }
 	.queue-row--selected, .queue-row--selected:hover { background: var(--workspace-selected); }
+	.queue-row__actions { display: flex; align-items: center; gap: 0.25rem; }
+	/* The row actions are shared Button components (ghost variant); only a
+	 * compact size override is route-local, applied globally so the
+	 * page-scoped class reaches them. */
+	:global(.row-action) { min-height: 2.25rem; padding: 0.25rem 0.5rem; font-size: 0.8125rem; }
+	:global(.row-action--danger) { color: var(--state-red); }
+	:global(.row-action--danger:hover) { background: var(--state-red-bg); color: var(--state-red); }
 	.queue-check { display: flex; align-items: center; justify-content: center; min-height: 2.75rem; min-width: 2.75rem; cursor: pointer; }
 	.book-identity { min-width: 0; }
 	.book-identity a { display: inline-block; color: var(--text); font-size: 0.9375rem; line-height: 1.4; font-weight: 600; overflow-wrap: anywhere; }
@@ -1397,10 +1799,13 @@
 		.section-heading h2 { font-size: 1rem; }
 		.selection-toolbar { padding: 0.75rem 1.125rem; gap: 0.5rem; flex-wrap: wrap; }
 		.selection-toolbar :global(.btn) { flex: 1; min-width: 10rem; }
+		.bulk-bar { padding: 0.75rem 1.125rem; gap: 0.5rem; }
+		.bulk-bar__actions :global(.btn) { flex: 1; min-width: 8rem; }
 		.toolbar-lead { flex: 1 1 100%; gap: 0.5rem; flex-wrap: wrap; }
 		.select-all { flex: 1; white-space: nowrap; }
 		.profile-pick { flex: 1 1 100%; max-width: none; }
-		.queue-row { grid-template-columns: 2.75rem 3rem minmax(0, 1fr); padding: 0.875rem 1.125rem 0.875rem 0.25rem; gap: 0.5rem; }
+		.queue-row { grid-template-columns: 2.75rem 3rem minmax(0, 1fr) auto; padding: 0.875rem 1.125rem 0.875rem 0.25rem; gap: 0.5rem; }
+		.queue-row__actions { grid-column: 3 / -1; justify-content: flex-start; }
 		.ready-state { grid-column: 3; margin-top: -0.25rem; }
 		.pending-intro { align-items: flex-start; flex-direction: column; gap: 0; }
 		.job-record--active { padding: 1.125rem; }

@@ -430,6 +430,135 @@ ALTER TABLE book_snapshots ADD COLUMN asin TEXT NOT NULL DEFAULT '';
 ALTER TABLE settings ADD COLUMN file_mode TEXT NOT NULL DEFAULT 'copy';
 `,
 	},
+	{
+		// v24: upstream-metadata-only settings. metadata_upstream_only
+		// makes the matched AudiobookDB metadata authoritative (an
+		// embedded tag the upstream record does not carry is removed);
+		// '' = the documented default (on — an absent stored value reads
+		// as true at every consumer). metadata_extra_atoms selects the
+		// engine's non-core atom policy: '' or "preserve" (default) or
+		// "clear" (remove every unowned mp4ameta-named atom).
+		version: 24,
+		sql: `
+ALTER TABLE settings ADD COLUMN metadata_upstream_only TEXT NOT NULL DEFAULT '';
+ALTER TABLE settings ADD COLUMN metadata_extra_atoms TEXT NOT NULL DEFAULT '';
+`,
+	},
+	{
+		// v25: the authoritative snapshot gains the publisher, captured
+		// from the selected release's publisher credits at Match save (the
+		// same release.PublisherName() path the Match evidence uses). It
+		// feeds the engine's publisher write policy (©pub). Existing rows
+		// with a SELECTED RELEASE are backfilled from their book row so a
+		// historical capture keeps its publisher; a book row with no
+		// publisher leaves the snapshot '' (no publisher captured). A
+		// snapshot with no selected release stays '' — new captures
+		// deliberately leave those blank, so the backfill must not copy a
+		// stale book-row publisher into them.
+		version: 25,
+		sql: `
+ALTER TABLE book_snapshots ADD COLUMN publisher TEXT NOT NULL DEFAULT '';
+UPDATE book_snapshots SET publisher = COALESCE((SELECT publisher FROM books WHERE books.id = book_snapshots.book_id), '') WHERE publisher = '' AND audiobookdb_release_id <> '';
+`,
+	},
+	{
+		// v26: the per-book upstream override. NULL follows the global
+		// metadata_upstream_only setting; true/false overrides it for this
+		// book (written by the focused-review Match save). It freezes onto
+		// the job's write selection at queue time.
+		version: 26,
+		sql: `
+ALTER TABLE books ADD COLUMN upstream_override INTEGER;
+`,
+	},
+	{
+		// v27: the import-page completion lookup scans
+		// WHERE status = 'done' AND src_path IN (...). idx_books_status
+		// alone leaves every status='done' row to probe against the IN
+		// list; the composite (status, src_path) index serves that exact
+		// predicate in one seek per listed path. Single-column
+		// src_path would be wider without narrowing the status
+		// predicate, so the composite is the small, exact fit. Lands
+		// after develop's v26 (upstream override) so the two branches'
+		// migrations no longer collide.
+		version: 27,
+		sql: `
+CREATE INDEX IF NOT EXISTS idx_books_status_src_path ON books(status, src_path);
+`,
+	},
+	{
+		// v28: the catalog cover resolution. cover_resolution selects the
+		// resolution of the catalog cover embedded into the output:
+		// "original" (default) embeds the full-resolution AudiobookDB
+		// original; "detail"/"large"/"medium"/"small" embed the matching
+		// derivative. It is a capture-time property of the stored cover
+		// file, not a queue-time freeze. Lands after develop's v27
+		// (import-page completion index) so the two branches' migrations
+		// no longer collide.
+		//
+		// The completion index is created here TOO: a database that ran
+		// the previous PR revision's v27 (the cover_resolution column
+		// only) has v27 in migration_log but no idx_books_status_src_path,
+		// and RunMigrations skips v27 by name, so the index would never be
+		// created on that upgrade path (finding: the import completion
+		// lookup stayed on the slower status-only path). The statement is
+		// IF NOT EXISTS, so the v27-history path that already ran the
+		// index is unaffected and both v27 histories converge.
+		version: 28,
+		sql: `
+ALTER TABLE settings ADD COLUMN cover_resolution TEXT NOT NULL DEFAULT 'original';
+CREATE INDEX IF NOT EXISTS idx_books_status_src_path ON books(status, src_path);
+`,
+	},
+	{
+		// v29: the completion index, re-asserted for the both-logged
+		// history. A database that ran BOTH of the previous PR revision's
+		// migrations — the column-only v27 (cover_resolution) and the
+		// column-add v28 — has v27 and v28 in migration_log but no
+		// idx_books_status_src_path, and RunMigrations skips both by name,
+		// so the index would never be created on that upgrade path. This
+		// migration carries the same idempotent CREATE INDEX IF NOT EXISTS
+		// statement, so it runs even when both v27 and v28 are logged;
+		// the histories that already have the index are unaffected
+		// (IF NOT EXISTS makes the statement a no-op there).
+		version: 29,
+		sql: `
+CREATE INDEX IF NOT EXISTS idx_books_status_src_path ON books(status, src_path);
+`,
+	},
+	{
+		// v30: independent opt-in output-media index. Paths and metadata
+		// remain read-only review evidence; per-root state records whether
+		// a scan can support a meaningful absence result. Lands after
+		// develop's v29 so the two histories do not collide.
+		version: 30,
+		sql: `
+ALTER TABLE settings ADD COLUMN output_indexing_enabled BOOLEAN NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS output_index (
+    candidate_id TEXT NOT NULL UNIQUE,
+    root TEXT NOT NULL,
+    path TEXT NOT NULL,
+    size INTEGER NOT NULL DEFAULT 0,
+    modtime TEXT NOT NULL DEFAULT '',
+    file_identity TEXT NOT NULL DEFAULT '',
+    payload TEXT NOT NULL DEFAULT '{}',
+    indexed_at TEXT NOT NULL DEFAULT (datetime('now')),
+    seen_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (root, path)
+);
+CREATE INDEX IF NOT EXISTS idx_output_index_root_path ON output_index(root, path);
+
+CREATE TABLE IF NOT EXISTS output_index_state (
+    root TEXT PRIMARY KEY,
+    entries INTEGER NOT NULL DEFAULT 0,
+    last_run_at TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'never',
+    detail TEXT NOT NULL DEFAULT '',
+    generation INTEGER NOT NULL DEFAULT 0
+);
+`,
+	},
 }
 
 // RunMigrations applies all pending schema migrations in order.

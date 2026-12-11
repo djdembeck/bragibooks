@@ -90,6 +90,7 @@ func setupNewSchema(db *sql.DB) error {
 			status TEXT DEFAULT 'pending',
 			status_message TEXT DEFAULT '',
 			cover_image_url TEXT DEFAULT '',
+			upstream_override INTEGER,
 			created_at TEXT DEFAULT (datetime('now')),
 			updated_at TEXT DEFAULT (datetime('now')),
 			converted BOOLEAN DEFAULT 0
@@ -118,9 +119,13 @@ func setupNewSchema(db *sql.DB) error {
 			api_key_digest TEXT NOT NULL DEFAULT '',
 			legacy_token_migrated BOOLEAN NOT NULL DEFAULT 0,
 			indexing_enabled BOOLEAN NOT NULL DEFAULT 0,
+			output_indexing_enabled BOOLEAN NOT NULL DEFAULT 0,
 			metadata_fields TEXT NOT NULL DEFAULT '',
 			metadata_chapters TEXT NOT NULL DEFAULT 'write',
+			metadata_upstream_only TEXT NOT NULL DEFAULT '',
+			metadata_extra_atoms TEXT NOT NULL DEFAULT '',
 			file_mode TEXT NOT NULL DEFAULT 'copy',
+			cover_resolution TEXT NOT NULL DEFAULT 'original',
 			created_at TEXT DEFAULT (datetime('now')),
 			updated_at TEXT DEFAULT (datetime('now'))
 		)
@@ -689,6 +694,49 @@ func TestMigrateSettingsCarriesIndexingEnabled(t *testing.T) {
 	}
 	if enabled != 1 {
 		t.Fatalf("indexing_enabled = %d after migration, want 1 (whole-row INSERT OR REPLACE reset the opt-in to DEFAULT 0)", enabled)
+	}
+}
+
+// TestMigrateSettingsCarriesCoverResolution pins the whole-row INSERT OR
+// REPLACE against resetting the cover-resolution preference: the new-DB
+// row's cover_resolution (a NON-DEFAULT value, so the assertion cannot be
+// satisfied by the column DEFAULT) must survive the merge, and the legacy
+// directory values must be copied into the migrated row. A test that only
+// seeded the default would still pass if the replacement omitted
+// cover_resolution and reset it to 'original'.
+func TestMigrateSettingsCarriesCoverResolution(t *testing.T) {
+	legacy := newLegacyDB(t)
+	t.Cleanup(func() { legacy.Close() })
+	newDB := newEmptyDB(t)
+	t.Cleanup(func() { newDB.Close() })
+	if err := setupNewSchema(newDB); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacy.Exec(`INSERT INTO importer_setting (id, input_directory, output_directory,
+		completed_directory, num_cpus, output_scheme)
+		VALUES (1, '/legacy/in', '/legacy/out', '/legacy/done', 2, '{author}/{title}')`); err != nil {
+		t.Fatal(err)
+	}
+	// The existing new-DB row carries the non-default cover resolution the
+	// merge must preserve through the INSERT OR REPLACE.
+	if _, err := newDB.Exec(`INSERT INTO settings (id, cover_resolution) VALUES (1, 'large')`); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := migrateSettings(legacy, newDB, ""); err != nil {
+		t.Fatalf("migrateSettings: %v", err)
+	}
+	var coverRes, inputDir, outputDir, completedDir string
+	if err := newDB.QueryRow("SELECT cover_resolution, input_dir, output_dir, completed_dir FROM settings WHERE id = 1").
+		Scan(&coverRes, &inputDir, &outputDir, &completedDir); err != nil {
+		t.Fatal(err)
+	}
+	if coverRes != "large" {
+		t.Fatalf("cover_resolution = %q after migration, want 'large' (whole-row INSERT OR REPLACE reset the preference to the DEFAULT)", coverRes)
+	}
+	// The legacy directory values were copied into the migrated row.
+	if inputDir != "/legacy/in" || outputDir != "/legacy/out" || completedDir != "/legacy/done" {
+		t.Errorf("directories after migration = (%q, %q, %q); want (/legacy/in, /legacy/out, /legacy/done) (the legacy directories were not copied)", inputDir, outputDir, completedDir)
 	}
 }
 

@@ -4,6 +4,37 @@
 		<meta charset="utf-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
 		<meta name="text-scale" content="scale" />
+		<meta name="color-scheme" content="light dark" />
+		<meta name="theme-color" content="#ffe08a" />
+		<script>
+			// Resolve the stored appearance before first paint. app.css reads
+			// data-theme; theme.svelte.ts takes over for live device changes and
+			// keeps the theme-color meta in step. Unknown storage = system.
+			(() => {
+				let stored = null;
+				try {
+					stored = localStorage.getItem('bragi.theme');
+				} catch {
+					// Storage can be unavailable; the system preference still counts.
+				}
+				const preference =
+					stored === 'light' || stored === 'dark' ? stored : 'system';
+				let systemDark = false;
+				try {
+					systemDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+				} catch {
+					// No matchMedia: keep the light default for system.
+				}
+				const dark = preference === 'dark' || (preference === 'system' && systemDark);
+				const root = document.documentElement;
+				root.dataset.theme = dark ? 'dark' : 'light';
+				root.dataset.themePref = preference;
+				root.style.colorScheme = dark ? 'dark' : 'light';
+				document.querySelector('meta[name="theme-color"]').content = dark
+					? '#d9b85e'
+					: '#ffe08a';
+			})();
+		</script>
 		<link rel="icon" type="image/x-icon" href="%sveltekit.assets%/favicon.ico?v=65a3378a" />
 		%sveltekit.head%
 	</head>

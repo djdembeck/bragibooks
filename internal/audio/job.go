@@ -80,10 +80,14 @@ type SuppliedMetadata struct {
 	Description    *string  `json:"description,omitempty"`
 	Genres         []string `json:"genres,omitempty"`
 	Year           *int     `json:"year,omitempty"`
-	MetadataID     *string  `json:"metadata_id,omitempty"`
-	BookID         *string  `json:"book_id,omitempty"`
-	ASIN           *string  `json:"asin,omitempty"`
-	ReleaseID      *string  `json:"release_id,omitempty"`
+	// Publisher is the captured publisher (©pub): blank (absent) means the
+	// source carries no publisher, so a write policy for it is a diagnosed
+	// failure and clear removes the atom.
+	Publisher  *string `json:"publisher,omitempty"`
+	MetadataID *string `json:"metadata_id,omitempty"`
+	BookID     *string `json:"book_id,omitempty"`
+	ASIN       *string `json:"asin,omitempty"`
+	ReleaseID  *string `json:"release_id,omitempty"`
 }
 
 // WritePolicies names the per-atom operation for the scalar metadata fields.
@@ -100,6 +104,8 @@ type WritePolicies struct {
 	Description string `json:"description"`
 	Genres      string `json:"genres"`
 	Year        string `json:"year"`
+	// Publisher owns ©pub (engine >= 2.4.0).
+	Publisher string `json:"publisher"`
 }
 
 // AllSupportedWritePolicyFor derives the all-supported-available write
@@ -118,6 +124,7 @@ func AllSupportedWritePolicyFor(m SuppliedMetadata) WritePolicies {
 		Description: "preserve",
 		Genres:      "preserve",
 		Year:        "preserve",
+		Publisher:   "preserve",
 	}
 	if strings.TrimSpace(m.Title) != "" {
 		p.Title = "write"
@@ -143,6 +150,58 @@ func AllSupportedWritePolicyFor(m SuppliedMetadata) WritePolicies {
 	if m.Year != nil {
 		p.Year = "write"
 	}
+	if m.Publisher != nil && strings.TrimSpace(*m.Publisher) != "" {
+		p.Publisher = "write"
+	}
+	return p
+}
+
+// UpstreamOnlyPolicies derives the engine write policies for an
+// upstream-only job: EVERY scalar field is derived from the snapshot's
+// presence of a value — write when the effective metadata carries a
+// non-blank value, clear when it does not (never preserve, never a blank
+// write). The matched AudiobookDB metadata is authoritative, so a book
+// whose record has no subtitle gets subtitle: clear and the engine removes
+// the component.
+func UpstreamOnlyPolicies(m SuppliedMetadata) WritePolicies {
+	p := WritePolicies{
+		Title:       "clear",
+		Subtitle:    "clear",
+		Authors:     "clear",
+		Narrators:   "clear",
+		Series:      "clear",
+		Description: "clear",
+		Genres:      "clear",
+		Year:        "clear",
+		Publisher:   "clear",
+	}
+	if strings.TrimSpace(m.Title) != "" {
+		p.Title = "write"
+	}
+	if m.Subtitle != nil && strings.TrimSpace(*m.Subtitle) != "" {
+		p.Subtitle = "write"
+	}
+	if len(m.Authors) > 0 {
+		p.Authors = "write"
+	}
+	if len(m.Narrators) > 0 {
+		p.Narrators = "write"
+	}
+	if m.SeriesName != nil && strings.TrimSpace(*m.SeriesName) != "" {
+		p.Series = "write"
+	}
+	if m.Description != nil && strings.TrimSpace(*m.Description) != "" {
+		p.Description = "write"
+	}
+	if len(m.Genres) > 0 {
+		p.Genres = "write"
+	}
+	if m.Year != nil {
+		p.Year = "write"
+	}
+	if m.Publisher != nil && strings.TrimSpace(*m.Publisher) != "" {
+		p.Publisher = "write"
+	}
 	return p
 }
 
@@ -161,15 +220,31 @@ type JobFile struct {
 	OutputRoot    string           `json:"output_root"`
 	PathFormat    string           `json:"path_format"`
 	Policies      WritePolicies    `json:"-"`
-	CompletedDir  *string          `json:"completed_directory,omitempty"`
-	Cover         json.RawMessage  `json:"cover,omitempty"`
-	Chapters      json.RawMessage  `json:"chapters,omitempty"`
+	// ExtraAtoms is the engine's non-core atom policy ("clear" removes
+	// every unowned mp4ameta-named atom; empty/absent preserves). It is a
+	// separate top-level job key, not part of the flat policy map.
+	ExtraAtoms      string          `json:"extra_atoms,omitempty"`
+	CompletedDir    *string         `json:"completed_directory,omitempty"`
+	Cover           json.RawMessage `json:"cover,omitempty"`
+	Chapters        json.RawMessage `json:"chapters,omitempty"`
+	EngineStamp     bool            `json:"engine_stamp,omitempty"`
+	CustomStamps    []CustomStamp   `json:"custom_stamps,omitempty"`
+	ProcessingStamp string          `json:"processing_stamp,omitempty"`
+}
+
+// CustomStamp is a caller-owned UTF-8 provenance stamp. The engine reserves
+// the org.bragibooks namespace for its own stamp vocabulary.
+type CustomStamp struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	Value     string `json:"value"`
 }
 
 // JobFileJSON serializes a job for the engine. The WritePolicies fields
 // serialize as the engine's flat top-level policy keys (title, subtitle,
 // authors, ...) via an embedded map, which is exactly the shape its
-// deny_unknown_fields Job struct expects.
+// deny_unknown_fields Job struct expects. Optional processing-stamp fields
+// are omitted unless the per-launch capability report enables them.
 func JobFileJSON(jf JobFile) ([]byte, error) {
 	// Build the flat policy object.
 	flat := map[string]string{
@@ -181,21 +256,27 @@ func JobFileJSON(jf JobFile) ([]byte, error) {
 		"description": jf.Policies.Description,
 		"genres":      jf.Policies.Genres,
 		"year":        jf.Policies.Year,
+		"publisher":   jf.Policies.Publisher,
 	}
 	// Marshal the non-policy fields into a map, then add the flat keys.
 	var base map[string]any
 	b, err := json.Marshal(struct {
-		SchemaVersion int              `json:"schema_version"`
-		Inputs        []string         `json:"inputs"`
-		InputSupplied SuppliedMetadata `json:"input_supplied"`
-		OutputRoot    string           `json:"output_root"`
-		PathFormat    string           `json:"path_format"`
-		CompletedDir  *string          `json:"completed_directory,omitempty"`
-		Cover         json.RawMessage  `json:"cover,omitempty"`
-		Chapters      json.RawMessage  `json:"chapters,omitempty"`
+		SchemaVersion   int              `json:"schema_version"`
+		Inputs          []string         `json:"inputs"`
+		InputSupplied   SuppliedMetadata `json:"input_supplied"`
+		OutputRoot      string           `json:"output_root"`
+		PathFormat      string           `json:"path_format"`
+		ExtraAtoms      string           `json:"extra_atoms,omitempty"`
+		CompletedDir    *string          `json:"completed_directory,omitempty"`
+		Cover           json.RawMessage  `json:"cover,omitempty"`
+		Chapters        json.RawMessage  `json:"chapters,omitempty"`
+		EngineStamp     bool             `json:"engine_stamp,omitempty"`
+		CustomStamps    []CustomStamp    `json:"custom_stamps,omitempty"`
+		ProcessingStamp string           `json:"processing_stamp,omitempty"`
 	}{
 		jf.SchemaVersion, jf.Inputs, jf.InputSupplied, jf.OutputRoot,
-		jf.PathFormat, jf.CompletedDir, jf.Cover, jf.Chapters,
+		jf.PathFormat, jf.ExtraAtoms, jf.CompletedDir, jf.Cover, jf.Chapters,
+		jf.EngineStamp, jf.CustomStamps, jf.ProcessingStamp,
 	})
 	if err != nil {
 		return nil, err
@@ -234,6 +315,9 @@ type mGroup struct {
 	Artifacts  []mArtifact `json:"artifacts"`
 	FilesMoved bool        `json:"files_moved"`
 	Error      *string     `json:"error"`
+	// Warnings carries the group's non-fatal notices (e.g. a degraded
+	// preserved subtitle). The engine emits it only when non-empty.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 type mArtifact struct {

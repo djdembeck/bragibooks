@@ -85,12 +85,20 @@ func newEngineCommand(ctx context.Context, binary, jobFile, logLevel string, num
 //     checks the source identity captured before the engine started. A
 //     symlink is published only when its authorized target path cannot be
 //     changed by less-trusted writers.
-//  5. On any non-success: PRESERVE the staging tree (the engine retained its
-//     recoverable staged entry) and surface the diagnosed group errors.
+//  5. On a CONFIRMED failure (status "failed"/"partial_failure", a plain
+//     nonzero engine exit, a pid that provably belongs to this run, and no
+//     interruption), remove this run's staging siblings with the same
+//     pid/baseline scoping as success: the failed group published nothing and
+//     its sources stay in place, so the staged copy is dead bytes no retry
+//     reuses. On an unconfirmed outcome (unknown or missing status,
+//     contradictory or signal-translated exit, unverified engine pid, changed
+//     engine identity, cancellation or a drain-timeout kill) or a run killed
+//     before it reported a result, PRESERVE the staging tree and surface the
+//     diagnosed errors.
 //
-// Cancellation is the caller's job (the context kills the process tree); on a
-// cancelled run the engine dies mid-staging and the preserved siblings are
-// what recovery reads.
+// Cancellation is the caller's job (the context kills the process tree); a run
+// killed before it reports a machine document returns without touching the
+// staging the engine left mid-write.
 type JobRunResult struct {
 	// Status is the engine's top-level status: "succeeded",
 	// "partial_failure", or "failed".
@@ -101,6 +109,14 @@ type JobRunResult struct {
 	// PrimaryOutput is the audio artifact's final path ("" if none), for the
 	// book's output_file column.
 	PrimaryOutput string
+	// PrimaryOutputInfo is the stat identity of the primary output entry as
+	// validated during finalization (the entry RunJob verified through the
+	// opened output-root handle). The worker records the publication evidence
+	// from this identity instead of a fresh os.Lstat of the path, so a
+	// concurrent same-path replacement after finalization is not recorded as
+	// this job's own output (D3). Nil when the run did not reach a validated
+	// publication.
+	PrimaryOutputInfo os.FileInfo
 	// MovedSourcePath is set when move mode consumed its input.
 	MovedSourcePath string
 	// MovedSourceRoot and MovedSourceRelative identify the canonical output
@@ -116,7 +132,9 @@ type JobRunResult struct {
 	// Stderr is the stripped progress stream (the job log body).
 	Stderr string
 	// StagingPreserved is the OutputRoot when a non-success left recoverable
-	// staging behind ("" on a clean success, where Bragi removed it).
+	// staging behind because cleanup could not run or the outcome could not be
+	// verified ("" on a clean success, or after a reported failure whose
+	// staging Bragi removed).
 	StagingPreserved string
 	// ExitCode is the engine's process exit code (0 success, nonzero failure).
 	ExitCode int
@@ -125,6 +143,12 @@ type JobRunResult struct {
 	// these to the job's output log so the operator sees them in the
 	// job detail.
 	Warnings []string
+	// RestoredProcessingStamps reports that the file mode was expected to
+	// replace the engine output with the captured source bytes, but
+	// applyFileMode fell back to keeping the processed copy, so the
+	// engine-written stamps (requested in the job file, never suppressed)
+	// are still in the published bytes and the job record must claim them.
+	RestoredProcessingStamps bool
 }
 
 // JobRunOptions carries per-run inputs. OutputRoot is the engine's claim root
@@ -132,10 +156,22 @@ type JobRunResult struct {
 // schema/resolver pair the job was captured under; the result must report it.
 // OnOutput, when set, receives stripped engine stderr lines as they arrive.
 type JobRunOptions struct {
-	OutputRoot    string
-	Identity      EngineIdentity
-	SourceRoots   []string
-	OnOutput      func(line string)
+	OutputRoot  string
+	Identity    EngineIdentity
+	SourceRoots []string
+	OnOutput    func(line string)
+	// Upgrade marks an upgrade job publishing into its FROZEN output root:
+	// the run must not recreate that root when it is absent at execution
+	// start (D30). Ordinary jobs keep the existing create-on-demand
+	// behavior.
+	Upgrade bool
+	// InputBindings are the reviewed input identities the engine must read:
+	// the engine opens its inputs by pathname, so the identities are verified
+	// AT THE POINT OF OPENING (immediately before the engine child is
+	// launched), not only in the worker's preflight check. A mismatch refuses
+	// the run before the engine can read a file that changed after review
+	// (finding 4849278899). Empty for jobs without a reviewed identity.
+	InputBindings []InputBinding
 	fileModeHooks fileModeHooks
 }
 
@@ -170,12 +206,15 @@ func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts J
 	// mutation, not only after the engine has already published: the
 	// post-result identity check below stays as the defense against the
 	// engine lying in its result document.
-	if caps, err := p.ProbeCapabilitiesFor(ctx, binary); err != nil {
+	launchCaps, err := p.ProbeCapabilitiesFor(ctx, binary)
+	if err != nil {
 		return nil, fmt.Errorf("pre-launch engine gate: probe capabilities: %w", err)
-	} else if caps.SchemaVersion != opts.Identity.SchemaVersion || caps.ResolverVersion != opts.Identity.ResolverVersion {
+	}
+	if launchCaps.SchemaVersion != opts.Identity.SchemaVersion || launchCaps.ResolverVersion != opts.Identity.ResolverVersion {
 		return nil, fmt.Errorf("pre-launch engine gate: engine reports schema %d / resolver %s, job was captured under schema %d / resolver %s; re-preview and requeue the book under the current engine",
-			caps.SchemaVersion, caps.ResolverVersion, opts.Identity.SchemaVersion, opts.Identity.ResolverVersion)
-	} else if _, err := p.validateCapabilities(caps); err != nil {
+			launchCaps.SchemaVersion, launchCaps.ResolverVersion, opts.Identity.SchemaVersion, opts.Identity.ResolverVersion)
+	}
+	if _, err := p.validateCapabilities(launchCaps); err != nil {
 		// The identity check above is only the schema/resolver pair; the
 		// FULL capability contract (every path token, scalar field, and
 		// cover/chapter policy variant Bragi emits) is re-asserted against
@@ -190,7 +229,16 @@ func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts J
 	if err != nil {
 		return nil, fmt.Errorf("abs output root: %w", err)
 	}
-	if err := os.MkdirAll(absRoot, 0o755); err != nil {
+	if opts.Upgrade {
+		// An upgrade job publishes into its FROZEN output root (D30): the
+		// root was verified to exist at execution start, and a job whose
+		// root is removed between that check and this run must NOT have the
+		// folder recreated — the engine would publish into a folder the
+		// operator no longer has. Fail before the engine starts instead.
+		if info, statErr := os.Stat(absRoot); statErr != nil || !info.IsDir() {
+			return nil, fmt.Errorf("frozen output root %s no longer exists; re-preview and requeue the book", absRoot)
+		}
+	} else if err := os.MkdirAll(absRoot, 0o755); err != nil {
 		return nil, fmt.Errorf("create output root %s: %w", absRoot, err)
 	}
 	canonicalRoot, err := filepath.EvalSymlinks(absRoot)
@@ -214,11 +262,10 @@ func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts J
 		return nil, errors.New("output root changed while opening")
 	}
 
-	data, err := JobFileJSON(jf)
-	if err != nil {
-		return nil, fmt.Errorf("serialize job: %w", err)
-	}
-
+	// Capture the file-mode source BEFORE the job file is serialized: the
+	// stamp decision below depends on whether the source was captured, and
+	// the engine's own staging baseline must pre-date the capture's reads.
+	//
 	// Baseline of staging that pre-dates THIS run (any pid): the engine
 	// names its staging siblings with its own process pid, which the OS
 	// recycles, so cleanup must not treat a recycled pid's name as this
@@ -239,6 +286,31 @@ func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts J
 	}
 	if source != nil {
 		defer source.close()
+	}
+
+	// Request the provenance stamps for this execution's engine output. They
+	// are ALWAYS sent in the serialized job file: whether they survive in the
+	// published bytes depends on what the file mode does AFTER the run, and
+	// that is only known at finalization:
+	//   - when the mode actually replaces the engine output with the captured
+	//     source bytes (move/hardlink/symlink on a single native-copy input),
+	//     the engine-written stamps are replaced along with the bytes, so the
+	//     published output carries no stamp — this is the C10 invariant
+	//     (stamps suppressed ONLY when the mode actually replaces the engine
+	//     output), achieved by the replacement itself;
+	//   - every other outcome keeps the engine output (copy mode, a non-native
+	//     request, a source capture failure, or an applyFileMode fallback), so
+	//     the requested stamps remain in the published bytes.
+	// Pre-emptively suppressing the stamps when the source was captured was a
+	// bug: source capture does not guarantee the replacement succeeds, so an
+	// applyFileMode fallback would keep a processed output with no stamps, and
+	// re-applying them to the local job file after the run cannot change the
+	// already-serialized job file or the published output. Passing false here
+	// tells withProcessingStamps not to pre-emptively suppress.
+	jf = withProcessingStamps(jf, launchCaps, fileMode, false)
+	data, err := JobFileJSON(jf)
+	if err != nil {
+		return nil, fmt.Errorf("serialize job: %w", err)
 	}
 
 	// Job-owned manifest in a job-scoped 0700 directory under the
@@ -295,11 +367,21 @@ func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts J
 	if statErr == nil {
 		launched, lerr := os.Stat(jobFile)
 		if lerr != nil {
-			return nil, fmt.Errorf("job file vanished before launch: %w", lerr)
+			return nil, fmt.Errorf("job file vanished before launch: %s", jobFile)
 		}
 		if launched.Size() != created.Size() || !launched.ModTime().Equal(created.ModTime()) {
 			return nil, fmt.Errorf("job file %q was modified between write and launch", jobFile)
 		}
+	}
+
+	// The engine opens its inputs by pathname. The reviewed input identities
+	// (opts.InputBindings) are verified HERE — at the point of the engine's
+	// open, immediately before the child is launched — so the binding is
+	// kept THROUGH the engine's read, not just through the worker's preflight
+	// check (finding 4849278899). A source file replaced at the same path
+	// after review refuses the run before the engine can read it.
+	if err := verifyInputIdentities(opts.InputBindings); err != nil {
+		return nil, err
 	}
 
 	cmd := newEngineCommand(ctx, binary, jobFile, logLevel, numCPUs, false)
@@ -475,9 +557,15 @@ func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts J
 	// parsed from the partial line.
 	drainDone := make(chan struct{})
 	go func() { drainWG.Wait(); close(drainDone) }()
+	// drainTimedOut records that Bragi force-terminated the tree AFTER the
+	// launched process exited. That end state was never observed, so a
+	// failure document it reported cannot confirm a normal engine failure
+	// (see finishJobRun's confirmation gate).
+	drainTimedOut := false
 	select {
 	case <-drainDone:
 	case <-time.After(drainTimeout):
+		drainTimedOut = true
 		// Kill the group first (the primary release: the inherited-fd
 		// holder dies with it). Then close the read ends: a holder that
 		// escaped the group (its own session, SIGKILL ignored) keeps the
@@ -529,29 +617,65 @@ func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts J
 	//
 	// The reported pid authorizes deletion, so it is ownership-verified:
 	// it must be this run's child or a verified descendant (the /proc ppid
-	// chain on unix); anything else falls back to the known child pid
-	// rather than deleting siblings it does not own. The verification
-	// happened in the reader goroutine at document-read time (earlyPID) —
-	// while the process tree is still alive — because a wrapped run's
-	// wrapper reaps the engine before it exits, so a post-Wait /proc read
-	// would find the engine gone and fall back to the wrapper's pid.
-	// earlyPID already carries the verified pid, or 0 when the document
-	// reported none / it was unverifiable (the child-pid fallback).
-	engPID := cmd.Process.Pid
-	if early := int(earlyPID.Load()); early > 0 {
-		engPID = early
+	// chain on unix), otherwise verifyEnginePID falls back to the child
+	// pid. The verification happened in the reader goroutine at
+	// document-read time (earlyPID) — while the process tree is still
+	// alive — because a wrapped run's wrapper reaps the engine before it
+	// exits, so a post-Wait /proc read would find the engine gone.
+	engPID := childPID
+	enginePIDOwned := true
+	if doc.Pid != nil && *doc.Pid > 0 && *doc.Pid != childPID {
+		// The document claims a pid for a WRAPPED engine. Cleanup may scan
+		// under it only when the read-time check proved it belongs to this
+		// run's tree; the fallback (the wrapper's pid) cannot reach the
+		// engine's staging, so a failure under it must report preservation
+		// instead of a clean scan of a prefix the engine never used.
+		if int(earlyPID.Load()) == *doc.Pid {
+			engPID = *doc.Pid
+		} else {
+			enginePIDOwned = false
+		}
 	}
-	return p.finishJobRun(result, doc, opts, canonicalRoot, outputRoot, engPID, preExisting, preExistingComplete, fileMode, source, sourceWarning)
+	// Cancellation is an ambiguous outcome regardless of what the launched
+	// process reports: cmd.Cancel kills the process tree, and a non-exec
+	// wrapper can translate that kill into a positive status (a shell exits
+	// 128+signal; the Windows tree kill uses TerminateProcess(..., 1)). The
+	// post-exit drain bound is the same case WITHOUT a cancelled context: it
+	// force-kills the tree when a descendant still holds the pipes, so the
+	// engine's own exit was never observed. Either way the exit status
+	// describes an interrupted tree, not a normal engine failure, so it
+	// cannot confirm one.
+	runInterrupted := ctx.Err() != nil || drainTimedOut
+	// The stamps were requested (never pre-emptively suppressed) in the
+	// serialized job file above. When the source was captured, the file mode
+	// was EXPECTED to replace the engine output with the source bytes; if it
+	// instead fell back to keeping the processed copy, the engine-written
+	// stamps are still in the published bytes, so finishJobRun reports that
+	// and the job record's provenance is restored below (C10).
+	stampsSuppressed := source != nil
+	finalResult, finishErr := p.finishJobRun(result, doc, opts, canonicalRoot, outputRoot, engPID, enginePIDOwned, preExisting, preExistingComplete, fileMode, source, sourceWarning, runInterrupted, stampsSuppressed)
+	if finishErr == nil && stampsSuppressed && finalResult.RestoredProcessingStamps {
+		// The run kept the engine output (its stamps are in the published
+		// bytes): the job record claims the provenance the bytes carry.
+		jf = withProcessingStamps(jf, launchCaps, fileMode, false)
+	}
+	return finalResult, finishErr
 }
 
 // finishJobRun validates a parsed machine document and reports the outcome.
-// It never deletes recoverable staging on a non-success.
-func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts JobRunOptions, root string, outputRoot *os.Root, engPID int, preExisting map[string]bool, preExistingComplete bool, fileMode string, source *fileModeSource, sourceWarning string) (*JobRunResult, error) {
+// A CONFIRMED failure removes this run's own staging (scoped by engine pid and
+// the pre-run baseline); it never deletes a previous or concurrent run's
+// staging, the staging of an outcome it cannot verify, or a published tree.
+func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts JobRunOptions, root string, outputRoot *os.Root, engPID int, enginePIDOwned bool, preExisting map[string]bool, preExistingComplete bool, fileMode string, source *fileModeSource, sourceWarning string, runInterrupted bool, stampsSuppressed bool) (*JobRunResult, error) {
 	result.Status = doc.Status
 	for _, g := range doc.Groups {
 		if g.Error != nil && *g.Error != "" {
 			result.GroupErrors = append(result.GroupErrors, *g.Error)
 		}
+		// The group's non-fatal notices (e.g. a degraded preserved
+		// subtitle) ride into the job's warning list so the operator
+		// sees the diagnosis in the job detail.
+		result.Warnings = append(result.Warnings, g.Warnings...)
 	}
 	if doc.Error != nil && *doc.Error != "" {
 		result.GroupErrors = append([]string{*doc.Error}, result.GroupErrors...)
@@ -564,11 +688,45 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 		)
 	}
 	if doc.Status != "succeeded" {
-		result.StagingPreserved = root
-		if len(result.GroupErrors) == 0 {
+		// The group failed before publication. The engine keeps its staged
+		// sibling as a "recoverable" entry, but nothing in Bragi reads it and
+		// every retry stages under a fresh <pid>-<nanos> name, so retaining
+		// it leaked one full-size file per failed attempt in the book's own
+		// directory (issue #611). This run published nothing for the failed
+		// group and the engine leaves the sources in place on failure, so
+		// removing THIS run's staging loses no recoverable output. The scan is
+		// scoped exactly like the success path: this run's engine pid and
+		// absent from the pre-run baseline, so a concurrent run or a previous
+		// failed attempt is never touched.
+		//
+		// Cleanup runs only for an outcome that CONFIRMS the run stopped
+		// before publishing: a recognized failure status, a plain nonzero
+		// exit from the launched process, an engine pid that provably belongs
+		// to this run, and no interruption. parseMachineResult only
+		// unmarshals JSON, so a missing or unknown status is not a failure
+		// report; a zero exit contradicts a failure document; an exit above
+		// 128 is the shell convention for a signalled child (a wrapper
+		// translating a killed engine) and -1 is Bragi's own kill; both are
+		// ambiguous termination, not an engine exit. A cancelled context and
+		// the post-exit drain bound both force-kill the tree, so an exit
+		// recorded there describes an interrupted tree rather than a normal
+		// engine failure. An unverified wrapped engine pid leaves the scan
+		// under the wrapper's pid, where a clean result would falsely claim
+		// the engine's staging was removed. Each of those preserves the tree,
+		// and the error names the preserved root.
+		confirmedFailure := (doc.Status == "failed" || doc.Status == "partial_failure") &&
+			result.ExitCode > 0 && result.ExitCode < 129 && enginePIDOwned && !runInterrupted
+		if !confirmedFailure {
+			result.StagingPreserved = root
+		} else if err := removeStagingSiblingsAt(outputRoot, engPID, preExisting, preExistingComplete); err != nil {
+			log.Printf("remove failed-run staging siblings under %s: %v", root, err)
+			result.StagingPreserved = root
+		}
+		diagnosis := result.GroupErrors
+		if len(diagnosis) == 0 {
 			result.GroupErrors = []string{result.Stderr}
 		}
-		return result, fmt.Errorf("engine run %s (exit %d)", doc.Status, result.ExitCode)
+		return result, failedRunError(doc.Status, result.ExitCode, diagnosis, result.StagingPreserved)
 	}
 	if result.ExitCode != 0 {
 		result.StagingPreserved = root
@@ -665,6 +823,7 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 		}
 		result.PrimaryOutput = ""
 		result.OutputFiles = nil
+		result.PrimaryOutputInfo = nil
 		result.MovedSourcePath = ""
 		result.MovedSourceRoot = ""
 		result.MovedSourceRelative = ""
@@ -695,7 +854,17 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 	if finalMode.applied && !symlinkMode && entryInfo.Mode()&os.ModeSymlink != 0 {
 		return failFinal(errors.New("final audio entry changed to a symlink after validation"))
 	}
-	actualID, actualIDOK, identityErr := fileIdentityFromRoot(outputRoot, root, audioRelative, audioParentInfo)
+	// Capture the entry's stat identity through the SAME anchored rooted walk
+	// that validates it (fileIdentityFromRoot -> openOutputParent ->
+	// fileIdentityAt), and keep the returned stat result. A detached Lstat
+	// (regularInfo above) and this identity check resolved the entry through
+	// two separate pathname lookups: a concurrent writer that temporarily
+	// replaced the entry with a different file could make the anchored check
+	// pass for the restored file while regularInfo still describes the
+	// replacement. Recording the identity's own stat result as the
+	// publication evidence (below) binds the evidence to the entry the
+	// anchored check actually validated.
+	actualID, actualInfo, actualIDOK, identityErr := fileIdentityFromRoot(outputRoot, root, audioRelative, audioParentInfo)
 	if identityErr != nil {
 		return failFinal(fmt.Errorf("final audio directory changed after validation: %w", identityErr))
 	}
@@ -705,6 +874,14 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 	}
 	if fileIdentitySupported() && (!expectedIDOK || !actualIDOK || !actualID.equal(expectedID)) {
 		return failFinal(errors.New("final audio entry changed after file-mode verification"))
+	}
+	if !symlinkMode && actualInfo != nil {
+		// Bind the publication evidence to the anchored stat result, not the
+		// detached regularInfo: a temporary same-path replacement can make
+		// the detached Lstat and the anchored identity check observe
+		// different files, so the evidence must describe the entry the
+		// anchored check validated.
+		regularInfo = actualInfo
 	}
 	if symlinkMode {
 		if source == nil {
@@ -743,6 +920,10 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 	if !rootPathMatchesHandle(root, outputRoot) {
 		return failFinal(errors.New("output root changed after artifact validation; the job was not marked complete"))
 	}
+	// Record the stat identity of the entry this run validated (D3): the
+	// worker binds its publication evidence to THIS entry, not to a fresh
+	// path lookup that a concurrent same-path replacement could slip into.
+	result.PrimaryOutputInfo = regularInfo
 	if finalMode.transaction != nil {
 		if warning := finalMode.transaction.commit(); warning != "" {
 			result.Warnings = append(result.Warnings, warning)
@@ -754,10 +935,46 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 		result.MovedSourceIdentity = persistedFileIdentity(actualID)
 		result.MovedSourceIdentityOK = actualIDOK
 	}
+	// The stamps were suppressed at launch because the file mode was
+	// expected to replace the engine output with the source bytes. When
+	// applyFileMode instead fell back to keeping the processed copy, the
+	// engine-written stamps are still in the published bytes: report that so
+	// the caller can restore the job record's provenance instead of losing
+	// it (C10).
+	if stampsSuppressed && !finalMode.applied {
+		result.RestoredProcessingStamps = true
+	}
 	if err := removeStagingSiblingsAt(outputRoot, engPID, preExisting, preExistingComplete); err != nil {
 		log.Printf("remove staging siblings under %s: %v", root, err)
 	}
 	return result, nil
+}
+
+// failedRunError reports a failed engine run with the cause the engine already
+// diagnosed, so books.status_message and jobs.error name it instead of only
+// the coarse exit status. The stderr fallback stays out of the message: it is
+// the job log body (already persisted to jobs.output) and would bury the
+// diagnosis. stagingRoot is set only when this run's staging could not be
+// removed and was therefore preserved.
+func failedRunError(status string, exitCode int, diagnosed []string, stagingRoot string) error {
+	label := status
+	if label == "" {
+		label = "unknown"
+	}
+	msg := fmt.Sprintf("engine run %s (exit %d)", label, exitCode)
+	var parts []string
+	for _, e := range diagnosed {
+		if trimmed := strings.TrimSpace(e); trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
+	if len(parts) > 0 {
+		msg += ": " + strings.Join(parts, "; ")
+	}
+	if stagingRoot != "" {
+		msg += fmt.Sprintf("; recoverable staging preserved under %s", stagingRoot)
+	}
+	return errors.New(msg)
 }
 
 func rootPathMatchesHandle(path string, root *os.Root) bool {
@@ -767,6 +984,45 @@ func rootPathMatchesHandle(path string, root *os.Root) bool {
 	}
 	got, err := os.Stat(path)
 	return err == nil && os.SameFile(want, got)
+}
+
+// withProcessingStamps requests provenance stamps for this run's engine
+// output, unless the published bytes are guaranteed to be the ORIGINAL
+// source instead: sourceCaptured reports whether captureFileModeSource
+// captured a single native-copy input that a move/hardlink/symlink mode can
+// replace the engine output with. When the source was captured, the engine
+// output is replaced and no engine-written stamp can survive, so the stamps
+// are suppressed; when it was not (a non-native input, an unauthorized root,
+// an unreadable source), the engine output is kept and the stamps remain
+// accurate. applyFileMode's fallback outcomes keep the engine output too, so
+// suppression only happens when the mode will actually replace the output.
+func withProcessingStamps(jf JobFile, caps *Capabilities, fileMode string, sourceCaptured bool) JobFile {
+	jf.EngineStamp = false
+	jf.CustomStamps = nil
+	jf.ProcessingStamp = ""
+	if caps == nil || (fileMode != "" && fileMode != "copy" && sourceCaptured && NativeCopySingleInput(jf.Inputs)) {
+		return jf
+	}
+	jf.EngineStamp = caps.EngineStamp
+	if caps.CustomStamps {
+		jf.CustomStamps = []CustomStamp{{
+			Namespace: "com.bragibooks",
+			Name:      "BRAGIBOOKS_CALLER",
+			Value:     "BragiBooks",
+		}}
+	} else if containsString(caps.ProcessingStamps, "bragibooks_v1") {
+		jf.ProcessingStamp = "bragibooks_v1"
+	}
+	return jf
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
 }
 
 // NativeCopySingleInput reports whether the engine handles these inputs as a

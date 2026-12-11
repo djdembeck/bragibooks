@@ -3,15 +3,20 @@
 	import { get, post, put } from '#lib/api.js';
 	import { goto } from '$app/navigation';
 	import { AUDIO_FILE_EXTS } from '#lib/types.js';
+	import type { AudiobookDBBook } from '#lib/types.js';
+	import { createAsinCheck, defaultBackoffMs, type AsinCheck, type AsinCheckResult, type AsinCheckRow } from '#lib/asinCheck.js';
+	import AsinCheckDialog from './AsinCheckDialog.svelte';
 	import type {
 		DirectoryEntry, DirectoriesResponse, Settings, CreateBooksResponse,
 		IndexedDirectoryEntry, IndexedDirectoriesResponse, IndexEvidence,
 		IndexState
 	} from '#lib/types.js';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { PageHeader, Alert, ErrorDetail, Button, Skeleton, EmptyState } from '#lib/components/index.js';
 	import { delayedLoad, type DelayedLoadState } from '#lib/delayedLoad.svelte.js';
 	import { toCleanedError, type CleanedAdbError } from '#lib/adbError.js';
-	import { ChevronUp, ChevronDown, Folder, FileAudio, File } from '@lucide/svelte';
+	import { isInQueue, IN_QUEUE_LABEL } from '#lib/importQueue.js';
+	import { ChevronUp, ChevronDown, Folder, FileAudio, File, CheckCircle } from '@lucide/svelte';
 
 	let currentPath = $state('');
 	// Monotonic identity for in-flight directory listings: a response
@@ -42,10 +47,58 @@
 	const dl: DelayedLoadState = delayedLoad({ delay: 200 });
 	let creating = $state(false);
 	let search = $state('');
+	let showCompleted = $state(false);
+	// Paths observed completed across listings, retained across directory
+	// navigation so a selection made in one directory stays excluded from
+	// the import payload after the user browses elsewhere. SvelteSet (not
+	// $state around a native Set, whose .add/.delete/.has are NOT
+	// reactive) so a re-list's .add/.delete (a selected source marked
+	// completed, or a stale completed cleared) re-runs the derived
+	// selection count and the dispatch button state.
+	let completedPaths = new SvelteSet<string>();
+	// Paths observed in the pipeline (a book already pending, matched, or
+	// processing) across listings, retained across directory navigation
+	// for the same reason as completedPaths: a selection made in one
+	// directory stays excluded from the import payload after the user
+	// browses elsewhere, and a stale flag clears on a re-list that no
+	// longer reports it. Same SvelteSet reactivity contract.
+	let inQueuePaths = new SvelteSet<string>();
+	// Filter to entries the index proved an ASIN for: present (one valid
+	// ASIN) or ambiguous (multiple detected). missing/unknown/absent are
+	// "without an ASIN detected" and drop out when this is on.
+	let asinOnly = $state(false);
+
+	// ASIN pre-import catalog check state. The dialog is owned by the page;
+	// the runner is created on open and reset on close. `checkAbortController`
+	// aborts in-flight fetches on cancel/close/unmount.
+	let asinCheckOpen = $state(false);
+	let checkRunner: AsinCheck | null = null;
+	let checkResult = $state<AsinCheckResult | null>(null);
+	let checkPhase = $state<'confirm' | 'running' | 'done'>('confirm');
+	let checkError = $state<string | null>(null);
+	let checkAbortController: AbortController | null = null;
+	// The rows captured at confirm time: the check keeps them even if the
+	// filtered listing changes while the dialog is open.
+	let checkRows = $state<AsinCheckRow[]>([]);
+	// Double-click guard: prevents re-entering importExistingAsins while
+	// the POST is in flight.
+	let checkImporting = $state(false);
+	// The last delay the runner produced (for the cooldown message in the dialog).
+	let checkLastDelay = $state<number | null>(null);
+
+	const asinCheckSleep = (ms: number) => {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		setTimeout(resolve, ms);
+		return promise;
+	};
+
 	let sortBy = $state<'name' | 'date' | 'size'>('name');
 	let sortDir = $state<'asc' | 'desc'>('asc');
 	onDestroy(() => {
 		refreshCancelled = true;
+		// Cancel any in-flight ASIN check run on unmount.
+		checkRunner?.cancel();
+		checkAbortController?.abort();
 	});
 
 	// Start in the loading state: initPath() awaits /settings before any
@@ -136,6 +189,8 @@
 			if (response.index !== undefined) indexState = response.index ?? null;
 			if (seq !== listingSeq || (background && (bg !== bgListingSeq || reListPath !== currentPath))) return;
 			entries = validEntries(response.entries || []);
+			syncCompletedPaths(entries);
+			syncInQueuePaths(entries);
 			currentPath = response.path || path;
 			return;
 		}
@@ -145,6 +200,8 @@
 		indexState = null;
 		if (seq !== listingSeq || (background && (bg !== bgListingSeq || reListPath !== currentPath))) return;
 		entries = validEntries(response.entries || []);
+		syncCompletedPaths(entries);
+		syncInQueuePaths(entries);
 		currentPath = response.path || path;
 	}
 
@@ -167,6 +224,10 @@
 				return;
 			}
 			settings = cfg;
+			// A retry/reload with indexing off must not keep a stale ASIN
+			// filter: the checkbox hides (it is gated on the setting), but
+			// a carried asinOnly would still drop every evidence-less row.
+			if (cfg?.indexing_enabled !== true) asinOnly = false;
 			await fetchListing(cfg.input_dir);
 			// Append-while-you-browse: if the index is on but stale for this
 			// visit (never run, old, or pointing at a different root), kick a
@@ -247,6 +308,43 @@
 		return list.filter((e) => e.name && e.path && e.name !== '.' && e.name !== '..');
 	}
 
+	// Replace the completion status ONLY for the paths this response
+	// covers (add if completed, remove if not) — a newer listing that
+	// reports completed:false must clear a stale cached status — while
+	// retaining the status of paths in OTHER directories (the
+	// cross-navigation retention above).
+	function syncCompletedPaths(list: IndexedDirectoryEntry[]) {
+		for (const e of list) {
+			if (e.completed === true) completedPaths.add(e.path);
+			else completedPaths.delete(e.path);
+		}
+	}
+
+	// Same contract as syncCompletedPaths for the in-queue signal: the
+	// paths this response covers are added/removed, and paths in OTHER
+	// directories keep their status across navigation. A path that turns
+	// in queue is also dropped from the live selection: the row checkbox
+	// is disabled once in queue, so a checked-while-disabled row would
+	// read as selected while the footer and the payload both skip it.
+	// (A selection made in another directory stays selected and stays
+	// excluded from the payload by the cross-directory filter below.)
+	function syncInQueuePaths(list: IndexedDirectoryEntry[]) {
+		let droppedSelection = false;
+		for (const e of list) {
+			if (e.in_queue === true) {
+				inQueuePaths.add(e.path);
+				if (selectedPaths.has(e.path)) {
+					droppedSelection = true;
+				}
+			} else {
+				inQueuePaths.delete(e.path);
+			}
+		}
+		if (droppedSelection) {
+			selectedPaths = new Set(Array.from(selectedPaths).filter((p) => !inQueuePaths.has(p)));
+		}
+	}
+
 	async function loadDirectory(path: string) {
 		loading = true;
 		await dl.run(async () => {
@@ -311,14 +409,66 @@
 		return evidence?.title || '—';
 	}
 
+	// An entry counts as "ASIN detected" when the index evidence holds
+	// either an ASIN or multiple ASINs; missing/unknown/absent evidence
+	// does not.
+	function hasAsin(evidence: IndexEvidence | undefined): boolean {
+		const a = evidence?.asin;
+		if (!a) return false;
+		return a.status === 'present' || a.status === 'ambiguous';
+	}
+
+	// The current listing carries index evidence when at least one row has
+	// an `evidence` projection. Index-mode rows always carry one (even a
+	// `missing`/absent ASIN), so a projection's presence proves the listing
+	// was served from the index; a filesystem-fallback listing (a parent
+	// navigation outside the indexed root, a guarded/truncated table, an
+	// index read error) serves plain rows with no projection. The server's
+	// same-root fallback ALSO carries the index state (status without rows),
+	// so indexState presence alone does not prove the rows are evidence-
+	// backed — the projection does.
+	function hasEvidenceProjection(): boolean {
+		return entries.some((e) => e.evidence !== undefined);
+	}
+
+	// A directory-wide "no ASINs" claim needs every row to hold a definite
+	// ASIN answer ('missing' proves a complete extraction pass found none;
+	// 'present'/'ambiguous' are definite too, they just match the filter).
+	// A row without an evidence projection, an asin projection, or with an
+	// 'unknown' status was never checked, so a listing that contains one
+	// cannot support a definitive absence claim.
+	function fullyProbed(): boolean {
+		return entries.every((e) => {
+			const s = e.evidence?.asin?.status;
+			return s === 'present' || s === 'ambiguous' || s === 'missing';
+		});
+	}
+
 	function filterAndSort() {
 		const q = search.trim().toLowerCase();
 		let result: DirectoryEntry[];
 
-		if (!q) {
+		// A listing without an index evidence projection cannot answer the
+		// ASIN filter, so a stale asinOnly must not drop its rows. The
+		// checkbox and the empty-state claim are gated on the same signal
+		// (canFilterByAsin), so the filter only runs when it is meaningful.
+		const applyAsinOnly = asinOnly && hasEvidenceProjection();
+
+		if (applyAsinOnly) {
+			result = entries.filter((e) => hasAsin(e.evidence));
+		} else if (!q) {
 			result = entries;
 		} else {
 			result = entries.filter((e) => e.name.toLowerCase().includes(q));
+		}
+
+		// The ASIN filter and the name search combine: both must match.
+		if (applyAsinOnly && q) {
+			result = result.filter((e) => e.name.toLowerCase().includes(q));
+		}
+
+		if (!showCompleted) {
+			result = result.filter((e) => e.completed !== true);
 		}
 
 		result = [...result].sort((a, b) => {
@@ -340,7 +490,19 @@
 		filtered = result;
 	}
 
+	// A selectable entry is a supported-type entry that is NOT already in
+	// the pipeline: an in-queue source has a book pending/matched/processing
+	// at its path, so re-importing it would duplicate the queue item (the
+	// server reuses the existing book row). The predicate is the single
+	// source of truth for the row checkbox, the select-all checkbox, the
+	// allSelected state, and the payload filter.
+	function isSelectable(e: DirectoryEntry): boolean {
+		return isSupportedType(e) && !isInQueue(e);
+	}
+
 	function togglePath(path: string) {
+		const entry = filtered.find((e) => e.path === path);
+		if (entry && !isSelectable(entry)) return;
 		const next = new Set(selectedPaths);
 		if (next.has(path)) next.delete(path);
 		else next.add(path);
@@ -348,10 +510,11 @@
 	}
 
 	function toggleSelectAll() {
-		// Unsupported files have disabled checkboxes, so bulk selection only
-		// applies to entries the supported-type predicate accepts; with none
-		// selectable the click is a no-op, matching the derived allSelected.
-		const selectable = filtered.filter((e) => isSupportedType(e));
+		// Unsupported and in-queue entries have disabled checkboxes, so
+		// bulk selection only applies to entries the selectable predicate
+		// accepts; with none selectable the click is a no-op, matching the
+		// derived allSelected.
+		const selectable = filtered.filter((e) => isSelectable(e));
 		if (selectable.length === 0) return;
 		const allSelected = selectable.every((e) => selectedPaths.has(e.path));
 		const next = new Set(selectedPaths);
@@ -379,7 +542,15 @@
 	}
 
 	function selectedSourcePaths(): string[] {
-		const paths = Array.from(selectedPaths).sort((a, b) => a.length - b.length || a.localeCompare(b));
+		// A selected path is excluded from the payload when it is hidden
+		// (completed and the filter is off) or in the pipeline (a book
+		// already at the path): the retention sets are cross-directory, so
+		// a selection made before the user browses elsewhere (or before a
+		// re-list marked the source in queue) must never ride into the
+		// import payload.
+		const paths = Array.from(selectedPaths)
+			.filter((p) => (showCompleted || !completedPaths.has(p)) && !inQueuePaths.has(p))
+			.sort((a, b) => a.length - b.length || a.localeCompare(b));
 		const kept: string[] = [];
 		for (const path of paths) {
 			const covered = kept.some((parent) => path === parent || path.startsWith(`${parent.replace(/\/$/, '')}/`));
@@ -403,6 +574,204 @@
 		}
 	}
 
+	// --- ASIN pre-import catalog check ---
+
+	/**
+	 * Build the check rows from the CURRENT filtered listing. One row per
+	 * importable entry whose ASIN evidence is 'present' (single value);
+	 * ambiguous rows become skipped rows. Entries Import cannot accept
+	 * (unsupported files, sources already in the pipeline) are left out, so
+	 * the count the dialog reports is the count its import action can send.
+	 * Dedupe by ASIN, keeping every source path: the FIRST entry in listing
+	 * order is the row, but other entries sharing that ASIN are appended to
+	 * the row's srcPaths list.
+	 */
+	function openAsinCheck() {
+		const rows: AsinCheckRow[] = [];
+		const asinToRows = new Map<string, AsinCheckRow>();
+
+		for (const entry of filtered) {
+			if (!isSelectable(entry)) continue;
+			const evidence = entry.evidence;
+			if (!evidence?.asin) continue;
+			const asinInfo = evidence.asin;
+			if (asinInfo.status === 'ambiguous') {
+				// Ambiguous rows are skipped and counted, never guessed.
+				rows.push({
+					id: entry.path,
+					asin: null,
+					name: entry.name,
+					srcPath: entry.path,
+					srcPaths: [],
+					state: 'skipped'
+				});
+				continue;
+			}
+			if (asinInfo.status !== 'present' || !asinInfo.value) continue;
+			const asin = asinInfo.value;
+			const existing = asinToRows.get(asin);
+			if (existing) {
+				// Duplicate ASIN: append this path to the existing row.
+				existing.srcPaths.push(entry.path);
+				continue;
+			}
+			const row: AsinCheckRow = {
+				id: entry.path,
+				asin,
+				name: entry.name,
+				srcPath: entry.path,
+				srcPaths: [entry.path],
+				state: 'pending'
+			};
+			asinToRows.set(asin, row);
+			rows.push(row);
+		}
+
+		checkRows = rows;
+		checkResult = null;
+		checkPhase = 'confirm';
+		checkError = null;
+		asinCheckOpen = true;
+	}
+
+	/**
+	 * The catalog lookup for one ASIN. A 404 rejects as "not in the
+	 * catalog" (the runner maps it to `missing`); any other ApiError
+	 * rejects with the cleaned message; a 429 rejects with retryAfterMs
+	 * preserved so the runner's cooldown honors it.
+	 */
+	async function asinLookup(asin: string): Promise<{ exists: boolean; title?: string }> {
+		try {
+			const book = await get<AudiobookDBBook>(
+				`/search/by-asin/${encodeURIComponent(asin)}`,
+				{ signal: checkAbortController?.signal }
+			);
+			return { exists: true, title: book.title };
+		} catch (e) {
+			// Classify the error for the runner. ApiError carries status and
+			// retryAfterMs; narrow without inline-casting a fabricated shape.
+			const status = e && typeof e === 'object' && 'status' in e ? (e as { status: unknown }).status : undefined;
+			const message = e instanceof Error ? e.message : 'Lookup failed.';
+			const retryAfterMs = e && typeof e === 'object' && 'retryAfterMs' in e
+				? (e as { retryAfterMs: unknown }).retryAfterMs
+				: null;
+			if (status === 404) {
+				// 404 → not in catalog: resolve as missing (the runner maps
+				// {exists: false} to 'missing').
+				return { exists: false };
+			}
+			// Re-throw with the shape the runner expects (status + retryAfterMs).
+			const enriched = new Error(message);
+			(enriched as any).status = status;
+			(enriched as any).retryAfterMs = retryAfterMs;
+			throw enriched;
+		}
+	}
+
+	/** Start the check run. */
+	function runAsinCheck() {
+		// A run with nothing to check (no present ASINs) would never settle:
+		// isDone() stays false with zero rows. Guard against it.
+		if (checkRows.length === 0) return;
+		checkPhase = 'running';
+		checkError = null;
+		checkAbortController = new AbortController();
+
+		const runner = createAsinCheck({
+			concurrency: 3,
+			lookup: asinLookup,
+			backoffMs: defaultBackoffMs,
+			sleep: asinCheckSleep
+		});
+		checkRunner = runner;
+
+		// Subscribe FIRST, then start: the notification handler re-reads
+		// the result and flips to done when every row settles.
+		runner.subscribe(() => {
+			checkResult = runner.result();
+			checkLastDelay = runner.lastDelayMs();
+			if (runner.isDone()) {
+				checkPhase = 'done';
+			}
+		});
+
+		runner.start(checkRows);
+	}
+
+	/** Cancel the check run and close the dialog. */
+	function cancelAsinCheck() {
+		checkRunner?.cancel();
+		checkAbortController?.abort();
+		asinCheckOpen = false;
+	}
+
+	/**
+	 * The source paths the dialog's "Import {n} existing" action POSTs:
+	 * every path on a row the catalog confirmed. The check covers the whole
+	 * filtered listing, so its confirmed set — not the page selection — is
+	 * the import scope; the dialog counts the same set it imports.
+	 */
+	const importablePaths = $derived(
+		checkResult
+			? checkResult.rows
+					.filter((r) => r.state === 'exists')
+					.flatMap((r) => r.srcPaths)
+					// A background re-list can make a source ineligible AFTER
+					// the check confirmed it: in queue (a book reached
+					// pending/matched) or completed (the filter is off). The
+					// fresher listing evidence wins, mirroring
+					// selectedSourcePaths(), so a stale or duplicate queue
+					// item is never filed.
+					.filter((p) => (showCompleted || !completedPaths.has(p)) && !inQueuePaths.has(p))
+			: []
+	);
+	const importableCount = $derived(importablePaths.length);
+
+	/** Import the confirmed rows and navigate to Match.
+	 *  TODO: The precheck result could be reused by Match to avoid re-lookup
+	 *  of the books it just confirmed. This would require cross-page state
+	 *  sharing (sessionStorage, query param, or a shared store).
+	 */
+	async function importExistingAsins() {
+		if (checkImporting) return;
+		const sourcePaths = importablePaths;
+		if (sourcePaths.length === 0) return;
+		checkImporting = true;
+		try {
+			await post<CreateBooksResponse>('/books', {
+				books: sourcePaths.map((src_path) => ({ src_path }))
+			});
+			await goto('/match');
+		} catch (e) {
+			// Keep the dialog open; show the error so the user can retry.
+			checkError = toCleanedError(e).message;
+		} finally {
+			checkImporting = false;
+		}
+	}
+
+	/** Close the dialog and reset the runner. */
+	function closeAsinCheck() {
+		checkRunner?.reset();
+		checkRunner = null;
+		checkAbortController?.abort();
+		asinCheckOpen = false;
+	}
+
+	// Cleanup when the dialog flag flips to false: covers every dismissal
+	// path (footer buttons, Escape, backdrop, X) with one code path.
+	$effect(() => {
+		if (!asinCheckOpen) {
+			checkRunner?.reset();
+			checkRunner = null;
+			checkAbortController?.abort();
+			checkResult = null;
+			checkPhase = 'confirm';
+			checkError = null;
+			checkRows = [];
+		}
+	});
+
 	// Read the dismissal once on load so a dismissed prompt stays gone across
 	// visits; a failed read just leaves the prompt for this page.
 	$effect(() => {
@@ -422,17 +791,28 @@
 	});
 
 	// Checkbox state tracks the same selectable set toggleSelectAll uses.
-	// An empty selectable set (a filter that matches only unsupported files)
-	// must not read as "everything is selected": Array.prototype.every on an
-	// empty list is true, which would render the checkbox checked and make
-	// clicking it a no-op.
-	const selectableCount = $derived(filtered.filter((e) => isSupportedType(e)).length);
+	// An empty selectable set (a filter that matches only unsupported or
+	// in-queue entries) must not read as "everything is selected":
+	// Array.prototype.every on an empty list is true, which would render
+	// the checkbox checked and make clicking it a no-op.
+	const selectableCount = $derived(filtered.filter((e) => isSelectable(e)).length);
 	const allSelected = $derived(
 		selectableCount > 0 &&
-			filtered.filter((e) => isSupportedType(e)).every((e) => selectedPaths.has(e.path))
+			filtered.filter((e) => isSelectable(e)).every((e) => selectedPaths.has(e.path))
 	);
 	const selectedCount = $derived(selectedSourcePaths().length);
 	const canSelect = $derived(selectableCount > 0);
+	// The ASIN filter is offered only when indexing is on AND the current
+	// listing actually carries an index evidence projection. A filesystem-
+	// fallback listing serves plain rows whose evidence cannot be known, so
+	// offering the filter there would silently drop every row.
+	// The settings read is wrapped in a function: a bare `$derived` reading
+	// `settings?.indexing_enabled` narrows `settings` to `never` in the
+	// Svelte 5 compiler, so the derived must go through a closure.
+	function canFilter(): boolean {
+		return settings?.indexing_enabled === true && hasEvidenceProjection();
+	}
+	const canFilterByAsin = $derived(canFilter());
 </script>
 
 <svelte:head>
@@ -541,13 +921,33 @@
 					</button>
 				{/each}
 			</div>
-			<input
-				bind:value={search}
-				type="search"
-				placeholder="Filter entries…"
-				class="w-full sm:w-52 min-h-[44px]"
-				aria-label="Filter entries"
-			/>
+			<div class="flex w-full flex-col gap-2 md:flex-row md:items-center md:w-auto">
+				{#if canFilterByAsin}
+					<label class="inline-flex min-h-[44px] cursor-pointer items-center gap-2 whitespace-nowrap text-sm text-[var(--text)]">
+						<input
+							type="checkbox"
+							class="h-4 w-4 flex-shrink-0"
+							bind:checked={asinOnly}
+							aria-label={asinOnly ? 'Show all entries' : 'ASIN only: filter to entries with a detected ASIN'}
+						/>
+						{asinOnly ? 'Show all' : 'ASIN only'}
+					</label>
+					{#if asinOnly}
+						<Button variant="secondary" onclick={openAsinCheck}>Check ASINs</Button>
+					{/if}
+				{/if}
+				<label class="inline-flex min-h-[44px] cursor-pointer select-none items-center gap-2 text-sm text-[var(--text-secondary)]">
+					<input type="checkbox" class="h-4 w-4" bind:checked={showCompleted} aria-label="Show completed" />
+					Show completed
+				</label>
+				<input
+					bind:value={search}
+					type="search"
+					placeholder="Filter entries…"
+					class="w-full min-h-[44px]"
+					aria-label="Filter entries"
+				/>
+			</div>
 		</div>
 	</div>
 
@@ -612,25 +1012,33 @@
 			</div>
 
 			{#each filtered as entry (entry.path)}
+				{@const inQueue = isInQueue(entry)}
 				{#if entry.type === 'dir'}
 					{@const asin = asinCell(entry.evidence)}
-					<!-- Directory row — navigable -->
-					<div class="import-entry group flex items-center gap-3 border-b border-[var(--border-subtle)] px-4 py-2 last:border-b-0 hover:bg-[var(--surface-hover)] transition-colors">
+					<!-- Directory row — navigable; in-queue entries are grayed out and not selectable -->
+					<div class={["import-entry group flex items-center gap-3 border-b border-[var(--border-subtle)] px-4 py-2 last:border-b-0 transition-colors", inQueue ? 'opacity-60' : 'hover:bg-[var(--surface-hover)]'].join(' ')}>
 						<input
 							type="checkbox"
 							class="h-4 w-4 flex-shrink-0"
 							checked={selectedPaths.has(entry.path)}
-							onchange={() => togglePath(entry.path)}
-							aria-label="Select directory {entry.name}"
+							disabled={inQueue}
+							onchange={() => !inQueue && togglePath(entry.path)}
+							aria-label={inQueue ? `${IN_QUEUE_LABEL}: directory ${entry.name}` : `Select directory ${entry.name}`}
 						/>
 						<button
 							type="button"
-							class="import-entry__name flex min-w-0 flex-1 items-center gap-1.5 truncate text-left text-sm font-medium text-[var(--text)] hover:text-[var(--workspace-action)]"
+							class={["import-entry__name flex min-w-0 flex-1 items-center gap-1.5 text-left text-sm font-medium", inQueue ? 'text-[var(--text-muted)]' : 'truncate text-[var(--text)] hover:text-[var(--workspace-action)]'].join(' ')}
 							title={entry.name}
 							onclick={() => loadDirectory(entry.path)}
 						>
 							<Folder class="h-4 w-4 flex-shrink-0 text-[var(--workspace-action)]" aria-hidden="true" />
 							<span class="truncate">{entry.name}</span>
+							{#if inQueue}
+								<span class="import-queue-state inline-flex items-center gap-1 whitespace-nowrap">
+									<CheckCircle class="h-3.5 w-3.5 flex-shrink-0" aria-hidden="true" />
+									{IN_QUEUE_LABEL}
+								</span>
+							{/if}
 						</button>
 						<div class="import-evidence-cell w-28 text-xs">
 							{#if asin.kind === 'value'}
@@ -648,25 +1056,32 @@
 				{:else}
 					{@const supported = isSupportedType(entry)}
 					{@const asin = asinCell(entry.evidence)}
-					<!-- File row — selectable; unsupported files are muted -->
-					<div class={["import-entry flex items-center gap-3 border-b border-[var(--border-subtle)] px-4 py-2 last:border-b-0 transition-colors", supported ? 'hover:bg-[var(--surface-hover)]' : 'opacity-50'].join(' ')}>
+					<!-- File row — selectable; unsupported files and in-queue entries are muted -->
+					<div class={["import-entry flex items-center gap-3 border-b border-[var(--border-subtle)] px-4 py-2 last:border-b-0 transition-colors", supported && !inQueue ? 'hover:bg-[var(--surface-hover)]' : 'opacity-60'].join(' ')}>
 						<input
 							type="checkbox"
 							class="h-4 w-4 flex-shrink-0"
 							checked={selectedPaths.has(entry.path)}
-							disabled={!supported}
-							onchange={() => supported && togglePath(entry.path)}
-							aria-label="Select file {entry.name}"
+							disabled={!supported || inQueue}
+							onchange={() => supported && !inQueue && togglePath(entry.path)}
+							aria-label={inQueue ? `${IN_QUEUE_LABEL}: file ${entry.name}` : `Select file ${entry.name}`}
 						/>
 						<div class="import-entry__name flex min-w-0 flex-1 items-center gap-1.5">
-							{#if supported}
+							{#if supported && !inQueue}
 								<FileAudio class="h-4 w-4 flex-shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
+							{:else if inQueue}
+								<CheckCircle class="h-4 w-4 flex-shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
 							{:else}
 								<File class="h-4 w-4 flex-shrink-0 text-[var(--border-strong)]" aria-hidden="true" />
 							{/if}
-							<span class={["truncate text-sm", supported ? 'text-[var(--text)]' : 'text-[var(--text-muted)] line-through'].join(' ')} title={entry.name}>
+							<span class={["truncate text-sm", inQueue ? 'text-[var(--text-muted)]' : supported ? 'text-[var(--text)]' : 'text-[var(--text-muted)] line-through'].join(' ')} title={entry.name}>
 								{entry.name}
 							</span>
+							{#if inQueue}
+								<span class="import-queue-state inline-flex items-center gap-1 whitespace-nowrap text-xs">
+									{IN_QUEUE_LABEL}
+								</span>
+							{/if}
 						</div>
 						<div class="import-evidence-cell w-28 text-xs">
 							{#if asin.kind === 'value'}
@@ -683,17 +1098,50 @@
 					</div>
 				{/if}
 			{:else}
-				<!-- No entries match filter -->
-				<div class="px-4 py-6 text-center text-sm text-[var(--text-muted)]">
-					No entries match your filter.
-					<button
-						type="button"
-						class="ml-1 text-[var(--text-secondary)] hover:text-[var(--text)] hover:underline"
-						onclick={() => (search = '')}
-					>
-						Clear filter
-					</button>
-				</div>
+				{@const anyFilterActive = search.trim() !== '' || asinOnly}
+				{#if anyFilterActive}
+					<!-- No entries match filter -->
+					<div class="px-4 py-6 text-center text-sm text-[var(--text-muted)]">
+						{#if asinOnly && canFilterByAsin && fullyProbed()}
+							No entries with an ASIN{search.trim() ? ' match your filter' : ' in this directory'}.
+						{:else}
+							No entries match your filter.
+						{/if}
+						<button
+							type="button"
+							class="ml-1 text-[var(--text-secondary)] hover:text-[var(--text)] hover:underline"
+							onclick={() => {
+								search = '';
+								asinOnly = false;
+							}}
+						>
+							Clear filter
+						</button>
+						{#if !showCompleted && entries.some((e) => e.completed === true)}
+							<button
+								type="button"
+								class="ml-1 text-[var(--text-secondary)] hover:text-[var(--text)] hover:underline"
+								onclick={() => (showCompleted = true)}
+							>
+								Show completed
+							</button>
+						{/if}
+					</div>
+				{:else if !showCompleted && entries.some((e) => e.completed === true)}
+					<!-- All entries hidden by the completed filter -->
+					<div class="px-4 py-6 text-center text-sm text-[var(--text-muted)]">
+						All entries here are completed.
+						<button
+							type="button"
+							class="ml-1 text-[var(--text-secondary)] hover:text-[var(--text)] hover:underline"
+							onclick={() => (showCompleted = true)}
+						>
+							Show completed
+						</button>
+					</div>
+				{:else}
+					<div class="px-4 py-6 text-center text-sm text-[var(--text-muted)]">No entries.</div>
+				{/if}
 			{/each}
 		</div>
 	{/if}
@@ -720,6 +1168,22 @@
 </div>
 {/if}
 
+{#if asinCheckOpen}
+	<AsinCheckDialog
+		bind:open={asinCheckOpen}
+		phase={checkPhase}
+		rows={checkResult?.rows ?? checkRows}
+		summary={checkResult?.summary ?? { total: checkRows.length, checked: 0, pending: checkRows.length, exists: 0, missing: 0, failed: 0, skipped: checkRows.filter(r => r.state === 'skipped').length }}
+		importableCount={importableCount}
+		error={checkError}
+		lastDelayMs={checkLastDelay}
+		onconfirm={runAsinCheck}
+		oncancel={cancelAsinCheck}
+		onimport={importExistingAsins}
+		onclose={closeAsinCheck}
+	/>
+{/if}
+
 <style>
 	/* Neutral monospace chip: ASIN is source evidence, not AudiobookDB
 	   provenance, so it never takes the magenta AbDB mark. */
@@ -736,6 +1200,16 @@
 		border-radius: 0.125rem;
 		background: var(--surface);
 		color: var(--text-secondary);
+	}
+
+	/* The in-queue state: a quiet sentence-case word beside the name,
+	   never a chip or a second column. The check glyph and the word carry
+	   the state together; the muted ink keeps it below the row's own
+	   primary text. */
+	.import-queue-state {
+		color: var(--text-muted);
+		font-size: 12px;
+		font-weight: 500;
 	}
 
 	@media (max-width: 639px) {

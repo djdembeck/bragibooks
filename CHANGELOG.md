@@ -6,6 +6,34 @@ All notable changes to this project will be documented in this file. See [standa
 
 ### Added
 
+- Import grays out sources already in the queue. A directory listing
+  entry whose path is owned by a book that is pending, matched, or
+  processing is marked `in_queue`, and the Import page renders it dimmed
+  with a disabled checkbox and the plain word "Already in queue". Select
+  all skips those entries, and a selected in-queue path stays out of the
+  import payload, so the batch cannot re-add a source that already has a
+  book in the pipeline. The listing carries the flag on the filesystem,
+  stream, and indexed responses; a listing that cannot read the flag
+  simply shows no graying, never a failure.
+- Queue row actions: each "Ready to process" book on the Queue page now
+  carries an **Unqueue** action and a **Remove…** action. Unqueue sends
+  the book back to the previous stage (it needs a metadata match again)
+  using the same status update the record page's Re-match action uses.
+  Remove… opens a confirmation dialog scoped to that one book;
+  confirming deletes the book record, and the files on disk are never
+  touched — the book must be re-imported and matched again to return. A
+  failed delete keeps the dialog open with the survivors listed, shows
+  the failure inside the dialog, and the page alert's Retry reopens the
+  dialog with the survivors. The delete runs only after the operator
+  confirms again. A bulk bar appears whenever at least one
+  book is checked, offering **Unqueue selected**, **Remove selected…**,
+  and **Clear** over the whole selection; the row checkboxes still mean
+  only "include in this batch". The confirmation dialog is now a shared
+  `RemoveBooksDialog` component used by both the Books catalog and the
+  Queue page (built on the shared `Modal` and `Button`), and the row
+  actions use the shared `Button`, so the removal contract is solved
+  once. Both paths reuse the existing `PUT /api/books/{id}` and
+  `DELETE /api/books/{id}` endpoints; no new API surface is added.
 - Queue completion banner: when the most recent merge batch finishes, the
   queue page now states the result up front ("Batch complete — 3 of 3
   processed", "Batch ended with 1 failure", "Batch failed",
@@ -63,9 +91,31 @@ All notable changes to this project will be documented in this file. See [standa
   capability gate now also requires the engine to advertise the
   `{metadata_id}` token, and the pinned Docker image moves to m4b-merge
   v2.3.1, which carries the resolver-3 empty-segment fix (#511).
+- Existing-media review before processing: an opt-in output index scans
+  finished audio and records path identity, codec, bitrate, runtime, and
+  size. Queue and reprocess resolve the exact destination through the
+  engine before a job starts. When media already exists there, the operator
+  compares the incoming book with each candidate and chooses Replace, Keep
+  both, or Skip. Replace keeps the prior file in job-scoped recovery until
+  the new output is published and restores it if the run fails. Keep both
+  accepts a chosen folder and filename, and a stale or incomplete scan
+  cannot authorize removal. Queued jobs request BragiBooks processing
+  stamps when the engine advertises them, so the comparison can show how
+  a file was produced.
 
 ### Fixed
 
+- Settings path-format example: the preview sample now sends people as the
+  ordered array a job supplies, splitting the plural capability sample at the
+  engine's documented `", "` join. `{author}` and `{narrator}` preview one
+  person instead of the whole joined author/narrator list, while `{authors}`
+  and `{narrators}` still preview the plural sample (#585).
+- Reprocessing a book now checks its computed destination before queueing.
+  When media already exists there, the book record shows the same Replace /
+  Keep both / Skip review as the queue, instead of starting a job that the
+  engine refuses with an overwrite error. Confirming Replace moves the prior
+  file into job-scoped recovery before the engine starts, and restores it if
+  the run fails.
 - The Settings save result now renders beside the Save button. A confirmed
   save shows "Settings saved." in green. A server failure shows "Settings not
   saved." in red, with the message and technical detail directly below the

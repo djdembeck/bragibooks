@@ -21,6 +21,7 @@ type Book struct {
 	Status               string         `db:"status" json:"status"`
 	StatusMessage        string         `db:"status_message" json:"status_message"`
 	CoverImageURL        string         `db:"cover_image_url" json:"cover_image_url"`
+	UpstreamOverride     *bool          `db:"upstream_override" json:"upstream_override"`
 	CreatedAt            string         `db:"created_at" json:"created_at"`
 	UpdatedAt            string         `db:"updated_at" json:"updated_at"`
 	// The books.converted column (legacy migration provenance) is
@@ -49,6 +50,28 @@ type BookWithPeople struct {
 	// unknown (no row, malformed row, or incomplete snapshot). It never
 	// writes to books.asin.
 	SourceASIN *SourceASIN `json:"source_asin,omitempty"`
+	// SourceAuthors is a read-only projection of the source metadata's
+	// author credits (split on the credit separators), populated only in
+	// the pending list view. Nil means no complete author evidence. It
+	// lets the Match selection prefer a catalog record whose authors the
+	// source agrees with, and never writes to the people table.
+	SourceAuthors []string `json:"source_authors,omitempty"`
+	// CatalogSearchQuery is a read-only projection composing the source's
+	// embedded title, author, and narrator into one catalog-search string
+	// (title first, then author, then narrator), populated only in the
+	// pending list view. It falls back to the book's own title when the
+	// source carries no title, so a book with a stored metadata row always
+	// carries the query; it is empty only when the book has no stored
+	// metadata row at all. It drives the Match page's automatic title
+	// fallback and its manual "Search catalog" seed; it never writes to
+	// the books table.
+	CatalogSearchQuery string `json:"catalog_search_query,omitempty"`
+	// SourceReleaseHints is a read-only projection of the source metadata's
+	// release-distinguishing attributes (narrators, runtime, date, publisher,
+	// language, volume). It is populated only in the pending list view and
+	// is used by the client scorer to pick the closest catalog release. It
+	// never writes to the books table.
+	SourceReleaseHints *SourceReleaseHints `json:"source_release_hints,omitempty"`
 	// MatchEvidence is the optional Match presentation report. The pending
 	// list carries a source-only report (read status, no selection); the
 	// per-selection report is served by GET /api/books/{id}/match-evidence.
@@ -72,6 +95,33 @@ type SourceASIN struct {
 	Count          int    `json:"count,omitempty"`
 	Source         string `json:"source,omitempty"` // "embedded" | "filename"
 	CountTruncated bool   `json:"count_truncated,omitempty"`
+}
+
+// SourceReleaseHints is the read-only projection of the source metadata's
+// release-distinguishing attributes, used by the client scorer to pick the
+// closest catalog release. It is a pure projection: never writes to the
+// books table; never feeds the save path.
+type SourceReleaseHints struct {
+	// Narrators are the source's narrator credits, split on credit
+	// separators and normalized like deriveSourceAuthors. Nil means no
+	// complete narrator evidence.
+	Narrators []string `json:"narrators,omitempty"`
+	// RuntimeMs is the source's total runtime in milliseconds. 0 means
+	// unknown (no duration data or incomplete pass).
+	RuntimeMs int64 `json:"runtime_ms,omitempty"`
+	// Date is the first value of the source's date field. Empty means
+	// unknown.
+	Date string `json:"date,omitempty"`
+	// Publisher is the first value of the source's publisher field. Empty
+	// means unknown.
+	Publisher string `json:"publisher,omitempty"`
+	// Language is the first value of the source's language field. Empty
+	// means unknown.
+	Language string `json:"language,omitempty"`
+	// Volume is the source's volume assertion, read from the title text
+	// or the raw `part` tag. 0 means no assertion. A conflicting assertion
+	// across files yields 0.
+	Volume int `json:"volume,omitempty"`
 }
 
 // ProcessingJob tracks an m4b-merge processing job.

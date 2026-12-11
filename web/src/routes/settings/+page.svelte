@@ -1,17 +1,56 @@
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import { get, post, put, del, ApiError } from '#lib/api.js';
 	import { Pencil, Trash2 } from '@lucide/svelte';
 	import { PageHeader, Button, Alert, ErrorDetail, Skeleton, Spinner, DirPicker, Modal, PathFormatBuilder } from '#lib/components/index.js';
 	import { parseParts, validateScheme, trimSegment } from '#lib/scheme.js';
 	import { getEngineCapabilities, refreshEngineCapabilities } from '#lib/engineCapabilities.svelte.js';
-	import type { Settings, OutputProfile, IndexStatus, IndexState } from '#lib/types.js';
+	import type { AudiobookDBAPIKeyStatus, AudiobookDBQuotaResult, Settings, OutputProfile, IndexStatus, IndexState, OutputIndexStatus } from '#lib/types.js';
 	import { delayedLoad, type DelayedLoadState } from '#lib/delayedLoad.svelte.js';
 	import { toCleanedError, type CleanedAdbError } from '#lib/adbError.js';
 	import { Save, FolderOpen, Check, Copy, Plus } from '@lucide/svelte';
 
 	type PathField = 'input_dir' | 'output_dir' | 'completed_dir';
 
+	const credentialOutcomes: Record<AudiobookDBAPIKeyStatus['outcome'], { label: string; hint?: string; historyLabel?: string }> = {
+		accepted: { label: 'Key valid', historyLabel: 'Last lookup succeeded' },
+		rejected: { label: 'Key rejected', hint: 'Check the key and make sure your AudiobookDB account email is verified.' },
+		rate_limited: { label: 'Rate limited', hint: 'Try again later. Rate limits can apply even when you have daily units left.' },
+		connection_error: { label: 'Connection failed', hint: "Check your server's connection to AudiobookDB and try again." },
+		service_error: { label: 'AudiobookDB service error', hint: 'Try the lookup again later.' },
+		unexpected_response: { label: 'Unreadable response', hint: 'Try again later.' },
+		request_rejected: { label: 'Lookup rejected', hint: 'Try a different lookup.' },
+		missing_scope: { label: 'Missing catalog permissions', hint: 'Use a key with the Catalog read and search preset.' }
+	};
+
+	const audiobookDBAPIAccess = 'https://audiobookdb.org/settings/api-key';
+	const catalogRead = 'catalog:read';
+	const catalogSearch = 'catalog:search';
+	const scopeLabels = new Map([
+		[catalogRead, 'Catalog read'],
+		[catalogSearch, 'Catalog search'],
+		['catalog:write', 'Catalog contributions and editing'],
+		['catalog:repair', 'Catalog repair'],
+		['shelves:read', 'Read own shelves'],
+		['shelves:write', 'Write own shelves']
+	]);
+	const quotaMessages: Record<Exclude<AudiobookDBQuotaResult['state'], 'available'>, string> = {
+		unsupported: 'This AudiobookDB endpoint does not offer a quota check yet. Catalog lookups are unchanged.',
+		rejected: 'AudiobookDB did not accept this quota check. Catalog lookups may still work. Check the key and verify your account email.',
+		rate_limited: 'AudiobookDB limited quota checks. Try again later. This does not tell you how many daily units are left.',
+		unavailable: 'Could not check the key and quota. Try again later.',
+		no_key: 'No active key. Reload Settings to see the current key status.'
+	};
+
 	let settings = $state<Settings | null>(null);
+	let quotaResult = $state<AudiobookDBQuotaResult | null>(null);
+	let quotaCheckedAt = $state<Date | null>(null);
+	let quotaRequest = $state<AbortController | null>(null);
+	const customAudiobookDBURL = $derived.by(() => {
+		const url = settings?.audiobookdb_base_url?.trim();
+		const base = url?.replace(/\/+$/, '');
+		return base === 'https://api.audiobookdb.org/api' || base === 'https://audiobookdb.org/api' ? undefined : url;
+	});
 	let pickerOpen = $state(false);
 	let pickerField = $state<PathField>('input_dir');
 	// Source index status (GET /api/index). `indexStatus` mirrors the last
@@ -24,6 +63,33 @@
 	// Save lands, the server index is still off, so its live controls must
 	// not be presented as operational.
 	let indexingSaved = $state<boolean | null>(null);
+	let outputIndexStatus = $state<OutputIndexStatus | null>(null);
+	let outputIndexRefreshing = $state(false);
+	let outputIndexRefreshError = $state<string | null>(null);
+	let outputIndexSaved = $state<boolean | null>(null);
+	// True when the operator toggled the output-indexing checkbox since the
+	// last save/load. The echoed effective value (G4) is a DISPLAY value
+	// only: save() strips it from the PUT body unless this is true, so an
+	// unrelated save cannot submit the pin's effective true as an explicit
+	// change the backend would persist (finding 4848470624).
+	let outputIndexToggled = $state(false);
+	// Generation counter for output-index status requests (C25). Every
+	// consumer that applies a status response tags its dispatch with this
+	// counter and applies the response only while its tag is still the
+	// latest dispatched. An older response — a save-triggered read resolving
+	// after a newer Refresh or effect read — must not clobber the
+	// queued/running state the newer request owns, which would strand
+	// outputIndexRefreshing true and leave Refresh disabled. Plain (not
+	// $state): reading it must not re-run the $effects that use it.
+	let outputIndexRequestGen = 0;
+	// Refresh ownership (D17) is tracked separately from the status-read
+	// generation: the generation guard orders STATUS READS, but a refresh's
+	// state must survive a status read that supersedes its dispatch and
+	// then fails. outputIndexRefreshOwned marks that a refresh POST owns the
+	// current refreshing state; the owner clears it when its POST resolves
+	// (success or failure), and a failed superseding status read recovers the
+	// refresh state instead of stranding it true. Plain (not $state).
+	let outputIndexRefreshOwned = false;
 
 	const pickerTitles: Record<PathField, string> = {
 		input_dir: 'Choose input directory',
@@ -59,14 +125,91 @@
 	// so comparing the response against it can never detect a swap.
 	let serverConfirmedBinary = $state('');
 
+	function resetQuotaCheck() {
+		quotaRequest?.abort();
+		quotaRequest = null;
+		quotaResult = null;
+		quotaCheckedAt = null;
+	}
+
+	// Set when the component is destroyed: a settings load that resolves
+	// after teardown must not start the background quota check for a page
+	// that is already gone (the operator left while GET /settings was pending).
+	let destroyed = false;
+
+	onDestroy(() => {
+		destroyed = true;
+		resetQuotaCheck();
+	});
+
+	async function checkAudiobookDBQuota() {
+		if (!settings?.audiobookdb_api_key_set || saving || quotaRequest) return;
+		const request = new AbortController();
+		quotaRequest = request;
+		quotaResult = null;
+		quotaCheckedAt = null;
+		try {
+			const result = await post<AudiobookDBQuotaResult>('/settings/audiobookdb/quota', null, { signal: request.signal });
+			if (request.signal.aborted) return;
+			quotaResult = result;
+			if (result.state === 'available') quotaCheckedAt = new Date();
+		} catch {
+			if (!request.signal.aborted) quotaResult = { state: 'unavailable' };
+		} finally {
+			if (quotaRequest === request) quotaRequest = null;
+		}
+		// A quota result that falls back to the passive lookup snapshot
+		// (unsupported, rejected, rate_limited, unavailable, or no_key)
+		// leaves the panel showing the last catalog observation. Refresh
+		// it from GET /settings so a newer observation recorded in another
+		// tab is shown; the quota endpoint itself is never re-requested.
+		if (settings && quotaResult && quotaResult.state !== 'available') {
+			// Re-register the controller for the refresh so resetQuotaCheck
+			// can abort it: a key-changing save during the refresh must not
+			// let this GET restore the previous credential's verdict.
+			quotaRequest = request;
+			try {
+				const fresh = await get<Settings>('/settings', { signal: request.signal });
+				if (request.signal.aborted || !settings) return;
+				settings.audiobookdb_api_key_set = fresh.audiobookdb_api_key_set;
+				settings.audiobookdb_api_key_env_managed = fresh.audiobookdb_api_key_env_managed;
+				settings.audiobookdb_api_key_status = fresh.audiobookdb_api_key_status ?? null;
+				// The same identity rule as the other GET consumers: a
+				// credential change clears the fallback verdict and the
+				// check results, so the old key's verdict is never shown
+				// beside the new key's snapshot. Compare the raw identity
+				// token against the last known one: the one-shot
+				// _changed flag was already consumed by another tab's PUT,
+				// so it reports false here even though the credential
+				// moved (a no-op save would report the same token).
+				if (settings.audiobookdb_api_key_id !== undefined && fresh.audiobookdb_api_key_id !== settings.audiobookdb_api_key_id) {
+					resetQuotaCheck();
+				}
+				settings.audiobookdb_api_key_id = fresh.audiobookdb_api_key_id;
+			} catch {
+				// A failed or aborted refresh leaves the previous snapshot
+				// shown.
+			} finally {
+				if (quotaRequest === request) quotaRequest = null;
+			}
+		}
+	}
+
 	async function load() {
 		await dl.run(async () => {
 			settings = await get<Settings>('/settings', {});
 			indexingSaved = settings.indexing_enabled === true;
+			outputIndexSaved = settings.output_indexing_enabled === true;
 			// Seed the swap-detection baseline from the server's confirmed
 			// value (see serverConfirmedBinary below).
 			serverConfirmedBinary = settings.m4b_merge_binary;
 		});
+		// The background check runs once per page load so the operator never
+		// has to click for the key's quota and permissions. A key-changing
+		// save resets the results and the manual button re-checks; the
+		// background check does not re-run on its own. A load that resolves
+		// after teardown skips the check: the page is gone.
+		if (!destroyed && settings?.audiobookdb_api_key_set) void checkAudiobookDBQuota();
 	}
 
 	$effect(() => {
@@ -141,6 +284,69 @@
 		};
 	});
 
+	// Read output-index coverage only after the preference is saved. Queue
+	// needs a fresh scan state before it can trust a missing candidate.
+	// The read is tagged with the request generation (C25): a response that
+	// resolves AFTER a newer Refresh or save read started is older than the
+	// in-flight request, and applying it would overwrite the queued/running
+	// state with a pre-refresh terminal — stranding outputIndexRefreshing
+	// true and leaving Refresh disabled. A read that FAILS while it owns the
+	// generation recovers the refresh state (D17): the generation guard must
+	// not discard a refresh's successful POST response and leave the flag
+	// stuck true with no poller.
+	$effect(() => {
+		if (!settings?.output_indexing_enabled || outputIndexSaved !== true) return;
+		let cancelled = false;
+		const gen = ++outputIndexRequestGen;
+		void get<OutputIndexStatus>('/output-index')
+			.then((status) => {
+				if (cancelled || gen !== outputIndexRequestGen) return;
+				if (!outputIndexRefreshing) outputIndexStatus = status;
+			})
+			.catch(() => {
+				// A failed read must not strand a refresh it superseded
+				// (D17): when this read owned the generation and a refresh
+				// POST is still in flight, recover the refresh state so the
+				// owner's response applies when it lands.
+				if (!cancelled && gen === outputIndexRequestGen && outputIndexRefreshOwned) {
+					outputIndexRefreshing = true;
+				}
+			});
+		return () => {
+			cancelled = true;
+		};
+	});
+
+	$effect(() => {
+		const status = outputIndexStatus;
+		if (!status || !['queued', 'running'].includes(status.status)) return;
+		let cancelled = false;
+		const generation = status.generation;
+		const tick = async () => {
+			while (!cancelled) {
+				await new Promise((resolve) => setTimeout(resolve, 1000));
+				if (cancelled) return;
+				try {
+					const current = await get<OutputIndexStatus>('/output-index');
+					if (cancelled) return;
+					if (current.generation >= generation) {
+						outputIndexStatus = current;
+						if (!['queued', 'running'].includes(current.status)) {
+							outputIndexRefreshing = false;
+							return;
+						}
+					}
+				} catch {
+					// Keep polling through a transient status-read failure.
+				}
+			}
+		};
+		void tick();
+		return () => {
+			cancelled = true;
+		};
+	});
+
 	async function refreshIndex() {
 		if (!settings || settings.indexing_enabled !== true) return;
 		indexRefreshError = null;
@@ -153,6 +359,102 @@
 		} catch (e) {
 			indexRefreshError = toCleanedError(e).message;
 		}
+	}
+
+	// Fetch the output-index coverage state and apply it only while this
+	// request is still the latest dispatched generation. The save-triggered
+	// read uses this: an older response (resolving after a newer Refresh or
+	// effect read) must not clobber the queued/running state the newer
+	// request owns, which would strand outputIndexRefreshing true and leave
+	// Refresh disabled (C25). A failed read while a refresh POST owns the
+	// state recovers the refresh flag (D17) instead of stranding it.
+	async function requestOutputIndexStatus() {
+		const gen = ++outputIndexRequestGen;
+		try {
+			const status = await get<OutputIndexStatus>('/output-index');
+			if (gen !== outputIndexRequestGen) return;
+			// A successful read applies the busy flag only for a terminal
+			// status (G2): an active (queued/running) response must not
+			// clear outputIndexRefreshing while a refresh owns it.
+			outputIndexStatus = status;
+			if (!['queued', 'running'].includes(status.status)) outputIndexRefreshing = false;
+		} catch {
+			// A failed read leaves the last known state; when a refresh POST
+			// owns the refreshing state, recover it so the owner's response
+			// applies when it lands (D17).
+			if (gen === outputIndexRequestGen && outputIndexRefreshOwned) {
+				outputIndexRefreshing = true;
+			}
+		}
+	}
+
+	async function refreshOutputIndex() {
+		if (!settings?.output_indexing_enabled || outputIndexSaved !== true) return;
+		outputIndexRefreshError = null;
+		outputIndexRefreshing = true;
+		// Tag the refresh FIRST: the POST bumps the server generation, so
+		// the guard must reject any status response dispatched before this
+		// click from applying over it. The refresh owns the refreshing state
+		// (D17) independently of the status-read generation: a status read
+		// that supersedes this dispatch and then fails must not strand the
+		// flag, and this owner's response always applies when it lands.
+		const gen = ++outputIndexRequestGen;
+		outputIndexRefreshOwned = true;
+		try {
+			const status = await post<OutputIndexStatus>('/output-index/refresh', {});
+			outputIndexRefreshOwned = false;
+			// G3: reconcile generations — an older POST response must not
+			// overwrite a newer status the page already applied. A status
+			// read dispatched after this POST (a newer generation) owns the
+			// state; this response only applies while it is still latest.
+			if (gen === outputIndexRequestGen && status) {
+				outputIndexStatus = status;
+				if (!['queued', 'running'].includes(status.status)) outputIndexRefreshing = false;
+			} else if (!status) {
+				outputIndexRefreshing = false;
+			}
+		} catch (error) {
+			outputIndexRefreshOwned = false;
+			outputIndexRefreshError = toCleanedError(error).message;
+			outputIndexRefreshing = false;
+		}
+	}
+
+	function outputIndexStatusLabel(): string {
+		const status = outputIndexStatus;
+		if (!settings?.output_indexing_enabled) return '';
+		if (!status) return 'Status is not available. Use Refresh now to check.';
+		if (status.status === 'queued') return 'Index queued. Starting soon.';
+		if (status.status === 'running') return 'Scanning output folders.';
+		const detail =
+			status.detail ||
+			status.roots.find((root) => root.status === status.status && root.detail)?.detail ||
+			status.roots.find((root) => root.status !== 'complete' && root.detail)?.detail ||
+			'';
+		if (status.status === 'failed') {
+			return detail ? `Last scan failed. ${detail} Refresh to retry.` : 'Last scan failed. Refresh to retry.';
+		}
+		if (status.status === 'incomplete') {
+			return detail
+				? `Last scan is incomplete. ${detail} Refresh to try again.`
+				: 'Last scan is incomplete. Refresh to try again.';
+		}
+		if (status.status === 'stale') {
+			return detail
+				? `${detail} Refresh to update the index.`
+				: 'The last complete scan is more than 24 hours old. Refresh to update the index.';
+		}
+		if (status.status === 'disabled') return 'Output indexing is off.';
+		const entries = status.roots.reduce((total, root) => total + root.entries, 0);
+		const runTimes = status.roots
+			.map((root) => root.last_run_at ?? '')
+			.filter(Boolean)
+			.sort();
+		const latest = runTimes[runTimes.length - 1];
+		const ago = latest ? relativeAgo(latest) : '';
+		return ago
+			? `${entries.toLocaleString()} audio files indexed. Last checked ${ago}.`
+			: `${entries.toLocaleString()} audio files indexed.`;
 	}
 
 	function indexStatusLabel(): string {
@@ -224,6 +526,12 @@
 		if (settings.metadata_chapters && !['write', 'preserve'].includes(settings.metadata_chapters)) {
 			return `Unsupported chapter policy “${settings.metadata_chapters}”.`;
 		}
+		if (settings.metadata_extra_atoms != null && !['', 'preserve', 'clear'].includes(settings.metadata_extra_atoms)) {
+			return `Unsupported extra-atoms policy “${settings.metadata_extra_atoms}”.`;
+		}
+		if (settings.cover_resolution && !['original', 'detail', 'large', 'medium', 'small'].includes(settings.cover_resolution)) {
+			return `Unsupported cover resolution “${settings.cover_resolution}”.`;
+		}
 		return null;
 	}
 
@@ -242,11 +550,12 @@
 		description: 'Description',
 		genres: 'Genre',
 		year: 'Year',
+		publisher: 'Publisher',
 		cover: 'Cover art'
 	};
 	const FIELD_ORDER = [
 		'title', 'subtitle', 'authors', 'narrators', 'series',
-		'description', 'genres', 'year', 'cover'
+		'description', 'genres', 'year', 'publisher', 'cover'
 	];
 	const engineFields = $derived(getEngineCapabilities()?.field_policies?.scalar_fields ?? []);
 	const selectionFields = $derived(FIELD_ORDER.filter((f) => f === 'cover' || engineFields.includes(f)));
@@ -262,8 +571,12 @@
 	// saves of the pinned value, so render those controls read-only.
 	const fieldsPinned = $derived(!!settings?.metadata_fields_pinned);
 	const chaptersPinned = $derived(!!settings?.metadata_chapters_pinned);
+	const upstreamOnlyOn = $derived(settings?.metadata_upstream_only !== false);
+	const upstreamPinned = $derived(!!settings?.metadata_upstream_only_pinned);
+	const extraPinned = $derived(!!settings?.metadata_extra_atoms_pinned);
 	const fileModePinned = $derived(!!settings?.file_mode_pinned);
 	const chapterPolicy = $derived(settings?.metadata_chapters || 'write');
+	const coverResolutionPinned = $derived(!!settings?.cover_resolution_pinned);
 	function fieldChecked(field: string): boolean {
 		return selectionDefault || selectedFields.includes(field);
 	}
@@ -352,14 +665,54 @@
 			return;
 		}
 
+		const wroteKey = !settings.audiobookdb_api_key_env_managed && settings.audiobookdb_api_key !== undefined;
+		// A key-changing save may fail after the server stores it (a lost
+		// response or a rollback failure), so clear the quota and permission
+		// results before the PUT: they belong to a key the server may no
+		// longer use. The lookup snapshot goes too — its daily balance and
+		// "Key valid" label describe the old key, and a successful PUT
+		// supplies the current snapshot. A 400 is a confirmed pre-write
+		// rejection, but the response does not say which key the server
+		// holds, so the verdict stays cleared until a check runs; the manual
+		// re-check recovers the live status.
+		if (wroteKey) {
+			resetQuotaCheck();
+			settings.audiobookdb_api_key_status = null;
+		}
 		saving = true;
 		try {
-			const updated = await put<Settings>('/settings', settings);
+			// The echoed effective value (G4) lives in settings.output_indexing_enabled
+			// for display. Submit it ONLY when the operator toggled the checkbox:
+			// an unrelated save (e.g. a region-only change) under the pin would
+			// otherwise send output_indexing_enabled: true as an explicit change
+			// the backend persists (finding 4848470624).
+			const body: Settings = outputIndexToggled
+				? settings
+				: { ...settings, output_indexing_enabled: undefined };
+			const updated = await put<Settings>('/settings', body);
 			if (updated) {
+				if (updated.audiobookdb_api_key_set !== settings.audiobookdb_api_key_set ||
+					updated.audiobookdb_api_key_env_managed !== settings.audiobookdb_api_key_env_managed ||
+					updated.audiobookdb_base_url !== settings.audiobookdb_base_url ||
+					updated.audiobookdb_api_key_id_changed) {
+					resetQuotaCheck();
+				}
+				settings.audiobookdb_base_url = updated.audiobookdb_base_url;
 				settings.bragibooks_version = updated.bragibooks_version;
 				settings.m4b_merge_version = updated.m4b_merge_version;
 				settings.file_mode = updated.file_mode ?? settings.file_mode;
 				settings.file_mode_pinned = updated.file_mode_pinned ?? settings.file_mode_pinned;
+				// A page left open across a restart with
+				// PROCESSING_COVER_RESOLUTION set would otherwise keep
+				// showing the value it submitted in an enabled selector:
+				// copy both cover fields from the server's saved truth,
+				// like the file-mode pair above.
+				settings.cover_resolution = updated.cover_resolution ?? settings.cover_resolution;
+				settings.cover_resolution_pinned = updated.cover_resolution_pinned ?? settings.cover_resolution_pinned;
+				settings.audiobookdb_api_key_set = updated.audiobookdb_api_key_set;
+				settings.audiobookdb_api_key_env_managed = updated.audiobookdb_api_key_env_managed;
+				settings.audiobookdb_api_key_status = updated.audiobookdb_api_key_status ?? null;
+				settings.audiobookdb_api_key_id = updated.audiobookdb_api_key_id;
 				// An engine-binary swap in this save re-derives the
 				// invalid-profile list server-side; copy it so the repair
 				// list tracks the live engine (the PUT response carries it
@@ -370,6 +723,25 @@
 			}
 			// The server's response is the saved truth, not the draft.
 			indexingSaved = (updated ?? settings).indexing_enabled === true;
+			outputIndexSaved = (updated ?? settings).output_indexing_enabled === true;
+			// G4: reconcile the checkbox with the confirmed effective value.
+			// A DIRECTORIES_OUTPUT_INDEXING_ENABLED=true pin makes the server
+			// return output_indexing_enabled: true even when the draft
+			// submitted false; without this the checkbox still reads the false
+			// draft and the status controls disappear. The echoed true is a
+			// DISPLAY value only: save() strips it from the PUT body unless
+			// the operator toggled the checkbox (see outputIndexToggled), so
+			// an unrelated save cannot submit the pin's effective true as an
+			// explicit change the backend would persist.
+			settings.output_indexing_enabled = outputIndexSaved;
+			outputIndexToggled = false;
+			if (outputIndexSaved) {
+				// Under the request-generation guard (C25): this read can
+				// resolve after a newer Refresh started, and the guard
+				// rejects the stale response instead of clobbering the
+				// queued/running state the newer request owns.
+				void requestOutputIndexStatus();
+			}
 			const binary = (updated ?? settings).m4b_merge_binary;
 			// A swap is detectable only against the last SERVER-CONFIRMED
 			// binary: the draft was already mutated by the input before
@@ -390,6 +762,33 @@
 			}, 3000);
 		} catch (e) {
 			saveError = toCleanedError(e);
+			// A 400 is a confirmed pre-write rejection, but the response does
+			// not say which key the server holds. Re-read the server's
+			// credential indicators so the panel recovers the live snapshot
+			// (the manual re-check cannot on legacy endpoints without quota
+			// support). The draft settings stay; only the credential fields
+			// are updated, and a failed read leaves them cleared.
+			if (wroteKey && e instanceof ApiError && e.status === 400) {
+				// Best-effort read with a deadline: a stalled refresh must not
+				// keep "Saving…" up and both actions disabled after the write
+				// already failed. A timeout or failure leaves the verdict cleared.
+				const deadline = new AbortController();
+				const timer = setTimeout(() => deadline.abort(), 5000);
+				try {
+					const fresh = await get<Settings>('/settings', { signal: deadline.signal });
+					settings.audiobookdb_api_key_set = fresh.audiobookdb_api_key_set;
+					settings.audiobookdb_api_key_env_managed = fresh.audiobookdb_api_key_env_managed;
+					settings.audiobookdb_api_key_status = fresh.audiobookdb_api_key_status ?? null;
+					settings.audiobookdb_base_url = fresh.audiobookdb_base_url;
+					if (fresh.audiobookdb_api_key_id_changed) {
+						resetQuotaCheck();
+					}
+				} catch {
+					// The read failed or timed out: the verdict stays cleared.
+				} finally {
+					clearTimeout(timer);
+				}
+			}
 		} finally {
 			saving = false;
 		}
@@ -887,7 +1286,7 @@
 					<!-- svelte-ignore a11y_label_has_associated_control: labels the composite builder group via aria-labelledby -->
 					<label id="output_scheme_label" class="settings-label">Output path format <span class="text-[var(--state-red)]">*</span></label>
 					<PathFormatBuilder bind:value={settings.output_scheme} outputDir={settings.output_dir} />
-					<p class="settings-help">Tap a part above to add it. Within a part, Arrows move, Delete removes, Alt+Arrows reorders.</p>
+					<p class="settings-help">Tap a part to select it, then use Move left, Move right, or Remove. With a keyboard, Arrows move between parts, Delete removes, and Alt+Arrows reorders.</p>
 					{#if fieldErrors.output_scheme}
 						<p class="settings-field-error" role="alert">{fieldErrors.output_scheme}</p>
 					{/if}
@@ -899,11 +1298,12 @@
 		<section class="settings-section" aria-labelledby="settings-index">
 			<h2 class="settings-section__title" id="settings-index">Source index</h2>
 			<div class="settings-grid">
-				<!-- Single-field section: span the 2-column grid (≥640px) so
-				     the row (label + status + Refresh) gets the full
-				     width. On the mobile single column, spanning the
-				     only track is a no-op. -->
-				<div class="settings-field col-span-2">
+				<!-- Single-field section: span every track so the row (label
+				     + status + Refresh) gets the full width. `col-span-full`
+				     (grid-column: 1 / -1) is required over a fixed span:
+				     the mobile grid has one explicit track, and `span 2`
+				     would create an implicit second track. -->
+				<div class="settings-field col-span-full">
 					<label class="settings-checkbox-row" for="indexing_enabled">
 						<input
 							id="indexing_enabled"
@@ -938,6 +1338,54 @@
 							</div>
 							{#if indexRefreshError}
 								<p class="settings-field-error" role="alert">{indexRefreshError}</p>
+							{/if}
+						{/if}
+					{/if}
+				</div>
+			</div>
+		</section>
+
+		<!-- Output media index -->
+		<section class="settings-section" aria-labelledby="settings-output-index">
+			<h2 class="settings-section__title" id="settings-output-index">Output media index</h2>
+			<div class="settings-grid">
+				<div class="settings-field col-span-2">
+					<label class="settings-checkbox-row" for="output_indexing_enabled">
+						<input
+							id="output_indexing_enabled"
+							type="checkbox"
+							checked={settings.output_indexing_enabled === true}
+							aria-describedby="output_indexing_enabled_desc"
+							onchange={(event) => {
+								if (!settings) return;
+								settings.output_indexing_enabled = event.currentTarget.checked;
+								outputIndexToggled = true;
+							}}
+						/>
+						<span>Index finished audio</span>
+					</label>
+					<p id="output_indexing_enabled_desc" class="settings-help">
+						Scans the output directory and saved profile folders so Queue can find possible existing
+						audiobooks before processing. It reads supported audio files only and never replaces or removes them.
+					</p>
+					{#if settings.output_indexing_enabled === true}
+						{#if outputIndexSaved === false}
+							<p class="settings-help">Enable takes effect after you save settings.</p>
+						{:else}
+							<div class="settings-index-status">
+								<span class="text-xs text-[var(--text-muted)]" role="status" aria-live="polite">{outputIndexStatusLabel()}</span>
+								<Button
+									variant="secondary"
+									class="shrink-0"
+									disabled={outputIndexRefreshing}
+									loading={outputIndexRefreshing}
+									onclick={refreshOutputIndex}
+								>
+									Refresh now
+								</Button>
+							</div>
+							{#if outputIndexRefreshError}
+								<p class="settings-field-error" role="alert">{outputIndexRefreshError}</p>
 							{/if}
 						{/if}
 					{/if}
@@ -1092,7 +1540,7 @@
 					{/if}
 				</div>
 
-				<div class="settings-field col-span-2">
+				<div class="settings-field col-span-full">
 					<label for="file_mode" class="settings-label">Output file mode</label>
 					<select id="file_mode" bind:value={settings.file_mode} disabled={fileModePinned}>
 						<option value="copy">Copy — fresh file, source kept (default)</option>
@@ -1121,7 +1569,7 @@
 		<section class="settings-section" aria-labelledby="settings-metadata-writes">
 			<h2 class="settings-section__title" id="settings-metadata-writes">Metadata writes</h2>
 			<div class="settings-grid">
-				<div class="settings-field col-span-2">
+				<div class="settings-field col-span-full">
 					<p class="settings-help">
 						Choose which embedded metadata fields processing is allowed to write
 						into the finished m4b. Checked fields are updated from the matched
@@ -1129,6 +1577,22 @@
 						embedded in the source audio. Output naming always uses the selected
 						metadata, selected fields or not.
 					</p>
+					<label class="settings-checkbox-row" for="metadata_upstream_only">
+						<input id="metadata_upstream_only" type="checkbox" checked={upstreamOnlyOn} disabled={upstreamPinned} onchange={(e) => settings && (settings.metadata_upstream_only = e.currentTarget.checked)} />
+						<span>Use upstream metadata only</span>
+					</label>
+					<p class="settings-help">Write the matched AudiobookDB metadata into the finished file and remove any embedded tag the upstream record does not carry. Turn it off to keep whatever is already embedded.</p>
+					{#if upstreamPinned}
+						<p class="settings-help">This setting is set by the deployment (PROCESSING_METADATA_UPSTREAM_ONLY) and cannot be changed here.</p>
+					{/if}
+					<label class="settings-checkbox-row" for="metadata_extra_atoms">
+						<input id="metadata_extra_atoms" type="checkbox" checked={settings.metadata_extra_atoms === 'clear'} disabled={extraPinned} onchange={(e) => settings && (settings.metadata_extra_atoms = e.currentTarget.checked ? 'clear' : 'preserve')} />
+						<span>Also clear extra tags</span>
+					</label>
+					<p class="settings-help">Remove the tags the engine does not own — encoder, lyrics, label, copyright, and the rest — so the file carries only the matched metadata.</p>
+					{#if extraPinned}
+						<p class="settings-help">This setting is set by the deployment (PROCESSING_METADATA_EXTRA_ATOMS) and cannot be changed here.</p>
+					{/if}
 					{#if engineFields.length === 0}
 						<p class="settings-field-error" role="alert">
 							The engine does not report per-field write support (m4b-merge ≥ 2.2.0
@@ -1142,13 +1606,16 @@
 										id="meta_field_{field}"
 										type="checkbox"
 										checked={fieldChecked(field)}
-										disabled={fieldsPinned}
+										disabled={fieldsPinned || upstreamOnlyOn}
 										onchange={(e) => setFieldChecked(field, e.currentTarget.checked)}
 									/>
 									<span>{FIELD_LABELS[field] ?? field}</span>
 								</label>
 							{/each}
 						</div>
+						{#if upstreamOnlyOn}
+							<p class="settings-help">Upstream metadata only is on, so the field selection below is not applied.</p>
+						{/if}
 						<fieldset class="metadata-chapter-policy">
 							<legend class="settings-label">Chapters</legend>
 							{#if fieldsPinned}
@@ -1187,6 +1654,15 @@
 									(PROCESSING_METADATA_CHAPTERS) and cannot be changed here.
 								</p>
 							{/if}
+							{#if upstreamOnlyOn && !chaptersPinned}
+								<p class="settings-help">
+									Upstream metadata only is on, so jobs write the matched
+									edition's chapters (or remove them when the record carries
+									none) regardless of this choice. The saved policy still
+									applies to books that opt out of the setting and to jobs
+									queued after you turn it off.
+								</p>
+							{/if}
 							<p class="settings-help">
 								Chapters take a separate engine path from tags: writing
 								embeds the matched edition’s explicit chapter list (and
@@ -1196,6 +1672,31 @@
 								supported — the engine reports an explicit error.
 							</p>
 						</fieldset>
+						<div class="settings-field col-span-full">
+							<label for="cover_resolution" class="settings-label">Cover art</label>
+							<select id="cover_resolution" bind:value={settings.cover_resolution} disabled={coverResolutionPinned}>
+								<option value="original">Original — full resolution (default)</option>
+								<option value="detail">Detail — 1200px</option>
+								<option value="large">Large — 768px</option>
+								<option value="medium">Medium — 384px</option>
+								<option value="small">Small — 192px</option>
+							</select>
+							<p class="settings-help">
+								The resolution of the cover embedded into the finished file,
+								fetched from AudiobookDB when the book is matched. Original
+								embeds the full-resolution artwork; the others use the
+								catalog's matching derivative. The choice applies when a book
+								is matched. Re-match an already-matched book to apply a new
+								choice. Saving metadata does not re-fetch the cover, and
+								already-queued jobs keep the cover they were captured with.
+							</p>
+							{#if coverResolutionPinned}
+								<p class="settings-help">
+									This setting is set by the deployment
+									(PROCESSING_COVER_RESOLUTION) and cannot be changed here.
+								</p>
+							{/if}
+						</div>
 						{#if !selectionDefault && selectedFields.length === 0}
 							<p class="settings-help">
 								Nothing is selected: processing will not touch embedded tags,
@@ -1215,9 +1716,122 @@
 		<section class="settings-section" aria-labelledby="settings-audiobookdb">
 			<h2 class="settings-section__title" id="settings-audiobookdb">AudiobookDB</h2>
 			<div class="settings-field">
-				<label for="audiobookdb_api_key" class="settings-label">API key</label>
-				<input id="audiobookdb_api_key" type="password" bind:value={settings.audiobookdb_api_key} placeholder="Optional" />
-				<p class="settings-help">Optional key for better rate limits on audiobookdb.org.</p>
+				<div class="credential-heading">
+					<label for="audiobookdb_api_key" class="settings-label">API key</label>
+					{#if settings.audiobookdb_api_key_env_managed || settings.audiobookdb_api_key_set}
+						<span class="badge status-done" id="audiobookdb-key-presence">
+							{settings.audiobookdb_api_key_env_managed ? 'Environment key' : 'Key saved'}
+						</span>
+					{/if}
+				</div>
+				<input
+					id="audiobookdb_api_key"
+					type="password"
+					bind:value={settings.audiobookdb_api_key}
+					placeholder={settings.audiobookdb_api_key_env_managed ? undefined : settings.audiobookdb_api_key_set ? 'Enter a replacement key' : 'Optional'}
+					disabled={settings.audiobookdb_api_key_env_managed === true}
+					aria-describedby={settings.audiobookdb_api_key_env_managed ? 'audiobookdb-key-presence audiobookdb-key-help' : settings.audiobookdb_api_key_set ? 'audiobookdb-key-presence' : 'audiobookdb-key-help'}
+				/>
+				{#if settings.audiobookdb_api_key_env_managed}
+					<p class="settings-help" id="audiobookdb-key-help">
+						<code>AUDIOBOOKDB_API_KEY</code> or its legacy fallback, <code>API_KEY_API_KEY</code>, overrides any saved key.
+					</p>
+				{:else if !settings.audiobookdb_api_key_set}
+					<p class="settings-help" id="audiobookdb-key-help">No key saved. Requests use anonymous rate limits.</p>
+				{/if}
+				{#if settings.audiobookdb_api_key_set}
+					{@const status = settings.audiobookdb_api_key_status}
+					<div class="credential-panel" role="status" aria-live="polite" data-testid="audiobookdb-key-health">
+						{#if quotaRequest}
+							<p class="credential-panel__state">
+								<Spinner size="0.875rem" />
+								<span>Checking the active key…</span>
+							</p>
+						{:else if quotaResult?.state === 'available'}
+							{@const scopes = quotaResult.granted_scopes}
+							<div class="credential-panel__lead">
+								<span class="credential-outcome" data-outcome="accepted"><Check size={16} aria-hidden="true" /> Key valid</span>
+								{#if quotaCheckedAt}<span class="credential-panel__stamp">Checked <time datetime={quotaCheckedAt.toISOString()}>{new Date(quotaCheckedAt.toISOString()).toLocaleString()}</time></span>{/if}
+							</div>
+							<p class="credential-panel__quota">
+								<strong>{quotaResult.remaining.toLocaleString()}</strong> of {quotaResult.limit.toLocaleString()} cost units left
+								· resets at <time datetime={quotaResult.reset_at}>{new Date(quotaResult.reset_at).toLocaleString(undefined, { timeZoneName: 'short' })}</time>
+							</p>
+							{#if scopes}
+								<p class="credential-panel__scopes"><strong>Permissions:</strong> {scopes.length ? scopes.map((scope) => scopeLabels.get(scope) ?? scope).join(', ') : 'None'}</p>
+								{#if scopes.some((scope) => scope !== catalogRead && scope !== catalogSearch)}
+									<p class="credential-panel__note credential-warning">
+										<strong>Extra permissions.</strong> Bragibooks only needs catalog read and search.
+										<a href={audiobookDBAPIAccess} target="_blank" rel="noopener noreferrer">Create a more limited key in AudiobookDB</a>.
+									</p>
+								{/if}
+								{#if !scopes.includes(catalogRead) || !scopes.includes(catalogSearch)}
+									<p class="credential-panel__note credential-warning"><strong>Missing catalog permissions.</strong> Use the Catalog read and search preset.</p>
+								{/if}
+							{:else}
+								<p class="credential-panel__note">AudiobookDB did not report this key's permissions.</p>
+								{#if status?.outcome === 'missing_scope'}
+									<p class="credential-panel__note credential-warning"><strong>Missing catalog permissions.</strong> Use the Catalog read and search preset.</p>
+								{/if}
+							{/if}
+							{#if status && status.outcome !== 'accepted'}
+								{@const prior = credentialOutcomes[status.outcome]}
+								<p class="credential-panel__note">
+									<strong>Last catalog lookup:</strong> {prior.label}
+									<time datetime={status.timestamp}>{new Date(status.timestamp).toLocaleString()}</time>
+									{#if prior.hint}— {prior.hint}{/if}
+								</p>
+							{/if}
+						{:else if quotaResult?.state === 'rejected' || quotaResult?.state === 'no_key'}
+							{@const current = quotaResult.state === 'rejected' ? 'Quota check rejected' : 'No active key'}
+							<div class="credential-panel__lead">
+								<span class="credential-outcome" data-outcome={quotaResult.state === 'rejected' ? 'rejected' : 'unknown'}>{current}</span>
+							</div>
+							<p class="credential-panel__note">{quotaMessages[quotaResult.state]}</p>
+							{#if status}
+								{@const prior = credentialOutcomes[status.outcome]}
+								<p class="credential-panel__note">
+									<strong>Last catalog lookup:</strong> {prior.historyLabel ?? prior.label}
+									<time datetime={status.timestamp}>{new Date(status.timestamp).toLocaleString()}</time>
+									{#if status.daily_units_remaining != null}
+										· <strong>{status.daily_units_remaining.toLocaleString()}</strong> cost units left
+									{/if}
+								</p>
+							{/if}
+						{:else if status}
+							{@const outcome = credentialOutcomes[status.outcome]}
+							<div class="credential-panel__lead">
+								<span class="credential-outcome" data-outcome={status.outcome}>
+									{#if status.outcome === 'accepted'}<Check size={16} aria-hidden="true" />{/if}
+									{outcome.label}
+								</span>
+								<span class="credential-panel__stamp">Last lookup <time datetime={status.timestamp}>{new Date(status.timestamp).toLocaleString()}</time></span>
+							</div>
+							{#if outcome.hint}
+								<p class="credential-panel__note">{outcome.hint}</p>
+							{/if}
+							{#if status.daily_units_remaining != null}
+								<p class="credential-panel__quota">
+									<strong>{status.daily_units_remaining.toLocaleString()}</strong> cost units left at last lookup
+									{#if !customAudiobookDBURL}· resets at midnight UTC{/if}
+								</p>
+							{/if}
+							{#if quotaResult}
+								<p class="credential-panel__note">{quotaMessages[quotaResult.state]}</p>
+							{/if}
+						{:else}
+							<span class="credential-outcome" data-outcome="unknown">Not checked yet</span>
+							{#if quotaResult}
+								<p class="credential-panel__note">{quotaMessages[quotaResult.state]}</p>
+							{/if}
+						{/if}
+					</div>
+					<div class="credential-quota">
+						<Button variant="secondary" loading={quotaRequest !== null} disabled={saving} onclick={checkAudiobookDBQuota}>
+							{#if quotaRequest}Checking…{:else}Re-check key and quota{/if}
+						</Button>
+					</div>
+				{/if}
 				<details class="apikey-help">
 					<summary class="apikey-help__summary">How to get an API key</summary>
 					<ol class="apikey-help__steps">
@@ -1226,37 +1840,28 @@
 							<a href="https://audiobookdb.org/users/signup" target="_blank" rel="noopener noreferrer">audiobookdb.org</a>
 							(Sign In → Register).
 						</li>
-						<li>Open your account settings once signed in.</li>
-						<li>Generate an API key — it is shown once, so copy it immediately.</li>
-						<li>Paste it into the field above and save.</li>
+						<li>Verify your email, then open <a href={audiobookDBAPIAccess} target="_blank" rel="noopener noreferrer">API Access</a> in AudiobookDB.</li>
+						<li>Create a key for Bragibooks. If you see an access preset, choose <strong>Catalog read and search</strong> and leave other permissions off. If asked for a key role ceiling, choose <strong>User</strong>.</li>
+						<li>Copy the key when AudiobookDB shows it. Paste it into the field above and save, or set <code>AUDIOBOOKDB_API_KEY</code> and restart.</li>
 					</ol>
 					<p class="apikey-help__note">
-						Anonymous access (no key) is limited to about 5 requests/second and 500/day;
-						a free key raises this 20×. If matching suddenly fails with “rate limit
-						exceeded”, this is why.
+						AudiobookDB has separate short-term request limits and a daily cost-unit budget.
+						Searches use more units than detail lookups.
+						See <a href="https://audiobookdb.org/docs#rate-limit-headers" target="_blank" rel="noopener noreferrer">AudiobookDB's rate limit guide</a>.
 					</p>
 				</details>
 			</div>
-			<div class="settings-field">
-				<dl class="version-pair">
-					<dt class="settings-label">API base URL</dt>
-					<dd class="settings-value font-mono">
-						{settings.audiobookdb_base_url || 'https://audiobookdb.org/api'}
-					</dd>
-				</dl>
-				<p class="settings-help">
-					Read-only here: set it with <code>API_KEY_BASE_URL</code> or
-					<code>api_key.base_url</code> in the config file.
-				</p>
-				<p class="settings-help">
-					Every catalog lookup uses this URL, but Match's “Add to AudiobookDB”
-					handoff always opens the canonical
-					<a href="https://audiobookdb.org/add" target="_blank" rel="noopener noreferrer">audiobookdb.org/add</a>
-					page. That is deliberate: the public site, not this app, stays the
-					authority for new catalog entries, so a custom base URL never invents an
-					add endpoint it cannot verify.
-				</p>
-			</div>
+			{#if customAudiobookDBURL}
+				<div class="settings-field">
+					<dl class="version-pair">
+						<dt class="settings-label">Custom API base URL</dt>
+						<dd class="settings-value font-mono">{customAudiobookDBURL}</dd>
+					</dl>
+					<p class="settings-help">
+						Set outside Settings through <code>API_KEY_BASE_URL</code> or <code>api_key.base_url</code>.
+					</p>
+				</div>
+			{/if}
 		</section>
 
 		<!-- External API -->
@@ -1793,6 +2398,113 @@
 		color: var(--text-secondary);
 	}
 
+	.credential-heading {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.25rem 0.625rem;
+		margin-bottom: 0.375rem;
+	}
+
+	.credential-heading .settings-label {
+		margin-bottom: 0;
+	}
+
+	.credential-quota {
+		margin-top: 0.75rem;
+	}
+
+	/* Key health — one framed surface that reads as the answer, not a list of
+	   loose lines. It carries the whole verdict: state, quota, permissions, and
+	   the re-check action sits beside it below. */
+	.credential-panel {
+		margin-top: 0.75rem;
+		padding: 0.75rem 1rem;
+		background: var(--bg-panel);
+		border: 1px solid var(--border);
+		border-radius: var(--radius-sm);
+		display: grid;
+		gap: 0.375rem;
+	}
+
+	.credential-panel__state {
+		display: flex;
+		align-items: center;
+		gap: 0.5rem;
+		margin: 0;
+		font-size: 0.8125rem;
+		color: var(--text-secondary);
+	}
+
+	.credential-panel__lead {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		gap: 0.25rem 0.75rem;
+	}
+
+	.credential-panel__stamp {
+		font-size: 0.75rem;
+		color: var(--text-muted);
+	}
+
+	.credential-panel__quota {
+		margin: 0;
+		font-size: 0.875rem;
+		color: var(--text);
+		line-height: 1.45;
+	}
+
+	.credential-panel__quota strong {
+		font-variant-numeric: tabular-nums;
+		font-weight: 700;
+	}
+
+	.credential-panel__scopes {
+		margin: 0;
+		font-size: 0.8125rem;
+		color: var(--text-secondary);
+		overflow-wrap: anywhere;
+	}
+
+	.credential-panel__note {
+		margin: 0;
+		font-size: 0.8125rem;
+		color: var(--text-secondary);
+		line-height: 1.45;
+		text-wrap: pretty;
+	}
+
+	.credential-outcome {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.375rem;
+		font-size: 0.9375rem;
+		font-weight: 600;
+		color: var(--state-red);
+	}
+
+	.credential-outcome[data-outcome='accepted'] {
+		color: var(--state-green);
+	}
+
+	.credential-outcome[data-outcome='rate_limited'] {
+		color: var(--state-amber);
+	}
+
+	.credential-outcome[data-outcome='unknown'] {
+		color: var(--text-secondary);
+	}
+
+	.credential-warning strong {
+		color: var(--state-amber);
+	}
+
+	.credential-warning a {
+		color: var(--action);
+		text-decoration: underline;
+	}
+
 	/* Checkbox row: the toggle reads as a setting, not a form field. */
 	.settings-checkbox-row {
 		display: flex;
@@ -1859,6 +2571,7 @@
 
 	.settings-help {
 		margin-top: 0.35rem;
+		max-width: 60ch;
 		font-size: 0.75rem;
 		color: var(--text-muted);
 		line-height: 1.45;
@@ -1946,11 +2659,17 @@
 	   not depend on the saving state: the action sits first and the live status
 	   region is always mounted beside it, so the button never relocates. */
 	.settings-save {
+		position: sticky;
+		bottom: 0;
+		z-index: 5;
 		display: flex;
 		align-items: center;
 		justify-content: flex-start;
 		gap: 0.75rem;
 		flex-wrap: wrap;
+		padding: 0.75rem 1.25rem;
+		background: var(--bg-panel);
+		border-top: 1px solid var(--border);
 	}
 
 	/* Always rendered (empty when idle) so the live region exists before the

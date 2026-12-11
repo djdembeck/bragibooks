@@ -135,6 +135,32 @@ describe('buildSuppliedMetadata', () => {
 		expect(meta.narrators).toEqual(['N. Narrator']);
 	});
 
+	it('splits the joined plural people sample into ordered people (#585)', () => {
+		// The plural capability example is the ordered names joined by ", ";
+		// the engine's first-person tokens resolve to the first entry. Sending
+		// the joined sample as one entry made {author} preview every author.
+		const joinedPeople = [
+			{ name: 'author', value: 'first ordered author name', example: 'The Author' },
+			{ name: 'authors', value: 'all ordered authors joined by ", "', example: 'The Author, Second Author' },
+			{ name: 'narrator', value: 'first ordered narrator name', example: 'The Narrator' },
+			{ name: 'narrators', value: 'all ordered narrators joined by ", "', example: 'The Narrator, Second Narrator' }
+		];
+		const meta = buildSuppliedMetadata(joinedPeople);
+		expect(meta.authors).toEqual(['The Author', 'Second Author']);
+		expect(meta.narrators).toEqual(['The Narrator', 'Second Narrator']);
+	});
+
+	it('does not fall back to the singular sample when a plural token is advertised with a blank example', () => {
+		const meta = buildSuppliedMetadata([
+			{ name: 'author', value: 'first ordered author name', example: 'A. Author' },
+			{ name: 'authors', value: 'all ordered authors joined by ", "', example: '' }
+		]);
+		// The plural token is advertised, so its blank sample is the sample.
+		// Substituting the singular name would make {authors} preview a person
+		// the capability's own example does not carry.
+		expect(meta.authors).toEqual([]);
+	});
+
 	it('falls back to singular people tokens only when no plural token exists, and keeps arrays present even when empty', () => {
 		const meta = buildSuppliedMetadata(tokens); // only `author`, no `authors`/`narrator`
 		expect(meta.authors).toEqual(['A. Author']);
