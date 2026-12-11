@@ -839,14 +839,15 @@ func resumeRebasedSymlinkTarget(linkPath, recoveryDir, authorizedRoot string, so
 		return "", false
 	}
 	resolvedTarget := filepath.Clean(target)
+	base := ""
 	if !filepath.IsAbs(target) {
-		parent, err := filepath.EvalSymlinks(filepath.Dir(filepath.Clean(linkPath)))
+		base, err = filepath.EvalSymlinks(filepath.Dir(filepath.Clean(linkPath)))
 		if err != nil {
 			return "", false
 		}
-		resolvedTarget = filepath.Join(parent, target)
+		resolvedTarget = filepath.Join(base, target)
 	}
-	if !symlinkTargetAncestorAuthorized(resolvedTarget, authorizedRoot, sourceRoots) {
+	if !symlinkTargetAncestorAuthorized(target, base, authorizedRoot, sourceRoots) {
 		return "", false
 	}
 	rebased, err := filepath.Rel(resolvedRecoveryDir, resolvedTarget)
@@ -856,18 +857,21 @@ func resumeRebasedSymlinkTarget(linkPath, recoveryDir, authorizedRoot string, so
 	return rebased, true
 }
 
-// symlinkTargetAncestorAuthorized reports whether path's nearest existing
-// ancestor resolves inside the authorized output root or one of the job's
-// source roots. For a target that no longer exists this is the containment
-// bound restart recovery can still evaluate: a redirected ancestor resolves
-// outside the authorized trees and refuses, while an in-tree dangling
-// symlink is followed to its destination so its nearest existing ancestor
-// still authorizes.
-func symlinkTargetAncestorAuthorized(path, authorizedRoot string, sourceRoots []string) bool {
+// symlinkTargetAncestorAuthorized reports whether rawTarget's nearest existing
+// ancestor lies inside the authorized output root or one of the job's source
+// roots. rawTarget is walked component by component in filesystem order from
+// base (the published link's resolved parent), or from the filesystem root for
+// an absolute target, expanding each symlink BEFORE the components that follow
+// it are applied. Lexical cleaning is never used for the check: with a
+// symlinked component ahead of "..", cleaning would authorize a different
+// ancestor than the one the referent actually resolves through. The walk stops
+// at the first missing component, so a dangling target is authorized through
+// its nearest existing ancestor.
+func symlinkTargetAncestorAuthorized(rawTarget, base, authorizedRoot string, sourceRoots []string) bool {
 	if strings.TrimSpace(authorizedRoot) == "" {
 		return false
 	}
-	resolvedAncestor, ok := resolveNearestExistingAncestor(path)
+	resolvedAncestor, ok := resolveExistingAncestor(rawTarget, base)
 	if !ok {
 		return false
 	}
@@ -893,50 +897,72 @@ func symlinkTargetAncestorAuthorized(path, authorizedRoot string, sourceRoots []
 	return false
 }
 
-// resolveNearestExistingAncestor returns the nearest existing ancestor of
-// path with every existing component resolved. A dangling symlink among the
-// components is followed (bounded) to its destination, so a source whose old
-// name now points at a missing in-tree location still authorizes through that
-// destination's nearest existing ancestor. ok is false for a symlink loop, a
-// resolution failure other than not-exist, or a walk that leaves the
-// filesystem root.
-func resolveNearestExistingAncestor(path string) (string, bool) {
-	current := filepath.Clean(path)
-	for range 255 {
-		for {
-			if _, err := os.Lstat(current); err == nil {
-				break
-			} else if !errors.Is(err, fs.ErrNotExist) {
-				return "", false
-			}
-			parent := filepath.Dir(current)
-			if parent == current {
-				return "", false
-			}
-			current = parent
+// resolveExistingAncestor walks rawTarget component by component, expanding a
+// symlink in filesystem order and applying later ".." components to the
+// already-resolved prefix, and returns the nearest existing ancestor. rawTarget
+// is resolved from base unless it is absolute. The walk is bounded so a symlink
+// loop refuses. ok is false for a resolution failure other than a missing
+// component, or when the walk is exhausted.
+func resolveExistingAncestor(rawTarget, base string) (string, bool) {
+	var resolved string
+	var queue []string
+	if filepath.IsAbs(rawTarget) {
+		volume := filepath.VolumeName(rawTarget)
+		resolved = volume + string(filepath.Separator)
+		queue = splitSymlinkTargetComponents(strings.TrimPrefix(rawTarget, volume))
+	} else {
+		resolved = base
+		queue = splitSymlinkTargetComponents(rawTarget)
+	}
+	if resolved == "" {
+		return "", false
+	}
+	for range 1024 {
+		if len(queue) == 0 {
+			return resolved, true
 		}
-		info, err := os.Lstat(current)
-		if err != nil {
-			return "", false
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			target, err := os.Readlink(current)
-			if err != nil {
-				return "", false
-			}
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(filepath.Dir(current), target)
-			}
-			current = filepath.Clean(target)
+		component := queue[0]
+		queue = queue[1:]
+		switch component {
+		case "", ".":
+			continue
+		case "..":
+			resolved = filepath.Dir(resolved)
 			continue
 		}
-		resolved, err := filepath.EvalSymlinks(current)
+		candidate := filepath.Join(resolved, component)
+		info, err := os.Lstat(candidate)
+		if errors.Is(err, fs.ErrNotExist) {
+			return resolved, true
+		} else if err != nil {
+			return "", false
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			resolved = candidate
+			continue
+		}
+		linkTarget, err := os.Readlink(candidate)
 		if err != nil {
 			return "", false
 		}
-		return resolved, true
+		if filepath.IsAbs(linkTarget) {
+			volume := filepath.VolumeName(linkTarget)
+			resolved = volume + string(filepath.Separator)
+			linkTarget = strings.TrimPrefix(linkTarget, volume)
+		}
+		queue = append(splitSymlinkTargetComponents(linkTarget), queue...)
 	}
 	return "", false
+}
+
+// splitSymlinkTargetComponents splits a target path into the components the
+// filesystem resolves, preserving ".." and "." entries: only the separators
+// are removed, so those components can be applied after symlink expansion.
+func splitSymlinkTargetComponents(path string) []string {
+	if path == "" {
+		return nil
+	}
+	return strings.Split(filepath.ToSlash(path), "/")
 }
 
 // preserveProducedOutput moves a produced output file to its durable

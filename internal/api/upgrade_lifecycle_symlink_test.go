@@ -150,6 +150,7 @@ const (
 	resumeSourceRemoved
 	resumeSourceDanglingInTree
 	resumeSourceRedirectedOutside
+	resumeSourceLexicalEscape
 )
 
 // TestUpgradeRestartRecoveryResumesInstalledSymlinkRelocation covers the state
@@ -169,6 +170,7 @@ func TestUpgradeRestartRecoveryResumesInstalledSymlinkRelocation(t *testing.T) {
 		{name: "source removed during downtime", state: resumeSourceRemoved},
 		{name: "source left as an in-tree dangling link", state: resumeSourceDanglingInTree},
 		{name: "source redirected outside during downtime", state: resumeSourceRedirectedOutside},
+		{name: "source redirected outside behind a lexically cleaned path", state: resumeSourceLexicalEscape},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testResumeInstalledSymlinkRelocation(t, tc.state)
@@ -216,6 +218,24 @@ func testResumeInstalledSymlinkRelocation(t *testing.T, state resumeSourceState)
 	relativeTarget, err := filepath.Rel(filepath.Dir(fx.exact), source)
 	if err != nil {
 		t.Fatalf("compute relative target: %v", err)
+	}
+	if state == resumeSourceLexicalEscape {
+		// The target spells an in-tree symlinked directory followed by "..":
+		// filesystem lookup follows the link first, while lexical cleaning
+		// collapses the pair to <root>/sub/book.m4a, which is the referent
+		// the install records.
+		sub := filepath.Join(root, "sub")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatalf("create target subdirectory: %v", err)
+		}
+		if err := os.Symlink(sub, filepath.Join(sub, "link")); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		source = filepath.Join(sub, "book.m4a")
+		if err := os.WriteFile(source, []byte("new audio"), 0o644); err != nil {
+			t.Fatalf("write published source: %v", err)
+		}
+		relativeTarget = "../sub/link/../book.m4a"
 	}
 	if err := os.Symlink(relativeTarget, fx.exact); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
@@ -289,9 +309,38 @@ func testResumeInstalledSymlinkRelocation(t *testing.T, state resumeSourceState)
 		if err := os.Symlink(outside, sourceDir); err != nil {
 			t.Skipf("symlinks unavailable: %v", err)
 		}
+	case resumeSourceLexicalEscape:
+		// Remove the lexically cleaned referent and retarget the in-tree link
+		// to an out-of-tree directory whose "../book.m4a" does not exist: the
+		// strict (cleaned) resolution reports a missing referent, while
+		// filesystem order resolves the raw target outside the roots.
+		if err := os.Remove(source); err != nil {
+			t.Fatalf("remove published source: %v", err)
+		}
+		link := filepath.Join(root, "sub", "link")
+		outside := t.TempDir()
+		if err := os.Remove(link); err != nil {
+			t.Fatalf("remove in-tree link: %v", err)
+		}
+		if err := os.Symlink(outside, link); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
 	}
 
 	NewProcessingService(fx.h.svc.DB, fx.jobs.proc, 1)
+
+	if state == resumeSourceLexicalEscape {
+		// Recovery must refuse: the referent resolves outside the authorized
+		// trees once the component ahead of ".." is followed, so the
+		// published link and the prior recovery copy stay in place.
+		if info, err := os.Lstat(fx.exact); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("published link after refused recovery = %v, %v; want it left in place", info, err)
+		}
+		if got, err := os.ReadFile(args.Upgrade.Replace.RecoveryPath); err != nil || !bytes.Equal(got, before) {
+			t.Fatalf("prior media after refused recovery = %q, %v; want it left at %s", got, err, args.Upgrade.Replace.RecoveryPath)
+		}
+		return
+	}
 
 	if state == resumeSourceRedirectedOutside {
 		// Recovery must refuse: the published link and the prior recovery
