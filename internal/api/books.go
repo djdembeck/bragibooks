@@ -1032,7 +1032,13 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 		// snapshot for the same path (the live-entry check alone would
 		// let a late, budget-expired intake probe overwrite that valid
 		// snapshot with a degraded row).
-		insertGen := h.tryRegisterReuseProbe(r.Context(), id)
+		// The row is COMMITTED. A client that disconnects now must not skip
+		// the source pass and the import history for it, so the presence
+		// check runs on a context detached from the request's cancellation
+		// and bounded independently.
+		regCtx, regCancel := context.WithTimeout(context.WithoutCancel(r.Context()), postInsertRegisterBudget)
+		insertGen := h.tryRegisterReuseProbe(regCtx, id)
+		regCancel()
 		if h.svc.IntakePersistHook != nil {
 			h.svc.intakeHooks.Add(1)
 			go func() {
@@ -1541,6 +1547,12 @@ func stillAtProbedPath(current, probedPath string) bool {
 // sourceCoverTimeout bounds the ffmpeg run per ingested book: cover art is
 // cosmetic and must not hold the intake request open on a slow mount.
 const sourceCoverTimeout = 30 * time.Second
+
+// postInsertRegisterBudget bounds the snapshot-presence check that runs
+// AFTER a book row has committed: request cancellation must not skip the
+// book's source pass and import history, but the check still cannot hold
+// intake open indefinitely.
+const postInsertRegisterBudget = 5 * time.Second
 
 // maxSourceMetadataBatchBudget bounds the total wall clock of source
 // metadata extraction per intake request: the per-book probe pass is up to
