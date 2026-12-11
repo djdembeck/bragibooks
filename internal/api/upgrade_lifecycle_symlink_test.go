@@ -141,29 +141,40 @@ func TestUpgradeRestartRecoveryCompletesPublishedSymlink(t *testing.T) {
 	}
 }
 
+// resumeSourceState selects what happens to the published link's referent
+// while the service is stopped.
+type resumeSourceState int
+
+const (
+	resumeSourcePresent resumeSourceState = iota
+	resumeSourceRemoved
+	resumeSourceRedirectedOutside
+)
+
 // TestUpgradeRestartRecoveryResumesInstalledSymlinkRelocation covers the state
 // a stop between the artifact install and the published-link move leaves
 // behind: the rebased link is already installed at new-output while the
 // published link still occupies the destination. Recovery must adopt the
 // installed artifact, retire the published link, and restore the prior media
 // instead of reporting the recovery path as occupied. Adoption must not
-// depend on the referent still resolving: the source can move while the
-// service is stopped, and the prior media is what recovery restores.
+// depend on the referent still resolving, but a target that now resolves
+// outside the authorized trees must still be refused.
 func TestUpgradeRestartRecoveryResumesInstalledSymlinkRelocation(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		removeSource bool
+		name  string
+		state resumeSourceState
 	}{
 		{name: "source present"},
-		{name: "source removed during downtime", removeSource: true},
+		{name: "source removed during downtime", state: resumeSourceRemoved},
+		{name: "source redirected outside during downtime", state: resumeSourceRedirectedOutside},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			testResumeInstalledSymlinkRelocation(t, tc.removeSource)
+			testResumeInstalledSymlinkRelocation(t, tc.state)
 		})
 	}
 }
 
-func testResumeInstalledSymlinkRelocation(t *testing.T, removeSource bool) {
+func testResumeInstalledSymlinkRelocation(t *testing.T, state resumeSourceState) {
 	t.Helper()
 	fx := newUpgradeReviewFixture(t, false, false)
 	before, err := os.ReadFile(fx.exact)
@@ -192,7 +203,11 @@ func testResumeInstalledSymlinkRelocation(t *testing.T, removeSource bool) {
 	if _, err := backupUpgradeCandidate(root, *args.Upgrade.Replace); err != nil {
 		t.Fatalf("simulate crash after exact backup: %v", err)
 	}
-	source := filepath.Join(root, "resume-source.m4a")
+	sourceDir := filepath.Join(root, "resume-source")
+	if err := os.MkdirAll(sourceDir, 0o755); err != nil {
+		t.Fatalf("create published source directory: %v", err)
+	}
+	source := filepath.Join(sourceDir, "book.m4a")
 	if err := os.WriteFile(source, []byte("new audio"), 0o644); err != nil {
 		t.Fatalf("write published source: %v", err)
 	}
@@ -240,16 +255,44 @@ func testResumeInstalledSymlinkRelocation(t *testing.T, removeSource bool) {
 	if symlinkErr != nil {
 		t.Fatalf("install rebased artifact: %v", symlinkErr)
 	}
-	if removeSource {
-		// The referent moves during downtime: the installed artifact and the
-		// published link both become dangling, but their link text and the
-		// publication identity are unchanged.
+	switch state {
+	case resumeSourceRemoved:
+		// The referent disappears during downtime: the installed artifact
+		// and the published link both become dangling, but their link text
+		// and the publication identity are unchanged.
 		if err := os.Remove(source); err != nil {
 			t.Fatalf("remove published source: %v", err)
+		}
+	case resumeSourceRedirectedOutside:
+		// The referent's ancestor is retargeted outside the authorized tree
+		// during downtime: the link entries and the publication identity are
+		// unchanged, but the target now resolves outside the roots.
+		outside := t.TempDir()
+		if err := os.WriteFile(filepath.Join(outside, "book.m4a"), []byte("outside audio"), 0o644); err != nil {
+			t.Fatalf("write outside target: %v", err)
+		}
+		if err := os.RemoveAll(sourceDir); err != nil {
+			t.Fatalf("remove published source directory: %v", err)
+		}
+		if err := os.Symlink(outside, sourceDir); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
 		}
 	}
 
 	NewProcessingService(fx.h.svc.DB, fx.jobs.proc, 1)
+
+	if state == resumeSourceRedirectedOutside {
+		// Recovery must refuse: the published link and the prior recovery
+		// copy stay where they are, and the published link still resolves
+		// through the redirected ancestor.
+		if got, err := os.ReadFile(fx.exact); err != nil || string(got) != "outside audio" {
+			t.Fatalf("published link after restart resolves to %q, %v; want the redirected target left in place", got, err)
+		}
+		if got, err := os.ReadFile(args.Upgrade.Replace.RecoveryPath); err != nil || !bytes.Equal(got, before) {
+			t.Fatalf("prior media after refused recovery = %q, %v; want it left at %s", got, err, args.Upgrade.Replace.RecoveryPath)
+		}
+		return
+	}
 
 	if got, err := os.ReadFile(fx.exact); err != nil || !bytes.Equal(got, before) {
 		t.Fatalf("prior output after restart = %q, %v; want %q", got, err, before)
@@ -261,7 +304,7 @@ func testResumeInstalledSymlinkRelocation(t *testing.T, removeSource bool) {
 	if target, err := os.Readlink(newOutput); err != nil || target != rebasedTarget {
 		t.Fatalf("relocated link target after restart = %q, %v; want %q", target, err, rebasedTarget)
 	}
-	if removeSource {
+	if state == resumeSourceRemoved {
 		if _, err := os.Stat(newOutput); !os.IsNotExist(err) {
 			t.Fatalf("relocated link still resolves after the source was removed (stat error %v)", err)
 		}

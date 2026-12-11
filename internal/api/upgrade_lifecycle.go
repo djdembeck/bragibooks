@@ -533,6 +533,13 @@ func restoreUpgradeBackups(backups []*mediaRecoveryBackup) []string {
 	return failures
 }
 
+// errSymlinkReferentUnresolved marks a rebase failure caused by a referent
+// that no longer resolves (moved or removed). Restart recovery may adopt an
+// already-installed artifact for that case only; an authorization failure
+// must still refuse, or recovery would retire the published link around a
+// target the install-time bound rejected.
+var errSymlinkReferentUnresolved = errors.New("symlink referent unresolved")
+
 // rebaseSymlinkTargetForRecovery recomputes a relocated symlink's RELATIVE
 // target so it still resolves from the recovery directory (finding #9).
 // applyFileMode creates the published link's target RELATIVE to the output
@@ -574,7 +581,7 @@ func rebaseSymlinkTargetForRecovery(linkPath, recoveryDir, root string, sourceRo
 		resolvedTarget, err = filepath.EvalSymlinks(filepath.Join(originalParent, target))
 	}
 	if err != nil {
-		return "", fmt.Errorf("resolve produced output %s target %q: %w", linkPath, target, err)
+		return "", fmt.Errorf("resolve produced output %s target %q: %w", linkPath, target, errors.Join(errSymlinkReferentUnresolved, err))
 	}
 	// The recovery directory's REAL location: rebase from the directory the
 	// link will actually be read from, so a recovery directory reached through
@@ -599,7 +606,7 @@ func rebaseSymlinkTargetForRecovery(linkPath, recoveryDir, root string, sourceRo
 	}
 	resolvedRebased, err := filepath.EvalSymlinks(filepath.Join(resolvedRecoveryDir, rebased))
 	if err != nil {
-		return "", fmt.Errorf("resolve rebased target %q for recovery directory %s: %w", rebased, recoveryDir, err)
+		return "", fmt.Errorf("resolve rebased target %q for recovery directory %s: %w", rebased, recoveryDir, errors.Join(errSymlinkReferentUnresolved, err))
 	}
 	if root != "" {
 		resolvedRoot, rerr := filepath.EvalSymlinks(filepath.Clean(root))
@@ -725,13 +732,11 @@ func retirePublishedSymlink(root *os.Root, srcName, dstName string, published Ou
 	moved, err := root.Lstat(staged)
 	if err != nil || moved.Mode()&os.ModeSymlink == 0 || !sameOutputIdentity(outputFileIdentity(rootEntryPath(root, staged), moved), published) {
 		// The entry moved out of the published path is not the published
-		// link: put it back with the same no-replace primitive so a
-		// concurrent writer's entry is not displaced from its path. When the
-		// original name was reoccupied, report where the moved entry is.
-		if restoreErr := renameNoReplaceRooted(root, staged, srcName); restoreErr != nil {
-			return fmt.Errorf("published output changed while it was moved to recovery; the moved entry is left at %s (restore failed: %v)", staged, restoreErr)
-		}
-		return errors.New("published output changed while it was moved to recovery; the moved entry was restored to its path")
+		// link. It is NOT moved back: the staging name cannot be verified
+		// against the entry that was moved, so installing it at the
+		// published path could place a concurrent writer's entry there.
+		// Leave it where it is and report the location.
+		return fmt.Errorf("published output changed while it was moved to recovery; the moved entry is left at %s", staged)
 	}
 	if err := root.Remove(staged); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("published output moved to %s but could not be removed: %w", staged, err)
@@ -781,11 +786,19 @@ func resumeInterruptedSymlinkRelocation(src, dst, recoveryDir, authorizedRoot st
 	}
 	rebasedTarget, err := rebaseSymlinkTargetForRecovery(src, recoveryDir, authorizedRoot, sourceRoots)
 	if err != nil {
-		// The published link's referent can move or disappear while the
-		// service is stopped. The already-installed artifact must still be
-		// adopted in that case — the prior media is what recovery restores —
-		// so fall back to the target text derived from the link itself.
-		fallback, ok := resumeRebasedSymlinkTarget(src, recoveryDir)
+		// Only a referent that moved or disappeared may fall back: an
+		// authorization rejection (or an unusable recovery directory) must
+		// refuse, or recovery would adopt and retire around a target the
+		// install-time bound rejected.
+		if !errors.Is(err, errSymlinkReferentUnresolved) {
+			return err
+		}
+		// The published link's referent moved while the service was stopped.
+		// The already-installed artifact must still be adopted — the prior
+		// media is what recovery restores — so derive the installed target
+		// from the link text, bounded by the target's nearest existing
+		// ancestor.
+		fallback, ok := resumeRebasedSymlinkTarget(src, recoveryDir, authorizedRoot, sourceRoots)
 		if !ok {
 			return err
 		}
@@ -798,13 +811,16 @@ func resumeInterruptedSymlinkRelocation(src, dst, recoveryDir, authorizedRoot st
 // from the published link's CURRENT target text, without requiring the
 // referent to still resolve: restart recovery must adopt an already-installed
 // artifact when the source media moved or disappeared while the service was
-// stopped. The link and recovery directories are still resolved, so a
-// retargeted ancestor changes the derived text and refuses; and a foreign
-// entry carrying the identical text resolves from the same recovery directory
-// to the same path, so adopting it is equivalent to adopting the artifact.
-// ok is false when the link text cannot be read or the derived target is not
-// a safe relative name.
-func resumeRebasedSymlinkTarget(linkPath, recoveryDir string) (string, bool) {
+// stopped. The link and recovery directories are still resolved, and the
+// missing target is bounded through its nearest EXISTING ancestor, which must
+// resolve inside the authorized output root or one of the job's source roots
+// — a dangling target under a redirected ancestor is refused instead of
+// adopted. A foreign entry carrying the identical text resolves from the same
+// recovery directory to the same path, so adopting it is equivalent to
+// adopting the artifact. ok is false when the link text cannot be read, the
+// ancestor is outside the authorized trees, or the derived target is not a
+// safe relative name.
+func resumeRebasedSymlinkTarget(linkPath, recoveryDir, authorizedRoot string, sourceRoots []string) (string, bool) {
 	target, err := os.Readlink(linkPath)
 	if err != nil {
 		return "", false
@@ -821,11 +837,62 @@ func resumeRebasedSymlinkTarget(linkPath, recoveryDir string) (string, bool) {
 		}
 		resolvedTarget = filepath.Join(parent, target)
 	}
+	if !symlinkTargetAncestorAuthorized(resolvedTarget, authorizedRoot, sourceRoots) {
+		return "", false
+	}
 	rebased, err := filepath.Rel(resolvedRecoveryDir, resolvedTarget)
 	if err != nil || rebased == "" || rebased == "." || filepath.IsAbs(rebased) {
 		return "", false
 	}
 	return rebased, true
+}
+
+// symlinkTargetAncestorAuthorized reports whether path's nearest existing
+// ancestor resolves inside the authorized output root or one of the job's
+// source roots. For a target that no longer exists this is the containment
+// bound restart recovery can still evaluate: a redirected ancestor resolves
+// outside the authorized trees and refuses.
+func symlinkTargetAncestorAuthorized(path, authorizedRoot string, sourceRoots []string) bool {
+	if strings.TrimSpace(authorizedRoot) == "" {
+		return false
+	}
+	ancestor := filepath.Clean(path)
+	for {
+		if _, err := os.Lstat(ancestor); err == nil {
+			break
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		parent := filepath.Dir(ancestor)
+		if parent == ancestor {
+			return false
+		}
+		ancestor = parent
+	}
+	resolvedAncestor, err := filepath.EvalSymlinks(ancestor)
+	if err != nil {
+		return false
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(filepath.Clean(authorizedRoot))
+	if err != nil {
+		return false
+	}
+	if outputPathContains(resolvedRoot, resolvedAncestor) {
+		return true
+	}
+	for _, sourceRoot := range sourceRoots {
+		if strings.TrimSpace(sourceRoot) == "" {
+			continue
+		}
+		resolvedSourceRoot, serr := filepath.EvalSymlinks(filepath.Clean(sourceRoot))
+		if serr != nil {
+			continue
+		}
+		if outputPathContains(resolvedSourceRoot, resolvedAncestor) {
+			return true
+		}
+	}
+	return false
 }
 
 // preserveProducedOutput moves a produced output file to its durable
