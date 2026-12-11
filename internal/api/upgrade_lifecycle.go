@@ -644,67 +644,6 @@ func rebaseSymlinkTargetForRecovery(linkPath, recoveryDir, root string, sourceRo
 	return rebased, nil
 }
 
-// rebaseSymlinkAtDestination rewrites the symlink at dstName to the given
-// target (finding #D). The moved link still carries its ORIGINAL (output-
-// directory-relative) target, which resolves from the recovery directory
-// instead; this removes the link and recreates it at the SAME name with the
-// rebased target.
-//
-// A plain remove-then-symlink leaves a window where the name is absent: if
-// the recreate fails (e.g. the rebased target exceeds the filesystem's
-// symlink-target limit), the recovery entry would be GONE and a restart
-// recovery could not relocate the published output. The recreate is
-// therefore staged FIRST: the rebased link is created under a UNIQUE
-// temporary name inside the same recovery directory (finding #34: the name
-// is generated with a random token and created EXCLUSIVELY — Symlink fails
-// when the name exists — so a pre-existing file or symlink at a staging
-// name is never removed or overwritten), and only once it exists is the
-// moved link removed and the staged link renamed onto dstName. The window
-// where the name is absent is one atomic rename.
-//
-// Failure states (finding #33): a staging failure leaves the moved link at
-// dstName intact (the entry was not removed). A remove failure removes the
-// staged temp and leaves the moved link at dstName. A rename failure
-// REMOVES the staged temp first: dstName was already removed, so keeping
-// the staged link would strand the recovery entry at an undisclosed staging
-// name restart recovery does not know. After the staged temp is removed the
-// recovery entry is GONE (its removal is reported in the error); nothing is
-// left at an undisclosed path.
-func rebaseSymlinkAtDestination(root *os.Root, dstName, rebasedTarget string) error {
-	tmpName, err := newRebaseStagingName(root, dstName)
-	if err != nil {
-		// The moved link is still at dstName: the recovery entry is intact.
-		return fmt.Errorf("allocate rebase staging name for %s: %w", dstName, err)
-	}
-	if err := root.Symlink(rebasedTarget, tmpName); err != nil {
-		// The moved link is still at dstName: the recovery entry is intact.
-		// The staged name was created EXCLUSIVELY (newRebaseStagingName),
-		// so this failure leaves no entry behind.
-		return fmt.Errorf("stage rebased link for %s: %w", dstName, err)
-	}
-	if err := root.Remove(dstName); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		_ = root.Remove(tmpName)
-		return fmt.Errorf("remove produced output %s before rebasing target: %w", dstName, err)
-	}
-	if err := root.Rename(tmpName, dstName); err != nil {
-		// The rename failed. os.Root.Rename follows ordinary rename
-		// replacement semantics (a plain renameat, no RENAME_NOREPLACE): a
-		// dstName recreated between the remove and this rename is replaced,
-		// not refused — the failure is an error from the rename itself
-		// (e.g. the destination is a directory). dstName is already removed:
-		// remove the staged temp so the recovery entry is never left at an
-		// undisclosed staging name restart recovery does not know (finding
-		// #33). The recovery entry is GONE after this removal; the error
-		// reports the failure AND the staging name, so an operator can find
-		// and clean up the artifact if the staged temp could not be removed.
-		if removeErr := root.Remove(tmpName); removeErr != nil {
-			return fmt.Errorf("rebase produced output %s symlink target: %w (staged temp %s could not be removed: %v)", dstName, err, tmpName, removeErr)
-		}
-		return fmt.Errorf("rebase produced output %s symlink target: %w", dstName, err)
-	}
-	return nil
-}
-
 // newRebaseStagingName generates a collision-safe staging name for the
 // rebased link: dstName plus a ".rebase-tmp-" suffix carrying a random
 // token (finding #34). The name is NEVER a fixed string a pre-existing
@@ -829,78 +768,45 @@ func preserveProducedOutput(path, recoveryPath, root string, sourceRoots []strin
 	}
 	if entryInfo.Mode()&os.ModeSymlink != 0 {
 		// Symlink: verify identity against the published evidence, then
-		// rename the link itself. The regular-file path binds its move to an
-		// OPEN descriptor through the whole rename, so a writer that swaps
-		// the entry after the re-verify cannot have its replacement
-		// relocated (finding #4). The symlink path must bind the move the
-		// same way: a second Lstat re-verify does NOT bind the rename,
-		// because renameNoReplaceRooted re-resolves the SOURCE by pathname
-		// at the move — a writer with output-directory access can swap the
-		// source entry between the re-verify and the rename, and the
-		// rollback would then relocate the unrelated entry. No descriptor
-		// exists for a symlink ENTRY (openat resolves the link to its
-		// target; O_NOFOLLOW / openat2 RESOLVE_NO_SYMLINKS both refuse the
-		// link with ELOOP), so the move is bound by RE-VERIFICATION: this
-		// branch Lstat-verifies the entry's identity, opens the link to pin
-		// its TARGET inode across the move, and renameNoReplaceRootedBound
-		// re-checks the source is STILL A SYMLINK BY TYPE ONLY immediately
-		// before the rename (finding #38: the re-check compares the entry's
-		// MODE, not its identity). A writer that swapped the entry to a
-		// non-symlink is refused by the type re-check; the documented
-		// residual window is that a DIFFERENT symlink of the same type
-		// PASSES the type check and is moved (finding #27 — user-approved,
-		// see renameNoReplaceRootedBound).
+		// stage a REBASED recovery link BEFORE moving the original. The
+		// recovery artifact is the durable evidence a restart recovery
+		// relocates, so it must be readable from the recovery directory
+		// BEFORE the original is moved (finding #15): the original is moved
+		// only AFTER the artifact is staged and verified readable, and the
+		// artifact is installed onto the recovery path with the rooted
+		// NO-REPLACE primitive (finding #1/#7/#14) so the kernel refuses an
+		// occupied destination instead of the fallback overwriting it. The
+		// original entry is never unlinked before the replacement is in
+		// place, and the recovery artifact is never destroyed by a failure in
+		// the rebase path: the original is removed LAST, after the artifact
+		// is verified in place.
+		//
+		// The move is bound by RE-VERIFICATION, not by a descriptor: there is
+		// NO primitive that returns a descriptor for the symlink ENTRY itself
+		// (openat resolves the link to its target; O_NOFOLLOW / openat2
+		// RESOLVE_NO_SYMLINKS both refuse the link with ELOOP), and opening
+		// the link would follow its target BEFORE the authorization check
+		// (finding #5/#13) — an open that follows an unvalidated link lets a
+		// writer who controls the output path or its target make the service
+		// open an unauthorized object. This branch therefore NEVER opens the
+		// link: it Lstat-verifies the entry's identity, re-verifies the entry
+		// is STILL A SYMLINK immediately before the move (finding #38: the
+		// re-check compares the entry's MODE, not its identity), and moves the
+		// link with the rooted no-replace primitive. The documented residual
+		// window is that a DIFFERENT symlink of the same type PASSES the type
+		// re-check and is moved (finding #27 — user-approved).
 		if !sameOutputIdentity(outputFileIdentity(path, entryInfo), *published) {
 			if created {
 				_ = rootedRemove(rootHandle, dir)
 			}
 			return "", fmt.Errorf("produced output %s does not match the job's publication evidence; refusing to relocate it", path)
 		}
-		// Open the validated link through the root handle. There is no
-		// descriptor for the symlink ENTRY itself (openat resolves the link
-		// to its target; O_NOFOLLOW / openat2 RESOLVE_NO_SYMLINKS both
-		// refuse the link with ELOOP), so this descriptor pins the link's
-		// TARGET inode — it keeps the target alive across the move but does
-		// NOT identify the entry; the entry is bound by the type re-check
-		// below (finding #4/#17).
-		boundLink, openErr := openBoundSymlink(rootHandle, srcName)
-		if openErr != nil {
-			if created {
-				_ = rootedRemove(rootHandle, dir)
-			}
-			if errors.Is(openErr, fs.ErrNotExist) {
-				return "", nil
-			}
-			return "", fmt.Errorf("inspect produced output %s: %w", path, openErr)
-		}
-		defer boundLink.Close()
-		// Re-verify immediately before the rename: a concurrent writer
-		// that swapped the entry to a NON-SYMLINK is refused. This re-check
-		// binds the move by TYPE ONLY — renameNoReplaceRootedBound
-		// re-checks the source is still a symlink right before the rename,
-		// comparing the entry's MODE and not its identity (finding #38) —
-		// so a swapped entry is refused by the type check, not by the
-		// descriptor (which pins only the target). A DIFFERENT symlink of
-		// the same type PASSES the type check; see the documented residual
-		// window, finding #27.
-		recheckInfo, recheckErr := rootHandle.Lstat(srcName)
-		if recheckErr != nil || !sameOutputIdentity(outputFileIdentity(path, recheckInfo), outputFileIdentity(path, entryInfo)) {
-			if created {
-				_ = rootedRemove(rootHandle, dir)
-			}
-			return "", fmt.Errorf("produced output %s changed before it could be preserved", path)
-		}
 		// Recompute the link's RELATIVE target for the recovery directory
-		// (finding #9): applyFileMode writes the target relative to the
-		// OUTPUT directory, so renaming the link into the recovery
-		// subdirectory would leave the target resolving from the recovery
-		// directory — unreadable or escaping the tree. Compute the rebased
-		// target NOW (while the source link is still at its original
-		// location, so the target resolves against the output directory) and
-		// rewrite it at the DESTINATION after the move. The rewrite always
-		// runs: the rebased target is correct regardless of the existing
-		// target (an absolute target resolves the same from any directory; a
-		// relative target is recomputed from the recovery directory).
+		// (finding #9/#15): applyFileMode writes the target relative to the
+		// OUTPUT directory, so the link at its ORIGINAL location resolves
+		// against the output directory. Compute the rebased target NOW (while
+		// the source link is still at its original location, so the target
+		// resolves against the output directory).
 		rebasedTarget, rebaseErr := rebaseSymlinkTargetForRecovery(path, dir, root, sourceRoots)
 		if rebaseErr != nil {
 			if created {
@@ -908,7 +814,70 @@ func preserveProducedOutput(path, recoveryPath, root string, sourceRoots []strin
 			}
 			return "", fmt.Errorf("rebase produced output %s symlink target for recovery: %w", path, rebaseErr)
 		}
-		if err := renameNoReplaceRootedBound(rootHandle, srcName, dstName, boundLink); err != nil {
+		// Stage the rebased recovery link at a UNIQUE name BEFORE moving the
+		// original (finding #15): the recovery artifact is created EXCLUSIVELY
+		// at a staging name (Symlink fails when the name exists), so a service
+		// stop or a failure before the original is moved leaves the ORIGINAL
+		// link untouched at its original path (nothing was moved) and the
+		// recovery artifact — already readable from the recovery directory —
+		// as the durable artifact.
+		stagedArtifact, stageErr := newRebaseStagingName(rootHandle, dstName)
+		if stageErr != nil {
+			if created {
+				_ = rootedRemove(rootHandle, dir)
+			}
+			return "", fmt.Errorf("allocate rebase staging name for produced output %s: %w", path, stageErr)
+		}
+		if err := rootHandle.Symlink(rebasedTarget, stagedArtifact); err != nil {
+			if created {
+				_ = rootedRemove(rootHandle, dir)
+			}
+			return "", fmt.Errorf("stage recovery link for produced output %s: %w", path, err)
+		}
+		// Verify the staged recovery link is readable from the recovery
+		// directory BEFORE the original is moved (finding #15): Readlink
+		// proves the entry is a symlink and reads its target. A target that
+		// does not resolve leaves the ORIGINAL link untouched at its original
+		// path (nothing was moved) and removes the unreadable staged
+		// artifact.
+		if _, err := rootHandle.Readlink(stagedArtifact); err != nil {
+			_ = rootedRemove(rootHandle, stagedArtifact)
+			if created {
+				_ = rootedRemove(rootHandle, dir)
+			}
+			return "", fmt.Errorf("recovery link for produced output %s is unreadable: %w", path, err)
+		}
+		// Re-verify immediately before the move: a concurrent writer that
+		// swapped the entry to a NON-SYMLINK is refused. This re-check binds
+		// the move by TYPE ONLY (finding #38: the re-check compares the
+		// entry's MODE, not its identity), so a swapped entry is refused by
+		// the type check. A DIFFERENT symlink of the same type PASSES the type
+		// check; see the documented residual window, finding #27.
+		recheckInfo, recheckErr := rootHandle.Lstat(srcName)
+		if recheckErr != nil || !sameOutputIdentity(outputFileIdentity(path, recheckInfo), outputFileIdentity(path, entryInfo)) {
+			_ = rootedRemove(rootHandle, stagedArtifact)
+			if created {
+				_ = rootedRemove(rootHandle, dir)
+			}
+			return "", fmt.Errorf("produced output %s changed before it could be preserved", path)
+		}
+		// Move the original link into the recovery directory under a UNIQUE
+		// staging name (no-replace). The recovery artifact is ALREADY staged
+		// at stagedArtifact, so the original is moved to a DIFFERENT unique
+		// name (stagedOriginal) — the recovery path dstName is left free for
+		// the artifact's final install. The original entry survives any
+		// failure here (finding #1): the artifact is never unlinked before
+		// the replacement is in place.
+		stagedOriginal, stageOrigErr := newRebaseStagingName(rootHandle, dstName)
+		if stageOrigErr != nil {
+			_ = rootedRemove(rootHandle, stagedArtifact)
+			if created {
+				_ = rootedRemove(rootHandle, dir)
+			}
+			return "", fmt.Errorf("allocate staging name for produced output %s: %w", path, stageOrigErr)
+		}
+		if err := renameNoReplaceRooted(rootHandle, srcName, stagedOriginal); err != nil {
+			_ = rootedRemove(rootHandle, stagedArtifact)
 			if created {
 				_ = rootedRemove(rootHandle, dir)
 			}
@@ -917,12 +886,50 @@ func preserveProducedOutput(path, recoveryPath, root string, sourceRoots []strin
 			}
 			return "", fmt.Errorf("move produced output to recovery path %s: %w", recoveryPath, err)
 		}
-		// Rewrite the moved link's target at the destination so it resolves
-		// from the recovery directory (finding #9). The destination is the
-		// recovery path the caller owns, so the rewrite cannot redirect a
-		// live entry.
-		if err := rebaseSymlinkAtDestination(rootHandle, dstName, rebasedTarget); err != nil {
-			return "", err
+		// Install the staged recovery artifact onto the recovery path with the
+		// rooted NO-REPLACE primitive (finding #1/#7/#14): the kernel refuses
+		// an occupied destination instead of the fallback overwriting it, so
+		// a concurrent writer that created an entry at dstName cannot have its
+		// entry silently replaced. The recovery artifact survives any failure
+		// here (finding #1): the original is removed LAST, after the artifact
+		// is verified in place, so the recovery entry is never destroyed.
+		if err := rootedRenameNoReplace(rootHandle, stagedArtifact, dstName); err != nil {
+			// The artifact could not be installed. Restore the original from
+			// its staging name so the recovery entry is never destroyed, and
+			// report the failure.
+			_ = rootedRenameNoReplace(rootHandle, stagedOriginal, dstName)
+			if created {
+				_ = rootedRemove(rootHandle, dir)
+			}
+			if errors.Is(err, fs.ErrExist) {
+				return "", fmt.Errorf("output recovery path %s is already occupied", recoveryPath)
+			}
+			return "", fmt.Errorf("install recovery link for produced output %s: %w", path, err)
+		}
+		// The artifact is installed at dstName. Verify it is the rebased
+		// symlink, then remove the original from its staging name: the
+		// recovery artifact survives any failure here (finding #1) — the
+		// original is removed LAST, after the artifact is verified, so the
+		// recovery entry is never destroyed.
+		artifactInfo, artifactErr := rootedLstat(rootHandle, dstName)
+		if artifactErr != nil || artifactInfo.Mode()&os.ModeSymlink == 0 {
+			// The installed artifact is gone or not a symlink: restore the
+			// original from its staging name so the recovery entry is never
+			// destroyed, and report the failure.
+			_ = rootedRenameNoReplace(rootHandle, stagedOriginal, dstName)
+			if created {
+				_ = rootedRemove(rootHandle, dir)
+			}
+			return "", fmt.Errorf("recovery link for produced output %s is missing or not a symlink", path)
+		}
+		// The artifact is verified in place at dstName. Remove the original
+		// from its staging name: the recovery artifact survives any failure
+		// here (finding #1) — the original is removed LAST, after the artifact
+		// is verified, so the recovery entry is never destroyed.
+		if err := rootedRemove(rootHandle, stagedOriginal); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			// The original could not be removed. The recovery artifact is
+			// intact at dstName; report the cleanup failure.
+			return "", fmt.Errorf("recovery link staged for produced output %s but the original at %s could not be removed: %w", path, stagedOriginal, err)
 		}
 		return filepath.Clean(recoveryPath), nil
 	}

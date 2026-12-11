@@ -50,12 +50,16 @@ type symlinkFileInfo struct {
 	stat unix.Stat_t
 }
 
-func (fi *symlinkFileInfo) Name() string       { return fi.name }
-func (fi *symlinkFileInfo) Size() int64        { return fi.stat.Size }
-func (fi *symlinkFileInfo) Mode() os.FileMode  { return os.FileMode(fi.stat.Mode) }
-func (fi *symlinkFileInfo) ModTime() time.Time { return time.Unix(fi.stat.Mtim.Sec, fi.stat.Mtim.Nsec) }
-func (fi *symlinkFileInfo) IsDir() bool        { return fi.Mode().IsDir() }
-func (fi *symlinkFileInfo) Sys() interface{}   { return &fi.stat }
+func (fi *symlinkFileInfo) Name() string      { return fi.name }
+func (fi *symlinkFileInfo) Size() int64       { return fi.stat.Size }
+func (fi *symlinkFileInfo) Mode() os.FileMode { return os.FileMode(fi.stat.Mode) }
+func (fi *symlinkFileInfo) ModTime() time.Time {
+	// Convert to int64: on 32-bit Linux targets (linux/arm, linux/386) the
+	// Timespec fields are int32, but time.Unix requires int64.
+	return time.Unix(int64(fi.stat.Mtim.Sec), int64(fi.stat.Mtim.Nsec))
+}
+func (fi *symlinkFileInfo) IsDir() bool      { return fi.Mode().IsDir() }
+func (fi *symlinkFileInfo) Sys() interface{} { return &fi.stat }
 
 func targetIdentityAt(dir *os.File, name string) (fileID, bool) {
 	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, os.PathSeparator) {

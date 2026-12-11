@@ -448,6 +448,16 @@
 				// response lands, a refresh was dispatched after this poll's
 				// request — the poll's response predates the refresh.
 				const dispatchEpoch = outputIndexRefreshDispatchEpoch;
+				// Finding #E/#G: capture the applied generation at THIS poll's
+				// dispatch, so the gen-0 failure comparison uses the poll's OWN
+				// baseline. A refresh POST publishes `queued` at generation N,
+				// making outputIndexAppliedGeneration N while
+				// outputIndexRefreshDispatchGeneration is still the previous
+				// generation; a poll sent AFTER that update would otherwise
+				// reject a fresh failed/0 response as stale (N > previous
+				// dispatch), leaving Refresh disabled while the root stays
+				// unavailable. The poll's own dispatch baseline fixes this.
+				const pollDispatchGeneration = outputIndexAppliedGeneration;
 				try {
 					const current = await get<OutputIndexStatus>('/output-index');
 					if (cancelled) return;
@@ -469,7 +479,7 @@
 					// baseline is still the applied generation) applies.
 					const gen0Failure = current.status === 'failed' && current.generation === 0;
 					const gen0FailureStale =
-						gen0Failure && outputIndexAppliedGeneration > outputIndexRefreshDispatchGeneration;
+						gen0Failure && outputIndexAppliedGeneration > pollDispatchGeneration;
 					const gen0Applies = gen0Failure && !gen0FailureStale;
 					// Finding #35: a poll whose dispatch epoch changed before
 					// its response landed predates a refresh dispatched after
