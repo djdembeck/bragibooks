@@ -146,8 +146,25 @@ func TestUpgradeRestartRecoveryCompletesPublishedSymlink(t *testing.T) {
 // behind: the rebased link is already installed at new-output while the
 // published link still occupies the destination. Recovery must adopt the
 // installed artifact, retire the published link, and restore the prior media
-// instead of reporting the recovery path as occupied.
+// instead of reporting the recovery path as occupied. Adoption must not
+// depend on the referent still resolving: the source can move while the
+// service is stopped, and the prior media is what recovery restores.
 func TestUpgradeRestartRecoveryResumesInstalledSymlinkRelocation(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		removeSource bool
+	}{
+		{name: "source present"},
+		{name: "source removed during downtime", removeSource: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testResumeInstalledSymlinkRelocation(t, tc.removeSource)
+		})
+	}
+}
+
+func testResumeInstalledSymlinkRelocation(t *testing.T, removeSource bool) {
+	t.Helper()
 	fx := newUpgradeReviewFixture(t, false, false)
 	before, err := os.ReadFile(fx.exact)
 	if err != nil {
@@ -223,11 +240,32 @@ func TestUpgradeRestartRecoveryResumesInstalledSymlinkRelocation(t *testing.T) {
 	if symlinkErr != nil {
 		t.Fatalf("install rebased artifact: %v", symlinkErr)
 	}
+	if removeSource {
+		// The referent moves during downtime: the installed artifact and the
+		// published link both become dangling, but their link text and the
+		// publication identity are unchanged.
+		if err := os.Remove(source); err != nil {
+			t.Fatalf("remove published source: %v", err)
+		}
+	}
 
 	NewProcessingService(fx.h.svc.DB, fx.jobs.proc, 1)
 
 	if got, err := os.ReadFile(fx.exact); err != nil || !bytes.Equal(got, before) {
 		t.Fatalf("prior output after restart = %q, %v; want %q", got, err, before)
+	}
+	info, err := os.Lstat(newOutput)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("relocated link after restart = %v, %v; want a symlink at %s", info, err, newOutput)
+	}
+	if target, err := os.Readlink(newOutput); err != nil || target != rebasedTarget {
+		t.Fatalf("relocated link target after restart = %q, %v; want %q", target, err, rebasedTarget)
+	}
+	if removeSource {
+		if _, err := os.Stat(newOutput); !os.IsNotExist(err) {
+			t.Fatalf("relocated link still resolves after the source was removed (stat error %v)", err)
+		}
+		return
 	}
 	if got, err := os.ReadFile(newOutput); err != nil || string(got) != "new audio" {
 		t.Fatalf("relocated link after restart resolves to %q, %v; want the published source audio", got, err)

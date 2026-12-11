@@ -707,6 +707,14 @@ func verifyInstalledRebasedLink(root *os.Root, name, rebasedTarget string, stage
 // the entry is left at the staging name (reported) instead of being deleted
 // as this job's output.
 func retirePublishedSymlink(root *os.Root, srcName, dstName string, published OutputFileIdentity) error {
+	// Re-validate the source immediately before the rename: the caller's
+	// earlier check can be separated from this move by the recovery-link
+	// work, and a destination replaced in the interval must not be displaced
+	// from its path.
+	current, err := root.Lstat(srcName)
+	if err != nil || current.Mode()&os.ModeSymlink == 0 || !sameOutputIdentity(outputFileIdentity(rootEntryPath(root, srcName), current), published) {
+		return errors.New("published output changed before it could be retired")
+	}
 	staged, err := newRebaseStagingName(root, dstName)
 	if err != nil {
 		return fmt.Errorf("allocate staging name: %w", err)
@@ -716,7 +724,14 @@ func retirePublishedSymlink(root *os.Root, srcName, dstName string, published Ou
 	}
 	moved, err := root.Lstat(staged)
 	if err != nil || moved.Mode()&os.ModeSymlink == 0 || !sameOutputIdentity(outputFileIdentity(rootEntryPath(root, staged), moved), published) {
-		return fmt.Errorf("published output changed while it was moved to recovery; the moved entry is left at %s", staged)
+		// The entry moved out of the published path is not the published
+		// link: put it back with the same no-replace primitive so a
+		// concurrent writer's entry is not displaced from its path. When the
+		// original name was reoccupied, report where the moved entry is.
+		if restoreErr := renameNoReplaceRooted(root, staged, srcName); restoreErr != nil {
+			return fmt.Errorf("published output changed while it was moved to recovery; the moved entry is left at %s (restore failed: %v)", staged, restoreErr)
+		}
+		return errors.New("published output changed while it was moved to recovery; the moved entry was restored to its path")
 	}
 	if err := root.Remove(staged); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("published output moved to %s but could not be removed: %w", staged, err)
@@ -766,9 +781,51 @@ func resumeInterruptedSymlinkRelocation(src, dst, recoveryDir, authorizedRoot st
 	}
 	rebasedTarget, err := rebaseSymlinkTargetForRecovery(src, recoveryDir, authorizedRoot, sourceRoots)
 	if err != nil {
-		return err
+		// The published link's referent can move or disappear while the
+		// service is stopped. The already-installed artifact must still be
+		// adopted in that case — the prior media is what recovery restores —
+		// so fall back to the target text derived from the link itself.
+		fallback, ok := resumeRebasedSymlinkTarget(src, recoveryDir)
+		if !ok {
+			return err
+		}
+		rebasedTarget = fallback
 	}
 	return adoptInstalledSymlink(rootHandle, srcName, dstName, rebasedTarget, published)
+}
+
+// resumeRebasedSymlinkTarget derives the relative target the install wrote
+// from the published link's CURRENT target text, without requiring the
+// referent to still resolve: restart recovery must adopt an already-installed
+// artifact when the source media moved or disappeared while the service was
+// stopped. The link and recovery directories are still resolved, so a
+// retargeted ancestor changes the derived text and refuses; and a foreign
+// entry carrying the identical text resolves from the same recovery directory
+// to the same path, so adopting it is equivalent to adopting the artifact.
+// ok is false when the link text cannot be read or the derived target is not
+// a safe relative name.
+func resumeRebasedSymlinkTarget(linkPath, recoveryDir string) (string, bool) {
+	target, err := os.Readlink(linkPath)
+	if err != nil {
+		return "", false
+	}
+	resolvedRecoveryDir, err := filepath.EvalSymlinks(filepath.Clean(recoveryDir))
+	if err != nil {
+		return "", false
+	}
+	resolvedTarget := filepath.Clean(target)
+	if !filepath.IsAbs(target) {
+		parent, err := filepath.EvalSymlinks(filepath.Dir(filepath.Clean(linkPath)))
+		if err != nil {
+			return "", false
+		}
+		resolvedTarget = filepath.Join(parent, target)
+	}
+	rebased, err := filepath.Rel(resolvedRecoveryDir, resolvedTarget)
+	if err != nil || rebased == "" || rebased == "." || filepath.IsAbs(rebased) {
+		return "", false
+	}
+	return rebased, true
 }
 
 // preserveProducedOutput moves a produced output file to its durable
