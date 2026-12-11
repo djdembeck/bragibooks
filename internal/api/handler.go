@@ -130,6 +130,12 @@ type Services struct {
 	// source mount stall every other book's probes. Entries are never
 	// removed (the same idiom as ProcessingService.bookCoversMu).
 	probeBookMu sync.Map // bookID (int64) -> *sync.Mutex
+	// probeAbandonedGen records the newest generation that ENDED without
+	// running its probe (UpdateBook's failure paths). A waiter that
+	// followed that generation must not treat the closed channel as a
+	// completed probe: no snapshot exists for it. Cleared by the next
+	// registration and by a normal completion. Guarded by probeMu.
+	probeAbandonedGen map[int64]uint64
 
 	// probeSem bounds concurrent source probes service-wide: the probes
 	// run outside the intake lock, so without the shared channel every

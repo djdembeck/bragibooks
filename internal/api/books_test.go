@@ -1780,11 +1780,11 @@ func TestCreateBooksSupersededProbeCannotRestoreMetadata(t *testing.T) {
 }
 
 // TestCreateBooksRegistrationOrderedAgainstSourcePut pins the intake
-// insert→register window: a source-path PUT that runs while intake holds
-// intakeMu cannot install its generation before the intake registration.
-// Without that ordering the PUT probes and publishes, the delayed intake
-// registration then takes ownership of the original path, and both writes
-// are rejected — leaving the rewritten row with no source metadata.
+// insert→register window: the row is visible before intake registers, so a
+// source-path PUT can install its generation in that gap. Intake's late
+// registration is NON-DISPLACING: it must skip its own probe instead of
+// taking ownership from the live PUT generation, which would make both
+// writes fail and leave the rewritten row without metadata.
 func TestCreateBooksRegistrationOrderedAgainstSourcePut(t *testing.T) {
 	srcDir := t.TempDir()
 	srcA := filepath.Join(srcDir, "a.m4b")
@@ -1803,9 +1803,31 @@ func TestCreateBooksRegistrationOrderedAgainstSourcePut(t *testing.T) {
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
+	var releasePauseOnce sync.Once
+	releasePause := func() { releasePauseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releasePause)
 	h.svc.IntakeRegisterPause = func() {
 		close(entered)
 		<-release
+	}
+
+	// The PUT's probe is held so intake's registration runs while the
+	// PUT's generation is LIVE. A displacing intake registration would
+	// close that generation and reject the PUT's snapshot.
+	putProbeHeld := make(chan struct{})
+	releasePutProbe := make(chan struct{})
+	var releasePutOnce sync.Once
+	releasePut := func() { releasePutOnce.Do(func() { close(releasePutProbe) }) }
+	t.Cleanup(releasePut)
+	var heldOnce sync.Once
+	h.svc.ProbeHold = func(bookID int64) <-chan struct{} {
+		ch := make(chan struct{})
+		heldOnce.Do(func() { close(putProbeHeld) })
+		go func() {
+			<-releasePutProbe
+			close(ch)
+		}()
+		return ch
 	}
 
 	createDone := postBookGoroutine(t, h, srcA)
@@ -1824,24 +1846,39 @@ func TestCreateBooksRegistrationOrderedAgainstSourcePut(t *testing.T) {
 		putDone <- w
 	}()
 	select {
+	case <-putProbeHeld:
+	case <-time.After(postBookGoroutineTimeout):
+		t.Fatal("the PUT did not reach its probe hold")
+	}
+
+	// Release the intake pause while the PUT's generation is live: intake
+	// must skip its own probe and then wait on the PUT's.
+	releasePause()
+	select {
 	case <-putDone:
-		t.Fatal("source-path PUT completed before intake registered its probe generation")
+		t.Fatal("source-path PUT returned while its probe was held")
 	case <-time.After(150 * time.Millisecond):
 	}
 
-	close(release)
+	releasePut()
 	select {
-	case <-createDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("intake did not complete after its registration pause was released")
+	case book, ok := <-createDone:
+		if !ok {
+			t.Fatal("intake failed")
+		}
+		if book.ID != 1 {
+			t.Fatalf("intake returned book %d; want 1", book.ID)
+		}
+	case <-time.After(postBookGoroutineTimeout):
+		t.Fatal("intake did not complete after the PUT's probe was released")
 	}
 	select {
 	case w := <-putDone:
 		if w.Code != http.StatusOK {
 			t.Fatalf("update status = %d; want 200 — body: %s", w.Code, w.Body.String())
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("source-path PUT did not complete")
+	case <-time.After(postBookGoroutineTimeout):
+		t.Fatal("source-path PUT did not complete after its probe was released")
 	}
 
 	var srcPath string
@@ -1857,6 +1894,145 @@ func TestCreateBooksRegistrationOrderedAgainstSourcePut(t *testing.T) {
 	}
 	if metadata != 1 {
 		t.Errorf("source metadata rows = %d; want 1 (the PUT's source revision stays authoritative)", metadata)
+	}
+}
+
+// TestCreateBooksReportsAbandonedProbe pins the terminal-outcome split: a
+// source-path PUT that fails AFTER invalidating the snapshot ends its
+// registration without probing. A concurrent re-add waiting on that
+// registration must not report 201 (no snapshot exists); it gets an
+// explicit retryable conflict.
+func TestCreateBooksReportsAbandonedProbe(t *testing.T) {
+	srcDir := t.TempDir()
+	src := filepath.Join(srcDir, "book.m4b")
+	if err := os.WriteFile(src, []byte("not really audio"), 0o644); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	db := newTestDB(t)
+	h := &Handler{svc: &Services{
+		DB:            db,
+		FFprobe:       "ffprobe-missing",
+		ProcessingSvc: NewProcessingService(db, &audio.Processor{}, 1),
+	}}
+	// The rewrite's snapshot capture fails: its table is gone.
+	if _, err := db.Exec("DROP TABLE book_snapshots"); err != nil {
+		t.Fatalf("drop snapshot table: %v", err)
+	}
+
+	intakeHeld := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseIntake := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseIntake)
+	h.svc.ProbeHold = func(bookID int64) <-chan struct{} {
+		ch := make(chan struct{})
+		close(intakeHeld)
+		go func() {
+			<-release
+			close(ch)
+		}()
+		return ch
+	}
+
+	postDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		reqBody, _ := json.Marshal(CreateBooksRequest{Books: []CreateBookEntry{{SrcPath: src}}})
+		req := httptest.NewRequest("POST", "/api/books", bytes.NewReader(reqBody))
+		w := httptest.NewRecorder()
+		h.CreateBooks(w, req)
+		postDone <- w
+	}()
+	select {
+	case <-intakeHeld:
+	case <-time.After(postBookGoroutineTimeout):
+		t.Fatal("intake probe did not reach its hold")
+	}
+
+	// The PUT invalidates the snapshot and registers a replacement, then
+	// fails its snapshot capture — its probe never runs.
+	putDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		reqBody, _ := json.Marshal(UpdateBookRequest{SrcPath: &src})
+		ctx := chi.NewRouteContext()
+		ctx.URLParams.Keys = append(ctx.URLParams.Keys, "id")
+		ctx.URLParams.Values = append(ctx.URLParams.Values, "1")
+		req := httptest.NewRequest("PUT", "/api/books/1", bytes.NewReader(reqBody))
+		req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, ctx))
+		w := httptest.NewRecorder()
+		h.UpdateBook(w, req)
+		putDone <- w
+	}()
+	select {
+	case w := <-putDone:
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("update status = %d; want 500 — body: %s", w.Code, w.Body.String())
+		}
+	case <-time.After(postBookGoroutineTimeout):
+		t.Fatal("update did not complete")
+	}
+
+	releaseIntake()
+	select {
+	case w := <-postDone:
+		if w.Code != http.StatusConflict {
+			t.Fatalf("intake status = %d; want 409 for an abandoned probe — body: %s", w.Code, w.Body.String())
+		}
+	case <-time.After(postBookGoroutineTimeout):
+		t.Fatal("intake did not complete after the abandoned probe was released")
+	}
+}
+
+// TestUpdateBookSourceRewriteClearsStaleSourceCover pins the cover
+// invalidation on a source rewrite: the previous file's /covers/<id>.jpg
+// must not keep serving when the new source has no art, while an override
+// or explicitly supplied cover URL is preserved.
+func TestUpdateBookSourceRewriteClearsStaleSourceCover(t *testing.T) {
+	db := newTestDB(t)
+	h := &Handler{svc: &Services{
+		DB:            db,
+		CoversDir:     t.TempDir(),
+		ProcessingSvc: NewProcessingService(db, &audio.Processor{}, 1),
+	}}
+	seed := func(id int64, src, cover string) {
+		t.Helper()
+		if _, err := db.Exec(
+			`INSERT INTO books (id, title, src_path, status, cover_image_url) VALUES (?, 'B', ?, 'pending', ?)`,
+			id, src, cover,
+		); err != nil {
+			t.Fatalf("seed book %d: %v", id, err)
+		}
+	}
+	coverOf := func(id int64) string {
+		t.Helper()
+		var cover string
+		if err := db.QueryRow("SELECT COALESCE(cover_image_url, '') FROM books WHERE id = ?", id).Scan(&cover); err != nil {
+			t.Fatalf("read cover %d: %v", id, err)
+		}
+		return cover
+	}
+
+	newPath := "/new/b.m4b"
+	explicit := "https://example.test/cover.jpg"
+
+	// A source-derived cover is cleared.
+	seed(1, "/old/a.m4b", "/covers/1.jpg")
+	putBook(t, h, 1, UpdateBookRequest{SrcPath: &newPath})
+	if got := coverOf(1); got != "" {
+		t.Errorf("cover after source rewrite = %q; want empty (stale source art)", got)
+	}
+
+	// A non-source-derived cover is preserved.
+	seed(2, "/old/a.m4b", "/covers/ovr-2-art.jpg")
+	putBook(t, h, 2, UpdateBookRequest{SrcPath: &newPath})
+	if got := coverOf(2); got != "/covers/ovr-2-art.jpg" {
+		t.Errorf("override cover after source rewrite = %q; want it preserved", got)
+	}
+
+	// An explicitly supplied cover wins.
+	seed(3, "/old/a.m4b", "/covers/3.jpg")
+	putBook(t, h, 3, UpdateBookRequest{SrcPath: &newPath, CoverImageURL: &explicit})
+	if got := coverOf(3); got != explicit {
+		t.Errorf("explicit cover after source rewrite = %q; want %q", got, explicit)
 	}
 }
 
@@ -2880,6 +3056,36 @@ func TestProbeWaiterGenerationOwnership(t *testing.T) {
 	if _, ok := s.currentProbeWaiter(7); ok {
 		t.Fatal("owning probe's completion left the registration in place")
 	}
+}
+
+// TestProbeRegistryConcurrentAccess overlaps the registry's operations;
+// the race detector is the assertion. Every writer (registration,
+// completion, abandon) and every reader (waiter snapshot, current lookup,
+// abandoned check) touches the service-wide map.
+func TestProbeRegistryConcurrentAccess(t *testing.T) {
+	s := &Services{}
+	var wg sync.WaitGroup
+	for i := range 16 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			id := int64(i % 4)
+			switch i % 4 {
+			case 0:
+				gen := s.registerProbeWaiter(id)
+				s.waitProbeDone(id, gen)
+			case 1:
+				s.tryRegisterProbeWaiter(id)
+			case 2:
+				s.probeWaitersFor([]int64{id})
+				s.currentProbeWaiter(id)
+			default:
+				s.failProbeWaiter(id, 1)
+				s.probeAbandoned(id)
+			}
+		}(i)
+	}
+	wg.Wait()
 }
 
 // TestPersistSourceMetadataOutcomes pins the three-way publish decision:
