@@ -1133,7 +1133,13 @@
 						!candidate.details.book &&
 						candidate.selectedBookId == null &&
 						!candidate.error &&
-						!candidate.releaseError
+						!candidate.releaseError &&
+						// A settled no-match row (a cached entry with its
+						// attempt trail) is not a genuine fresh row: the
+						// lookup already ran and concluded, so a revisit
+						// must not re-spend catalog quota on it. The
+						// operator forces a re-run via Retry.
+						candidate.attempts == null
 					) {
 						enqueueLookup(candidate);
 					}
@@ -1913,12 +1919,23 @@
 		editionDetails[releaseId] = { release: null, loading: true, error: null };
 		const request = fetchRelease(releaseId, force).then(
 			(release) => {
-				editionDetails[releaseId] = { release, loading: false, error: null };
+				// Only the CURRENT request for this id may write the memo
+				// and edition state: a forced re-fetch deletes the old
+				// entry, so a late success from the older request must not
+				// overwrite the newer one's state.
+				if (releaseRequests.get(releaseId) === request) {
+					editionDetails[releaseId] = { release, loading: false, error: null };
+				}
 				return release;
 			},
 			(e) => {
-				releaseRequests.delete(releaseId);
-				editionDetails[releaseId] = { release: null, loading: false, error: toCleanedError(e) };
+				// Mirror getBookDetail's identity guard: an older in-flight
+				// failure must not delete the newer forced request or
+				// overwrite its edition state.
+				if (releaseRequests.get(releaseId) === request) {
+					releaseRequests.delete(releaseId);
+					editionDetails[releaseId] = { release: null, loading: false, error: toCleanedError(e) };
+				}
 				throw e;
 			}
 		);
@@ -2477,7 +2494,9 @@
 	function pickSearchResult(book: AudiobookDBBook, releaseId: string | null) {
 		const candidate = active;
 		if (!candidate || saving || removingMany) return;
-		void selectResult(candidate, book.id, true, true, releaseId).then(async () => {
+		// A focused pick is a forced re-lookup: force so the fetches bypass
+		// the page memos and send refresh=1 (the server cache re-fetches).
+		void selectResult(candidate, book.id, true, true, releaseId, true).then(async () => {
 			await tick();
 			focusEditionPicker(candidate, book.id);
 		});
@@ -3555,6 +3574,12 @@
 		if (!bookId || candidate.details.book?.id !== bookId) return;
 		const releaseId = candidate.selectedReleaseId;
 		const seq = candidate.seq;
+		// Capture the catalog-source generation BEFORE the fetch: the patch
+		// must fence to the generation the request was BUILT under. A
+		// response that lands after a source change carries the OLD
+		// generation, so patchEvidence refuses it instead of overwriting a
+		// newer entry with stale evidence.
+		const gen = captureGeneration();
 		const params = new URLSearchParams({ book_id: bookId });
 		if (releaseId) params.set('release_id', releaseId);
 		// A forced re-fetch (a pick, an edition change) re-fetches the
@@ -3580,7 +3605,7 @@
 			// is a plain get (not getCatalog), so it is not aborted by the
 			// catalogController and can land after endMount; the
 			// seq+selection+generation fence makes the patch safe.
-			patchEvidence(candidate.bookId, seq, bookId, releaseId, report, captureGeneration());
+			patchEvidence(candidate.bookId, seq, bookId, releaseId, report, gen);
 		} catch {
 			// Keep the source-only list report.
 		}
@@ -3920,7 +3945,9 @@
 
 	function pickResult(candidate: MatchCandidate, book: AudiobookDBBook, releaseId: string | null) {
 		const triggerId = `match-picker-trigger-${candidate.bookId}`;
-		void selectResult(candidate, book.id, true, true, releaseId).then(async () => {
+		// A focused pick is a forced re-lookup: force so the fetches bypass
+		// the page memos and send refresh=1 (the server cache re-fetches).
+		void selectResult(candidate, book.id, true, true, releaseId, true).then(async () => {
 			await tick();
 			if (focusEditionPicker(candidate, book.id)) return;
 			const trigger = document.getElementById(triggerId);

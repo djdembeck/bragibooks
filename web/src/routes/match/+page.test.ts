@@ -4786,14 +4786,21 @@ describe('match catalog search', () => {
 		input.closest('details')!.dispatchEvent(new Event('toggle'));
 		flushSync();
 		await vi.waitFor(() => expect(hungerHit()?.textContent).toContain('Closest edition: Tatiana Maslany'));
-		// The book-level re-pick (the row's Select action): the fast path
-		// serves the scorer's edition; no detail fetch runs.
+		// The book-level re-pick (the row's Select action): a forced
+		// re-lookup. The pick re-fetches the canonical detail (with
+		// refresh=1) and the scorer's edition applies; the row must not stay
+		// on the null edition.
 		const detailCallsBefore = getMock.mock.calls.filter(([path]) =>
 			(path as string).startsWith('/search/books/hunger-games')
 		).length;
 		hungerHit()!.click();
 		await vi.waitFor(() => expect(component.getCandidates()[0].selectedReleaseId).toBe('maslany'));
-		expect(getMock.mock.calls.filter(([path]) => (path as string).startsWith('/search/books/hunger-games'))).toHaveLength(detailCallsBefore);
+		const detailCallsAfter = getMock.mock.calls.filter(([path]) =>
+			(path as string).startsWith('/search/books/hunger-games')
+		);
+		expect(detailCallsAfter.length).toBeGreaterThan(detailCallsBefore);
+		// The forced re-fetch carries refresh=1.
+		expect(detailCallsAfter[detailCallsAfter.length - 1][0]).toContain('refresh=1');
 	});
 
 	it('reconfirms the operator’s chosen edition on an unscored hit instead of opening the edition list', async () => {
