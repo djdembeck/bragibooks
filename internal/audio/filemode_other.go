@@ -29,6 +29,13 @@ func fileIdentityAt(dir *os.File, name string) (fileID, bool) {
 	return fileID{}, false
 }
 
+// fileIdentityAtWithStat returns the entry's stat WITH the identity that stat
+// describes (finding #10). Platforms without rooted file identity support
+// report no identity and no stat.
+func fileIdentityAtWithStat(dir *os.File, name string) (fileID, os.FileInfo, bool) {
+	return fileID{}, nil, false
+}
+
 func targetIdentityAt(dir *os.File, name string) (fileID, bool) {
 	return fileID{}, false
 }

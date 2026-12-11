@@ -343,6 +343,26 @@ const completionQueryMaxArgs = 999
 // SQLite twice (F-25).
 var sourcePathFlagStatuses = []string{"done", "pending", "matched", "processing"}
 
+// sourcePathFlagChunkSize returns the number of PATH args one chunked
+// source-path lookup carries. Each chunk's path args PLUS the fixed status
+// binds (one per sourcePathFlagStatuses entry) that querySourcePathFlags
+// prepends must stay at or below SQLite's host-parameter limit
+// (completionQueryMaxArgs): a full chunk of completionQueryMaxArgs path args
+// plus the status binds would exceed the limit (finding #8). The chunk size
+// leaves room for the status binds. This is the SINGLE source of the chunk
+// size: production (sourcePathFlags) and the boundary test
+// (TestSourcePathFlagsBindArgumentBoundary) share it, so the test asserts the
+// PRODUCTION value — a revert to 999 path args per chunk changes this function
+// and the test fails, even though the test database (modernc sqlite) accepts
+// larger queries.
+func sourcePathFlagChunkSize() int {
+	size := completionQueryMaxArgs - len(sourcePathFlagStatuses)
+	if size < 1 {
+		size = 1
+	}
+	return size
+}
+
 // sourcePathFlagRows carries the two flags of one shared scoped lookup.
 type sourcePathFlagRows struct {
 	done  map[string]bool
@@ -425,10 +445,7 @@ func (h *Handler) sourcePathFlags(paths []string) (sourcePathFlagRows, bool) {
 	// the chunk size leaves room for them: a full chunk of
 	// completionQueryMaxArgs path args plus the 4 status binds would total
 	// 1003 and exceed SQLite's 999 host-parameter limit (finding #8).
-	pathChunk := completionQueryMaxArgs - len(sourcePathFlagStatuses)
-	if pathChunk < 1 {
-		pathChunk = 1
-	}
+	pathChunk := sourcePathFlagChunkSize()
 	for start := 0; start < len(args); start += pathChunk {
 		end := start + pathChunk
 		if end > len(args) {

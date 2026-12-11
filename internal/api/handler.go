@@ -117,6 +117,18 @@ type Services struct {
 	// entry still belongs to it (finding F-13).
 	probeWaiters map[int64]probeWaiterEntry
 
+	// probeRan records which book ids have a probe that COMPLETED for their
+	// CURRENT registration (finding #6). The CreateBooks response boundary
+	// consults it WITHOUT clearing it: a returned book whose row is absent
+	// is an explicit error ONLY when its probe never ran or never completed
+	// (the save path failed before running it, or the probe is still
+	// running); a probe that completed and produced no row for a legitimate
+	// reason (src_path moved, insert failed) keeps the 201. NOT a failure
+	// bit: it is never consumed or cleared by a waiter, so no
+	// double-consumption, missed-check, or clear-race exists, and a fresh
+	// registration clears it. Guarded by probeMu.
+	probeRan map[int64]bool
+
 	// probeSem bounds concurrent source probes service-wide: the probes
 	// run outside the intake lock, so without the shared channel every
 	// concurrent import with distinct paths could start an ffmpeg/ffprobe
@@ -236,6 +248,21 @@ var enginePreviewDeadline = 30 * time.Second
 type probeWaiterEntry struct {
 	gen uint64
 	ch  chan struct{}
+	// closed reports that ch has ALREADY been closed (finding #19): a
+	// terminal registration closes its channel in failProbeWaiter, and a
+	// completed registration closes it in waitProbeDone. A later
+	// registerProbeWaiter for the same book must NOT close the channel
+	// again (closing a closed channel panics), and tryRegisterProbeWaiter
+	// must treat a closed entry as replaceable (a terminal registration is
+	// removed from the registry, so a replacement probe must be able to
+	// register). Plain bool: written only under probeMu.
+	//
+	// There is NO "failed" field here: the registry carries no failure
+	// state at all. Whether a wake means "metadata ready" is decided at
+	// the RESPONSE BOUNDARY — CreateBooks verifies each returned book's
+	// book_source_metadata row before answering 201, and a book whose
+	// probe never ran has no row and gets an explicit error instead.
+	closed bool
 }
 
 // NewHandler creates a new Handler with the given services.

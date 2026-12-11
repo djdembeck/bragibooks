@@ -324,8 +324,10 @@ func fileIdentityFromRoot(root *os.Root, rootPath, relative string, parentInfo o
 	// descriptor's own stat is the evidence, so both describe the same file
 	// object (finding 4849278887). When the open cannot complete (on Unix a
 	// published symlink, where O_NOFOLLOW refuses the link itself), the
-	// identity falls back to the anchored fstatat and the evidence stays
-	// UNSET — never a second observation of a possibly different entry.
+	// identity falls back to the anchored fstatat and the no-follow stat is
+	// returned WITH the identity through fileIdentityAtWithStat — the
+	// identity and the evidence describe the SAME entry, never a second
+	// observation of a possibly different one (finding #10).
 	if f, openErr := openReadFileAt(dir, name); openErr == nil {
 		id, idOK := fileIdentityOfHandle(f)
 		info, statErr := f.Stat()
@@ -337,11 +339,20 @@ func fileIdentityFromRoot(root *os.Root, rootPath, relative string, parentInfo o
 			return id, nil, true, nil
 		}
 	}
-	id, ok := fileIdentityAt(dir, name)
+	// The open above could not complete (on Unix a published symlink, where
+	// O_NOFOLLOW refuses the link itself): fall back to the anchored
+	// fstatat and return the no-follow stat WITH the identity it names
+	// (finding #10). The identity and the stat come from ONE observation, so
+	// they describe the same entry: a concurrent writer that substitutes one
+	// entry for another cannot make the identity describe one entry while the
+	// recorded evidence describes a different one. Returning nil here would
+	// leave the caller recording a DETACHED stat (a separate pathname Lstat)
+	// against this identity — the substitution window finding #10 describes.
+	id, info, ok := fileIdentityAtWithStat(dir, name)
 	if !ok {
 		return id, nil, false, nil
 	}
-	return id, nil, ok, nil
+	return id, info, true, nil
 }
 
 func newFileModeTempName(root *os.Root, suffix string) (string, error) {

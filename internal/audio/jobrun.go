@@ -901,11 +901,13 @@ func (p *Processor) finishJobRun(result *JobRunResult, doc machineResult, opts J
 		// (OBJ_DONT_REPARSE) and returns the LINK's stat, so binding to
 		// actualInfo keeps the evidence consistent with actualID (both
 		// describe the LINK). On Unix symlink mode the anchored open
-		// (O_NOFOLLOW) refuses the link and actualInfo stays nil, so
-		// regularInfo remains the LINK's Lstat — also consistent with
-		// actualID (fstatat no-follow, the LINK's identity). Either way the
-		// evidence's size/mtime and its FileID describe the SAME entry
-		// (finding #3).
+		// (O_NOFOLLOW) refuses the link, so fileIdentityFromRoot falls back
+		// to the anchored fstatat and returns the no-follow stat WITH the
+		// identity it names (finding #10) — the evidence's size/mtime and its
+		// FileID describe the SAME entry from ONE observation, so a
+		// concurrent writer that substitutes one entry for another cannot
+		// record the replacement's mtime against the restored link's identity
+		// (which would make rollback reject an unchanged published link).
 		regularInfo = actualInfo
 	}
 	if symlinkMode {

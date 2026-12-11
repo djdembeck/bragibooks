@@ -319,6 +319,36 @@ func fileIdentityAt(dir *os.File, name string) (fileID, bool) {
 	return fileIDFromAudioHandle(f)
 }
 
+// fileIdentityAtWithStat returns the entry's stat WITH the identity that stat
+// describes (finding #10). On Windows the anchored open (OBJ_DONT_REPARSE)
+// returns the entry's own stat through the opened handle, so the stat and the
+// identity describe the same entry. The caller records the stat as the
+// publication evidence bound to this identity.
+func fileIdentityAtWithStat(dir *os.File, name string) (fileID, os.FileInfo, bool) {
+	f, err := openFileAt(dir, name, windows.FILE_READ_ATTRIBUTES)
+	if err != nil {
+		return fileID{}, nil, false
+	}
+	defer f.Close()
+	id, ok := fileIDFromAudioHandle(f)
+	if !ok {
+		return fileID{}, nil, false
+	}
+	info, statErr := f.Stat()
+	if statErr != nil {
+		// Finding #37: the identity and the stat must come from ONE
+		// observation. When the paired stat fails, fail the lookup instead
+		// of returning an identity with NO stat: the caller
+		// (fileIdentityFromRoot) would return nil info as a success and
+		// finishJobRun would retain the earlier detached regularInfo for
+		// the published evidence — a replacement observed by that earlier
+		// stat could then be recorded alongside a DIFFERENT handle identity,
+		// defeating the same-observation guarantee.
+		return fileID{}, nil, false
+	}
+	return id, info, true
+}
+
 func targetIdentityAt(dir *os.File, name string) (fileID, bool) {
 	f, err := openTargetAt(dir, name)
 	if err != nil {

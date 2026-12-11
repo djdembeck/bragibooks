@@ -1569,12 +1569,15 @@ func TestCreateBooksProbeSemaphoreShared(t *testing.T) {
 	}
 }
 
-// TestCreateBooksReAddWaitsForProbe pins the F12 remedy: a re-add that
-// reuses a book whose source pass is still in flight does not return 201
-// until that pass completes — the client (Match) reads the book's source
-// ASIN and authors once, so the 201 must not beat the metadata write.
-// The first request's probe is held; the second request (same path) must
-// be blocked on the in-flight probe and finish only after the release.
+// TestCreateBooksReAddWaitsForProbe pins the approved intake contract for a
+// re-add whose source probe is still in flight: the re-add must NOT return
+// 201 while the first request's probe is held (the client reads the book's
+// source ASIN and authors once, so the 201 must not beat the metadata
+// write), and once the probe completes and persists its row the re-add
+// returns 201 with the row present (finding #6: the 201 is gated on a real
+// book_source_metadata row, not on a shared failure bit). The first
+// request's probe is held; the second request (same path) must stay
+// blocked on the in-flight probe and finish only after the release.
 func TestCreateBooksReAddWaitsForProbe(t *testing.T) {
 	srcDir := t.TempDir()
 	src := filepath.Join(srcDir, "a.m4b")
@@ -1603,6 +1606,7 @@ func TestCreateBooksReAddWaitsForProbe(t *testing.T) {
 	}
 
 	firstResults := make(chan CreateBooksResponse, 1)
+	firstCodes := make(chan int, 1)
 	go func() {
 		reqBody, _ := json.Marshal(CreateBooksRequest{Books: []CreateBookEntry{{SrcPath: src}}})
 		req := httptest.NewRequest("POST", "/api/books", bytes.NewReader(reqBody))
@@ -1610,6 +1614,7 @@ func TestCreateBooksReAddWaitsForProbe(t *testing.T) {
 		h.CreateBooks(w, req)
 		var resp CreateBooksResponse
 		_ = json.NewDecoder(w.Body).Decode(&resp)
+		firstCodes <- w.Code
 		firstResults <- resp
 	}()
 	<-probeEntered
@@ -1618,6 +1623,7 @@ func TestCreateBooksReAddWaitsForProbe(t *testing.T) {
 	// probe is held: the row is reused, but its in-flight source pass
 	// gates the response.
 	secondResults := make(chan CreateBooksResponse, 1)
+	secondCodes := make(chan int, 1)
 	go func() {
 		reqBody, _ := json.Marshal(CreateBooksRequest{Books: []CreateBookEntry{{SrcPath: src}}})
 		req := httptest.NewRequest("POST", "/api/books", bytes.NewReader(reqBody))
@@ -1625,6 +1631,7 @@ func TestCreateBooksReAddWaitsForProbe(t *testing.T) {
 		h.CreateBooks(w, req)
 		var resp CreateBooksResponse
 		_ = json.NewDecoder(w.Body).Decode(&resp)
+		secondCodes <- w.Code
 		secondResults <- resp
 	}()
 	select {
@@ -1640,6 +1647,22 @@ func TestCreateBooksReAddWaitsForProbe(t *testing.T) {
 	}
 	if first.Books[0].ID != second.Books[0].ID {
 		t.Fatalf("re-add returned book %d; want the same book %d", second.Books[0].ID, first.Books[0].ID)
+	}
+	// The approved contract: after the probe completes and persists its
+	// row, BOTH the first request and the re-add return 201 — the response
+	// boundary verified the row exists.
+	if code := <-firstCodes; code != http.StatusCreated {
+		t.Fatalf("first request status = %d; want 201 (the probe completed and persisted its row)", code)
+	}
+	if code := <-secondCodes; code != http.StatusCreated {
+		t.Fatalf("re-add status = %d; want 201 (the probe completed and persisted its row)", code)
+	}
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM book_source_metadata WHERE book_id = ?", first.Books[0].ID).Scan(&count); err != nil {
+		t.Fatalf("count source metadata: %v", err)
+	}
+	if count == 0 {
+		t.Fatalf("book_source_metadata rows = 0; want the probe's row (the 201 must be backed by a real row)")
 	}
 }
 
@@ -1826,7 +1849,10 @@ func TestCreateBooksLookupFailureDrainsCommitted(t *testing.T) {
 // probe reads the source path, then an UpdateBook rewrite moves the row's
 // src_path BEFORE the publish — the cover and metadata belong to the OLD
 // path and are discarded (no cover URL, no metadata row), while an
-// unchanged row publishes both.
+// unchanged row publishes both. The probe RAN to completion (it only
+// produced no row because the rewrite legitimately moved the row to
+// another source), so the response boundary keeps the 201 — a dropped row
+// from a completed probe is not a readiness-claim violation.
 func TestCreateBooksProbeResultsDiscardedOnRewrite(t *testing.T) {
 	srcDir := t.TempDir()
 	src := filepath.Join(srcDir, "book.m4b")
@@ -1858,7 +1884,24 @@ func TestCreateBooksProbeResultsDiscardedOnRewrite(t *testing.T) {
 		return ch
 	}
 
-	book := postBook(t, h, src)
+	reqBody, err := json.Marshal(CreateBooksRequest{Books: []CreateBookEntry{{SrcPath: src}}})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	req := httptest.NewRequest("POST", "/api/books", bytes.NewReader(reqBody))
+	w := httptest.NewRecorder()
+	h.CreateBooks(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create status = %d; want 201 (the probe RAN and completed; the rewrite only dropped its row) — body: %s", w.Code, w.Body.String())
+	}
+	var resp CreateBooksResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(resp.Books) != 1 {
+		t.Fatalf("created %d books; want 1", len(resp.Books))
+	}
+	book := resp.Books[0]
 	<-rewriteDone
 	// The moved row published NOTHING: no cover URL, and no metadata row
 	// (the persist guard rejected the old-path snapshot).
@@ -1882,7 +1925,11 @@ func TestCreateBooksProbeResultsDiscardedOnRewrite(t *testing.T) {
 // rewrite landing AFTER the pre-check but BEFORE the INSERT must still
 // leave the snapshot unpersisted. The pre-fix shape checked the path in
 // one statement and INSERTed in the next; the rewrite between them
-// published the old-path snapshot under the moved book's ID.
+// published the old-path snapshot under the moved book's ID. The probe
+// RAN to completion (it only produced no row because the rewrite
+// legitimately moved the row to another source), so the response boundary
+// keeps the 201 — a dropped row from a completed probe is not a
+// readiness-claim violation.
 func TestCreateBooksProbeResultsDiscardedWhenRewrittenAfterPrecheck(t *testing.T) {
 	srcDir := t.TempDir()
 	src := filepath.Join(srcDir, "book.m4b")
@@ -1920,7 +1967,24 @@ func TestCreateBooksProbeResultsDiscardedWhenRewrittenAfterPrecheck(t *testing.T
 		time.Sleep(100 * time.Millisecond)
 		close(releaseCover)
 	}()
-	book := postBook(t, h, src)
+	reqBody, err := json.Marshal(CreateBooksRequest{Books: []CreateBookEntry{{SrcPath: src}}})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	req := httptest.NewRequest("POST", "/api/books", bytes.NewReader(reqBody))
+	w := httptest.NewRecorder()
+	h.CreateBooks(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create status = %d; want 201 (the probe RAN and completed; the rewrite only dropped its row) — body: %s", w.Code, w.Body.String())
+	}
+	var resp CreateBooksResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(resp.Books) != 1 {
+		t.Fatalf("created %d books; want 1", len(resp.Books))
+	}
+	book := resp.Books[0]
 	if book.CoverImageURL != "" {
 		t.Errorf("cover_image_url = %q; want empty (the probe read the OLD path)", book.CoverImageURL)
 	}

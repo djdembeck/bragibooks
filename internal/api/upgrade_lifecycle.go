@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	cryptorand "crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -531,20 +533,217 @@ func restoreUpgradeBackups(backups []*mediaRecoveryBackup) []string {
 	return failures
 }
 
+// rebaseSymlinkTargetForRecovery recomputes a relocated symlink's RELATIVE
+// target so it still resolves from the recovery directory (finding #9).
+// applyFileMode creates the published link's target RELATIVE to the output
+// directory (filepath.Rel(outputParentPath, canonicalSource), e.g.
+// "../../source/source.m4a"). Renaming the link into a recovery subdirectory
+// keeps the target string unchanged, so the target then resolves from the
+// recovery directory instead of the original output directory — the link can
+// point outside the tree or at a nonexistent path. This helper recomputes the
+// relative target from the recovery directory's REAL location to the original
+// target's RESOLVED location, so the relocated link stays readable.
+//
+// linkPath is the link's absolute path at its ORIGINAL location (before the
+// move); recoveryDir is the recovery directory's absolute path (the link's
+// new parent); root is the configured output root that authorizes the recovery
+// location (the same root preserveProducedOutput opened); sourceRoots are the
+// job's authorized source roots (the roots applyFileMode validated the
+// symlink's source against when it published the link — see below). Returns
+// the recomputed relative target, or an error when the link's target cannot
+// be resolved or the rebased target would escape the authorized tree. The
+// caller moves the link afterward.
+func rebaseSymlinkTargetForRecovery(linkPath, recoveryDir, root string, sourceRoots []string) (string, error) {
+	if linkPath == "" || recoveryDir == "" {
+		return "", errors.New("cannot rebase a symlink target without the link path and recovery directory")
+	}
+	target, err := os.Readlink(linkPath)
+	if err != nil {
+		return "", fmt.Errorf("read produced output %s symlink target: %w", linkPath, err)
+	}
+	// Resolve the original target so the rebase is computed from the location
+	// the target was written for. An ABSOLUTE target resolves directly
+	// (filepath.Join(originalParent, "/c/d") would append it beneath the
+	// parent — "a/b/c/d" — resolving the WRONG file, finding #20). A RELATIVE
+	// target resolves against the link's ORIGINAL parent.
+	var resolvedTarget string
+	if filepath.IsAbs(target) {
+		resolvedTarget, err = filepath.EvalSymlinks(target)
+	} else {
+		originalParent := filepath.Dir(filepath.Clean(linkPath))
+		resolvedTarget, err = filepath.EvalSymlinks(filepath.Join(originalParent, target))
+	}
+	if err != nil {
+		return "", fmt.Errorf("resolve produced output %s target %q: %w", linkPath, target, err)
+	}
+	// The recovery directory's REAL location: rebase from the directory the
+	// link will actually be read from, so a recovery directory reached through
+	// a symlinked ancestor still resolves correctly.
+	resolvedRecoveryDir, err := filepath.EvalSymlinks(filepath.Clean(recoveryDir))
+	if err != nil {
+		return "", fmt.Errorf("resolve recovery directory %s: %w", recoveryDir, err)
+	}
+	rebased, err := filepath.Rel(resolvedRecoveryDir, resolvedTarget)
+	if err != nil {
+		return "", fmt.Errorf("compute relative target for recovery directory %s: %w", recoveryDir, err)
+	}
+	// The bound that matters is ESCAPING THE AUTHORIZED TREE, not containing no
+	// ".." at all (finding #21): filepath.Rel LEGITIMATELY returns
+	// "../../source/book.m4b" when the target is inside the authorized output
+	// root but outside the recovery directory — a valid recovery layout.
+	// Validate that the rebased target, resolved from the recovery directory,
+	// stays inside the authorized output root; keep rejecting genuinely
+	// escaping targets.
+	if rebased == "" || rebased == "." || filepath.IsAbs(rebased) {
+		return "", fmt.Errorf("rebased target %q for recovery directory %s is not a safe relative path", rebased, recoveryDir)
+	}
+	resolvedRebased, err := filepath.EvalSymlinks(filepath.Join(resolvedRecoveryDir, rebased))
+	if err != nil {
+		return "", fmt.Errorf("resolve rebased target %q for recovery directory %s: %w", rebased, recoveryDir, err)
+	}
+	if root != "" {
+		resolvedRoot, rerr := filepath.EvalSymlinks(filepath.Clean(root))
+		if rerr != nil {
+			return "", fmt.Errorf("resolve output root %s: %w", root, rerr)
+		}
+		// Finding #32: the bound is "inside the output root OR an authorized
+		// source root", mirroring the bound applyFileMode enforced when it
+		// PUBLISHED the link: applyFileMode validated the symlink's source
+		// against the job's authorized source roots (captureFileModeSource:
+		// every input must live inside one of them, and applyFileMode's
+		// symlink mode required withinRoot(canonicalSourceRoot,
+		// canonicalSource) — the resolved source may be inside a DIFFERENT
+		// authorized source root than the one that selected it, and a source
+		// root may sit entirely outside the output root). A Replace rollback
+		// relocating such a link must accept precisely the targets
+		// publication accepted, not a narrower output-root-only set: a
+		// valid target rejected here would strand the old media in recovery
+		// and fail the rollback. The containment check stays: a genuinely
+		// unauthorized target is still rejected.
+		if outputPathContains(resolvedRoot, resolvedRebased) {
+			return rebased, nil
+		}
+		authorized := false
+		for _, sourceRoot := range sourceRoots {
+			if strings.TrimSpace(sourceRoot) == "" {
+				continue
+			}
+			resolvedSourceRoot, serr := filepath.EvalSymlinks(filepath.Clean(sourceRoot))
+			if serr != nil {
+				continue
+			}
+			if outputPathContains(resolvedSourceRoot, resolvedRebased) {
+				authorized = true
+				break
+			}
+		}
+		if !authorized {
+			return "", fmt.Errorf("rebased target %q for recovery directory %s escapes the authorized output root %s and every authorized source root", rebased, recoveryDir, root)
+		}
+	}
+	return rebased, nil
+}
+
+// rebaseSymlinkAtDestination rewrites the symlink at dstName to the given
+// target (finding #D). The moved link still carries its ORIGINAL (output-
+// directory-relative) target, which resolves from the recovery directory
+// instead; this removes the link and recreates it at the SAME name with the
+// rebased target.
+//
+// A plain remove-then-symlink leaves a window where the name is absent: if
+// the recreate fails (e.g. the rebased target exceeds the filesystem's
+// symlink-target limit), the recovery entry would be GONE and a restart
+// recovery could not relocate the published output. The recreate is
+// therefore staged FIRST: the rebased link is created under a UNIQUE
+// temporary name inside the same recovery directory (finding #34: the name
+// is generated with a random token and created EXCLUSIVELY — Symlink fails
+// when the name exists — so a pre-existing file or symlink at a staging
+// name is never removed or overwritten), and only once it exists is the
+// moved link removed and the staged link renamed onto dstName. The window
+// where the name is absent is one atomic rename.
+//
+// Failure states (finding #33): a staging failure leaves the moved link at
+// dstName intact (the entry was not removed). A remove failure removes the
+// staged temp and leaves the moved link at dstName. A rename failure
+// REMOVES the staged temp first: dstName was already removed, so keeping
+// the staged link would strand the recovery entry at an undisclosed staging
+// name restart recovery does not know. After the staged temp is removed the
+// recovery entry is GONE (its removal is reported in the error); nothing is
+// left at an undisclosed path.
+func rebaseSymlinkAtDestination(root *os.Root, dstName, rebasedTarget string) error {
+	tmpName, err := newRebaseStagingName(root, dstName)
+	if err != nil {
+		// The moved link is still at dstName: the recovery entry is intact.
+		return fmt.Errorf("allocate rebase staging name for %s: %w", dstName, err)
+	}
+	if err := root.Symlink(rebasedTarget, tmpName); err != nil {
+		// The moved link is still at dstName: the recovery entry is intact.
+		// The staged name was created EXCLUSIVELY (newRebaseStagingName),
+		// so this failure leaves no entry behind.
+		return fmt.Errorf("stage rebased link for %s: %w", dstName, err)
+	}
+	if err := root.Remove(dstName); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		_ = root.Remove(tmpName)
+		return fmt.Errorf("remove produced output %s before rebasing target: %w", dstName, err)
+	}
+	if err := root.Rename(tmpName, dstName); err != nil {
+		// The rename failed. os.Root.Rename follows ordinary rename
+		// replacement semantics (a plain renameat, no RENAME_NOREPLACE): a
+		// dstName recreated between the remove and this rename is replaced,
+		// not refused — the failure is an error from the rename itself
+		// (e.g. the destination is a directory). dstName is already removed:
+		// remove the staged temp so the recovery entry is never left at an
+		// undisclosed staging name restart recovery does not know (finding
+		// #33). The recovery entry is GONE after this removal; the error
+		// reports the failure AND the staging name, so an operator can find
+		// and clean up the artifact if the staged temp could not be removed.
+		if removeErr := root.Remove(tmpName); removeErr != nil {
+			return fmt.Errorf("rebase produced output %s symlink target: %w (staged temp %s could not be removed: %v)", dstName, err, tmpName, removeErr)
+		}
+		return fmt.Errorf("rebase produced output %s symlink target: %w", dstName, err)
+	}
+	return nil
+}
+
+// newRebaseStagingName generates a collision-safe staging name for the
+// rebased link: dstName plus a ".rebase-tmp-" suffix carrying a random
+// token (finding #34). The name is NEVER a fixed string a pre-existing
+// entry could occupy, and the caller creates it EXCLUSIVELY through
+// os.Root.Symlink (which fails when the name exists), so a legitimate file
+// or symlink already at a staging name is never removed or overwritten.
+func newRebaseStagingName(root *os.Root, dstName string) (string, error) {
+	for range 8 {
+		var random [12]byte
+		if _, err := cryptorand.Read(random[:]); err != nil {
+			return "", err
+		}
+		name := dstName + ".rebase-tmp-" + hex.EncodeToString(random[:])
+		if _, err := root.Lstat(name); errors.Is(err, fs.ErrNotExist) {
+			return name, nil
+		} else if err != nil {
+			return "", err
+		}
+	}
+	return "", errors.New("could not create a unique rebase staging name")
+}
+
 // preserveProducedOutput moves a produced output file to its durable
 // recovery path. root is the configured output root that authorizes the
 // move (candidateOutputRoot for the job's action): the recovery path sits
 // under that root, and the rooted operations resolve the endpoints through
 // the root handle instead of re-resolving absolute paths that a renamed
 // ancestor could redirect outside the tree (D21). An empty root refuses the
-// operation instead of guessing (C23).
+// operation instead of guessing (C23). sourceRoots are the job's authorized
+// source roots: a symlink's rebased target may resolve inside one of them
+// even when it sits outside the output root (finding #32 — the bound
+// publication enforced when it wrote the link).
 //
 // published is the job's publication evidence for the opened recovery source:
 // the stat identity captured at publication. The opened file MUST match it
 // before the move, so a relocation never moves a file the job did not
 // publish (finding 4849278887). A nil or mismatched identity refuses the
 // operation; the caller without publication evidence cannot preserve.
-func preserveProducedOutput(path, recoveryPath, root string, published *OutputFileIdentity) (string, error) {
+func preserveProducedOutput(path, recoveryPath, root string, sourceRoots []string, published *OutputFileIdentity) (string, error) {
 	if path == "" {
 		return "", nil
 	}
@@ -630,16 +829,60 @@ func preserveProducedOutput(path, recoveryPath, root string, published *OutputFi
 	}
 	if entryInfo.Mode()&os.ModeSymlink != 0 {
 		// Symlink: verify identity against the published evidence, then
-		// rename the link itself. No open is needed — the rename moves the
-		// symlink entry, not its target.
+		// rename the link itself. The regular-file path binds its move to an
+		// OPEN descriptor through the whole rename, so a writer that swaps
+		// the entry after the re-verify cannot have its replacement
+		// relocated (finding #4). The symlink path must bind the move the
+		// same way: a second Lstat re-verify does NOT bind the rename,
+		// because renameNoReplaceRooted re-resolves the SOURCE by pathname
+		// at the move — a writer with output-directory access can swap the
+		// source entry between the re-verify and the rename, and the
+		// rollback would then relocate the unrelated entry. No descriptor
+		// exists for a symlink ENTRY (openat resolves the link to its
+		// target; O_NOFOLLOW / openat2 RESOLVE_NO_SYMLINKS both refuse the
+		// link with ELOOP), so the move is bound by RE-VERIFICATION: this
+		// branch Lstat-verifies the entry's identity, opens the link to pin
+		// its TARGET inode across the move, and renameNoReplaceRootedBound
+		// re-checks the source is STILL A SYMLINK BY TYPE ONLY immediately
+		// before the rename (finding #38: the re-check compares the entry's
+		// MODE, not its identity). A writer that swapped the entry to a
+		// non-symlink is refused by the type re-check; the documented
+		// residual window is that a DIFFERENT symlink of the same type
+		// PASSES the type check and is moved (finding #27 — user-approved,
+		// see renameNoReplaceRootedBound).
 		if !sameOutputIdentity(outputFileIdentity(path, entryInfo), *published) {
 			if created {
 				_ = rootedRemove(rootHandle, dir)
 			}
 			return "", fmt.Errorf("produced output %s does not match the job's publication evidence; refusing to relocate it", path)
 		}
+		// Open the validated link through the root handle. There is no
+		// descriptor for the symlink ENTRY itself (openat resolves the link
+		// to its target; O_NOFOLLOW / openat2 RESOLVE_NO_SYMLINKS both
+		// refuse the link with ELOOP), so this descriptor pins the link's
+		// TARGET inode — it keeps the target alive across the move but does
+		// NOT identify the entry; the entry is bound by the type re-check
+		// below (finding #4/#17).
+		boundLink, openErr := openBoundSymlink(rootHandle, srcName)
+		if openErr != nil {
+			if created {
+				_ = rootedRemove(rootHandle, dir)
+			}
+			if errors.Is(openErr, fs.ErrNotExist) {
+				return "", nil
+			}
+			return "", fmt.Errorf("inspect produced output %s: %w", path, openErr)
+		}
+		defer boundLink.Close()
 		// Re-verify immediately before the rename: a concurrent writer
-		// that swapped the entry is refused.
+		// that swapped the entry to a NON-SYMLINK is refused. This re-check
+		// binds the move by TYPE ONLY — renameNoReplaceRootedBound
+		// re-checks the source is still a symlink right before the rename,
+		// comparing the entry's MODE and not its identity (finding #38) —
+		// so a swapped entry is refused by the type check, not by the
+		// descriptor (which pins only the target). A DIFFERENT symlink of
+		// the same type PASSES the type check; see the documented residual
+		// window, finding #27.
 		recheckInfo, recheckErr := rootHandle.Lstat(srcName)
 		if recheckErr != nil || !sameOutputIdentity(outputFileIdentity(path, recheckInfo), outputFileIdentity(path, entryInfo)) {
 			if created {
@@ -647,7 +890,25 @@ func preserveProducedOutput(path, recoveryPath, root string, published *OutputFi
 			}
 			return "", fmt.Errorf("produced output %s changed before it could be preserved", path)
 		}
-		if err := renameNoReplaceRooted(rootHandle, srcName, dstName); err != nil {
+		// Recompute the link's RELATIVE target for the recovery directory
+		// (finding #9): applyFileMode writes the target relative to the
+		// OUTPUT directory, so renaming the link into the recovery
+		// subdirectory would leave the target resolving from the recovery
+		// directory — unreadable or escaping the tree. Compute the rebased
+		// target NOW (while the source link is still at its original
+		// location, so the target resolves against the output directory) and
+		// rewrite it at the DESTINATION after the move. The rewrite always
+		// runs: the rebased target is correct regardless of the existing
+		// target (an absolute target resolves the same from any directory; a
+		// relative target is recomputed from the recovery directory).
+		rebasedTarget, rebaseErr := rebaseSymlinkTargetForRecovery(path, dir, root, sourceRoots)
+		if rebaseErr != nil {
+			if created {
+				_ = rootedRemove(rootHandle, dir)
+			}
+			return "", fmt.Errorf("rebase produced output %s symlink target for recovery: %w", path, rebaseErr)
+		}
+		if err := renameNoReplaceRootedBound(rootHandle, srcName, dstName, boundLink); err != nil {
 			if created {
 				_ = rootedRemove(rootHandle, dir)
 			}
@@ -655,6 +916,13 @@ func preserveProducedOutput(path, recoveryPath, root string, published *OutputFi
 				return "", fmt.Errorf("output recovery path %s is already occupied", recoveryPath)
 			}
 			return "", fmt.Errorf("move produced output to recovery path %s: %w", recoveryPath, err)
+		}
+		// Rewrite the moved link's target at the destination so it resolves
+		// from the recovery directory (finding #9). The destination is the
+		// recovery path the caller owns, so the rewrite cannot redirect a
+		// live entry.
+		if err := rebaseSymlinkAtDestination(rootHandle, dstName, rebasedTarget); err != nil {
+			return "", err
 		}
 		return filepath.Clean(recoveryPath), nil
 	}
@@ -726,7 +994,7 @@ func preserveProducedOutput(path, recoveryPath, root string, published *OutputFi
 }
 
 func rollbackUpgradeLifecycle(exact *mediaRecoveryBackup, retire []*mediaRecoveryBackup, destination string) error {
-	return rollbackUpgradeLifecycleWithEvidence(exact, retire, destination, "", nil)
+	return rollbackUpgradeLifecycleWithEvidence(exact, retire, destination, "", nil, nil)
 }
 
 // publishedEvidence returns the durable publication evidence recorded on a
@@ -749,6 +1017,37 @@ func publishedIdentity(action *upgradeJobAction) *OutputFileIdentity {
 	}
 	identity := *action.PublishedIdentity
 	return &identity
+}
+
+// jobSourceRoots returns the job's authorized source roots: the source roots
+// the worker authorizes non-copy finalization against (the same roots
+// applyFileMode validated the symlink's source against when it published the
+// link). A recovery relocation of a symlink-mode output may resolve the
+// link's rebased target inside one of these roots even when the target sits
+// outside the output root (finding #32): the bound recovery accepts must
+// match the bound publication accepted. The roots are the job's frozen
+// provenance (InputRoot, the completed directory, archived-input roots, the
+// reprocess root) — the same set the worker composes for RunJob's
+// SourceRoots.
+func jobSourceRoots(args jobArgs) []string {
+	var roots []string
+	if args.InputRoot != "" {
+		roots = append(roots, args.InputRoot)
+	}
+	if args.CompletedDir != "" {
+		roots = append(roots, args.CompletedDir)
+	}
+	if args.ArchivedInputs != nil {
+		for _, in := range args.ArchivedInputs.Inputs {
+			if in.Root != "" {
+				roots = append(roots, in.Root)
+			}
+		}
+	}
+	if args.ReprocessInput != nil && args.ReprocessInput.Root != "" {
+		roots = append(roots, args.ReprocessInput.Root)
+	}
+	return roots
 }
 
 // persistPublicationEvidence records the job's publication evidence (path +
@@ -780,11 +1079,11 @@ func persistPublicationEvidence(db *sql.DB, jobID string, argsJSON []byte) error
 // since publication is left in place (D26). An unverified occupant stays in
 // place and is reported, so a rollback never moves a file the job did not
 // publish.
-func rollbackUpgradeLifecycleWithEvidence(exact *mediaRecoveryBackup, retire []*mediaRecoveryBackup, destination, published string, publishedIdentity *OutputFileIdentity) error {
+func rollbackUpgradeLifecycleWithEvidence(exact *mediaRecoveryBackup, retire []*mediaRecoveryBackup, destination, published string, sourceRoots []string, publishedIdentity *OutputFileIdentity) error {
 	failures := restoreUpgradeBackups(retire)
 	if exact != nil {
 		if published != "" && sameUpgradePath(destination, published) && rollbackOccupantVerified(destination, publishedIdentity) {
-			if preserved, err := preserveProducedOutput(destination, filepath.Join(exact.Dir, "new-output"), exact.Root, publishedIdentity); err != nil {
+			if preserved, err := preserveProducedOutput(destination, filepath.Join(exact.Dir, "new-output"), exact.Root, sourceRoots, publishedIdentity); err != nil {
 				failures = append(failures, err.Error())
 			} else if preserved != "" {
 				// Report the ACTUAL artifact location after the rollback:
@@ -859,7 +1158,7 @@ func rollbackOccupantVerified(destination string, publishedIdentity *OutputFileI
 // new-output report; in exact-replacement recovery the preserved new output
 // makes the directory nonempty, so treating cleanup as a failure would
 // misreport success as failure.
-func recoverUpgradeCandidate(jobID string, candidate candidateIdentity, index int, exact bool, published *OutputFileIdentity) (string, string, error) {
+func recoverUpgradeCandidate(jobID string, args *jobArgs, candidate candidateIdentity, index int, exact bool, published *OutputFileIdentity) (string, string, error) {
 	if candidate.RecoveryPath == "" {
 		info, err := os.Lstat(candidate.Path)
 		if err == nil && info.Mode().IsRegular() && sameOutputIdentity(candidate.Identity, outputFileIdentity(candidate.Path, info)) {
@@ -916,9 +1215,6 @@ func recoverUpgradeCandidate(jobID string, candidate candidateIdentity, index in
 	// so the operator still gets the artifact path (N03).
 	var retained string
 	if originalInfo, originalErr := os.Lstat(candidate.Path); originalErr == nil {
-		if !originalInfo.Mode().IsRegular() {
-			return "", "", fmt.Errorf("cannot preserve non-regular occupant at %s; prior media remains at %s", candidate.Path, backupPath)
-		}
 		if !exact {
 			return "", "", fmt.Errorf("cannot restore prior media to occupied path %s; recovery copy remains at %s", candidate.Path, backupPath)
 		}
@@ -980,63 +1276,29 @@ func recoverUpgradeCandidate(jobID string, candidate candidateIdentity, index in
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return "", "", fmt.Errorf("inspect output recovery path %s: %w", newOutput, err)
 		}
-		// The relocation is bound to the authorized root (D38): both the
-		// source (the occupant) and the destination (new-output) are resolved
-		// through the root handle, so the atomic no-replace rename cannot
-		// re-resolve either endpoint outside the validated tree.
-		rootHandle, err := openLifecycleRoot(resolvedRoot)
+		// The relocation reuses preserveProducedOutput so restart recovery can
+		// move the VERIFIED occupant — regular OR symlink — and restore the
+		// original (finding #5). The live rollback path already handles
+		// symlinks (the c34144a903 fix made rollbackOccupantVerified accept a
+		// symlink whose identity matches the published evidence, and
+		// preserveProducedOutput moves the link itself); restart recovery must
+		// do the same. The previous shape rejected a non-regular occupant
+		// BEFORE comparing the persisted publication identity, so a service
+		// stop after persisting evidence for a symlink-mode Replace left the
+		// old audiobook in recovery even when the link at the destination was
+		// the one the job published. preserveProducedOutput binds the move to
+		// the authorized root, verifies the publication identity, and moves
+		// the entry (regular via an open descriptor, symlink via a bound
+		// descriptor), so the verified link is relocated and the original
+		// restored.
+		preserved, err := preserveProducedOutput(candidate.Path, newOutput, resolvedRoot, jobSourceRoots(*args), published)
 		if err != nil {
-			return "", "", fmt.Errorf("open output root %s: %w; prior media remains at %s", resolvedRoot, err, backupPath)
-		}
-		defer rootHandle.Close()
-		srcName, err := rootedName(resolvedRoot, candidate.Path)
-		if err != nil {
-			return "", "", fmt.Errorf("cannot bind the occupant to the authorized output root: %w; prior media remains at %s", err, backupPath)
-		}
-		dstName, err := rootedName(resolvedRoot, newOutput)
-		if err != nil {
-			return "", "", fmt.Errorf("cannot bind the recovery path to the authorized output root: %w; prior media remains at %s", err, backupPath)
-		}
-		// Open the occupant through the verified root with the rooted
-		// nonblocking no-follow open (openVerifiedInput): a FIFO swapped in at
-		// the name after the earlier Lstat opens WITHOUT blocking — the restart
-		// recovery runs synchronously during processing-service construction,
-		// so a blocking read-open of a writerless FIFO would stall service
-		// startup — and the descriptor's own type is what the checks below
-		// refuse. The descriptor is kept OPEN through the move.
-		srcFile, openErr := openVerifiedInput(rootHandle, srcName)
-		if openErr != nil {
-			return "", "", fmt.Errorf("cannot re-verify the published occupant %s: %w; prior media remains at %s", candidate.Path, openErr, backupPath)
-		}
-		defer srcFile.Close()
-		srcInfo, statErr := srcFile.Stat()
-		if statErr != nil {
-			return "", "", fmt.Errorf("cannot re-verify the published occupant %s: %w; prior media remains at %s", candidate.Path, statErr, backupPath)
-		}
-		if !srcInfo.Mode().IsRegular() || !sameOutputIdentity(outputFileIdentity(candidate.Path, srcInfo), *published) {
-			return "", "", fmt.Errorf("cannot preserve output at %s: the occupant changed after publication verification (no publication evidence matches it); prior media remains at %s", candidate.Path, backupPath)
-		}
-		// The rename re-resolves the source basename, so bind the move to the
-		// verified file object: the rename API takes root-relative names, not
-		// handles, so immediately before the move re-verify that the entry at
-		// srcName is STILL the file the open descriptor refers to. A concurrent
-		// writer that swapped the entry after the verification above is refused
-		// instead of having its replacement relocated as this job's published
-		// output.
-		entryInfo, statErr := rootHandle.Lstat(srcName)
-		if statErr != nil || !entryInfo.Mode().IsRegular() || !sameOutputIdentity(outputFileIdentity(candidate.Path, entryInfo), outputFileIdentity(candidate.Path, srcInfo)) {
-			return "", "", fmt.Errorf("cannot preserve output at %s: the occupant changed before the move (no publication evidence matches it); prior media remains at %s", candidate.Path, backupPath)
-		}
-		if err := renameNoReplaceRooted(rootHandle, srcName, dstName); err != nil {
-			if errors.Is(err, fs.ErrExist) {
-				return "", "", fmt.Errorf("cannot preserve output at %s because recovery path %s is occupied; prior media remains at %s", candidate.Path, newOutput, backupPath)
-			}
 			return "", "", fmt.Errorf("preserve output at %s: %w; prior media remains at %s", candidate.Path, err, backupPath)
 		}
-		// The rename succeeded: the published file now lives at new-output.
+		// The relocation succeeded: the published file now lives at new-output.
 		// Record the retained path so a later restore failure can still
 		// report it (N03).
-		retained = newOutput
+		retained = filepath.Clean(preserved)
 	} else if !errors.Is(originalErr, os.ErrNotExist) {
 		return "", "", fmt.Errorf("inspect restore path %s: %w; prior media remains at %s", candidate.Path, originalErr, backupPath)
 	}
@@ -1106,7 +1368,7 @@ func recoverUpgradeJobMedia(jobID string, args *jobArgs, ran bool) (string, erro
 		published = &identity
 	}
 	for i := len(action.Retire) - 1; i >= 0; i-- {
-		path, cleanup, err := recoverUpgradeCandidate(jobID, action.Retire[i], i+1, false, published)
+		path, cleanup, err := recoverUpgradeCandidate(jobID, args, action.Retire[i], i+1, false, published)
 		if path != "" {
 			notes = append(notes, "new output retained at "+path)
 		}
@@ -1118,7 +1380,7 @@ func recoverUpgradeJobMedia(jobID string, args *jobArgs, ran bool) (string, erro
 		}
 	}
 	if action.Replace != nil {
-		path, cleanup, err := recoverUpgradeCandidate(jobID, *action.Replace, 0, true, published)
+		path, cleanup, err := recoverUpgradeCandidate(jobID, args, *action.Replace, 0, true, published)
 		if path != "" {
 			notes = append(notes, "new output retained at "+path)
 		}

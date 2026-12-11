@@ -2120,7 +2120,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		}
 	}
 	if state != nil && state.jobCtx != nil && state.jobCtx.Err() != nil {
-		if err := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade), publishedIdentity(args.Upgrade)); err != nil {
+		if err := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade), jobSourceRoots(args), publishedIdentity(args.Upgrade)); err != nil {
 			log.Printf("restore confirmed media for cancelled job %s: %v", job.ID, err)
 		}
 		requestUpgradeScan()
@@ -2176,14 +2176,14 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 			if result != nil {
 				stdout = result.Stderr
 			}
-			if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade), publishedIdentity(args.Upgrade)); rollbackErr != nil {
+			if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade), jobSourceRoots(args), publishedIdentity(args.Upgrade)); rollbackErr != nil {
 				stdout = strings.TrimRight(stdout, "\n") + "\n\nMedia recovery: " + rollbackErr.Error()
 			}
 			requestUpgradeScan()
 			s.finalizeCancelled(job, stdout)
 			return
 		}
-		if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade), publishedIdentity(args.Upgrade)); rollbackErr != nil {
+		if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade), jobSourceRoots(args), publishedIdentity(args.Upgrade)); rollbackErr != nil {
 			err = fmt.Errorf("%w; media recovery: %v", err, rollbackErr)
 		}
 		requestUpgradeScan()
@@ -2271,7 +2271,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 	// published file aside instead of leaving it as an unverified occupant.
 	if state != nil && state.jobCtx != nil && state.jobCtx.Err() != nil && exactBackup != nil {
 		stdout := result.Stderr
-		if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade), publishedIdentity(args.Upgrade)); rollbackErr != nil {
+		if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade), jobSourceRoots(args), publishedIdentity(args.Upgrade)); rollbackErr != nil {
 			stdout = strings.TrimRight(stdout, "\n") + "\n\nMedia recovery: " + rollbackErr.Error()
 		}
 		requestUpgradeScan()
@@ -2314,7 +2314,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 			var rollbackErr error
 			relocated := false
 			if exactBackup != nil || len(args.Upgrade.Retire) > 0 {
-				if rerr := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade), publishedIdentity(args.Upgrade)); rerr != nil {
+				if rerr := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade), jobSourceRoots(args), publishedIdentity(args.Upgrade)); rerr != nil {
 					rollbackErr = rerr
 					relocated = strings.Contains(rerr.Error(), "new output retained at ")
 				}
@@ -2364,7 +2364,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 				return
 			}
 		}
-		recovery, recoveryErr := preserveProducedOutput(outputFile, args.Upgrade.OutputRecoveryPath, recoveryRoot, publishedIdentity(args.Upgrade))
+		recovery, recoveryErr := preserveProducedOutput(outputFile, args.Upgrade.OutputRecoveryPath, recoveryRoot, jobSourceRoots(args), publishedIdentity(args.Upgrade))
 		pathErr := fmt.Errorf("engine published %s instead of the confirmed destination %s", outputFile, args.Upgrade.DestinationPath)
 		if recoveryErr != nil {
 			pathErr = fmt.Errorf("%w; output recovery: %v", pathErr, recoveryErr)
@@ -2375,7 +2375,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		// own output: pass the verified publication evidence into the
 		// rollback so the post-success path restores the prior audiobook
 		// instead of treating the job's output as an unverified occupant (N01).
-		if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, args.Upgrade.DestinationPath, publishedEvidence(args.Upgrade), publishedIdentity(args.Upgrade)); rollbackErr != nil {
+		if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, args.Upgrade.DestinationPath, publishedEvidence(args.Upgrade), jobSourceRoots(args), publishedIdentity(args.Upgrade)); rollbackErr != nil {
 			pathErr = fmt.Errorf("%w; media recovery: %v", pathErr, rollbackErr)
 		}
 		requestUpgradeScanAfterMediaAction(indexSvc, &releaseExceptionalGate)
@@ -2396,7 +2396,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 			// verified publication evidence into the rollback so the
 			// retire-failure branch restores the prior audiobook instead of
 			// refusing on an "unverified" occupant (N01).
-			rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, retiredBackups, args.Upgrade.DestinationPath, publishedEvidence(args.Upgrade), publishedIdentity(args.Upgrade))
+			rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, retiredBackups, args.Upgrade.DestinationPath, publishedEvidence(args.Upgrade), jobSourceRoots(args), publishedIdentity(args.Upgrade))
 			if rollbackErr != nil {
 				err = fmt.Errorf("%w; media recovery: %v", err, rollbackErr)
 			}
@@ -2419,7 +2419,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 	}
 	if state != nil && state.jobCtx != nil && state.jobCtx.Err() != nil && (exactBackup != nil || len(retiredBackups) > 0) {
 		stdout := result.Stderr
-		if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, retiredBackups, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade), publishedIdentity(args.Upgrade)); rollbackErr != nil {
+		if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, retiredBackups, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade), jobSourceRoots(args), publishedIdentity(args.Upgrade)); rollbackErr != nil {
 			stdout = strings.TrimRight(stdout, "\n") + "\n\nMedia recovery: " + rollbackErr.Error()
 		}
 		// A retire-only job publishes at its destination with no exact
@@ -2522,7 +2522,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 			_ = tx.Rollback()
 		}
 		persistErr := fmt.Errorf("persist completed job: %v", txErr)
-		rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, retiredBackups, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade), publishedIdentity(args.Upgrade))
+		rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, retiredBackups, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade), jobSourceRoots(args), publishedIdentity(args.Upgrade))
 		if rollbackErr != nil {
 			persistErr = fmt.Errorf("%w; media recovery: %v", persistErr, rollbackErr)
 		}

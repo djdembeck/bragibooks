@@ -250,7 +250,16 @@ func positionFromText(text string) int {
 		if segment == "" {
 			continue
 		}
-		if position := segmentPosition(segment, i == 0); position > 0 {
+		position, rangeAsserted := segmentPosition(segment, i == 0)
+		// A range assertion ("Books 1-3", "1-3") reads no position AND stops
+		// the scan (finding #8): a later segment's position must not be
+		// read, because the range names a SPAN that covers the collection —
+		// reading a later segment would misreport a single volume for a
+		// multi-volume set ("Collection Books 1-3: Book 2" must not return 2).
+		if rangeAsserted {
+			return 0
+		}
+		if position > 0 {
 			return position
 		}
 	}
@@ -262,22 +271,28 @@ func positionFromText(text string) int {
 // its own); later segments assert only through an EXPLICIT marker (#N,
 // book/volume/number + value), never a bare number — the client's
 // explicitPositionFromText rule.
-func segmentPosition(segment string, first bool) int {
+//
+// The second return value reports whether the segment ASSERTS a range
+// ("Books 1-3", "1-3"): a range reads no position AND signals the caller to
+// STOP scanning further segments (finding #8) — a range names a span, so a
+// later segment's position must not be read as the book's volume.
+func segmentPosition(segment string, first bool) (int, bool) {
 	if segment == "" {
-		return 0
+		return 0, false
 	}
 
 	lower := strings.ToLower(segment)
 
 	// Check for ranges in the original text before tokenizing. A range
-	// like "Books 1-3" or "1-3" should not yield a position.
+	// like "Books 1-3" or "1-3" asserts a SPAN and yields no position; the
+	// caller stops scanning further segments on this signal (finding #8).
 	if inlineRangePattern.MatchString(lower) {
-		return 0
+		return 0, true
 	}
 
 	tokens := positionTokenPattern.FindAllString(lower, -1)
 	if len(tokens) == 0 {
-		return 0
+		return 0, false
 	}
 
 	// Scan right to left: the last assertion wins.
@@ -297,24 +312,24 @@ func segmentPosition(segment string, first bool) int {
 			if err != nil || val < 1 || val > 999 {
 				continue
 			}
-			return val
+			return val, false
 		}
 
 		// Marker + next token (book/volume/number)
 		if volumeMarkerPattern.MatchString(token) {
 			if i+1 >= len(tokens) {
-				return 0
+				return 0, false
 			}
 			next := tokens[i+1]
 			// Numeric
 			if val, err := strconv.Atoi(next); err == nil && val >= 1 && val <= 999 {
-				return val
+				return val, false
 			}
 			// Word form
 			if v, ok := positionWords[next]; ok {
-				return v
+				return v, false
 			}
-			return 0
+			return 0, false
 		}
 
 		// Bare 1-3 digit number (not 4+ which is a year): a position on
@@ -323,12 +338,12 @@ func segmentPosition(segment string, first bool) int {
 		// rule): a bare subtitle number is subtitle content, not a position.
 		if first && len(token) >= 1 && len(token) <= 3 {
 			if val, err := strconv.Atoi(token); err == nil && val >= 1 && val <= 999 {
-				return val
+				return val, false
 			}
 		}
 	}
 
-	return 0
+	return 0, false
 }
 
 // volumeFromRawPart reads the volume assertion from a file's `part` tag

@@ -588,21 +588,26 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 			if _, derr := h.svc.DB.Exec("DELETE FROM book_source_metadata WHERE book_id = ?", bookID); derr != nil {
 				log.Printf("update book %d: src_path rewritten — invalidate source metadata: %v", bookID, derr)
 			}
+			// Capture the cover selection BEFORE the registration becomes
+			// visible to a concurrent cover-only PUT (findings #1/#2):
+			// registration closes any prior waiter and publishes the new
+			// one, so a cover-only PUT that lands after this point must be
+			// seen by the probe's baseline. Capturing first keeps the
+			// baseline the cover the operator had at the moment the probe
+			// was committed to. The per-book cover lock is held across the
+			// whole UpdateBook critical section, so this capture and the
+			// registration below run atomically with respect to a cover-
+			// only PUT (which takes the same lock).
+			var coverAtStart string
+			if err := h.svc.DB.QueryRow("SELECT COALESCE(cover_image_url, '') FROM books WHERE id = ?", bookID).Scan(&coverAtStart); err != nil {
+				log.Printf("update book %d: capture cover selection for probe: %v", bookID, err)
+			}
 			waiterGen := h.svc.registerProbeWaiter(bookID)
 			registeredWaiterGen = waiterGen
 			stalePath := resolveSymlinkedDir(*req.SrcPath)
 			probedPath := stalePath
 			if resolved, rerr := filepath.EvalSymlinks(stalePath); rerr == nil {
 				probedPath = resolved
-			}
-			// Capture the cover selection NOW, before the probe's async
-			// slot wait and extraction begin (finding #17): a cover-only
-			// PUT that lands after this registration but before the
-			// extraction completes must not be overwritten by the stale
-			// probe's publish.
-			var coverAtStart string
-			if err := h.svc.DB.QueryRow("SELECT COALESCE(cover_image_url, '') FROM books WHERE id = ?", bookID).Scan(&coverAtStart); err != nil {
-				log.Printf("update book %d: capture cover selection for probe: %v", bookID, err)
 			}
 			pendingProbe = &probeTarget{id: bookID, srcPath: stalePath, probedPath: probedPath, waiterGen: waiterGen, coverAtStart: coverAtStart}
 		}
@@ -617,10 +622,17 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 			// early return path the same way a hard capture failure does:
 			// invalidate the snapshot under the per-book lock (held since
 			// the writes) so the book can never run on the stale row.
-			// R-06: close the waiter registered for the source-path probe
-			// so a later CreateBooks does not block on it indefinitely.
+			// R-06 / finding #6/#26: end the waiter registered for the
+			// source-path probe WITHOUT running the probe. The source
+			// metadata was already deleted, so closing the waiter as if the
+			// probe had completed would let a concurrent re-add return 201
+			// with no source metadata. failProbeWaiter removes the entry and
+			// releases the waiter (liveness only — no persistent failure
+			// state); the re-add's 201 is gated at the response boundary,
+			// which reads this book's book_source_metadata row and reports
+			// an explicit error when the probe never ran.
 			if registeredWaiterGen != 0 {
-				h.svc.waitProbeDone(bookID, registeredWaiterGen)
+				h.svc.failProbeWaiter(bookID, registeredWaiterGen)
 			}
 			if derr := h.invalidateBookSnapshotLocked(bookID); derr != nil {
 				log.Printf("update book %d: replace people failed (%v) AND invalidation failed: %v", bookID, err, derr)
@@ -663,10 +675,15 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 		// snapshot waited for the whole section, so the queued copy is
 		// either the new snapshot (capture succeeded) or none at all
 		// (invalidated below) — never the pre-update one.
-		// R-06: close the waiter registered for the source-path probe
-		// so a later CreateBooks does not block on it indefinitely.
+		// R-06 / finding #6/#26: end the waiter registered for the source-path
+		// probe WITHOUT running the probe (the snapshot capture failed, so no
+		// source metadata exists). failProbeWaiter removes the entry and
+		// releases the waiter (liveness only — no persistent failure state);
+		// the re-add's 201 is gated at the response boundary, which reads this
+		// book's book_source_metadata row and reports an explicit error when
+		// the probe never ran.
 		if registeredWaiterGen != 0 {
-			h.svc.waitProbeDone(bookID, registeredWaiterGen)
+			h.svc.failProbeWaiter(bookID, registeredWaiterGen)
 		}
 		if derr := h.invalidateBookSnapshotLocked(bookID); derr != nil {
 			log.Printf("capture snapshot for book %d: %v — AND invalidation failed: %v", bookID, cerr, derr)
@@ -915,15 +932,32 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 					// request can interleave between the check and the
 					// registration.
 					if hasSnapshot == 0 {
-						if waiterGen := h.svc.tryRegisterProbeWaiter(survivor.ID); waiterGen != 0 {
+						// Capture the cover selection BEFORE the registration
+						// becomes visible to a concurrent cover-only PUT
+						// (findings #1/#2): the intake lock does NOT exclude
+						// UpdateBook, so a cover-only PUT can land between the
+						// registration and a later capture and become the
+						// probe's baseline, defeating the publish guard. Capture
+						// under the per-book cover lock so the capture and the
+						// tryRegisterProbeWaiter below run atomically with
+						// respect to a cover-only PUT.
+						var coverAtStart string
+						var coverUnlock func()
+						if h.svc.ProcessingSvc != nil {
+							coverUnlock = h.svc.ProcessingSvc.lockBookCover(survivor.ID)
+						}
+						if err := h.svc.DB.QueryRow("SELECT COALESCE(cover_image_url, '') FROM books WHERE id = ?", survivor.ID).Scan(&coverAtStart); err != nil {
+							log.Printf("create books: capture cover selection for survivor %d: %v", survivor.ID, err)
+						}
+						waiterGen := h.svc.tryRegisterProbeWaiter(survivor.ID)
+						if coverUnlock != nil {
+							coverUnlock()
+						}
+						if waiterGen != 0 {
 							survivorPath := intakeSrcPath
 							survivorProbed := survivorPath
 							if resolved, rerr := filepath.EvalSymlinks(survivorPath); rerr == nil {
 								survivorProbed = resolved
-							}
-							var coverAtStart string
-							if err := h.svc.DB.QueryRow("SELECT COALESCE(cover_image_url, '') FROM books WHERE id = ?", survivor.ID).Scan(&coverAtStart); err != nil {
-								log.Printf("create books: capture cover selection for survivor %d: %v", survivor.ID, err)
 							}
 							pendingProbes = append(pendingProbes, probeTarget{id: survivor.ID, srcPath: survivorPath, probedPath: survivorProbed, waiterGen: waiterGen, coverAtStart: coverAtStart})
 						}
@@ -962,15 +996,32 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 				// exists, so no concurrent request can interleave between
 				// the check and the registration.
 				if hasSnapshot == 0 {
-					if waiterGen := h.svc.tryRegisterProbeWaiter(book.ID); waiterGen != 0 {
+					// Capture the cover selection BEFORE the registration
+					// becomes visible to a concurrent cover-only PUT
+					// (findings #1/#2): the intake lock does NOT exclude
+					// UpdateBook, so a cover-only PUT can land between the
+					// registration and a later capture and become the
+					// probe's baseline, defeating the publish guard. Capture
+					// under the per-book cover lock so the capture and the
+					// tryRegisterProbeWaiter below run atomically with
+					// respect to a cover-only PUT.
+					var coverAtStart string
+					var coverUnlock func()
+					if h.svc.ProcessingSvc != nil {
+						coverUnlock = h.svc.ProcessingSvc.lockBookCover(book.ID)
+					}
+					if err := h.svc.DB.QueryRow("SELECT COALESCE(cover_image_url, '') FROM books WHERE id = ?", book.ID).Scan(&coverAtStart); err != nil {
+						log.Printf("create books: capture cover selection for reused %d: %v", book.ID, err)
+					}
+					waiterGen := h.svc.tryRegisterProbeWaiter(book.ID)
+					if coverUnlock != nil {
+						coverUnlock()
+					}
+					if waiterGen != 0 {
 						reusePath := intakeSrcPath
 						reuseProbed := reusePath
 						if resolved, rerr := filepath.EvalSymlinks(reusePath); rerr == nil {
 							reuseProbed = resolved
-						}
-						var coverAtStart string
-						if err := h.svc.DB.QueryRow("SELECT COALESCE(cover_image_url, '') FROM books WHERE id = ?", book.ID).Scan(&coverAtStart); err != nil {
-							log.Printf("create books: capture cover selection for reused %d: %v", book.ID, err)
 						}
 						pendingProbes = append(pendingProbes, probeTarget{id: book.ID, srcPath: reusePath, probedPath: reuseProbed, waiterGen: waiterGen, coverAtStart: coverAtStart})
 					}
@@ -1015,7 +1066,27 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 		// its waiter (finding R10): registering it only when the probe
 		// goroutine reaches its own registration let a batch re-add return
 		// 201 before the row's source metadata existed.
+		//
+		// Capture the cover selection BEFORE the registration becomes
+		// visible to a concurrent cover-only PUT (findings #1/#2): the
+		// intake lock does NOT exclude UpdateBook, so a cover-only PUT can
+		// land between the registration and a later capture and become the
+		// probe's baseline, defeating the publish guard. The row id exists
+		// after the insert, so the capture and the registration run under
+		// the per-book cover lock to make them atomic with respect to a
+		// cover-only PUT.
+		var coverAtStart string
+		var coverUnlock func()
+		if h.svc.ProcessingSvc != nil {
+			coverUnlock = h.svc.ProcessingSvc.lockBookCover(id)
+		}
+		if err := h.svc.DB.QueryRow("SELECT COALESCE(cover_image_url, '') FROM books WHERE id = ?", id).Scan(&coverAtStart); err != nil {
+			log.Printf("create books: capture cover selection for %d: %v", id, err)
+		}
 		waiterGen := h.svc.registerProbeWaiter(id)
+		if coverUnlock != nil {
+			coverUnlock()
+		}
 		if h.svc.IntakePersistHook != nil {
 			h.svc.intakeHooks.Add(1)
 			go func() {
@@ -1033,14 +1104,6 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 		probedPath := intakeSrcPath
 		if resolved, err := filepath.EvalSymlinks(intakeSrcPath); err == nil {
 			probedPath = resolved
-		}
-		// Capture the cover selection NOW, before the probe's async slot
-		// wait and extraction begin (finding #17): a cover-only PUT that
-		// lands after this registration but before the extraction completes
-		// must not be overwritten by the stale probe's publish.
-		var coverAtStart string
-		if err := h.svc.DB.QueryRow("SELECT COALESCE(cover_image_url, '') FROM books WHERE id = ?", id).Scan(&coverAtStart); err != nil {
-			log.Printf("create books: capture cover selection for %d: %v", id, err)
 		}
 		pendingProbes = append(pendingProbes, probeTarget{id: id, srcPath: intakeSrcPath, probedPath: probedPath, waiterGen: waiterGen, coverAtStart: coverAtStart})
 		responseIDs = append(responseIDs, id)
@@ -1063,24 +1126,96 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 		h.probeSource(r.Context(), pb, metadataDeadline)
 	}
 	for _, waiter := range probeWaiters {
-		<-waiter.ch
-		// A captured channel can wake for TWO reasons: its own probe
-		// finished (the normal case), or a REPLACEMENT probe re-registered
-		// this book and closed the captured channel (finding #7). In the
-		// replacement case the metadata pass is still in flight, so returning
-		// now would hand the client a book whose source metadata does not
-		// exist yet. Re-check the CURRENT registration: keep waiting on the
-		// newer channel while a newer registration is live, and stop only
-		// when the book has no live registration left (its newest probe
-		// finished) — the liveness invariant holds because every replaced
-		// channel is still closed, so this loop always terminates.
+		// A captured channel can wake for THREE reasons: its own probe
+		// finished (the normal case), a REPLACEMENT probe re-registered this
+		// book and closed the captured channel (finding #7), or the
+		// registration ended WITHOUT running the probe (a failed people-
+		// replace or snapshot capture called failProbeWaiter, finding #6/#26).
+		// In the replacement and failure cases the source metadata is NOT
+		// ready, so returning now would hand the client a book with no source
+		// metadata.
+		//
+		// The wake loop stops ONLY on a completion: the CURRENT registration
+		// is the captured one and waitProbeDone removed it (a completed probe
+		// always removes its entry). A newer generation is followed (finding
+		// #7); a wake on a removed entry re-checks for a successor before
+		// assuming completion (finding #26's !ok miss). The loop carries NO
+		// failure state of its own: whether the wake means "metadata ready"
+		// is decided ONCE, at the response boundary, by
+		// sourceMetadataMissing — a real book_source_metadata row read from
+		// the database. The registry holds no failure bit, so there is no
+		// shared state for concurrent requests to consume, clear, or miss.
+		//
+		// Schedules, enumerated and verified against the shape below:
+		//
+		//  1. Normal completion — the captured probe finished and its
+		//     waitProbeDone removed the entry. The wake sees no registration
+		//     → stop. The probe ran and its row was persisted, so the
+		//     boundary check passes → 201 with the probe's metadata.
+		//  2. Newer replacement still running — the captured channel woke
+		//     because registerProbeWaiter replaced it. The current entry is a
+		//     NEWER generation → keep waiting on it. When it completes, its
+		//     completion is schedule 1 → 201 with the replacement's metadata.
+		//  3. Terminal failure, no successor — failProbeWaiter closed the
+		//     channel and removed the entry; no probe ran (markProbeRan was
+		//     never called), so no row was persisted. The wake sees no
+		//     registration; the loop re-checks for a successor (none),
+		//     stops, and the boundary check finds no row AND probeRan is
+		//     false → 409, never 201.
+		//  4. Failure then replacement — the failed wake sees a NEWER
+		//     generation still registered → keep waiting on it; its completion
+		//     is schedule 1 → 201 with the replacement's metadata.
+		//  5. Replacement registering AFTER the wake — the captured wake
+		//     observed !ok, and before the loop's successor re-check a
+		//     successor registers. The re-check sees the registration → keep
+		//     waiting on it; its completion is schedule 1 → 201 with
+		//     metadata. (A successor that registers after the re-check is
+		//     followed by the boundary check instead: the boundary check runs
+		//     AFTER the wake loop, so it reads the successor's persisted row
+		//     when the successor's probe completed, or reports the error when
+		//     it did not.)
+		//  6. Chained replacements — every replacement wakes the previous
+		//     waiter through registerProbeWaiter's close; each wake follows
+		//     the newest generation until one completes → 201 with metadata.
+		//  7. Request cancellation — both receives observe r.Context(): the
+		//     handler returns without applying the response, matching the
+		//     existing cancellation paths (no 201, no 409).
+		//  8. Two concurrent requests on the same waiter — both capture the
+		//     same channel and both wake on it. Each runs its own wake loop
+		//     and its own boundary check; there is no shared bit for the two
+		//     to consume or clear (finding #30's single-consumption race is
+		//     gone by construction).
+		//  9. No waiter captured at all — a reused book whose source pass is
+		//     NOT registered (an UpdateBook-rewritten row, or a row whose
+		//     probe ended without registering a successor) skips the wake
+		//     loop entirely. The boundary check applies to EVERY returned
+		//     id regardless of waiter capture (finding A), so the absent-row
+		//     case is still reported as an error.
 		for {
-			current, ok := h.svc.currentProbeWaiter(waiter.id)
-			if !ok || current.gen == waiter.gen {
-				break
+			select {
+			case <-waiter.ch:
+			case <-r.Context().Done():
+				return
 			}
-			waiter = current
-			<-waiter.ch
+			current, ok := h.svc.currentProbeWaiter(waiter.id)
+			if ok && current.gen > waiter.gen {
+				// A NEWER generation than the captured one is registered: it
+				// has not completed (a completion would have removed it), so
+				// keep waiting on it — failed OR still running.
+				waiter = current
+				continue
+			}
+			// The captured registration is the newest: waitProbeDone ran for
+			// it (a completion removes the entry) or it ended terminally
+			// with no successor (failProbeWaiter removed it). Re-check the
+			// registry ONCE for a successor before assuming completion
+			// (finding #26's !ok miss): a successor that registered after
+			// this wake is a NEWER generation — follow it instead of stopping.
+			if current, ok := h.svc.currentProbeWaiter(waiter.id); ok && current.gen > waiter.gen {
+				waiter = current
+				continue
+			}
+			break
 		}
 	}
 
@@ -1098,6 +1233,79 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 		}
 		if book != nil {
 			finalized = append(finalized, *book)
+		}
+	}
+
+	// The response boundary (user-approved contract): before the 201,
+	// verify each RETURNED book's source metadata ACTUALLY exists — a real
+	// book_source_metadata row. This ONE check, with no shared mutable
+	// failure state, covers every returned id: fresh inserts, reuses,
+	// survivors, and ids whose waiter was never captured (finding A). A
+	// probe that RAN and persisted a row passes. A probe that NEVER RAN
+	// (the save path failed before running it — a failed people-replace or
+	// snapshot capture ended its registration through failProbeWaiter, or
+	// its registration ended without producing a row) has no row and is
+	// reported as an explicit error, never a 201 that claims source
+	// readiness (finding #6).
+	//
+	// The probe-ran discriminator (Services.probeRan) preserves the
+	// legitimate 201 cases: a probe that RAN and produced no row for a
+	// legitimate reason (its src_path moved to another source, or the
+	// metadata insert failed) keeps the 201 — the probe ran, the response
+	// reports the surviving rows, which is the established intake contract.
+	// The distinction this check enforces: a probe that RAN (even if it
+	// produced no row for a legitimate reason) vs a probe that NEVER RAN
+	// because the save path failed before running it. The discriminator is
+	// READ-ONLY at the boundary (never consumed or cleared), so no
+	// double-consumption, missed-check, or clear-race exists.
+	//
+	// A book DELETED between its insert and this read is NOT returned (the
+	// response lists only surviving rows), so it never reaches this check.
+	returnedIDs := make([]int64, 0, len(finalized))
+	for _, book := range finalized {
+		returnedIDs = append(returnedIDs, book.ID)
+	}
+	// Finding #40: a metadata READ failure fails closed — the boundary must
+	// never treat an unknown readiness state as present and return a 201.
+	// The probe-ran discriminator (Services.probeRan) is the ONLY exemption:
+	// an id whose probe COMPLETED (the mark is set by probeSource's LAST
+	// action, after the row is persisted or the degraded-row path completes)
+	// keeps the approved-contract 201 even when its readiness read failed —
+	// the probe ran and produced no row for a legitimate reason (its
+	// src_path moved, or the metadata INSERT failed), and the read failure
+	// is a consequence of that dropped row, not an independent unknown.
+	// Every OTHER id whose readiness could not be verified is reported with
+	// the underlying error: the fail-open this branch used to have (the
+	// discriminator silently exempting an id whose probe never ran or never
+	// completed) is gone, because the mark is now completion-gated (finding
+	// #6) — an unverified id is never exempted.
+	missing, readErr := h.sourceMetadataMissing(returnedIDs)
+	if readErr != nil {
+		ids := make([]string, 0, len(missing))
+		for _, id := range missing {
+			if !h.svc.probeHasRan(id) {
+				ids = append(ids, fmt.Sprint(id))
+			}
+		}
+		if len(ids) > 0 {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf(
+				"book %s: the source-metadata readiness check failed and could not confirm source metadata; re-save the book to probe its current source (%v)",
+				strings.Join(ids, ", "), readErr))
+			return
+		}
+	}
+	if len(missing) > 0 {
+		ids := make([]string, 0, len(missing))
+		for _, id := range missing {
+			if !h.svc.probeHasRan(id) {
+				ids = append(ids, fmt.Sprint(id))
+			}
+		}
+		if len(ids) > 0 {
+			writeError(w, http.StatusConflict, fmt.Sprintf(
+				"book %s: the source-metadata probe ended without producing source metadata (its source path changed or its snapshot capture failed); re-save the book to probe its current source",
+				strings.Join(ids, ", ")))
+			return
 		}
 	}
 
@@ -1193,6 +1401,12 @@ func (s *Services) probeSlotsFor() int {
 // after the capture: a captured channel that wakes because a newer
 // registration replaced it must keep waiting on the newer probe instead of
 // returning before the metadata exists (finding #7).
+//
+// There is NO "failed" field here: the registry carries NO failure state
+// at all. Whether a wake means "metadata ready" is decided at the response
+// boundary, where CreateBooks verifies each returned book's
+// book_source_metadata row and reports an explicit error for a book whose
+// probe never ran.
 type probeWaiter struct {
 	id  int64
 	gen uint64
@@ -1225,11 +1439,12 @@ func (s *Services) probeWaitersFor(ids []int64) []probeWaiter {
 
 // currentProbeWaiter returns the CURRENT in-flight registration for a book
 // (a replacement probe installed after a capture), or false when the book
-// has no live registration (its probe finished or was never registered).
-// The wait loop uses this to decide whether a captured channel that woke
-// because a REPLACEMENT replaced it must keep waiting on the newer probe
-// (finding #7): a newer registration means the metadata pass is still in
-// flight, so the request must not return before it completes.
+// has no live registration (its probe finished, was never registered, or
+// failed terminally — failProbeWaiter removes the entry). The wait loop
+// uses this to decide whether a captured channel that woke because a
+// REPLACEMENT replaced it must keep waiting on the newer probe (finding
+// #7): a newer registration means the metadata pass is still in flight,
+// so the request must not return before it completes.
 func (s *Services) currentProbeWaiter(id int64) (probeWaiter, bool) {
 	s.probeMu.Lock()
 	defer s.probeMu.Unlock()
@@ -1266,11 +1481,22 @@ func (s *Services) registerProbeWaiter(id int64) uint64 {
 	if s.probeWaiters == nil {
 		s.probeWaiters = make(map[int64]probeWaiterEntry)
 	}
-	if old, ok := s.probeWaiters[id]; ok {
+	// Close the entry being replaced ONLY when its channel is still open
+	// (finding #19): a failed registration already closed its channel in
+	// failProbeWaiter, and closing it again here would panic. The entry is
+	// still replaced unconditionally — a failed terminal registration must
+	// not block a later re-register — but the close is guarded.
+	if old, ok := s.probeWaiters[id]; ok && !old.closed {
+		old.closed = true
 		close(old.ch)
 	}
 	s.probeWaiterGen++
 	s.probeWaiters[id] = probeWaiterEntry{gen: s.probeWaiterGen, ch: make(chan struct{})}
+	// A fresh registration is a NEW in-flight probe (finding #6): a probe
+	// that already ran for this book no longer counts. Marked here so a
+	// registration that ends WITHOUT running its probe (failProbeWaiter)
+	// cannot be mistaken for a completed probe by the response boundary.
+	delete(s.probeRan, id)
 	return s.probeWaiterGen
 }
 
@@ -1285,15 +1511,23 @@ func (s *Services) registerProbeWaiter(id int64) uint64 {
 func (s *Services) tryRegisterProbeWaiter(id int64) uint64 {
 	s.probeMu.Lock()
 	defer s.probeMu.Unlock()
-	if s.probeWaiters != nil {
-		if _, exists := s.probeWaiters[id]; exists {
-			return 0
-		}
-	} else {
+	if s.probeWaiters == nil {
 		s.probeWaiters = make(map[int64]probeWaiterEntry)
+	}
+	// A book has an ACTIVE waiter only when its entry's channel is still
+	// open (finding #19): a failed registration (failProbeWaiter closed the
+	// channel, terminal failure) and a completed registration (waitProbeDone
+	// closed the channel) are BOTH terminal, so a replacement probe must be
+	// able to register. Treating a closed entry as an active waiter would
+	// refuse the replacement forever after a probe failure.
+	if entry, exists := s.probeWaiters[id]; exists && !entry.closed {
+		return 0
 	}
 	s.probeWaiterGen++
 	s.probeWaiters[id] = probeWaiterEntry{gen: s.probeWaiterGen, ch: make(chan struct{})}
+	// A fresh registration is a NEW in-flight probe (finding #6): see
+	// registerProbeWaiter.
+	delete(s.probeRan, id)
 	return s.probeWaiterGen
 }
 
@@ -1313,7 +1547,109 @@ func (s *Services) waitProbeDone(id int64, gen uint64) {
 	if !ok || entry.gen != gen {
 		return
 	}
-	close(entry.ch)
+	if !entry.closed {
+		entry.closed = true
+		close(entry.ch)
+	}
+	if s.probeWaiters[id].gen == gen {
+		delete(s.probeWaiters, id)
+	}
+}
+
+// markProbeRan records that the book's CURRENT registration's probe has
+// COMPLETED (finding #6). The response boundary uses this to distinguish a
+// probe that RAN to completion (even if it produced no row for a legitimate
+// reason — the src_path moved, or the insert failed) from a probe that
+// NEVER RAN or never completed: the boundary reports the latter as an
+// explicit error. Marked by probeSource as its LAST action, after the
+// metadata row has been written or the degraded-row path completed, so a
+// probe that STARTED but has not finished cannot satisfy the readiness
+// check: a registration ended without running its probe (failProbeWaiter)
+// leaves the book unmarked and the boundary reports the error, and a probe
+// that started but whose response reached the boundary before its row was
+// persisted is likewise unmarked.
+//
+// The mark requires the book's CURRENT registration to EXIST AND MATCH gen
+// (finding #39): gen is the registration's generation token.
+//
+//   - a newer generation is registered (an UpdateBook rewrite installed
+//     one): the mark is REJECTED — this probe's registration is no longer
+//     current, and marking the book as ran would let the boundary treat the
+//     current (newer) registration as a probe that ran and return 201 with
+//     no metadata;
+//   - the registration is ABSENT: the mark is REJECTED. The normal
+//     completion path does NOT hit this case — waitProbeDone is DEFERRED in
+//     probeSource, so it removes the entry only AFTER probeSource's body
+//     (including this mark) has run, leaving the entry present at mark time
+//     on completion. An ABSENT entry here means the registration ended
+//     WITHOUT completing (failProbeWaiter removed it after a failed
+//     registration): the probe never ran, and if the book's source path
+//     changed the old probe's guarded metadata write can leave no row, so
+//     the boundary would otherwise see probeHasRan=true and return 201.
+//
+// NOT a failure bit: it is never consumed or cleared by a waiter, and a
+// fresh registration clears it (registerProbeWaiter / tryRegisterProbeWaiter).
+// Guarded by probeMu.
+func (s *Services) markProbeRan(id int64, gen uint64) {
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+	entry, ok := s.probeWaiters[id]
+	if !ok || entry.gen != gen {
+		// The registration is absent (failProbeWaiter removed it after a
+		// failed registration) or a newer generation is registered (an
+		// UpdateBook rewrite installed it): this probe's registration is no
+		// longer current, so its probe must not be marked as ran for the
+		// book's CURRENT registration — the response boundary would treat
+		// the current (failed or newer) registration as a probe that ran and
+		// return 201 with no metadata.
+		return
+	}
+	if s.probeRan == nil {
+		s.probeRan = make(map[int64]bool)
+	}
+	s.probeRan[id] = true
+}
+
+// probeRan reports whether the book's CURRENT registration's probe has
+// COMPLETED (finding #6). Read-only: the response boundary consults it
+// WITHOUT clearing it, so a concurrent request can never consume or miss
+// the signal (the removed terminalProbeFailures bit's three races). Guarded
+// by probeMu.
+func (s *Services) probeHasRan(id int64) bool {
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+	return s.probeRan[id]
+}
+
+// failProbeWaiter ends a book's probe waiter WITHOUT running the
+// extraction (finding #6/#26). It is the counterpart of waitProbeDone for
+// the source-path error paths: the source metadata was deleted before the
+// probe ran, and a failed people-replace or snapshot capture (or a probe
+// that never completed) ends the waiter WITHOUT producing source metadata.
+// Its ONLY job is LIVENESS: release any waiter that captured this entry so
+// no handler blocks forever. It records NO persistent failure state — the
+// shared terminalProbeFailures bit was removed (finding #30): its consume-
+// and-clear shape produced double-consumption, missed checks, and
+// non-atomic decision points by construction. Whether the ended registration
+// means "metadata ready" is decided ONCE at the response boundary, where
+// CreateBooks verifies each returned book's book_source_metadata row and
+// reports an explicit error for a book whose probe never ran. The channel is
+// closed ONLY while the entry still carries the caller's generation, so a
+// newer registration's waiters are never woken by an older failure (finding
+// F-13); a replacement registering later still finds the registry empty and
+// installs a fresh entry (tryRegisterProbeWaiter treats a removed entry as
+// replaceable).
+func (s *Services) failProbeWaiter(id int64, gen uint64) {
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+	entry, ok := s.probeWaiters[id]
+	if !ok || entry.gen != gen {
+		return
+	}
+	if !entry.closed {
+		entry.closed = true
+		close(entry.ch)
+	}
 	if s.probeWaiters[id].gen == gen {
 		delete(s.probeWaiters, id)
 	}
@@ -1366,6 +1702,15 @@ func (h *Handler) probeSource(ctx context.Context, target probeTarget, metadataD
 		log.Printf("source metadata for book %d: batch budget exhausted, extraction skipped", target.id)
 		h.persistSourceMetadata(target.id, audio.DegradedSourceMetadata("batch wall-clock budget exhausted; extraction not run"), target.probedPath)
 		h.svc.ProcessingSvc.RecordBookAction(target.id, "import", target.srcPath)
+		// The probe COMPLETED (finding #6/#39): the degraded-row path wrote
+		// its row (or legitimately produced none — the src_path moved), so
+		// the response boundary can distinguish a probe that ran (even if it
+		// produced no row) from a probe that never ran. The mark is gated on
+		// the target's registration generation and requires the registration
+		// to still exist: a paused probe resuming after a newer generation
+		// was installed does not mark the failed newer registration as ran,
+		// and a removed registration (failProbeWaiter) is never marked.
+		h.svc.markProbeRan(target.id, target.waiterGen)
 		return
 	}
 	// Intake is the only moment the source is known to exist untouched:
@@ -1391,6 +1736,52 @@ func (h *Handler) probeSource(ctx context.Context, target probeTarget, metadataD
 	// was read, and a later rewrite still fails the WHERE.
 	h.publishSnapshotUnderStoredPath(target.id, snap, target.probedPath)
 	h.svc.ProcessingSvc.RecordBookAction(target.id, "import", target.srcPath)
+	// The probe COMPLETED (finding #6/#39): the metadata row has been
+	// written (or legitimately produced none — the src_path moved, or the
+	// insert failed), so the response boundary can distinguish a probe that
+	// ran to completion from a probe that never ran or never completed. A
+	// probe that started but has not finished (still running, or ended
+	// through failProbeWaiter) does NOT satisfy the readiness check. The
+	// mark is gated on the target's registration generation and requires the
+	// registration to still exist: a paused probe resuming after a newer
+	// generation was installed does not mark the failed newer registration
+	// as ran, and a removed registration (failProbeWaiter) is never marked.
+	h.svc.markProbeRan(target.id, target.waiterGen)
+}
+
+// sourceMetadataMissing reports the ids of the given books whose source
+// metadata does NOT exist: a book whose book_source_metadata row is absent
+// (finding #6). This is the response boundary for CreateBooks: before the
+// 201 it verifies each returned book's row is a REAL book_source_metadata
+// row, so a re-add whose probe ended WITHOUT running (the save path failed
+// before running it — a failed people-replace or snapshot capture ended the
+// waiter through failProbeWaiter, or its registration ended with no row) is
+// reported as an explicit error instead of a 201 that claims source
+// readiness. ONE read-only check with NO shared mutable state: no consume-
+// and-clear bit, no consumption race, no ordering dependence on when waiters
+// wake. A query/scan failure FAILS CLOSED (finding #40): the id is reported
+// missing and the boundary returns an error instead of treating the unknown
+// readiness state as present — an unreadable metadata state must never turn
+// into a 201 that claims source readiness. The error returned alongside the
+// missing ids carries the underlying failure.
+func (h *Handler) sourceMetadataMissing(ids []int64) ([]int64, error) {
+	var missing []int64
+	var readErr error
+	for _, id := range ids {
+		var count int
+		if err := h.svc.DB.QueryRow("SELECT COUNT(*) FROM book_source_metadata WHERE book_id = ?", id).Scan(&count); err != nil {
+			log.Printf("source-metadata boundary check for book %d: %v", id, err)
+			missing = append(missing, id)
+			if readErr == nil {
+				readErr = err
+			}
+			continue
+		}
+		if count == 0 {
+			missing = append(missing, id)
+		}
+	}
+	return missing, readErr
 }
 
 // bookStillAtProbedPath reports whether the book's CURRENT src_path still
