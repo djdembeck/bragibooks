@@ -1048,6 +1048,75 @@ describe('settings output media index', () => {
 		expect(section.textContent).toContain('7 audio files indexed');
 		expect((refresh as HTMLButtonElement).disabled).toBe(false);
 	});
+
+	it('clears the busy flag when a delayed queued POST is rejected after a completion', async () => {
+		putMock.mockReset();
+		// Start from a running scan so the poller is armed at generation 4.
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings')
+				return { ...settingsFixture(), indexing_enabled: false, output_indexing_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/output-index') return outputIndexStatus('running', 4);
+			return {};
+		});
+		await mountPage();
+		const section = target.querySelector<HTMLElement>('[aria-labelledby="settings-output-index"]');
+		if (!section) throw new Error('output media index section not rendered');
+		expect(section.textContent).toContain('Scanning output folders.');
+
+		// The refresh POST is deferred.
+		const { promise: postPromise, resolve: resolvePost } =
+			Promise.withResolvers<OutputIndexStatus>();
+		postMock.mockImplementation(async (path: string) => {
+			if (path === '/output-index/refresh') return postPromise;
+			throw new Error(`Unexpected POST: ${path}`);
+		});
+		const refresh = [...section.querySelectorAll<HTMLButtonElement>('button')].find(
+			(b) => b.textContent?.trim() === 'Refresh now'
+		);
+		if (!refresh) throw new Error('output index Refresh now button not rendered');
+		refresh.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		// The poller observes complete/4 and stops; the later POST snapshot
+		// is a queued/4 that predates this terminal.
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings')
+				return { ...settingsFixture(), indexing_enabled: false, output_indexing_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/output-index') return outputIndexStatus('complete', 4);
+			return {};
+		});
+		await vi.advanceTimersByTimeAsync(1000);
+		flushSync();
+		expect(section.textContent).toContain('7 audio files indexed');
+
+		// A save status read fails while the POST is pending, re-arming the
+		// busy flag. The POST's confirmation GET fails too.
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings')
+				return { ...settingsFixture(), indexing_enabled: false, output_indexing_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/output-index') throw new Error('status read failed');
+			return {};
+		});
+		const save = [...target.querySelectorAll<HTMLButtonElement>('button')].find(
+			(b) => b.textContent?.includes('Save settings')
+		);
+		if (!save) throw new Error('Save settings button not rendered');
+		save.click();
+		await vi.advanceTimersByTimeAsync(0);
+		expect((refresh as HTMLButtonElement).disabled).toBe(true);
+
+		// The generation check rejects queued/4 in favor of the observed
+		// complete/4. The retained terminal must clear the busy flag: no
+		// poller remains to do it.
+		resolvePost(outputIndexStatus('queued', 4));
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(section.textContent).toContain('7 audio files indexed');
+		expect((refresh as HTMLButtonElement).disabled).toBe(false);
+	});
 });
 
 // The metadata write selection (#518) must distinguish the three states the

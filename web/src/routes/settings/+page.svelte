@@ -821,7 +821,11 @@
 					!gen0FailureIsExempt &&
 					status.generation < outputIndexAppliedGeneration &&
 					outputIndexAppliedGeneration > 0;
-				if ((gen === outputIndexRequestGen || !outputIndexSupersedingReadApplied || supersedingStale) && !observedTerminalNewer && !appliedNewer) {
+				const applied =
+					(gen === outputIndexRequestGen || !outputIndexSupersedingReadApplied || supersedingStale) &&
+					!observedTerminalNewer &&
+					!appliedNewer;
+				if (applied) {
 					outputIndexAppliedRevision++;
 					outputIndexStatus = status;
 					outputIndexAppliedGeneration = status.generation;
@@ -835,6 +839,15 @@
 						// busy flag.
 						outputIndexRefreshing = true;
 					}
+				}
+				// A POST that finishes WITHOUT publishing its snapshot (the
+				// generation check above rejected it) must not leave the busy
+				// flag set when the retained status is terminal: the poller
+				// that owned it has already stopped, so nothing else clears it
+				// (review finding). An active retained status keeps the
+				// poller's busy state.
+				if (!applied && outputIndexStatus && !['queued', 'running'].includes(outputIndexStatus.status)) {
+					outputIndexRefreshing = false;
 				}
 			} else {
 				outputIndexRefreshing = false;
