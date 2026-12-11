@@ -798,3 +798,108 @@ func TestUpdateSettingsPinnedRepairsCorruptFieldsKeepsValidChapters(t *testing.T
 		t.Errorf("corrupt fields column repaired to %q; want empty (the documented default)", storedFields)
 	}
 }
+
+// TestUpdateSettingsRegionNormalizationRoundTrip pins the region-normalization
+// settings round trip: a PUT with a NON-default audnexus URL and enabled=true
+// persists both columns and echoes them on GET; an unrelated save does not
+// clobber them. A non-default URL is used so a reset-to-default cannot pass.
+func TestUpdateSettingsRegionNormalizationRoundTrip(t *testing.T) {
+	h := newSettingsTestService(t, newSettingsTestDB(t))
+	r := buildSettingsRouter(h)
+
+	put := func(body string) *httptestResponse {
+		req := httptest.NewRequest("PUT", "/api/settings", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		out := map[string]any{}
+		if data, _ := io.ReadAll(rec.Result().Body); len(data) > 0 {
+			if err := json.Unmarshal(data, &out); err != nil {
+				t.Fatalf("decode response: %v (%s)", err, data)
+			}
+		}
+		return &httptestResponse{code: rec.Code, body: out}
+	}
+
+	// Save with a NON-default URL so a reset-to-default cannot pass.
+	resp := put(`{"region_normalization_enabled":true,"audnexus_base_url":"https://registry.example.test"}`)
+	if resp.code != 200 {
+		t.Fatalf("PUT region normalization: want 200, got %d: %v", resp.code, resp.body)
+	}
+	if resp.body["region_normalization_enabled"] != true {
+		t.Errorf("PUT response region_normalization_enabled = %v; want true", resp.body["region_normalization_enabled"])
+	}
+	if resp.body["audnexus_base_url"] != "https://registry.example.test" {
+		t.Errorf("PUT response audnexus_base_url = %v; want the saved URL", resp.body["audnexus_base_url"])
+	}
+
+	// The columns must be persisted in the DB.
+	var enabled int
+	var baseURL string
+	if err := h.svc.DB.QueryRow(
+		`SELECT region_normalization_enabled, audnexus_base_url FROM settings WHERE id = 1`,
+	).Scan(&enabled, &baseURL); err != nil {
+		t.Fatalf("read settings row: %v", err)
+	}
+	if enabled != 1 {
+		t.Errorf("DB region_normalization_enabled = %d; want 1", enabled)
+	}
+	if baseURL != "https://registry.example.test" {
+		t.Errorf("DB audnexus_base_url = %q; want the saved URL", baseURL)
+	}
+
+	// An unrelated save must not clobber them.
+	resp = put(`{"num_cpus":3}`)
+	if resp.code != 200 {
+		t.Fatalf("unrelated PUT: want 200, got %d: %v", resp.code, resp.body)
+	}
+	if resp.body["region_normalization_enabled"] != true {
+		t.Errorf("unrelated save clobbered region_normalization_enabled: %v", resp.body["region_normalization_enabled"])
+	}
+	if resp.body["audnexus_base_url"] != "https://registry.example.test" {
+		t.Errorf("unrelated save clobbered audnexus_base_url: %v", resp.body["audnexus_base_url"])
+	}
+
+	// A subsequent GET must agree.
+	req := httptest.NewRequest("GET", "/api/settings", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	var getBody map[string]any
+	if data, _ := io.ReadAll(rec.Result().Body); len(data) > 0 {
+		if err := json.Unmarshal(data, &getBody); err != nil {
+			t.Fatalf("decode GET: %v", err)
+		}
+	}
+	if getBody["region_normalization_enabled"] != true {
+		t.Errorf("GET region_normalization_enabled = %v; want true", getBody["region_normalization_enabled"])
+	}
+	if getBody["audnexus_base_url"] != "https://registry.example.test" {
+		t.Errorf("GET audnexus_base_url = %v; want the saved URL", getBody["audnexus_base_url"])
+	}
+}
+
+// TestUpdateSettingsAudnexusBaseURLValidation pins the audnexus URL shape
+// policy: a non-http(s) scheme or an empty host is a 400.
+func TestUpdateSettingsAudnexusBaseURLValidation(t *testing.T) {
+	h := newSettingsTestService(t, newSettingsTestDB(t))
+	r := buildSettingsRouter(h)
+
+	put := func(body string) int {
+		req := httptest.NewRequest("PUT", "/api/settings", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	if code := put(`{"audnexus_base_url":"ftp://registry.example.test"}`); code != 400 {
+		t.Errorf("ftp scheme: want 400, got %d", code)
+	}
+	if code := put(`{"audnexus_base_url":"https://[invalid"}`); code != 400 {
+		t.Errorf("malformed URL: want 400, got %d", code)
+	}
+	// A valid URL is accepted.
+	if code := put(`{"audnexus_base_url":"https://registry.example.test"}`); code != 200 {
+		t.Errorf("valid URL: want 200, got %d", code)
+	}
+}

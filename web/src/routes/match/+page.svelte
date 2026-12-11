@@ -127,6 +127,11 @@
 		manualPick: boolean;
 		/** Auto-selection via the source ASIN fast path (not title search). */
 		asinPick: boolean;
+		/** True when the auto-selection came from a normalized US-region ASIN
+		 *  lookup (not the raw source file's ASIN). Carried through the
+		 *  attempt trail, badge, and tooltip so the visible attribution names
+		 *  the US-region ASIN, not the source file's. */
+		normalizedAsin: boolean;
 		/** The automatic match's attempt trail: which stages ran and what
 		 *  each produced. Rendered as one outcome line per row so the
 		 *  operator can see WHAT WAS TRIED (ASIN vs title search vs a
@@ -372,7 +377,10 @@
 			// The slot freed: the lookup starts now, so the row is loading.
 			candidate.retryPending = false;
 			candidate.loading = true;
-			void startLookup(candidate, admission);
+			// Re-read the row's source evidence before the lookup so a
+			// normalization mapping that landed after the page loaded is not
+			// stale: the ASIN fast path reads the fresh US variant.
+			void refreshSourceEvidence(candidate).finally(() => startLookup(candidate, admission));
 		});
 		return false;
 	}
@@ -979,6 +987,7 @@
 					seq: 0,
 					manualPick: false,
 					asinPick: false,
+					normalizedAsin: false,
 					attempts: null,
 					retryPending: false,
 					cooldown: null,
@@ -1005,6 +1014,25 @@
 			}
 		});
 		initialLoadComplete = true;
+	}
+
+	/** Re-reads one book's source evidence (source_asin with its stored US
+	 *  variant) so a normalization mapping that lands AFTER the page loaded
+	 *  is not stale on the retry path. Row Retry and "Re-run lookups" reuse
+	 *  candidates WITHOUT refreshing sourceAsin, so this merge keeps a settled
+	 *  handoff current without a full reload (which would rebuild the queue).
+	 *  Best-effort: a failed read leaves the candidate's evidence unchanged. */
+	async function refreshSourceEvidence(candidate: MatchCandidate) {
+		try {
+			const book = await get<BookWithPeople>(`/books/${candidate.bookId}`);
+			const fresh = book.source_asin ?? null;
+			if (fresh) {
+				candidate.sourceAsin = fresh;
+			}
+		} catch {
+			// A failed refresh keeps the row's existing evidence; the retry
+			// still runs against whatever was loaded.
+		}
 	}
 
 	/** The outcome of one autoMatch run. A 429 (rate limit) is reported so
@@ -1052,22 +1080,40 @@
 		let stageQuery: string | undefined;
 		try {
 			// ASIN fast path: resolve directly when the source carries a
-			// present, unambiguous ASIN. An empty/missing value (status
-			// 'present' is never paired with one, but 'ambiguous'/'missing'/
-			// 'unknown' carry no value) falls through to title search.
-			const asin = candidate.sourceAsin?.status === 'present'
+			// present, unambiguous ASIN. When a stored US variant exists, look
+			// that up FIRST (the operator is US-only); on a 404 (or when no US
+			// variant is stored) fall through to the source ASIN, then to the
+			// title search. This keeps the existing behavior exactly when no
+			// US variant is known.
+			const sourceAsin = candidate.sourceAsin?.status === 'present'
 				? candidate.sourceAsin.value
 				: undefined;
-			if (asin) {
-				stageQuery = asin;
-				const hit = await searchByASIN(asin);
+			const usAsin = candidate.sourceAsin?.us_asin || undefined;
+			const lookupOrder: string[] = [];
+			if (usAsin) lookupOrder.push(usAsin);
+			if (sourceAsin && sourceAsin !== usAsin) lookupOrder.push(sourceAsin);
+
+			let asin: string | undefined;
+			let normalizedAsin = false;
+			let hit: AudiobookDBBook | null = null;
+			for (const candidateAsin of lookupOrder) {
+				stageQuery = candidateAsin;
+				const result = await searchByASIN(candidateAsin);
 				if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
 				recordAttempt(candidate, {
 					kind: 'asin',
-					query: asin,
-					outcome: hit ? 'matched' : 'none'
+					query: candidateAsin,
+					outcome: result ? 'matched' : 'none'
 				});
-				if (hit) {
+				if (result) {
+					asin = candidateAsin;
+					normalizedAsin = candidateAsin === usAsin && usAsin !== sourceAsin;
+					hit = result;
+					break;
+				}
+			}
+			if (asin && hit) {
+				{
 					// The ASIN lookup SUCCEEDED: from here the run is loading
 					// the record and its edition, so a later failure names the
 					// fetch, not the ASIN that already resolved.
@@ -1110,6 +1156,7 @@
 					candidate.selectedReleaseId = release?.id ?? null;
 					candidate.manualPick = false;
 					candidate.asinPick = true;
+					candidate.normalizedAsin = normalizedAsin;
 					recordAttempt(candidate, { kind: 'fetch', outcome: 'matched' });
 					void loadEvidence(candidate);
 					lookupQueue.settle(admission);
@@ -1894,6 +1941,7 @@
 			details: candidate.details,
 			manualPick: candidate.manualPick,
 			asinPick: candidate.asinPick,
+			normalizedAsin: candidate.normalizedAsin,
 			// The edition error is rolled back with the selection: a failed
 			// pick must not leave the row in a half-errored state.
 			releaseError: candidate.releaseError
@@ -1972,6 +2020,7 @@
 					candidate.details = priorSelection.details;
 					candidate.manualPick = priorSelection.manualPick;
 					candidate.asinPick = priorSelection.asinPick;
+					candidate.normalizedAsin = priorSelection.normalizedAsin;
 					candidate.releaseError = priorSelection.releaseError;
 					// A failed ALTERNATE pick (a different book than the
 					// previous selection) restores the prior selection: show
@@ -2112,7 +2161,10 @@
 		lookupQueue.onAdmit(candidate.bookId, (admission) => {
 			candidate.retryPending = false;
 			candidate.loading = true;
-			void startLookup(candidate, admission);
+			// Re-read the row's source evidence before the lookup so a
+			// normalization mapping that landed after the page loaded is not
+			// stale: the ASIN fast path reads the fresh US variant.
+			void refreshSourceEvidence(candidate).finally(() => startLookup(candidate, admission));
 		});
 		lookupQueue.requeue(candidate.bookId);
 		announceRetry(`Retrying ${candidate.title}.`, candidate.bookId);
@@ -3914,7 +3966,7 @@
 	{@const kind = matchState(c).kind}
 	{#if kind === 'auto' || kind === 'manual'}
 		{@const report = selectedEvidence(c)}
-		{@const badge = evidenceBadge(report, c.manualPick, c.asinPick)}
+		{@const badge = evidenceBadge(report, c.manualPick, c.asinPick, c.normalizedAsin)}
 		{@const fields = badge.kind === 'conflict' ? conflictingEvidenceFields(report) : []}
 		{@const identifiers = report && (report.sourceRead.status === 'read' || report.sourceRead.status === 'partial') ? report.identifiers : []}
 		<span class="match__explanation" data-evidence-origin={badge.kind}>
@@ -3931,7 +3983,7 @@
 					{#if fields.length}<span class="match__explanation-line">Fields differ: {fields.map((field) => evidenceFieldLabels[field]).join(', ')}.</span>{/if}
 					{#if identifiers.some((identifier) => identifier.state === 'conflict')}<span class="match__explanation-line">The source identifier points to a different record.</span>{/if}
 				{:else}
-					<span class="match__explanation-line">{#if badge.identityScope === 'edition'}Source identifier matches this edition.{:else if badge.identityScope === 'book'}{#if c.asinPick && !c.manualPick}Matched by the source file's ASIN. Identifies the book, not the edition.{:else}Identifies the book, not the edition.{/if}{:else if c.manualPick}You chose this record; check its narrator and edition.{:else if c.asinPick}Matched by the source file's ASIN; check narrator and edition.{:else}Title-based suggestion; check narrator and edition.{/if}</span>
+					<span class="match__explanation-line">{#if badge.identityScope === 'edition'}Source identifier matches this edition.{:else if badge.identityScope === 'book'}{#if c.asinPick && !c.manualPick && c.normalizedAsin}Matched by the US-region ASIN. Identifies the book, not the edition.{:else if c.asinPick && !c.manualPick}Matched by the source file's ASIN. Identifies the book, not the edition.{:else}Identifies the book, not the edition.{/if}{:else if c.manualPick}You chose this record; check its narrator and edition.{:else if c.asinPick && c.normalizedAsin}Matched by the US-region ASIN; check narrator and edition.{:else if c.asinPick}Matched by the source file's ASIN; check narrator and edition.{:else}Title-based suggestion; check narrator and edition.{/if}</span>
 				{/if}
 			</span>
 		</span>

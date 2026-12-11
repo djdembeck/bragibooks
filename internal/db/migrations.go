@@ -559,6 +559,44 @@ CREATE TABLE IF NOT EXISTS output_index_state (
 );
 `,
 	},
+	{
+		// v31: ASIN region normalization settings. The two new columns
+		// follow the same YAML → DB → defaults precedence as
+		// indexing_enabled (no env pin): the bare ADD COLUMN statements
+		// are auto-skipped when the column exists (idempotent re-apply).
+		version: 31,
+		sql: `
+ALTER TABLE settings ADD COLUMN region_normalization_enabled BOOLEAN NOT NULL DEFAULT 0;
+ALTER TABLE settings ADD COLUMN audnexus_base_url TEXT NOT NULL DEFAULT 'https://api.audnex.us';
+`,
+	},
+	{
+		// v32: ASIN region registry. asin_region maps a library ASIN to
+		// its own region and its US counterpart; asin_region_state
+		// persists the normalization scan's progress. region is the
+		// ASIN's own region (us when the ASIN already resolves in the US
+		// region); us_asin is the US counterpart (empty when the ASIN is
+		// already US, or when no US counterpart was found).
+		version: 32,
+		sql: `
+CREATE TABLE IF NOT EXISTS asin_region (
+    asin TEXT PRIMARY KEY,
+    region TEXT NOT NULL DEFAULT '',
+    us_asin TEXT NOT NULL DEFAULT '',
+    normalized_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS asin_region_state (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    status TEXT NOT NULL DEFAULT 'never',
+    detail TEXT NOT NULL DEFAULT '',
+    generation INTEGER NOT NULL DEFAULT 0,
+    total INTEGER NOT NULL DEFAULT 0,
+    normalized INTEGER NOT NULL DEFAULT 0,
+    failed INTEGER NOT NULL DEFAULT 0,
+    last_run_at TEXT NOT NULL DEFAULT ''
+);
+`,
+	},
 }
 
 // RunMigrations applies all pending schema migrations in order.

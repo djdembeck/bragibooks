@@ -318,6 +318,12 @@ func (h *Handler) GetBook(w http.ResponseWriter, r *http.Request) {
 		Narrators: filterPeople(people, "narrator"),
 	}
 
+	// Attach the source-ASIN projection (with its stored US variant) so a
+	// late-result pickup — the Match page's Row Retry / Re-run lookups — can
+	// re-read one book's evidence without a full pending-list reload. The
+	// projection is best-effort: a missing row leaves it nil.
+	h.attachSourceProjections([]models.BookWithPeople{bookWithPeople})
+
 	writeJSON(w, http.StatusOK, bookWithPeople)
 }
 
@@ -1606,6 +1612,26 @@ func (h *Handler) publishSnapshotUnderStoredPath(bookID int64, snap *audio.Sourc
 		return
 	}
 	h.persistSourceMetadata(bookID, snap, current)
+	h.enqueueAsinRegionForSnapshot(snap)
+}
+
+// enqueueAsinRegionForSnapshot schedules one normalization scan when the
+// snapshot carries a present source ASIN. It is the shared successful
+// snapshot-publication trigger: intake AND the UpdateBook src_path-change
+// path both publish through publishSnapshotUnderStoredPath, so a committed
+// ASIN is always picked up (including with source indexing off). Non-blocking.
+func (h *Handler) enqueueAsinRegionForSnapshot(snap *audio.SourceMetadata) {
+	if h.svc.AsinRegionSvc == nil || !h.svc.AsinRegionSvc.Enabled() {
+		return
+	}
+	if snap == nil {
+		return
+	}
+	field, ok := snap.Fields[audio.FieldASIN]
+	if !ok || field.Status != audio.StatusPresent || len(field.Values) == 0 {
+		return
+	}
+	h.svc.AsinRegionSvc.RequestScan()
 }
 
 // audioExtensions are the containers a single-file source may use. Only these

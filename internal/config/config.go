@@ -18,12 +18,21 @@ import (
 
 // Config holds the application configuration.
 type Config struct {
-	Server      ServerConfig      `mapstructure:"server" yaml:"server" json:"server"`
-	Database    DatabaseConfig    `mapstructure:"database" yaml:"database" json:"database"`
-	M4bMerge    M4bMergeConfig    `mapstructure:"m4b_merge" yaml:"m4b_merge" json:"m4b_merge"`
-	APIKey      APIKeyConfig      `mapstructure:"api_key" yaml:"api_key" json:"api_key"`
-	Directories DirectoriesConfig `mapstructure:"directories" yaml:"directories" json:"directories"`
-	Processing  ProcessingConfig  `mapstructure:"processing" yaml:"processing" json:"processing"`
+	Server              ServerConfig              `mapstructure:"server" yaml:"server" json:"server"`
+	Database            DatabaseConfig            `mapstructure:"database" yaml:"database" json:"database"`
+	M4bMerge            M4bMergeConfig            `mapstructure:"m4b_merge" yaml:"m4b_merge" json:"m4b_merge"`
+	APIKey              APIKeyConfig              `mapstructure:"api_key" yaml:"api_key" json:"api_key"`
+	Directories         DirectoriesConfig         `mapstructure:"directories" yaml:"directories" json:"directories"`
+	Processing          ProcessingConfig          `mapstructure:"processing" yaml:"processing" json:"processing"`
+	RegionNormalization RegionNormalizationConfig `mapstructure:"region_normalization" yaml:"region_normalization" json:"region_normalization"`
+}
+
+// RegionNormalizationConfig holds the ASIN region normalization settings.
+type RegionNormalizationConfig struct {
+	// Enabled turns on the background ASIN region normalization service.
+	Enabled bool `mapstructure:"enabled" yaml:"enabled" json:"enabled"`
+	// AudnexusBaseURL is the audnexus registry endpoint the service probes.
+	AudnexusBaseURL string `mapstructure:"audnexus_base_url" yaml:"audnexus_base_url" json:"audnexus_base_url"`
 }
 
 // ServerConfig holds server-related configuration.
@@ -1106,6 +1115,8 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("directories.completed_dir", "")
 	v.SetDefault("directories.indexing_enabled", false)
 	v.SetDefault("directories.output_indexing_enabled", false)
+	v.SetDefault("region_normalization.enabled", false)
+	v.SetDefault("region_normalization.audnexus_base_url", "https://api.audnex.us")
 	v.SetDefault("processing.num_cpus", 1)
 	v.SetDefault("processing.path_format", "{author}/{title}")
 	v.SetDefault("processing.region", "us")
@@ -1137,6 +1148,8 @@ func setDefaultsOnConfig(cfg *Config) {
 	cfg.Directories.CompletedDir = ""
 	cfg.Directories.IndexingEnabled = false
 	cfg.Directories.OutputIndexingEnabled = false
+	cfg.RegionNormalization.Enabled = false
+	cfg.RegionNormalization.AudnexusBaseURL = "https://api.audnex.us"
 	cfg.Processing.NumCPUs = 1
 	cfg.Processing.PathFormat = "{author}/{title}"
 	cfg.Processing.Region = "us"

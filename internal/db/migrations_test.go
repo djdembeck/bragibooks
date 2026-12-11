@@ -1039,3 +1039,42 @@ func TestRunMigrationsV27V28Converge(t *testing.T) {
 		}
 	})
 }
+
+// TestRunMigrationsRegionNormalizationIdempotent verifies v31/v32 apply
+// idempotently: a fresh DB has asin_region, asin_region_state, and the two
+// settings columns; re-applying skips the existing columns (the bare
+// ADD COLUMN guard) and the existing tables (IF NOT EXISTS).
+func TestRunMigrationsRegionNormalizationIdempotent(t *testing.T) {
+	db, err := sql.Open("sqlite", "file::memory:")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("first RunMigrations: %v", err)
+	}
+	// Re-apply: the bare ADD COLUMN statements must be skipped when the
+	// column exists, and CREATE TABLE IF NOT EXISTS is a no-op.
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("re-apply RunMigrations: %v", err)
+	}
+
+	for _, check := range []struct {
+		query string
+		want  int
+	}{
+		{"SELECT COUNT(*) FROM pragma_table_info('settings') WHERE name='region_normalization_enabled'", 1},
+		{"SELECT COUNT(*) FROM pragma_table_info('settings') WHERE name='audnexus_base_url'", 1},
+		{"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='asin_region'", 1},
+		{"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='asin_region_state'", 1},
+	} {
+		var n int
+		if err := db.QueryRow(check.query).Scan(&n); err != nil {
+			t.Fatalf("check %q: %v", check.query, err)
+		}
+		if n != check.want {
+			t.Errorf("%s = %d; want %d", check.query, n, check.want)
+		}
+	}
+}

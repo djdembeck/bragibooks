@@ -155,6 +155,11 @@ type Services struct {
 	// evidence served by the Import page). Always wired; its Enabled() gate
 	// reads the live config flag, so a disabled deployment never touches it.
 	IndexSvc *IndexService
+	// AsinRegionSvc is the ASIN region normalization service: it probes each
+	// library ASIN against the audnexus registry and stores its region and
+	// US counterpart. Always wired; its Enabled() gate reads the live config
+	// flag, so a disabled deployment never touches it.
+	AsinRegionSvc *AsinRegionService
 }
 
 // Handler wraps services and registers routes.
@@ -316,6 +321,10 @@ func (h *Handler) RegisterRoutes(r chi.Router, auth func(http.Handler) http.Hand
 		// Input-directory index
 		r.Get("/index", h.GetIndexStatus)
 		r.Post("/index/refresh", h.RefreshIndex)
+
+		// ASIN region normalization
+		r.Get("/asin-region", h.GetAsinRegionStatus)
+		r.Post("/asin-region/refresh", h.RefreshAsinRegion)
 
 		// Migration
 		r.Post("/migrate", h.MigrateLegacyDB)

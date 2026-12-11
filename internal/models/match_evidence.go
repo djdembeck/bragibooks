@@ -56,6 +56,15 @@ type MatchEvidence struct {
 	Origin      string                     `json:"origin"` // title | manual | book_id | edition_id
 	Identifiers []IdentifierEvidence       `json:"identifiers"`
 	Comparisons map[string]FieldComparison `json:"comparisons"`
+	// NormalizedAsin is true when the selected catalog record's ASIN equals
+	// the stored US-region variant of the source ASIN. The mismatch between
+	// the raw source ASIN and the catalog ASIN is then explained by the
+	// stored mapping, so it is reported as a non-conflicting note rather than
+	// a conflict. Independent conflicts remain visible.
+	NormalizedAsin bool `json:"normalized_asin,omitempty"`
+	// IdentifierNote is the human-readable note for the normalized-ASIN
+	// explanation. Empty when no mapping explains a mismatch.
+	IdentifierNote string `json:"identifier_note,omitempty"`
 }
 
 // SourceRead reports whether the source's embedded metadata was read.
@@ -81,6 +90,11 @@ type IdentifierEvidence struct {
 	BookID     string `json:"bookId,omitempty"`
 	ReleaseID  string `json:"releaseId,omitempty"`
 	Reason     string `json:"reason"`
+	// Normalized marks an identifier whose conflict is explained by the
+	// stored US-region mapping: the catalog ASIN equals the source ASIN's
+	// stored US counterpart. It is a non-conflicting signal, so the badge
+	// does not treat it as a conflict.
+	Normalized bool `json:"normalized,omitempty"`
 }
 
 // FieldComparison is one independently read source value next to the

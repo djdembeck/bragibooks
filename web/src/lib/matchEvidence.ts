@@ -21,6 +21,10 @@ export interface IdentifierEvidence {
 	bookId?: string;
 	releaseId?: string;
 	reason: string;
+	/** True when the identifier's match is explained by the stored US-region
+	 *  mapping: the catalog ASIN equals the source ASIN's stored US
+	 *  counterpart. A non-conflicting signal, never proof of edition identity. */
+	normalized?: boolean;
 }
 
 /** Optional presentation input. No extraction or identifier resolution is performed here. */
@@ -30,6 +34,12 @@ export interface MatchEvidenceReport {
 	origin: 'title' | 'manual' | 'book_id' | 'edition_id';
 	identifiers: IdentifierEvidence[];
 	comparisons: Partial<Record<EvidenceField, FieldComparison>>;
+	/** True when the selected catalog record's ASIN equals the stored
+	 *  US-region variant of the source ASIN. The mismatch is explained by the
+	 *  stored mapping, so it is a non-conflicting note, not a conflict. */
+	normalized_asin?: boolean;
+	/** The human-readable note for the normalized-ASIN explanation. */
+	identifier_note?: string;
 }
 
 export interface EvidenceSelection {
@@ -77,7 +87,8 @@ export function conflictingEvidenceFields(report: MatchEvidenceReport | undefine
 export function evidenceBadge(
 	report: MatchEvidenceReport | undefined,
 	manual: boolean,
-	asin = false
+	asin = false,
+	normalizedAsin = false
 ): {
 	label: string;
 	kind: 'neutral' | 'verified' | 'conflict';
@@ -86,7 +97,16 @@ export function evidenceBadge(
 	 *  identity never replaces HOW the record was proposed. */
 	origin: string;
 } {
-	const origin = manual ? 'Chosen manually' : asin ? 'Selected by source ASIN' : 'Title suggestion';
+	// A normalized US-region ASIN pick names the US-region ASIN, not the
+	// source file's ASIN: the operator is US-only, so the identifier that
+	// reached AudiobookDB is the normalized counterpart.
+	const origin = manual
+		? 'Chosen manually'
+		: normalizedAsin
+			? 'Selected by US-region ASIN'
+			: asin
+				? 'Selected by source ASIN'
+				: 'Title suggestion';
 	const fallback = {
 		label: origin,
 		kind: 'neutral' as const,
@@ -100,10 +120,15 @@ export function evidenceBadge(
 	const allResolved = report.identifiers.every((id) => id.state === 'verified');
 	const verified = report.identifiers.filter((id) => id.state === 'verified' && id.identifier?.trim() &&
 		id.provenance?.trim() && id.bookId === report.selection.bookId);
-	// An ASIN pick keeps the source-ASIN attribution in the visible badge:
-	// the canonical detail fetch can verify the book identity for exactly
-	// this case, and the identity labels must not replace the attribution.
-	const asinAttribution = asin && !manual ? 'Selected by source ASIN' : undefined;
+	// An ASIN pick keeps the ASIN attribution in the visible badge: the
+	// canonical detail fetch can verify the book identity for exactly this
+	// case, and the identity labels must not replace the attribution. A
+	// normalized pick names the US-region ASIN.
+	const asinAttribution = asin && !manual
+		? normalizedAsin
+			? 'Selected by US-region ASIN'
+			: 'Selected by source ASIN'
+		: undefined;
 	if (report.sourceRead.status === 'read' && allResolved && report.origin === 'edition_id' && report.selection.releaseId &&
 		verified.some((id) => id.scope === 'edition' && id.releaseId === report.selection.releaseId)) {
 		return { label: asinAttribution ?? 'Exact edition ID', kind: 'verified', identityScope: 'edition', origin };
