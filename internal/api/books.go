@@ -374,32 +374,33 @@ func (h *Handler) rewriteBookSource(ctx context.Context, bookID int64, updateQue
 // registration, and an expired intake probe must not then overwrite the
 // fresh row with a degraded one. Reports generation 0 when a probe or a
 // fresh row already covers the book.
-func (h *Handler) tryRegisterReuseProbe(bookID int64) (uint64, error) {
+func (h *Handler) tryRegisterReuseProbe(bookID int64) uint64 {
 	// Non-blocking: this runs inside the intake critical section, and a
 	// stalled publish for this book already owns its metadata pass.
 	unlock, ok := h.svc.tryLockProbeBook(bookID)
 	if !ok {
-		return 0, nil
+		return 0
 	}
 	defer unlock()
 	h.svc.probeMu.Lock()
 	_, live := h.svc.probeWaiters[bookID]
 	h.svc.probeMu.Unlock()
 	if live {
-		return 0, nil
+		return 0
 	}
 	var hasSnapshot int
 	if err := h.svc.DB.QueryRow(
 		"SELECT COUNT(*) FROM book_source_metadata WHERE book_id = ?", bookID,
 	).Scan(&hasSnapshot); err != nil {
-		return 0, err
-	}
-	if hasSnapshot != 0 {
-		return 0, nil
+		// The metadata table may be missing (a partial install): metadata
+		// failures stay LOG-ONLY so intake still commits the book row.
+		log.Printf("check source metadata for book %d: %v", bookID, err)
+	} else if hasSnapshot != 0 {
+		return 0
 	}
 	h.svc.probeMu.Lock()
 	defer h.svc.probeMu.Unlock()
-	return h.svc.registerProbeWaiterLocked(bookID), nil
+	return h.svc.registerProbeWaiterLocked(bookID)
 }
 
 // UpdateBook handles PUT /api/books/:id, updating the provided fields.
@@ -972,12 +973,7 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 				// a row whose metadata a concurrent save just stored, or
 				// whose probe is already in flight, keeps the immediate
 				// reuse behavior.
-				reuseGen, reuseErr := h.tryRegisterReuseProbe(book.ID)
-				if reuseErr != nil {
-					runInsertFailure(http.StatusInternalServerError, "check source metadata: %v", reuseErr)
-					return
-				}
-				if reuseGen != 0 {
+				if reuseGen := h.tryRegisterReuseProbe(book.ID); reuseGen != 0 {
 					reusePath := intakeSrcPath
 					reuseProbed := reusePath
 					if resolved, rerr := filepath.EvalSymlinks(reusePath); rerr == nil {
@@ -1027,10 +1023,12 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 		// its waiter (finding R10). The registration is NON-DISPLACING:
 		// the row is visible at the INSERT, so a source-path PUT can
 		// install its own generation in the gap; this late registration
-		// must not take ownership from it. If the PUT already registered,
-		// intake skips its own probe (gen 0) — the PUT's snapshot is the
-		// authoritative one for the rewritten source.
-		insertGen := h.svc.tryRegisterProbeWaiter(id)
+		// must not take ownership from it. The check covers BOTH a live
+		// PUT registration and a PUT that already COMPLETED and stored a
+		// snapshot for the same path (the live-entry check alone would
+		// let a late, budget-expired intake probe overwrite that valid
+		// snapshot with a degraded row).
+		insertGen := h.tryRegisterReuseProbe(id)
 		if h.svc.IntakePersistHook != nil {
 			h.svc.intakeHooks.Add(1)
 			go func() {
