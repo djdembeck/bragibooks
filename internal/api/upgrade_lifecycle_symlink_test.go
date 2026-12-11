@@ -140,3 +140,96 @@ func TestUpgradeRestartRecoveryCompletesPublishedSymlink(t *testing.T) {
 		t.Fatalf("relocated link resolves to %q, %v; want the published source audio", got, err)
 	}
 }
+
+// TestUpgradeRestartRecoveryResumesInstalledSymlinkRelocation covers the state
+// a stop between the artifact install and the published-link move leaves
+// behind: the rebased link is already installed at new-output while the
+// published link still occupies the destination. Recovery must adopt the
+// installed artifact, retire the published link, and restore the prior media
+// instead of reporting the recovery path as occupied.
+func TestUpgradeRestartRecoveryResumesInstalledSymlinkRelocation(t *testing.T) {
+	fx := newUpgradeReviewFixture(t, false, false)
+	before, err := os.ReadFile(fx.exact)
+	if err != nil {
+		t.Fatalf("read prior media: %v", err)
+	}
+	review := fx.review(t)
+	candidate := review.Books[0].Candidates[0]
+	w := fx.confirm(review, []UpgradeDecision{{BookID: 1, Queue: new(true), ReplaceCandidateID: candidate.ID}})
+	if w.Code != http.StatusOK {
+		t.Fatalf("confirmation status = %d: %s", w.Code, w.Body.String())
+	}
+	var response StartProcessingResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || len(response.Jobs) != 1 {
+		t.Fatalf("confirmation response = %+v (decode %v)", response, err)
+	}
+	var stored string
+	if err := fx.h.svc.DB.QueryRow("SELECT m4b_merge_args FROM processing_jobs WHERE id = ?", response.Jobs[0].ID).Scan(&stored); err != nil {
+		t.Fatalf("read persisted job arguments: %v", err)
+	}
+	var args jobArgs
+	if err := json.Unmarshal([]byte(stored), &args); err != nil || args.Upgrade == nil || args.Upgrade.Replace == nil || args.Upgrade.Replace.RecoveryPath == "" {
+		t.Fatalf("job recovery mapping = %+v (decode %v)", args.Upgrade, err)
+	}
+	root := fx.index.outputRootForPath(args.Upgrade.Replace.Path)
+	if _, err := backupUpgradeCandidate(root, *args.Upgrade.Replace); err != nil {
+		t.Fatalf("simulate crash after exact backup: %v", err)
+	}
+	source := filepath.Join(root, "resume-source.m4a")
+	if err := os.WriteFile(source, []byte("new audio"), 0o644); err != nil {
+		t.Fatalf("write published source: %v", err)
+	}
+	relativeTarget, err := filepath.Rel(filepath.Dir(fx.exact), source)
+	if err != nil {
+		t.Fatalf("compute relative target: %v", err)
+	}
+	if err := os.Symlink(relativeTarget, fx.exact); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	pubInfo, err := os.Lstat(fx.exact)
+	if err != nil {
+		t.Fatalf("stat published link: %v", err)
+	}
+	pubIdentity := outputFileIdentity(fx.exact, pubInfo)
+	args.Upgrade.PublishedOutput = fx.exact
+	args.Upgrade.PublishedIdentity = &pubIdentity
+	reSerialized, err := json.Marshal(args)
+	if err != nil {
+		t.Fatalf("re-marshal job arguments: %v", err)
+	}
+	if _, err := fx.h.svc.DB.Exec("UPDATE processing_jobs SET m4b_merge_args = ? WHERE id = ?", string(reSerialized), response.Jobs[0].ID); err != nil {
+		t.Fatalf("persist publication evidence: %v", err)
+	}
+	// Simulate the stop after the rebased artifact was installed at
+	// new-output and before the published link was moved out of the
+	// destination.
+	dir := filepath.Dir(args.Upgrade.Replace.RecoveryPath)
+	newOutput := filepath.Join(dir, "new-output")
+	rebasedTarget, err := rebaseSymlinkTargetForRecovery(fx.exact, dir, root, jobSourceRoots(args))
+	if err != nil {
+		t.Fatalf("compute rebased target: %v", err)
+	}
+	handle, err := openLifecycleRoot(root)
+	if err != nil {
+		t.Fatalf("open output root: %v", err)
+	}
+	dstName, err := rootedName(root, newOutput)
+	if err != nil {
+		handle.Close()
+		t.Fatalf("bind new-output name: %v", err)
+	}
+	symlinkErr := handle.Symlink(rebasedTarget, dstName)
+	handle.Close()
+	if symlinkErr != nil {
+		t.Fatalf("install rebased artifact: %v", symlinkErr)
+	}
+
+	NewProcessingService(fx.h.svc.DB, fx.jobs.proc, 1)
+
+	if got, err := os.ReadFile(fx.exact); err != nil || !bytes.Equal(got, before) {
+		t.Fatalf("prior output after restart = %q, %v; want %q", got, err, before)
+	}
+	if got, err := os.ReadFile(newOutput); err != nil || string(got) != "new audio" {
+		t.Fatalf("relocated link after restart resolves to %q, %v; want the published source audio", got, err)
+	}
+}
