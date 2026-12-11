@@ -841,7 +841,7 @@ func preserveProducedOutput(path, recoveryPath, root string, sourceRoots []strin
 		// path (nothing was moved) and removes the unreadable staged
 		// artifact.
 		if _, err := rootHandle.Readlink(stagedArtifact); err != nil {
-			_ = rootedRemove(rootHandle, stagedArtifact)
+			_ = rootHandle.Remove(stagedArtifact)
 			if created {
 				_ = rootedRemove(rootHandle, dir)
 			}
@@ -855,7 +855,7 @@ func preserveProducedOutput(path, recoveryPath, root string, sourceRoots []strin
 		// check; see the documented residual window, finding #27.
 		recheckInfo, recheckErr := rootHandle.Lstat(srcName)
 		if recheckErr != nil || !sameOutputIdentity(outputFileIdentity(path, recheckInfo), outputFileIdentity(path, entryInfo)) {
-			_ = rootedRemove(rootHandle, stagedArtifact)
+			_ = rootHandle.Remove(stagedArtifact)
 			if created {
 				_ = rootedRemove(rootHandle, dir)
 			}
@@ -870,14 +870,14 @@ func preserveProducedOutput(path, recoveryPath, root string, sourceRoots []strin
 		// the replacement is in place.
 		stagedOriginal, stageOrigErr := newRebaseStagingName(rootHandle, dstName)
 		if stageOrigErr != nil {
-			_ = rootedRemove(rootHandle, stagedArtifact)
+			_ = rootHandle.Remove(stagedArtifact)
 			if created {
 				_ = rootedRemove(rootHandle, dir)
 			}
 			return "", fmt.Errorf("allocate staging name for produced output %s: %w", path, stageOrigErr)
 		}
 		if err := renameNoReplaceRooted(rootHandle, srcName, stagedOriginal); err != nil {
-			_ = rootedRemove(rootHandle, stagedArtifact)
+			_ = rootHandle.Remove(stagedArtifact)
 			if created {
 				_ = rootedRemove(rootHandle, dir)
 			}
@@ -893,11 +893,11 @@ func preserveProducedOutput(path, recoveryPath, root string, sourceRoots []strin
 		// entry silently replaced. The recovery artifact survives any failure
 		// here (finding #1): the original is removed LAST, after the artifact
 		// is verified in place, so the recovery entry is never destroyed.
-		if err := rootedRenameNoReplace(rootHandle, stagedArtifact, dstName); err != nil {
+		if err := renameNoReplaceRooted(rootHandle, stagedArtifact, dstName); err != nil {
 			// The artifact could not be installed. Restore the original from
 			// its staging name so the recovery entry is never destroyed, and
 			// report the failure.
-			_ = rootedRenameNoReplace(rootHandle, stagedOriginal, dstName)
+			_ = renameNoReplaceRooted(rootHandle, stagedOriginal, dstName)
 			if created {
 				_ = rootedRemove(rootHandle, dir)
 			}
@@ -911,12 +911,12 @@ func preserveProducedOutput(path, recoveryPath, root string, sourceRoots []strin
 		// recovery artifact survives any failure here (finding #1) — the
 		// original is removed LAST, after the artifact is verified, so the
 		// recovery entry is never destroyed.
-		artifactInfo, artifactErr := rootedLstat(rootHandle, dstName)
+		artifactInfo, artifactErr := rootHandle.Lstat(dstName)
 		if artifactErr != nil || artifactInfo.Mode()&os.ModeSymlink == 0 {
 			// The installed artifact is gone or not a symlink: restore the
 			// original from its staging name so the recovery entry is never
 			// destroyed, and report the failure.
-			_ = rootedRenameNoReplace(rootHandle, stagedOriginal, dstName)
+			_ = renameNoReplaceRooted(rootHandle, stagedOriginal, dstName)
 			if created {
 				_ = rootedRemove(rootHandle, dir)
 			}
@@ -926,7 +926,7 @@ func preserveProducedOutput(path, recoveryPath, root string, sourceRoots []strin
 		// from its staging name: the recovery artifact survives any failure
 		// here (finding #1) — the original is removed LAST, after the artifact
 		// is verified, so the recovery entry is never destroyed.
-		if err := rootedRemove(rootHandle, stagedOriginal); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := rootHandle.Remove(stagedOriginal); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			// The original could not be removed. The recovery artifact is
 			// intact at dstName; report the cleanup failure.
 			return "", fmt.Errorf("recovery link staged for produced output %s but the original at %s could not be removed: %w", path, stagedOriginal, err)

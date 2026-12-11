@@ -1,0 +1,142 @@
+package api
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+// TestPreserveProducedOutputCompletesRebasedSymlinkRecovery reproduces the
+// symlink preservation path: the published output is a symlink whose RELATIVE
+// target is rebased into the recovery directory, staged there, installed on
+// the recovery path, and only then is the original entry removed. The staging
+// names are root-relative, so the install and verification must use the
+// root-handle primitives; the rooted wrappers accept absolute paths only and
+// abort the install after the original link has already been moved.
+func TestPreserveProducedOutputCompletesRebasedSymlinkRecovery(t *testing.T) {
+	root := t.TempDir()
+	outputDir := filepath.Join(root, "output")
+	sourceDir := filepath.Join(root, "source")
+	for _, dir := range []string{outputDir, sourceDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("create %s: %v", dir, err)
+		}
+	}
+	source := filepath.Join(sourceDir, "book.m4a")
+	if err := os.WriteFile(source, []byte("audio"), 0o644); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	published := filepath.Join(outputDir, "Book.m4b")
+	relativeTarget, err := filepath.Rel(outputDir, source)
+	if err != nil {
+		t.Fatalf("compute relative target: %v", err)
+	}
+	if err := os.Symlink(relativeTarget, published); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	info, err := os.Lstat(published)
+	if err != nil {
+		t.Fatalf("stat published link: %v", err)
+	}
+	identity := outputFileIdentity(published, info)
+	recoveryPath := filepath.Join(outputDir, ".bragibooks-upgrade-recovery", "media")
+
+	got, err := preserveProducedOutput(published, recoveryPath, root, nil, &identity)
+	if err != nil {
+		t.Fatalf("preserve published symlink: %v", err)
+	}
+	if got != filepath.Clean(recoveryPath) {
+		t.Fatalf("recovery path = %q, want %q", got, filepath.Clean(recoveryPath))
+	}
+	recovered, err := os.Lstat(recoveryPath)
+	if err != nil || recovered.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("recovery entry = %v, %v; want a symlink", recovered, err)
+	}
+	if data, err := os.ReadFile(recoveryPath); err != nil || string(data) != "audio" {
+		t.Fatalf("recovery link resolves to %q, %v; want the published source audio", data, err)
+	}
+	if _, err := os.Lstat(published); !os.IsNotExist(err) {
+		t.Fatalf("published link remained at %s (stat error %v)", published, err)
+	}
+}
+
+// TestUpgradeRestartRecoveryCompletesPublishedSymlink exercises restart
+// recovery for a Replace job that published a symlink: the verified link is
+// relocated to the job's new-output path and the prior media is restored.
+// The relocation goes through preserveProducedOutput, so recovery only
+// completes when the rebased link can be installed and verified from its
+// root-relative staging names.
+func TestUpgradeRestartRecoveryCompletesPublishedSymlink(t *testing.T) {
+	fx := newUpgradeReviewFixture(t, false, false)
+	before, err := os.ReadFile(fx.exact)
+	if err != nil {
+		t.Fatalf("read prior media: %v", err)
+	}
+	review := fx.review(t)
+	candidate := review.Books[0].Candidates[0]
+	w := fx.confirm(review, []UpgradeDecision{{BookID: 1, Queue: new(true), ReplaceCandidateID: candidate.ID}})
+	if w.Code != http.StatusOK {
+		t.Fatalf("confirmation status = %d: %s", w.Code, w.Body.String())
+	}
+	var response StartProcessingResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || len(response.Jobs) != 1 {
+		t.Fatalf("confirmation response = %+v (decode %v)", response, err)
+	}
+	var stored string
+	if err := fx.h.svc.DB.QueryRow("SELECT m4b_merge_args FROM processing_jobs WHERE id = ?", response.Jobs[0].ID).Scan(&stored); err != nil {
+		t.Fatalf("read persisted job arguments: %v", err)
+	}
+	var args jobArgs
+	if err := json.Unmarshal([]byte(stored), &args); err != nil || args.Upgrade == nil || args.Upgrade.Replace == nil || args.Upgrade.Replace.RecoveryPath == "" {
+		t.Fatalf("job recovery mapping = %+v (decode %v)", args.Upgrade, err)
+	}
+	root := fx.index.outputRootForPath(args.Upgrade.Replace.Path)
+	if _, err := backupUpgradeCandidate(root, *args.Upgrade.Replace); err != nil {
+		t.Fatalf("simulate crash after exact backup: %v", err)
+	}
+	// Simulate the job publishing a symlink at the exact destination: the
+	// link's target lives inside the authorized output root, so recovery can
+	// rebase it into the recovery directory.
+	source := filepath.Join(root, "published-source.m4a")
+	if err := os.WriteFile(source, []byte("new audio"), 0o644); err != nil {
+		t.Fatalf("write published source: %v", err)
+	}
+	relativeTarget, err := filepath.Rel(filepath.Dir(fx.exact), source)
+	if err != nil {
+		t.Fatalf("compute relative target: %v", err)
+	}
+	if err := os.Symlink(relativeTarget, fx.exact); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	pubInfo, err := os.Lstat(fx.exact)
+	if err != nil {
+		t.Fatalf("stat published link: %v", err)
+	}
+	pubIdentity := outputFileIdentity(fx.exact, pubInfo)
+	args.Upgrade.PublishedOutput = fx.exact
+	args.Upgrade.PublishedIdentity = &pubIdentity
+	reSerialized, err := json.Marshal(args)
+	if err != nil {
+		t.Fatalf("re-marshal job arguments: %v", err)
+	}
+	if _, err := fx.h.svc.DB.Exec("UPDATE processing_jobs SET m4b_merge_args = ? WHERE id = ?", string(reSerialized), response.Jobs[0].ID); err != nil {
+		t.Fatalf("persist publication evidence: %v", err)
+	}
+
+	NewProcessingService(fx.h.svc.DB, fx.jobs.proc, 1)
+
+	if got, err := os.ReadFile(fx.exact); err != nil || !bytes.Equal(got, before) {
+		t.Fatalf("prior output after restart = %q, %v; want %q", got, err, before)
+	}
+	newOutput := filepath.Join(filepath.Dir(args.Upgrade.Replace.RecoveryPath), "new-output")
+	preserved, err := os.Lstat(newOutput)
+	if err != nil || preserved.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("published link after restart = %v, %v; want a symlink at %s", preserved, err, newOutput)
+	}
+	if got, err := os.ReadFile(newOutput); err != nil || string(got) != "new audio" {
+		t.Fatalf("relocated link resolves to %q, %v; want the published source audio", got, err)
+	}
+}
