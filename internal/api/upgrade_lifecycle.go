@@ -769,12 +769,13 @@ func retirePublishedSymlink(root *os.Root, srcName, dstName string, published Ou
 // in place. The artifact is inspected through BOTH the rooted handle and the
 // resolved recovery base the target was authorized against, and the two
 // observations must name the same entry: the authorization base and the
-// adopted link cannot refer to different trees. The recovery directory is
-// also pinned by dirInfo (its rooted Lstat), and the rooted lookup must still
-// reach that same directory before adoption, so the link text cannot be
-// interpreted relative to a parent other than the one the target was
-// authorized against. Adoption then retires the published link exactly as
-// preserveProducedOutput does.
+// adopted link cannot refer to different trees. The parent is validated
+// directly: the resolved base and the rooted lookup must both still be the
+// directory pinned by dirInfo, so the child inode does not have to
+// authenticate its parent. The link text therefore cannot be interpreted
+// relative to a parent other than the one the target was authorized against.
+// Adoption then retires the published link exactly as preserveProducedOutput
+// does.
 func adoptInstalledSymlink(root *os.Root, dirName string, dirInfo os.FileInfo, resolvedBase, srcName, dstName, rebasedTarget string, published OutputFileIdentity) error {
 	info, err := root.Lstat(dstName)
 	if err != nil || info.Mode()&os.ModeSymlink == 0 {
@@ -794,6 +795,13 @@ func adoptInstalledSymlink(root *os.Root, dirName string, dirInfo os.FileInfo, r
 	}
 	if baseTarget, err := os.Readlink(baseArtifact); err != nil || baseTarget != rebasedTarget {
 		return errors.New("recovery artifact does not carry the rebased target")
+	}
+	// Validate the resolved PARENT itself against the pinned identity: the
+	// child inode does not authenticate its parent (a hard-linked symlink
+	// can appear under another directory with the same text).
+	baseDirInfo, err := os.Lstat(resolvedBase)
+	if err != nil || !baseDirInfo.IsDir() || !os.SameFile(dirInfo, baseDirInfo) {
+		return errors.New("recovery base changed while the artifact was inspected")
 	}
 	// The rooted lookup must also still reach the pinned directory.
 	parentInfo, err := root.Lstat(dirName)
