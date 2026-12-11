@@ -564,6 +564,21 @@ func rebaseSymlinkTargetForRecovery(linkPath, recoveryDir, root string, sourceRo
 	if linkPath == "" || recoveryDir == "" {
 		return "", errors.New("cannot rebase a symlink target without the link path and recovery directory")
 	}
+	resolvedRecoveryDir, err := filepath.EvalSymlinks(filepath.Clean(recoveryDir))
+	if err != nil {
+		return "", fmt.Errorf("resolve recovery directory %s: %w", recoveryDir, err)
+	}
+	return rebaseSymlinkTargetForRecoveryAt(linkPath, resolvedRecoveryDir, root, sourceRoots)
+}
+
+// rebaseSymlinkTargetForRecoveryAt is rebaseSymlinkTargetForRecovery for a
+// caller that already resolved — and pinned — the recovery directory, so the
+// authorization cannot be computed against a parent other than the one the
+// link entry is later inspected under.
+func rebaseSymlinkTargetForRecoveryAt(linkPath, resolvedRecoveryDir, root string, sourceRoots []string) (string, error) {
+	if linkPath == "" || resolvedRecoveryDir == "" {
+		return "", errors.New("cannot rebase a symlink target without the link path and recovery directory")
+	}
 	target, err := os.Readlink(linkPath)
 	if err != nil {
 		return "", fmt.Errorf("read produced output %s symlink target: %w", linkPath, err)
@@ -589,16 +604,9 @@ func rebaseSymlinkTargetForRecovery(linkPath, recoveryDir, root string, sourceRo
 		}
 		return "", fmt.Errorf("resolve produced output %s target %q: %w", linkPath, target, err)
 	}
-	// The recovery directory's REAL location: rebase from the directory the
-	// link will actually be read from, so a recovery directory reached through
-	// a symlinked ancestor still resolves correctly.
-	resolvedRecoveryDir, err := filepath.EvalSymlinks(filepath.Clean(recoveryDir))
-	if err != nil {
-		return "", fmt.Errorf("resolve recovery directory %s: %w", recoveryDir, err)
-	}
 	rebased, err := filepath.Rel(resolvedRecoveryDir, resolvedTarget)
 	if err != nil {
-		return "", fmt.Errorf("compute relative target for recovery directory %s: %w", recoveryDir, err)
+		return "", fmt.Errorf("compute relative target for recovery directory %s: %w", resolvedRecoveryDir, err)
 	}
 	// The bound that matters is ESCAPING THE AUTHORIZED TREE, not containing no
 	// ".." at all (finding #21): filepath.Rel LEGITIMATELY returns
@@ -608,14 +616,14 @@ func rebaseSymlinkTargetForRecovery(linkPath, recoveryDir, root string, sourceRo
 	// stays inside the authorized output root; keep rejecting genuinely
 	// escaping targets.
 	if rebased == "" || rebased == "." || filepath.IsAbs(rebased) {
-		return "", fmt.Errorf("rebased target %q for recovery directory %s is not a safe relative path", rebased, recoveryDir)
+		return "", fmt.Errorf("rebased target %q for recovery directory %s is not a safe relative path", rebased, resolvedRecoveryDir)
 	}
 	resolvedRebased, err := filepath.EvalSymlinks(filepath.Join(resolvedRecoveryDir, rebased))
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			err = errors.Join(errSymlinkReferentUnresolved, err)
 		}
-		return "", fmt.Errorf("resolve rebased target %q for recovery directory %s: %w", rebased, recoveryDir, err)
+		return "", fmt.Errorf("resolve rebased target %q for recovery directory %s: %w", rebased, resolvedRecoveryDir, err)
 	}
 	if root != "" {
 		resolvedRoot, rerr := filepath.EvalSymlinks(filepath.Clean(root))
@@ -654,7 +662,7 @@ func rebaseSymlinkTargetForRecovery(linkPath, recoveryDir, root string, sourceRo
 			}
 		}
 		if !authorized {
-			return "", fmt.Errorf("rebased target %q for recovery directory %s escapes the authorized output root %s and every authorized source root", rebased, recoveryDir, root)
+			return "", fmt.Errorf("rebased target %q for recovery directory %s escapes the authorized output root %s and every authorized source root", rebased, resolvedRecoveryDir, root)
 		}
 	}
 	return rebased, nil
@@ -758,10 +766,10 @@ func retirePublishedSymlink(root *os.Root, srcName, dstName string, published Ou
 // vacated the published link at srcName. The occupant is adopted only when it
 // is a symlink carrying the rebased target recomputed from the still-verified
 // published link; any other occupant is refused, and the published link stays
-// in place. The recovery directory is pinned by dirInfo (the opened
-// directory's stat), and the rooted lookup must still reach that same
-// directory before adoption, so the link text cannot be interpreted relative
-// to a parent other than the one the target was authorized against. Adoption
+// in place. The recovery directory is pinned by dirInfo (its rooted Lstat),
+// and the rooted lookup must still reach that same directory before adoption,
+// so the link text cannot be interpreted relative to a parent other than the
+// one the target was authorized against. Adoption
 // then retires the published link exactly as preserveProducedOutput does.
 func adoptInstalledSymlink(root *os.Root, dirName string, dirInfo os.FileInfo, srcName, dstName, rebasedTarget string, published OutputFileIdentity) error {
 	info, err := root.Lstat(dstName)
@@ -788,28 +796,33 @@ func adoptInstalledSymlink(root *os.Root, dirName string, dirInfo os.FileInfo, s
 // path) already holds the rebased artifact. The artifact is adopted only when
 // its link text equals the rebased target recomputed from the still-present
 // published link; the target computation re-validates the rebased path against
-// the authorized root and source roots. The recovery directory is opened and
-// pinned so the authorization and the artifact inspection share one parent.
+// the authorized root and source roots. The recovery directory is pinned by a
+// rooted Lstat, and both authorization paths use that resolved base, so the
+// authorization and the artifact inspection share one parent.
 func resumeInterruptedSymlinkRelocation(src, dst, recoveryDir, authorizedRoot string, sourceRoots []string, published OutputFileIdentity) error {
 	rootHandle, err := openLifecycleRoot(authorizedRoot)
 	if err != nil {
 		return err
 	}
 	defer rootHandle.Close()
-	// Pin the recovery directory the target authorization resolves against.
-	// The artifact is inspected later through the root handle, so a replaced
-	// recovery ancestor must not make the adopted link's text mean a
-	// different parent than the one that was authorized.
+	dirName, err := rootedName(authorizedRoot, recoveryDir)
+	if err != nil {
+		return err
+	}
+	// Pin the recovery directory the target authorization resolves against
+	// BEFORE computing it. The artifact is inspected later through the root
+	// handle, so a replaced recovery ancestor must not make the adopted
+	// link's text mean a different parent than the one that was authorized.
+	// The pin is a rooted Lstat, never an open: a FIFO swapped in at the name
+	// cannot block the synchronous startup recovery.
+	dirInfo, err := rootHandle.Lstat(dirName)
+	if err != nil {
+		return err
+	}
+	if !dirInfo.IsDir() {
+		return errors.New("recovery directory is not a directory")
+	}
 	resolvedRecoveryDir, err := filepath.EvalSymlinks(filepath.Clean(recoveryDir))
-	if err != nil {
-		return err
-	}
-	dirHandle, err := os.Open(resolvedRecoveryDir)
-	if err != nil {
-		return err
-	}
-	defer dirHandle.Close()
-	dirInfo, err := dirHandle.Stat()
 	if err != nil {
 		return err
 	}
@@ -821,11 +834,7 @@ func resumeInterruptedSymlinkRelocation(src, dst, recoveryDir, authorizedRoot st
 	if err != nil {
 		return err
 	}
-	dirName, err := rootedName(authorizedRoot, recoveryDir)
-	if err != nil {
-		return err
-	}
-	rebasedTarget, err := rebaseSymlinkTargetForRecovery(src, recoveryDir, authorizedRoot, sourceRoots)
+	rebasedTarget, err := rebaseSymlinkTargetForRecoveryAt(src, resolvedRecoveryDir, authorizedRoot, sourceRoots)
 	if err != nil {
 		// Only a referent that moved or disappeared may fall back: an
 		// authorization rejection (or an unusable recovery directory) must
