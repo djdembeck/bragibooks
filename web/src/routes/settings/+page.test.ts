@@ -412,6 +412,103 @@ describe('settings output media index', () => {
 		expect(section.textContent).toContain('Index queued. Starting soon.');
 		expect(refresh.disabled).toBe(true);
 	});
+
+	it('keeps a current root failure read after a newer scan generation applied', async () => {
+		await mountPage();
+		const section = target.querySelector<HTMLElement>('[aria-labelledby="settings-output-index"]');
+		if (!section) throw new Error('output media index section not rendered');
+		expect(section.textContent).toContain('7 audio files indexed');
+
+		// A manual refresh captures the applied generation (3) as its dispatch
+		// baseline, then queues generation 4. The poller follows that scan to
+		// its own complete terminal, so the applied generation is now 4.
+		postMock.mockResolvedValue(outputIndexStatus('queued', 4));
+		const refresh = [...section.querySelectorAll<HTMLButtonElement>('button')].find(
+			(b) => b.textContent?.trim() === 'Refresh now'
+		);
+		if (!refresh) throw new Error('output index Refresh now button not rendered');
+		refresh.click();
+		await vi.advanceTimersByTimeAsync(0);
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/output-index') return outputIndexStatus('complete', 4);
+			if (path === '/settings')
+				return { ...settingsFixture(), indexing_enabled: false, output_indexing_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			return {};
+		});
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(section.textContent).toContain('7 audio files indexed');
+
+		// The output root is now broken: the status endpoint reports a
+		// CURRENT root failure (failed/gen 0, which bypasses a stored scan
+		// generation). A settings save dispatches its own status read. Its
+		// response is compared against the refresh POST's baseline (3), so
+		// the applied generation (4) makes this present failure look stale
+		// and the read discards it.
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/output-index') return outputIndexStatus('failed', 0);
+			if (path === '/settings')
+				return { ...settingsFixture(), indexing_enabled: false, output_indexing_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			return {};
+		});
+		const save = [...target.querySelectorAll<HTMLButtonElement>('button')].find(
+			(b) => b.textContent?.includes('Save settings')
+		);
+		if (!save) throw new Error('Save settings button not rendered');
+		save.click();
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+
+		// The current failure must stay visible; the poller already stopped
+		// at the complete terminal, so no other read will surface it.
+		expect(section.textContent).toContain('Last scan failed');
+	});
+
+	it('does not let a delayed save read replace a newer root failure', async () => {
+		await mountPage();
+		const section = target.querySelector<HTMLElement>('[aria-labelledby="settings-output-index"]');
+		if (!section) throw new Error('output media index section not rendered');
+		postMock.mockResolvedValue(outputIndexStatus('queued', 4));
+		const refresh = [...section.querySelectorAll<HTMLButtonElement>('button')].find(
+			(b) => b.textContent?.trim() === 'Refresh now'
+		);
+		if (!refresh) throw new Error('refresh missing');
+		refresh.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		const { promise: saveRead, resolve: resolveSaveRead } =
+			Promise.withResolvers<OutputIndexStatus>();
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/output-index') return saveRead;
+			if (path === '/settings')
+				return { ...settingsFixture(), indexing_enabled: false, output_indexing_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			return {};
+		});
+		const save = [...target.querySelectorAll<HTMLButtonElement>('button')].find(
+			(b) => b.textContent?.includes('Save settings')
+		);
+		if (!save) throw new Error('save missing');
+		save.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/output-index') return outputIndexStatus('failed', 0);
+			if (path === '/settings')
+				return { ...settingsFixture(), indexing_enabled: false, output_indexing_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			return {};
+		});
+		await vi.advanceTimersByTimeAsync(1000);
+		flushSync();
+		expect(section.textContent).toContain('Last scan failed');
+
+		resolveSaveRead(outputIndexStatus('running', 4));
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(section.textContent).toContain('Last scan failed');
+	});
 });
 
 // The metadata write selection (#518) must distinguish the three states the
