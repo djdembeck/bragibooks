@@ -401,6 +401,14 @@
 				// The return fires only when the response is stale AND it is not
 				// an exempt current failure.
 				const gen0Failure = status.status === 'failed' && status.generation === 0;
+				// A root failure carries no scan generation: when any status
+				// was applied while this read was in flight, request order
+				// cannot say whether the failure was sampled before it.
+				// Confirm before rejecting it as stale by generation.
+				if (gen0Failure && dispatchRevision !== outputIndexAppliedRevision) {
+					if (!cancelled) void requestOutputIndexStatus(false);
+					return;
+				}
 				const gen0FailureStale =
 					gen0Failure && outputIndexAppliedGeneration > dispatchGeneration;
 				// A CURRENT gen-0 failure is EXEMPT from the generation guard:
@@ -611,6 +619,13 @@
 			// NOT stale and applies. The return fires only when the response is
 			// stale AND it is not an exempt current failure.
 			const gen0Failure = status.status === 'failed' && status.generation === 0;
+			// A root failure carries no scan generation: when any status was
+			// applied while this read was in flight, request order cannot say
+			// whether the failure was sampled before it. Confirm before
+			// rejecting it as stale by generation.
+			if (gen0Failure && dispatchRevision !== outputIndexAppliedRevision) {
+				return allowConfirm ? requestOutputIndexStatus(false) : null;
+			}
 			const gen0FailureStale =
 				gen0Failure && outputIndexAppliedGeneration > dispatchGeneration;
 			// A CURRENT gen-0 failure is EXEMPT from the generation guard (it
@@ -715,10 +730,20 @@
 				// older snapshot replace the visible state (Mira review).
 				if (postRevision !== outputIndexAppliedRevision) {
 					const confirmed = await requestOutputIndexStatus(false);
-					if (confirmed && ['queued', 'running'].includes(confirmed.status)) {
-						outputIndexRefreshing = true;
+					if (confirmed) {
+						if (['queued', 'running'].includes(confirmed.status)) {
+							outputIndexRefreshing = true;
+						}
+						return;
 					}
-					return;
+					// The confirmation failed. Never let this unconfirmed
+					// snapshot replace a visible gen-0 root failure; otherwise
+					// fall through to the normal reconciliation so a
+					// successful newer refresh still starts its poller instead
+					// of being discarded.
+					if (outputIndexStatus?.status === 'failed' && outputIndexStatus.generation === 0) {
+						return;
+					}
 				}
 				// A superseding read that succeeded while this POST owned the
 				// state normally blocks this response (R-05). But a read that
@@ -775,6 +800,12 @@
 					if (!['queued', 'running'].includes(status.status)) {
 						outputIndexRefreshing = false;
 						outputIndexObservedTerminalGeneration = status.generation;
+					} else {
+						// An active snapshot is the scan this POST queued: keep
+						// Refresh disabled until a consumer observes its
+						// terminal, even when an intervening read cleared the
+						// busy flag.
+						outputIndexRefreshing = true;
 					}
 				}
 			} else {
