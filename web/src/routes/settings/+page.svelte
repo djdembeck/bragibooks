@@ -710,6 +710,14 @@
 		const postRevision = outputIndexAppliedRevision;
 		try {
 			const status = await post<OutputIndexStatus>('/output-index/refresh', {});
+			// A newer refresh may have been dispatched while this POST was in
+			// flight (an intervening terminal read re-enabled Refresh). It
+			// owns the busy flag and request generation now: this POST must
+			// not clear them, launch a confirmation under it, or publish its
+			// snapshot.
+			if (postEpoch !== outputIndexRefreshDispatchEpoch) {
+				return;
+			}
 			outputIndexRefreshOwned = false;
 			// G3/R-05: reconcile generations — an older POST response must
 			// not overwrite a newer status the page already APPLIED. A
@@ -754,6 +762,14 @@
 						postRootFailure ||
 						(outputIndexStatus?.status === 'failed' && outputIndexStatus.generation === 0)
 					) {
+						// Keep the retained status. This POST still owns the
+						// epoch (checked above); a retained terminal has no
+						// poller left to clear the busy flag, so clear it now.
+						// A retained queued/running status keeps the poller's
+						// busy state.
+						if (outputIndexStatus && !['queued', 'running'].includes(outputIndexStatus.status)) {
+							outputIndexRefreshing = false;
+						}
 						return;
 					}
 				}
@@ -824,6 +840,11 @@
 				outputIndexRefreshing = false;
 			}
 		} catch (error) {
+			// A newer refresh owns the state; this POST's rejection must not
+			// clear its busy flag or display this refresh's error.
+			if (postEpoch !== outputIndexRefreshDispatchEpoch) {
+				return;
+			}
 			outputIndexRefreshOwned = false;
 			outputIndexRefreshError = toCleanedError(error).message;
 			outputIndexRefreshing = false;
