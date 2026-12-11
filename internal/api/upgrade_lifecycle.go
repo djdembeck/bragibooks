@@ -854,6 +854,13 @@ func resumeRebasedSymlinkTarget(linkPath, recoveryDir, authorizedRoot string, so
 	if err != nil || rebased == "" || rebased == "." || filepath.IsAbs(rebased) {
 		return "", false
 	}
+	// The artifact text is derived LEXICALLY from the published target, so
+	// authorizing that target alone does not establish where the installed
+	// link resolves from its own parent. Authorize the exact text from the
+	// recovery directory as well; adoption requires both.
+	if !symlinkTargetAncestorAuthorized(rebased, resolvedRecoveryDir, authorizedRoot, sourceRoots) {
+		return "", false
+	}
 	return rebased, true
 }
 
@@ -938,6 +945,12 @@ func resolveExistingAncestor(rawTarget, base string) (string, bool) {
 			return "", false
 		}
 		if info.Mode()&os.ModeSymlink == 0 {
+			// Filesystem lookup refuses to traverse through a non-directory,
+			// including a directory separator or "." left to consume; only a
+			// final component may be a regular file.
+			if len(queue) > 0 && !info.IsDir() {
+				return "", false
+			}
 			resolved = candidate
 			continue
 		}
