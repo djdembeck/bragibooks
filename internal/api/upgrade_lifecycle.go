@@ -766,12 +766,16 @@ func retirePublishedSymlink(root *os.Root, srcName, dstName string, published Ou
 // vacated the published link at srcName. The occupant is adopted only when it
 // is a symlink carrying the rebased target recomputed from the still-verified
 // published link; any other occupant is refused, and the published link stays
-// in place. The recovery directory is pinned by dirInfo (its rooted Lstat),
-// and the rooted lookup must still reach that same directory before adoption,
-// so the link text cannot be interpreted relative to a parent other than the
-// one the target was authorized against. Adoption
-// then retires the published link exactly as preserveProducedOutput does.
-func adoptInstalledSymlink(root *os.Root, dirName string, dirInfo os.FileInfo, srcName, dstName, rebasedTarget string, published OutputFileIdentity) error {
+// in place. The artifact is inspected through BOTH the rooted handle and the
+// resolved recovery base the target was authorized against, and the two
+// observations must name the same entry: the authorization base and the
+// adopted link cannot refer to different trees. The recovery directory is
+// also pinned by dirInfo (its rooted Lstat), and the rooted lookup must still
+// reach that same directory before adoption, so the link text cannot be
+// interpreted relative to a parent other than the one the target was
+// authorized against. Adoption then retires the published link exactly as
+// preserveProducedOutput does.
+func adoptInstalledSymlink(root *os.Root, dirName string, dirInfo os.FileInfo, resolvedBase, srcName, dstName, rebasedTarget string, published OutputFileIdentity) error {
 	info, err := root.Lstat(dstName)
 	if err != nil || info.Mode()&os.ModeSymlink == 0 {
 		return errors.New("recovery path occupant is not a symlink")
@@ -780,9 +784,18 @@ func adoptInstalledSymlink(root *os.Root, dirName string, dirInfo os.FileInfo, s
 	if err != nil || target != rebasedTarget {
 		return errors.New("recovery path occupant does not carry the rebased target")
 	}
-	// Bind the adopted entry to the recovery directory the target was
-	// authorized against: the rooted lookup must still reach that same
-	// directory, or the link text would resolve from a different parent.
+	// Inspect the same entry through the resolved base the target was
+	// authorized against. A writer that redirects a recovery ancestor makes
+	// the two lookups name different trees, and that refuses.
+	baseArtifact := filepath.Join(resolvedBase, filepath.Base(dstName))
+	baseInfo, err := os.Lstat(baseArtifact)
+	if err != nil || baseInfo.Mode()&os.ModeSymlink == 0 || !os.SameFile(info, baseInfo) {
+		return errors.New("recovery artifact changed while it was inspected")
+	}
+	if baseTarget, err := os.Readlink(baseArtifact); err != nil || baseTarget != rebasedTarget {
+		return errors.New("recovery artifact does not carry the rebased target")
+	}
+	// The rooted lookup must also still reach the pinned directory.
 	parentInfo, err := root.Lstat(dirName)
 	if err != nil || !parentInfo.IsDir() || !os.SameFile(dirInfo, parentInfo) {
 		return errors.New("recovery directory changed while the artifact was inspected")
@@ -867,7 +880,7 @@ func resumeInterruptedSymlinkRelocation(src, dst, recoveryDir, authorizedRoot st
 		}
 		rebasedTarget = fallback
 	}
-	return adoptInstalledSymlink(rootHandle, dirName, dirInfo, srcName, dstName, rebasedTarget, published)
+	return adoptInstalledSymlink(rootHandle, dirName, dirInfo, resolvedRecoveryDir, srcName, dstName, rebasedTarget, published)
 }
 
 // resumeRebasedSymlinkTarget derives the relative target the install wrote
