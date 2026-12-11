@@ -1897,6 +1897,50 @@ func TestCreateBooksRegistrationOrderedAgainstSourcePut(t *testing.T) {
 	}
 }
 
+// TestCreateBooksRegistrationSurvivesRequestCancellation pins the
+// post-insert contract: the row is already committed when registration
+// runs, so a client disconnect at that moment must not skip the book's
+// source pass (degraded row) and import history.
+func TestCreateBooksRegistrationSurvivesRequestCancellation(t *testing.T) {
+	srcDir := t.TempDir()
+	src := filepath.Join(srcDir, "book.m4b")
+	if err := os.WriteFile(src, []byte("not really audio"), 0o644); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	db := newTestDB(t)
+	h := &Handler{svc: &Services{
+		DB:            db,
+		FFprobe:       "ffprobe-missing",
+		ProcessingSvc: NewProcessingService(db, &audio.Processor{}, 1),
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	h.svc.IntakeRegisterPause = func() { cancel() }
+
+	body, err := json.Marshal(CreateBooksRequest{Books: []CreateBookEntry{{SrcPath: src}}})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	req := httptest.NewRequest("POST", "/api/books", bytes.NewReader(body)).WithContext(ctx)
+	w := httptest.NewRecorder()
+	h.CreateBooks(w, req)
+
+	var metadata int
+	if err := db.QueryRow("SELECT COUNT(*) FROM book_source_metadata WHERE book_id = 1").Scan(&metadata); err != nil {
+		t.Fatalf("count metadata: %v", err)
+	}
+	if metadata != 1 {
+		t.Errorf("metadata rows = %d; want 1 (the committed book still gets its source pass)", metadata)
+	}
+	var audit int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM processing_jobs WHERE book_id = 1 AND action = 'import'`).Scan(&audit); err != nil {
+		t.Fatalf("count audit: %v", err)
+	}
+	if audit != 1 {
+		t.Errorf("import audit rows = %d; want 1", audit)
+	}
+}
+
 // TestCreateBooksReportsAbandonedProbe pins the terminal-outcome split: a
 // source-path PUT that fails AFTER invalidating the snapshot ends its
 // registration without probing. A concurrent re-add waiting on that
