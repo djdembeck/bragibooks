@@ -69,6 +69,13 @@ type Services struct {
 	// wiring leaves it nil.
 	IntakeLookupPause func()
 
+	// IntakeRegisterPause is a test hook run INSIDE the intake critical
+	// section after a fresh row is inserted and BEFORE its probe
+	// generation is registered: a blocking hook pins the insert→register
+	// window so a competing source-path PUT can be observed against it.
+	// Production wiring leaves it nil.
+	IntakeRegisterPause func()
+
 	// CoverStarted (test-only, production nil) fires at the TOP of
 	// attachSourceCover, before the cover extraction: a blocking hook
 	// pins the cover pass, so a rewrite landing while it is held is
@@ -116,6 +123,13 @@ type Services struct {
 	// service's lifetime so a generation is never reused after its entry
 	// is removed. Guarded by probeMu.
 	probeWaiterSeq uint64
+	// probeBookMu serializes, PER BOOK, probe registration against source
+	// metadata publication. probeMu only guards the in-memory registry:
+	// the publish path resolves symlinks and writes SQLite, so holding the
+	// service-wide registry lock across that work would let one slow
+	// source mount stall every other book's probes. Entries are never
+	// removed (the same idiom as ProcessingService.bookCoversMu).
+	probeBookMu sync.Map // bookID (int64) -> *sync.Mutex
 
 	// probeSem bounds concurrent source probes service-wide: the probes
 	// run outside the intake lock, so without the shared channel every
