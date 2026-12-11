@@ -581,7 +581,13 @@ func rebaseSymlinkTargetForRecovery(linkPath, recoveryDir, root string, sourceRo
 		resolvedTarget, err = filepath.EvalSymlinks(filepath.Join(originalParent, target))
 	}
 	if err != nil {
-		return "", fmt.Errorf("resolve produced output %s target %q: %w", linkPath, target, errors.Join(errSymlinkReferentUnresolved, err))
+		// Only a MISSING referent may be resumed without it: permission,
+		// symlink-loop, and I/O failures establish nothing about absence and
+		// must stop recovery.
+		if errors.Is(err, fs.ErrNotExist) {
+			err = errors.Join(errSymlinkReferentUnresolved, err)
+		}
+		return "", fmt.Errorf("resolve produced output %s target %q: %w", linkPath, target, err)
 	}
 	// The recovery directory's REAL location: rebase from the directory the
 	// link will actually be read from, so a recovery directory reached through
@@ -606,7 +612,10 @@ func rebaseSymlinkTargetForRecovery(linkPath, recoveryDir, root string, sourceRo
 	}
 	resolvedRebased, err := filepath.EvalSymlinks(filepath.Join(resolvedRecoveryDir, rebased))
 	if err != nil {
-		return "", fmt.Errorf("resolve rebased target %q for recovery directory %s: %w", rebased, recoveryDir, errors.Join(errSymlinkReferentUnresolved, err))
+		if errors.Is(err, fs.ErrNotExist) {
+			err = errors.Join(errSymlinkReferentUnresolved, err)
+		}
+		return "", fmt.Errorf("resolve rebased target %q for recovery directory %s: %w", rebased, recoveryDir, err)
 	}
 	if root != "" {
 		resolvedRoot, rerr := filepath.EvalSymlinks(filepath.Clean(root))
@@ -851,26 +860,15 @@ func resumeRebasedSymlinkTarget(linkPath, recoveryDir, authorizedRoot string, so
 // ancestor resolves inside the authorized output root or one of the job's
 // source roots. For a target that no longer exists this is the containment
 // bound restart recovery can still evaluate: a redirected ancestor resolves
-// outside the authorized trees and refuses.
+// outside the authorized trees and refuses, while an in-tree dangling
+// symlink is followed to its destination so its nearest existing ancestor
+// still authorizes.
 func symlinkTargetAncestorAuthorized(path, authorizedRoot string, sourceRoots []string) bool {
 	if strings.TrimSpace(authorizedRoot) == "" {
 		return false
 	}
-	ancestor := filepath.Clean(path)
-	for {
-		if _, err := os.Lstat(ancestor); err == nil {
-			break
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return false
-		}
-		parent := filepath.Dir(ancestor)
-		if parent == ancestor {
-			return false
-		}
-		ancestor = parent
-	}
-	resolvedAncestor, err := filepath.EvalSymlinks(ancestor)
-	if err != nil {
+	resolvedAncestor, ok := resolveNearestExistingAncestor(path)
+	if !ok {
 		return false
 	}
 	resolvedRoot, err := filepath.EvalSymlinks(filepath.Clean(authorizedRoot))
@@ -893,6 +891,52 @@ func symlinkTargetAncestorAuthorized(path, authorizedRoot string, sourceRoots []
 		}
 	}
 	return false
+}
+
+// resolveNearestExistingAncestor returns the nearest existing ancestor of
+// path with every existing component resolved. A dangling symlink among the
+// components is followed (bounded) to its destination, so a source whose old
+// name now points at a missing in-tree location still authorizes through that
+// destination's nearest existing ancestor. ok is false for a symlink loop, a
+// resolution failure other than not-exist, or a walk that leaves the
+// filesystem root.
+func resolveNearestExistingAncestor(path string) (string, bool) {
+	current := filepath.Clean(path)
+	for range 255 {
+		for {
+			if _, err := os.Lstat(current); err == nil {
+				break
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return "", false
+			}
+			parent := filepath.Dir(current)
+			if parent == current {
+				return "", false
+			}
+			current = parent
+		}
+		info, err := os.Lstat(current)
+		if err != nil {
+			return "", false
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(current)
+			if err != nil {
+				return "", false
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(current), target)
+			}
+			current = filepath.Clean(target)
+			continue
+		}
+		resolved, err := filepath.EvalSymlinks(current)
+		if err != nil {
+			return "", false
+		}
+		return resolved, true
+	}
+	return "", false
 }
 
 // preserveProducedOutput moves a produced output file to its durable

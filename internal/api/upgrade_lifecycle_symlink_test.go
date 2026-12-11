@@ -148,6 +148,7 @@ type resumeSourceState int
 const (
 	resumeSourcePresent resumeSourceState = iota
 	resumeSourceRemoved
+	resumeSourceDanglingInTree
 	resumeSourceRedirectedOutside
 )
 
@@ -166,6 +167,7 @@ func TestUpgradeRestartRecoveryResumesInstalledSymlinkRelocation(t *testing.T) {
 	}{
 		{name: "source present"},
 		{name: "source removed during downtime", state: resumeSourceRemoved},
+		{name: "source left as an in-tree dangling link", state: resumeSourceDanglingInTree},
 		{name: "source redirected outside during downtime", state: resumeSourceRedirectedOutside},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -263,6 +265,16 @@ func testResumeInstalledSymlinkRelocation(t *testing.T, state resumeSourceState)
 		if err := os.Remove(source); err != nil {
 			t.Fatalf("remove published source: %v", err)
 		}
+	case resumeSourceDanglingInTree:
+		// The source's old name becomes a symlink to a missing location that
+		// is still inside the authorized output root: the referent remains
+		// authorized, so recovery must resume and restore the prior media.
+		if err := os.RemoveAll(sourceDir); err != nil {
+			t.Fatalf("remove published source directory: %v", err)
+		}
+		if err := os.Symlink(filepath.Join(root, "moved-source"), sourceDir); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
 	case resumeSourceRedirectedOutside:
 		// The referent's ancestor is retargeted outside the authorized tree
 		// during downtime: the link entries and the publication identity are
@@ -304,9 +316,9 @@ func testResumeInstalledSymlinkRelocation(t *testing.T, state resumeSourceState)
 	if target, err := os.Readlink(newOutput); err != nil || target != rebasedTarget {
 		t.Fatalf("relocated link target after restart = %q, %v; want %q", target, err, rebasedTarget)
 	}
-	if state == resumeSourceRemoved {
+	if state == resumeSourceRemoved || state == resumeSourceDanglingInTree {
 		if _, err := os.Stat(newOutput); !os.IsNotExist(err) {
-			t.Fatalf("relocated link still resolves after the source was removed (stat error %v)", err)
+			t.Fatalf("relocated link still resolves though its referent is gone (stat error %v)", err)
 		}
 		return
 	}
