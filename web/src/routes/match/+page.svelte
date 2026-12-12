@@ -3038,10 +3038,13 @@
 		// Compose the series override PER HALF, exactly as the server's
 		// applyMetadataOverride does (internal/api/overrides.go): a partial
 		// edit (only one scalar filled) must not clear the other half — each
-		// empty half takes the current effective first entry's value, and
-		// only when the resulting name AND position are both blank does the
-		// series clear. A position-only override keeps the base name; a
-		// name-only override keeps the base position.
+		// empty half takes the current effective first entry's value. The
+		// entry is emitted only when the RESOLVED NAME is non-blank, exactly
+		// as Go's BookSnapshot.SetSeries does (internal/api/snapshot.go):
+		// an empty name clears the list even when a position is set. So a
+		// position-only override on a selection with no catalog series
+		// clears (no nameless entry), while a position-only override on a
+		// named series keeps the name and applies the position.
 		if (ov.series_name || ov.series_position) {
 			const baseSeries = Array.isArray(base.series) ? base.series : [];
 			const baseEntry =
@@ -3050,7 +3053,7 @@
 					: { name: '', position: undefined };
 			const name = ov.series_name || (baseEntry.name ?? '');
 			const position = ov.series_position || (baseEntry.position ?? '');
-			if (name || position) {
+			if (goTrim(name) !== '') {
 				const entry: { name: string; position?: string } = { name };
 				if (position) entry.position = position;
 				base.series = [entry];

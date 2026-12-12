@@ -559,10 +559,18 @@ func (h *Handler) captureSnapshotUnlocked(ctx context.Context, bookID int64, cha
 						snap.ISBN = ""
 					}
 					// Language is RELEASE-level content: the selected
-					// release's language name, falling back to the book row's
-					// language column when the release carries none.
+					// release's language name. On a SUCCESSFUL lookup the
+					// release's value ALWAYS wins — including a blank one, so
+					// a catalog that REMOVED the language clears it (finding
+					// F4). The book-row value is the fallback even when it is
+					// empty (Match's buildUpdate sends '' to clear a stale
+					// row); the retained same-release snapshot value survives
+					// ONLY a skipped or failed enrichment, never a successful
+					// lookup that reports the language is absent.
 					if lang := strings.TrimSpace(rel.Language.Name); lang != "" {
 						snap.Language = lang
+					} else {
+						snap.Language = strings.TrimSpace(language)
 					}
 				} else if rerr != nil {
 					log.Printf("snapshot %d: release details unavailable: %v", bookID, rerr)

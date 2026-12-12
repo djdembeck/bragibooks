@@ -2990,6 +2990,38 @@ describe('match ASIN fast path', () => {
 		expect(series[0].position).toBe('2');
 	});
 
+	it('clears a position-only series override when the selection has no series (F5)', async () => {
+		// Go's BookSnapshot.SetSeries clears the list when the resolved NAME is
+		// blank, even when a position is set. A position-only override on a
+		// selection with NO catalog series must therefore clear (no nameless
+		// entry), matching the queue's handling — the old preview emitted a
+		// nameless entry with a position.
+		wireApi({}, {}, { source_asin: { status: 'present', value: 'B00B5HZGUG' } });
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books/7/metadata')) {
+				// A position-only override on a selection with no series.
+				return {
+					overrides: {
+						title: '', subtitle: '', authors: null, narrators: null,
+						series_name: '', series_position: '3',
+						description: '', genres: null, year: null, cleared: [],
+						cover_source: '', cover_file: '', cover_url: '', chapters: null, updated_at: ''
+					}
+				};
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		includeAll();
+		await waitSaveEnabled();
+		const preview = postMock.mock.calls.find((c) => c[0] === '/engine/preview')![1] as {
+			metadata: Record<string, unknown>;
+		};
+		const series = preview.metadata.series as { name: string; position?: string }[];
+		expect(series).toHaveLength(0);
+	});
+
 	it('emits no series position for a range position (F6)', async () => {
 		// A "1-4" range position is NOT a single integer: the queued snapshot's
 		// PositionString renders it as "" (only a parsed integer is re-emitted),
