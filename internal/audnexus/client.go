@@ -44,11 +44,18 @@ var ErrRegionUnavailable = errors.New("audnexus: region unavailable")
 // this separately from REGION_UNAVAILABLE).
 var ErrProductDelisted = errors.New("audnexus: product delisted")
 
+// Author is one author credit. The registry returns author OBJECTS
+// ({"asin": ..., "name": ...}), not bare strings.
+type Author struct {
+	ASIN string `json:"asin"`
+	Name string `json:"name"`
+}
+
 // Book is one registry book record returned by GetBook.
 type Book struct {
 	ASIN     string   `json:"asin"`
 	Title    string   `json:"title"`
-	Authors  []string `json:"authors"`
+	Authors  []Author `json:"authors"`
 	Region   string   `json:"region"`
 	Delisted bool     `json:"delisted"`
 }
@@ -57,7 +64,7 @@ type Book struct {
 type SearchResult struct {
 	ASIN    string   `json:"asin"`
 	Title   string   `json:"title"`
-	Authors []string `json:"authors"`
+	Authors []Author `json:"authors"`
 	Region  string   `json:"region"`
 }
 
@@ -73,6 +80,10 @@ type errorBody struct {
 type Client struct {
 	baseURL    string
 	httpClient *http.Client
+	// requestTimeout bounds a single request. Nil means the default
+	// (requestTimeout); tests set a short value to exercise the deadline
+	// path in milliseconds. Set only before the client is shared.
+	requestTimeout time.Duration
 }
 
 // NewClient builds a client for the given base URL. The httpClient disables
@@ -88,6 +99,15 @@ func NewClient(baseURL string) *Client {
 			},
 		},
 	}
+}
+
+// WithRequestTimeout shortens the per-request deadline used by every request
+// the client makes. It is unexported wiring for tests that must exercise the
+// timeout path in milliseconds; production keeps the default. The client must
+// not be shared across goroutines while this is called.
+func (c *Client) WithRequestTimeout(d time.Duration) *Client {
+	c.requestTimeout = d
+	return c
 }
 
 // GetBook fetches the book record for asin in the given region. It returns
@@ -189,13 +209,18 @@ func (c *Client) Search(ctx context.Context, query, region string) ([]SearchResu
 // caller honor a registry-requested cooldown on a 429 instead of a fixed
 // wait.
 func (c *Client) do(req *http.Request) ([]byte, int, time.Duration, error) {
-	ctx := req.Context()
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, requestTimeout)
-		defer cancel()
-		req = req.WithContext(ctx)
+	timeout := c.requestTimeout
+	if timeout <= 0 {
+		timeout = requestTimeout
 	}
+	ctx := req.Context()
+	// Always install the per-request bound. context.WithTimeout keeps the
+	// MINIMUM of the new deadline and any parent deadline, so a parent with
+	// a longer deadline no longer lets a stalled request run for the whole
+	// parent budget, and a parent with a shorter deadline still wins.
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req = req.WithContext(reqCtx)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {

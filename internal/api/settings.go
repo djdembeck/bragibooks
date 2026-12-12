@@ -447,14 +447,19 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	// default only for its own column), leaving the running scanner — and
 	// the YAML-preferred value after restart — with an empty URL.
 	if req.AudnexusBaseURL != nil {
-		if strings.TrimSpace(*req.AudnexusBaseURL) == "" {
+		trimmed := strings.TrimSpace(*req.AudnexusBaseURL)
+		if trimmed == "" {
 			writeError(w, http.StatusBadRequest, "audnexus base URL must not be empty")
 			return
 		}
-		if err := validateAudnexusBaseURL(*req.AudnexusBaseURL); err != nil {
+		if err := validateAudnexusBaseURL(trimmed); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		// Validate and store the SAME trimmed value: the raw request value
+		// could carry surrounding whitespace that the stored value and the
+		// changed-map entry would otherwise diverge from what was checked.
+		req.AudnexusBaseURL = &trimmed
 	}
 	// A stale client cannot re-key a deployment-pinned key: the submitted
 	// key is dropped from this save BEFORE validation (a malformed key
@@ -762,6 +767,10 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		changed["region_normalization"] = mergeChangedMap(changed, "region_normalization", "enabled", *req.RegionNormalizationEnabled)
 	}
 	if req.AudnexusBaseURL != nil {
+		// req.AudnexusBaseURL was trimmed (and userinfo-rejected) during
+		// validation above: store and report the SAME trimmed value so the
+		// persisted URL, the changed-map entry, and the validated value all
+		// agree.
 		snap.RegionNormalization.AudnexusBaseURL = *req.AudnexusBaseURL
 		changed["region_normalization"] = mergeChangedMap(changed, "region_normalization", "audnexus_base_url", *req.AudnexusBaseURL)
 	}
@@ -1094,6 +1103,12 @@ func validateAudnexusBaseURL(raw string) error {
 	}
 	if u.Host == "" {
 		return fmt.Errorf("audnexus base URL must include a host")
+	}
+	// Reject userinfo: the Settings responses serialize the URL verbatim, so
+	// an embedded credential (user:pass@host) would be echoed back to every
+	// client. Credentials have no place in an operator registry URL.
+	if u.User != nil {
+		return fmt.Errorf("audnexus base URL must not include credentials")
 	}
 	return nil
 }

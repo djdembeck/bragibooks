@@ -77,7 +77,7 @@ func TestSearchDecodesArray(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode([]SearchResult{
-			{ASIN: "B0USCOUNTER", Title: "Test Book", Authors: []string{"Author"}, Region: "us"},
+			{ASIN: "B0USCOUNTER", Title: "Test Book", Authors: []Author{{Name: "Author"}}, Region: "us"},
 		})
 	}))
 	defer srv.Close()

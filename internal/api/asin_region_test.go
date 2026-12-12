@@ -13,15 +13,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bragibooks/bragibooks/internal/audio"
 	"github.com/bragibooks/bragibooks/internal/audnexus"
 	"github.com/bragibooks/bragibooks/internal/config"
 	dbpkg "github.com/bragibooks/bragibooks/internal/db"
 	"github.com/bragibooks/bragibooks/internal/models"
 )
 
-// newAsinRegionTestService builds an AsinRegionService over a migrated temp
-// DB with region normalization enabled and the registry pointed at a stub.
-func newAsinRegionTestService(t *testing.T, baseURL string) (*AsinRegionService, *sql.DB) {
+// newAsinRegionTestServiceWithTimeout builds an AsinRegionService over a
+// migrated temp DB with region normalization enabled and the registry
+// pointed at a stub. reqTimeout, when positive, is installed on the audit
+// service's request client via WithRequestTimeout so a test can exercise the
+// timeout path in milliseconds; zero keeps the production default.
+func newAsinRegionTestServiceWithTimeout(t *testing.T, baseURL string, reqTimeout time.Duration) (*AsinRegionService, *sql.DB, *config.ConfigManager) {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "asinregion.db")
 	db, err := dbpkg.Open(dbPath)
@@ -38,7 +42,19 @@ func newAsinRegionTestService(t *testing.T, baseURL string) (*AsinRegionService,
 	cfg.RegionNormalization.Enabled = true
 	cfg.RegionNormalization.AudnexusBaseURL = baseURL
 	cm.Store(cfg)
-	return NewAsinRegionService(db, cm), db
+	svc := NewAsinRegionService(db, cm)
+	if reqTimeout > 0 {
+		svc.requestClient = audnexus.NewClient(baseURL).WithRequestTimeout(reqTimeout)
+	}
+	return svc, db, cm
+}
+
+// newAsinRegionTestService builds an AsinRegionService over a migrated temp
+// DB with region normalization enabled and the registry pointed at a stub.
+func newAsinRegionTestService(t *testing.T, baseURL string) (*AsinRegionService, *sql.DB) {
+	t.Helper()
+	svc, db, _ := newAsinRegionTestServiceWithTimeout(t, baseURL, 0)
+	return svc, db
 }
 
 // seedSourceASIN seeds a book_source_metadata row carrying one present ASIN.
@@ -98,6 +114,34 @@ func runScanOnce(t *testing.T, svc *AsinRegionService) {
 	t.Fatal("scan did not reach a terminal state")
 }
 
+// runRevalidateOnce runs one synchronous FORCED-REVALIDATION pass and waits
+// for it. Preservation tests use this instead of RequestScan: an automatic
+// pass skips existing asin_region rows, so a preservation test driven by
+// RequestScan would never issue the request it claims to preserve against.
+func runRevalidateOnce(t *testing.T, svc *AsinRegionService) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		svc.Run(ctx)
+		close(done)
+	}()
+	svc.RequestRevalidate()
+	// Wait for the scan to reach a terminal state.
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		st := svc.Status().State
+		if st.Status == "done" || st.Status == "error" || st.Status == "interrupted" {
+			cancel()
+			<-done
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("revalidate did not reach a terminal state")
+}
+
 // stubRegistry builds a registry stub keyed by "asin:region" -> response.
 // A missing key returns a REGION_UNAVAILABLE 404.
 func stubRegistry(t *testing.T, books map[string]*audnexus.Book, searches map[string][]audnexus.SearchResult) *httptest.Server {
@@ -137,14 +181,14 @@ func stubRegistry(t *testing.T, books map[string]*audnexus.Book, searches map[st
 func TestAsinRegionScanSettlesJPAndUS(t *testing.T) {
 	books := map[string]*audnexus.Book{
 		// The JP ASIN resolves in jp.
-		"B0JP000001:jp": {ASIN: "B0JP000001", Title: "Wonderland", Authors: []string{"Alice"}, Region: "jp"},
+		"B0JP000001:jp": {ASIN: "B0JP000001", Title: "Wonderland", Authors: []audnexus.Author{{Name: "Alice"}}, Region: "jp"},
 		// The US counterpart resolves in us (release evidence).
-		"B0US000001:us": {ASIN: "B0US000001", Title: "Wonderland", Authors: []string{"Alice"}, Region: "us"},
+		"B0US000001:us": {ASIN: "B0US000001", Title: "Wonderland", Authors: []audnexus.Author{{Name: "Alice"}}, Region: "us"},
 		// The US ASIN resolves in us.
-		"B0US000002:us": {ASIN: "B0US000002", Title: "Another Book", Authors: []string{"Bob"}, Region: "us"},
+		"B0US000002:us": {ASIN: "B0US000002", Title: "Another Book", Authors: []audnexus.Author{{Name: "Bob"}}, Region: "us"},
 	}
 	searches := map[string][]audnexus.SearchResult{
-		"Wonderland|us": {{ASIN: "B0US000001", Title: "Wonderland", Authors: []string{"Alice"}, Region: "us"}},
+		"Wonderland|us": {{ASIN: "B0US000001", Title: "Wonderland", Authors: []audnexus.Author{{Name: "Alice"}}, Region: "us"}},
 	}
 	srv := stubRegistry(t, books, searches)
 	defer srv.Close()
@@ -184,13 +228,13 @@ func TestAsinRegionScanSettlesJPAndUS(t *testing.T) {
 // only title-and-author match lacks release evidence.
 func TestAsinRegionScanLoneHitWithoutReleaseLinkage(t *testing.T) {
 	books := map[string]*audnexus.Book{
-		"B0JP000001:jp": {ASIN: "B0JP000001", Title: "Wonderland", Authors: []string{"Alice"}, Region: "jp"},
+		"B0JP000001:jp": {ASIN: "B0JP000001", Title: "Wonderland", Authors: []audnexus.Author{{Name: "Alice"}}, Region: "jp"},
 		// The US search returns a match, but the candidate's US book record
 		// does NOT resolve in us (no release linkage): the search hit is
 		// returned but GetBook(us) 404s.
 	}
 	searches := map[string][]audnexus.SearchResult{
-		"Wonderland|us": {{ASIN: "B0US000009", Title: "Wonderland", Authors: []string{"Alice"}, Region: "us"}},
+		"Wonderland|us": {{ASIN: "B0US000009", Title: "Wonderland", Authors: []audnexus.Author{{Name: "Alice"}}, Region: "us"}},
 	}
 	srv := stubRegistry(t, books, searches)
 	defer srv.Close()
@@ -216,12 +260,12 @@ func TestAsinRegionScanLoneHitWithoutReleaseLinkage(t *testing.T) {
 // match title and author (ambiguous).
 func TestAsinRegionScanTwoMatchingUSASINs(t *testing.T) {
 	books := map[string]*audnexus.Book{
-		"B0JP000001:jp": {ASIN: "B0JP000001", Title: "Wonderland", Authors: []string{"Alice"}, Region: "jp"},
+		"B0JP000001:jp": {ASIN: "B0JP000001", Title: "Wonderland", Authors: []audnexus.Author{{Name: "Alice"}}, Region: "jp"},
 	}
 	searches := map[string][]audnexus.SearchResult{
 		"Wonderland|us": {
-			{ASIN: "B0US000001", Title: "Wonderland", Authors: []string{"Alice"}, Region: "us"},
-			{ASIN: "B0US000002", Title: "Wonderland", Authors: []string{"Alice"}, Region: "us"},
+			{ASIN: "B0US000001", Title: "Wonderland", Authors: []audnexus.Author{{Name: "Alice"}}, Region: "us"},
+			{ASIN: "B0US000002", Title: "Wonderland", Authors: []audnexus.Author{{Name: "Alice"}}, Region: "us"},
 		},
 	}
 	srv := stubRegistry(t, books, searches)
@@ -271,7 +315,7 @@ func TestAsinRegionScanInconclusiveRegionPreservesRow(t *testing.T) {
 	// A pre-existing known-good row must be preserved.
 	books := map[string]*audnexus.Book{
 		// The US probe returns a 200 but with a MISSING region field.
-		"B0JP000001:us": {ASIN: "B0JP000001", Title: "Wonderland", Authors: []string{"Alice"}, Region: ""},
+		"B0JP000001:us": {ASIN: "B0JP000001", Title: "Wonderland", Authors: []audnexus.Author{{Name: "Alice"}}, Region: ""},
 	}
 	srv := stubRegistry(t, books, map[string][]audnexus.SearchResult{})
 	defer srv.Close()
@@ -285,7 +329,10 @@ func TestAsinRegionScanInconclusiveRegionPreservesRow(t *testing.T) {
 	}
 	seedSourceASIN(t, db, 1, "B0JP000001")
 
-	runScanOnce(t, svc)
+	// Revalidate: an automatic pass would SKIP this settled row and never
+	// issue the inconclusive-region request, so the preservation would pass
+	// vacuously.
+	runRevalidateOnce(t, svc)
 
 	region, usAsin, found := readASINRegion(t, db, "B0JP000001")
 	if !found {
@@ -294,13 +341,23 @@ func TestAsinRegionScanInconclusiveRegionPreservesRow(t *testing.T) {
 	if region != "jp" || usAsin != "B0USKNOWN" {
 		t.Errorf("row = (%q, %q); want the preserved known-good ('jp', 'B0USKNOWN')", region, usAsin)
 	}
+	st := svc.Status().State
+	if st.Status != "done" {
+		t.Errorf("terminal status = %q; want done", st.Status)
+	}
+	if st.Normalized != 0 {
+		t.Errorf("normalized = %d; want 0 (inconclusive region did not settle the ASIN)", st.Normalized)
+	}
+	if st.Failed != 1 {
+		t.Errorf("failed = %d; want 1 (inconclusive region is a failure)", st.Failed)
+	}
 }
 
 // TestAsinRegionScanAutomaticSkipsSettled verifies an automatic pass skips
 // settled rows (a new intake does not wait behind a full replay).
 func TestAsinRegionScanAutomaticSkipsSettled(t *testing.T) {
 	books := map[string]*audnexus.Book{
-		"B0US000002:us": {ASIN: "B0US000002", Title: "Another Book", Authors: []string{"Bob"}, Region: "us"},
+		"B0US000002:us": {ASIN: "B0US000002", Title: "Another Book", Authors: []audnexus.Author{{Name: "Bob"}}, Region: "us"},
 	}
 	srv := stubRegistry(t, books, map[string][]audnexus.SearchResult{})
 	defer srv.Close()
@@ -333,7 +390,7 @@ func TestAsinRegionScanAutomaticSkipsSettled(t *testing.T) {
 // re-probes even settled rows.
 func TestAsinRegionScanManualRefreshRevalidates(t *testing.T) {
 	books := map[string]*audnexus.Book{
-		"B0US000002:us": {ASIN: "B0US000002", Title: "Another Book", Authors: []string{"Bob"}, Region: "us"},
+		"B0US000002:us": {ASIN: "B0US000002", Title: "Another Book", Authors: []audnexus.Author{{Name: "Bob"}}, Region: "us"},
 	}
 	srv := stubRegistry(t, books, map[string][]audnexus.SearchResult{})
 	defer srv.Close()
@@ -405,16 +462,20 @@ func TestAsinRegionScanCrashRecovery(t *testing.T) {
 }
 
 // TestAsinRegionScanUSTimeoutDoesNotSettle verifies a US probe that fails
-// (non-definitive) does NOT settle the ASIN: the row is preserved and a
-// later region's 200 does not write a new region.
+// (non-definitive) does NOT settle the ASIN: the row is preserved and the
+// ASIN is marked failed (Failed==1, Normalized==0) while the known-good
+// mapping survives. The stall is held until the SHORT injected request
+// timeout expires, so the test exercises a real timeout (not a JSON decode
+// against the 15s production deadline).
 func TestAsinRegionScanUSTimeoutDoesNotSettle(t *testing.T) {
-	// The US endpoint stalls (times out); a later region would resolve, but
-	// the US availability was never established.
+	// The US endpoint stalls past the per-request deadline; a later region
+	// would resolve, but the US availability was never established.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		region := r.URL.Query().Get("region")
 		if region == "us" {
-			// Stall past the per-request deadline.
-			time.Sleep(2 * time.Second)
+			// Stall past the per-request deadline. The worker context stays
+			// alive for the full stall so the probe observes a real timeout.
+			time.Sleep(500 * time.Millisecond)
 			w.WriteHeader(http.StatusOK)
 			return
 		}
@@ -423,7 +484,9 @@ func TestAsinRegionScanUSTimeoutDoesNotSettle(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	svc, db := newAsinRegionTestService(t, srv.URL)
+	// Inject a short per-request timeout so the stall is a timeout, not a
+	// 2s decode wait against the 15s production deadline.
+	svc, db, _ := newAsinRegionTestServiceWithTimeout(t, srv.URL, 50*time.Millisecond)
 	// Pre-seed a known-good row to confirm preservation.
 	if _, err := db.Exec(
 		`INSERT INTO asin_region (asin, region, us_asin) VALUES ('B0JP000001', 'jp', 'B0USKNOWN')`,
@@ -432,11 +495,24 @@ func TestAsinRegionScanUSTimeoutDoesNotSettle(t *testing.T) {
 	}
 	seedSourceASIN(t, db, 1, "B0JP000001")
 
-	runScanOnce(t, svc)
+	// Revalidate: the pre-seeded known-good row would be SKIPPED by an
+	// automatic pass, so the timeout would never be exercised. Revalidate
+	// re-probes it, and the timed-out US probe must be recorded as failed.
+	runRevalidateOnce(t, svc)
 
 	region, usAsin, _ := readASINRegion(t, db, "B0JP000001")
 	if region != "jp" || usAsin != "B0USKNOWN" {
 		t.Errorf("US timeout settled the ASIN: (%q, %q); want the preserved row", region, usAsin)
+	}
+	st := svc.Status().State
+	if st.Status != "done" {
+		t.Errorf("terminal status = %q; want done", st.Status)
+	}
+	if st.Normalized != 0 {
+		t.Errorf("normalized = %d; want 0 (the timeout did not settle the ASIN)", st.Normalized)
+	}
+	if st.Failed != 1 {
+		t.Errorf("failed = %d; want 1 (the timed-out probe is a failure)", st.Failed)
 	}
 }
 
@@ -444,7 +520,7 @@ func TestAsinRegionScanUSTimeoutDoesNotSettle(t *testing.T) {
 // treated as failed (incomplete evidence), preserving an existing us_asin.
 func TestAsinRegionScanEmptySearchIsFailed(t *testing.T) {
 	books := map[string]*audnexus.Book{
-		"B0JP000001:jp": {ASIN: "B0JP000001", Title: "Wonderland", Authors: []string{"Alice"}, Region: "jp"},
+		"B0JP000001:jp": {ASIN: "B0JP000001", Title: "Wonderland", Authors: []audnexus.Author{{Name: "Alice"}}, Region: "jp"},
 	}
 	// No search entry: the stub returns an empty array.
 	srv := stubRegistry(t, books, map[string][]audnexus.SearchResult{})
@@ -459,11 +535,24 @@ func TestAsinRegionScanEmptySearchIsFailed(t *testing.T) {
 	}
 	seedSourceASIN(t, db, 1, "B0JP000001")
 
-	runScanOnce(t, svc)
+	// Revalidate: an automatic pass would SKIP this settled row and never
+	// issue the empty-search request, so the preservation would pass
+	// vacuously.
+	runRevalidateOnce(t, svc)
 
 	region, usAsin, _ := readASINRegion(t, db, "B0JP000001")
 	if region != "jp" || usAsin != "B0USKNOWN" {
 		t.Errorf("empty Search overwrote the row: (%q, %q); want the preserved known-good us_asin", region, usAsin)
+	}
+	st := svc.Status().State
+	if st.Status != "done" {
+		t.Errorf("terminal status = %q; want done", st.Status)
+	}
+	if st.Normalized != 0 {
+		t.Errorf("normalized = %d; want 0 (empty search did not settle the ASIN)", st.Normalized)
+	}
+	if st.Failed != 1 {
+		t.Errorf("failed = %d; want 1 (empty search is a failure)", st.Failed)
 	}
 }
 
@@ -501,7 +590,9 @@ func TestAsinRegionScanNonASINTokenFiltered(t *testing.T) {
 // TestAttachASINRegionProjection verifies the evidence projection: a pending
 // book whose source ASIN has a stored US variant serves source_asin.us_asin
 // and source_asin.region; a book with no stored variant serves the projection
-// unchanged (no us_asin key).
+// unchanged (no us_asin key). The enrichment is gated on the live
+// region-normalization setting, so this test builds an ENABLED config and
+// service — the gate must still serve the stored variant while enabled.
 func TestAttachASINRegionProjection(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "proj.db")
 	db, err := dbpkg.Open(dbPath)
@@ -523,7 +614,16 @@ func TestAttachASINRegionProjection(t *testing.T) {
 	// Book 2: US ASIN with no stored variant.
 	seedSourceASIN(t, db, 2, "B0US000002")
 
-	h := &Handler{svc: &Services{DB: db}}
+	// The gate reads the live setting: provide an enabled config and service
+	// so enrichment is exercised (the assertion is unchanged).
+	cm := config.NewConfigManager()
+	cm.SetConfigPath(filepath.Join(t.TempDir(), "config.yaml"))
+	cfg := cm.Config()
+	cfg.RegionNormalization.Enabled = true
+	cm.Store(cfg)
+	asinRegionSvc := NewAsinRegionService(db, cm)
+
+	h := &Handler{svc: &Services{DB: db, Config: cm, AsinRegionSvc: asinRegionSvc}}
 
 	// Build a BookWithPeople slice and attach. Element addresses are stable
 	// for the caller's slice, so read the results back from the slice.
@@ -574,7 +674,7 @@ func TestAsinRegionScanFailedSearchPreservesExistingUSAsin(t *testing.T) {
 		asin := strings.TrimPrefix(r.URL.Path, "/books/")
 		region := r.URL.Query().Get("region")
 		if asin == "B0JP000001" && region == "jp" {
-			_ = json.NewEncoder(w).Encode(audnexus.Book{ASIN: "B0JP000001", Title: "Wonderland", Authors: []string{"Alice"}, Region: "jp"})
+			_ = json.NewEncoder(w).Encode(audnexus.Book{ASIN: "B0JP000001", Title: "Wonderland", Authors: []audnexus.Author{{Name: "Alice"}}, Region: "jp"})
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
@@ -626,11 +726,11 @@ func TestAsinRegionScanFailedSearchPreservesExistingUSAsin(t *testing.T) {
 func TestAsinRegionScanTitleOnlyHitRejected(t *testing.T) {
 	books := map[string]*audnexus.Book{
 		// Source has NO authors.
-		"B0JP000001:jp": {ASIN: "B0JP000001", Title: "Wonderland", Authors: []string{}, Region: "jp"},
-		"B0US000001:us": {ASIN: "B0US000001", Title: "Wonderland", Authors: []string{"Different Author"}, Region: "us"},
+		"B0JP000001:jp": {ASIN: "B0JP000001", Title: "Wonderland", Authors: []audnexus.Author{}, Region: "jp"},
+		"B0US000001:us": {ASIN: "B0US000001", Title: "Wonderland", Authors: []audnexus.Author{{Name: "Different Author"}}, Region: "us"},
 	}
 	searches := map[string][]audnexus.SearchResult{
-		"Wonderland|us": {{ASIN: "B0US000001", Title: "Wonderland", Authors: []string{"Different Author"}, Region: "us"}},
+		"Wonderland|us": {{ASIN: "B0US000001", Title: "Wonderland", Authors: []audnexus.Author{{Name: "Different Author"}}, Region: "us"}},
 	}
 	srv := stubRegistry(t, books, searches)
 	defer srv.Close()
@@ -650,5 +750,304 @@ func TestAsinRegionScanTitleOnlyHitRejected(t *testing.T) {
 	}
 	if usAsin != "" {
 		t.Errorf("us_asin = %q; want empty (title-only hit with different author rejected)", usAsin)
+	}
+}
+
+// TestAsinRegionStoredMappingDisabledFallsBack pins the core disable fix:
+// stored-mapping consumers must be gated on the LIVE Enabled() setting. The
+// stored mappings are kept for a re-enable, so with the feature disabled the
+// pending list must serve the source-ASIN projection (no us_asin/region) and
+// the Match-evidence lookup must report no stored US variant — even though a
+// stored us_asin exists.
+func TestAsinRegionStoredMappingDisabledFallsBack(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "disabled.db")
+	db, err := dbpkg.Open(dbPath)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if err := dbpkg.RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations: %v", err)
+	}
+
+	// Seed a book whose source ASIN has a STORED us_asin variant.
+	seedSourceASIN(t, db, 1, "B0JP000001")
+	if _, err := db.Exec(
+		`INSERT INTO asin_region (asin, region, us_asin) VALUES ('B0JP000001', 'jp', 'B0US000001')`,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build the Handler with region normalization DISABLED. The stored row
+	// must NOT be served: consumers fall back to source-ASIN behavior.
+	cm := config.NewConfigManager()
+	cm.SetConfigPath(filepath.Join(t.TempDir(), "config.yaml"))
+	cfg := cm.Config()
+	cfg.RegionNormalization.Enabled = false
+	cm.Store(cfg)
+	asinRegionSvc := NewAsinRegionService(db, cm)
+	h := &Handler{svc: &Services{DB: db, Config: cm, AsinRegionSvc: asinRegionSvc}}
+
+	// attachSourceProjections (the pending list consumer): the stored variant
+	// must not be served.
+	books := []models.BookWithPeople{
+		{Book: models.Book{ID: 1, Title: "Book1"}},
+	}
+	h.attachSourceProjections(books)
+	if books[0].SourceASIN == nil {
+		t.Fatal("SourceASIN nil")
+	}
+	if books[0].SourceASIN.Value != "B0JP000001" {
+		t.Errorf("value = %q; want B0JP000001", books[0].SourceASIN.Value)
+	}
+	if books[0].SourceASIN.USASIN != "" {
+		t.Errorf("us_asin = %q; want empty (disabled must fall back to source ASIN)", books[0].SourceASIN.USASIN)
+	}
+	if books[0].SourceASIN.Region != "" {
+		t.Errorf("region = %q; want empty (disabled must fall back to source ASIN)", books[0].SourceASIN.Region)
+	}
+
+	// lookupUSVariant (the Match-evidence consumer): the stored variant must
+	// not be reported.
+	snap := &audio.SourceMetadata{
+		Schema:      audio.SourceMetadataSchema,
+		SourceKind:  "file",
+		FilesTotal:  1,
+		FilesProbed: 1,
+		Fields: map[string]audio.SourceField{
+			audio.FieldASIN: {Values: []string{"B0JP000001"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
+		},
+	}
+	if got := h.lookupUSVariant(snap); got != "" {
+		t.Errorf("lookupUSVariant = %q; want empty (disabled must fall back to source ASIN)", got)
+	}
+}
+
+// TestAsinRegionScanCollectFailurePublishesError pins the collectASINs fix:
+// a failed collection query is a real error, and the scan must publish an
+// "error" terminal (not "done") for a pass that never saw the library.
+func TestAsinRegionScanCollectFailurePublishesError(t *testing.T) {
+	books := map[string]*audnexus.Book{}
+	searches := map[string][]audnexus.SearchResult{}
+	srv := stubRegistry(t, books, searches)
+	defer srv.Close()
+
+	svc, db := newAsinRegionTestService(t, srv.URL)
+	seedSourceASIN(t, db, 1, "B0JP000001")
+
+	// Corrupt the collection path: the source_index query must fail.
+	if _, err := db.Exec(`DROP TABLE source_index`); err != nil {
+		t.Fatal(err)
+	}
+
+	runScanOnce(t, svc)
+
+	st := svc.Status().State
+	if st.Status != "error" {
+		t.Errorf("terminal status = %q; want error (collection failure must not publish done)", st.Status)
+	}
+	if !strings.Contains(st.Detail, "collect ASINs") {
+		t.Errorf("detail = %q; want it to mention collect ASINs", st.Detail)
+	}
+}
+
+// TestAsinRegionCounterpartLookupFailurePreservesUSAsin pins the
+// release-evidence lookup failure branch: when the candidate's US book record
+// cannot be resolved with a NON-definitive error (a 5xx), the ASIN is failed
+// and any known-good us_asin is preserved — the candidate is NOT stored and
+// the stored mapping is not overwritten with "".
+func TestAsinRegionCounterpartLookupFailurePreservesUSAsin(t *testing.T) {
+	// The JP ASIN resolves, the US Search yields a unique title+author match
+	// with a valid ASIN, but the candidate's US GetBook returns a 5xx
+	// (non-definitive): the release-evidence lookup fails.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/books/search" {
+			q := r.URL.Query().Get("q")
+			if q == "Wonderland" {
+				_ = json.NewEncoder(w).Encode([]audnexus.SearchResult{
+					{ASIN: "B0US000001", Title: "Wonderland", Authors: []audnexus.Author{{Name: "Alice"}}, Region: "us"},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]audnexus.SearchResult{})
+			return
+		}
+		asin := strings.TrimPrefix(r.URL.Path, "/books/")
+		region := r.URL.Query().Get("region")
+		if asin == "B0JP000001" && region == "jp" {
+			_ = json.NewEncoder(w).Encode(audnexus.Book{ASIN: "B0JP000001", Title: "Wonderland", Authors: []audnexus.Author{{Name: "Alice"}}, Region: "jp"})
+			return
+		}
+		if asin == "B0US000001" {
+			// Non-definitive failure on the release-evidence lookup.
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":{"code":"REGION_UNAVAILABLE"}}`))
+	}))
+	defer srv.Close()
+
+	svc, db := newAsinRegionTestService(t, srv.URL)
+	// Pre-seed a known-good us_asin.
+	if _, err := db.Exec(
+		`INSERT INTO asin_region (asin, region, us_asin) VALUES ('B0JP000001', 'jp', 'B0USKNOWN')`,
+	); err != nil {
+		t.Fatal(err)
+	}
+	seedSourceASIN(t, db, 1, "B0JP000001")
+
+	// Revalidate so the settled row is re-probed.
+	runRevalidateOnce(t, svc)
+
+	region, usAsin, _ := readASINRegion(t, db, "B0JP000001")
+	if region != "jp" || usAsin != "B0USKNOWN" {
+		t.Errorf("row = (%q, %q); want the preserved known-good ('jp', 'B0USKNOWN')", region, usAsin)
+	}
+	st := svc.Status().State
+	if st.Status != "done" {
+		t.Errorf("terminal status = %q; want done", st.Status)
+	}
+	if st.Normalized != 0 {
+		t.Errorf("normalized = %d; want 0 (release-evidence lookup failure is a failure)", st.Normalized)
+	}
+	if st.Failed != 1 {
+		t.Errorf("failed = %d; want 1 (release-evidence lookup failure is a failure)", st.Failed)
+	}
+}
+
+// TestAsinRegionUpsertFailureCountsASINFailed pins the upsert-error fix: a
+// failed asin_region write must count the ASIN as failed and leave the row
+// unsettled (still eligible for a later scan), not silently settle it.
+func TestAsinRegionUpsertFailureCountsASINFailed(t *testing.T) {
+	books := map[string]*audnexus.Book{
+		"B0US000002:us": {ASIN: "B0US000002", Title: "Another Book", Authors: []audnexus.Author{{Name: "Bob"}}, Region: "us"},
+	}
+	srv := stubRegistry(t, books, map[string][]audnexus.SearchResult{})
+	defer srv.Close()
+
+	svc, db := newAsinRegionTestService(t, srv.URL)
+	seedSourceASIN(t, db, 1, "B0US000002")
+
+	// Inject a trigger that aborts the asin_region write, so the upsert fails.
+	if _, err := db.Exec(
+		`CREATE TRIGGER abort_asin_region BEFORE INSERT ON asin_region BEGIN SELECT RAISE(ABORT, 'injected'); END`,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	runScanOnce(t, svc)
+
+	st := svc.Status().State
+	if st.Status != "done" {
+		t.Errorf("terminal status = %q; want done", st.Status)
+	}
+	if st.Failed != 1 {
+		t.Errorf("failed = %d; want 1 (upsert failure counts the ASIN failed)", st.Failed)
+	}
+	if st.Normalized != 0 {
+		t.Errorf("normalized = %d; want 0 (a failed write must not settle the ASIN)", st.Normalized)
+	}
+	// The row must NOT be settled: it stays eligible for a later scan.
+	if _, _, found := readASINRegion(t, db, "B0US000002"); found {
+		t.Error("asin_region row was settled despite the upsert failure; want unsettled")
+	}
+}
+
+// TestAsinRegionScanDisabledMidScanStopsPass pins the per-iteration Enabled()
+// check: disabling the feature while a scan is in flight stops the pass
+// immediately (the terminal is "interrupted" with detail "disabled") instead
+// of letting the loop keep probing and writing. The first request handler
+// flips the flag synchronously before responding, so the second iteration
+// observes the disabled setting.
+func TestAsinRegionScanDisabledMidScanStopsPass(t *testing.T) {
+	cm := config.NewConfigManager()
+	cm.SetConfigPath(filepath.Join(t.TempDir(), "config.yaml"))
+
+	dbPath := filepath.Join(t.TempDir(), "midscan.db")
+	db, err := dbpkg.Open(dbPath)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if err := dbpkg.RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations: %v", err)
+	}
+
+	// The config flip is race-free: the handler NEVER mutates the shared
+	// config object. It copies the current config (Config() returns an
+	// immutable snapshot that must not be mutated), sets the flag on the copy,
+	// and Store()s the copy — an atomic pointer swap. The worker's Enabled()
+	// (a Config() read) then observes either the old or the new pointer, never
+	// a partially updated struct.
+	var firstRequest atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if firstRequest.Swap(true) == false {
+			// First request: disable the feature. The per-ASIN loop stops
+			// before the second ASIN.
+			next := *cm.Config()
+			next.RegionNormalization.Enabled = false
+			cm.Store(&next)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":{"code":"REGION_UNAVAILABLE"}}`))
+	}))
+	defer srv.Close()
+
+	cfg := *cm.Config()
+	cfg.RegionNormalization.Enabled = true
+	cfg.RegionNormalization.AudnexusBaseURL = srv.URL
+	cm.Store(&cfg)
+	svc := NewAsinRegionService(db, cm)
+
+	// Seed three books so the pass has three ASINs to probe.
+	seedSourceASIN(t, db, 1, "B0AAA00001")
+	seedSourceASIN(t, db, 2, "B0AAA00002")
+	seedSourceASIN(t, db, 3, "B0AAA00003")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		svc.Run(ctx)
+		close(done)
+	}()
+	svc.RequestScan()
+
+	// Wait for the terminal state.
+	deadline := time.Now().Add(10 * time.Second)
+	var st AsinRegionState
+	for time.Now().Before(deadline) {
+		st = svc.Status().State
+		if st.Status == "done" || st.Status == "error" || st.Status == "interrupted" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	if st.Status != "interrupted" {
+		t.Errorf("terminal status = %q; want interrupted (disabling mid-scan must stop the pass)", st.Status)
+	}
+	if st.Detail != "disabled" {
+		t.Errorf("detail = %q; want 'disabled'", st.Detail)
+	}
+	// The per-ASIN loop must have stopped after the first ASIN: the remaining
+	// ASINs are unsettled (still eligible). The first ASIN legitimately probes
+	// all 10 regions (its region miss is definitive), so the request count is
+	// not bounded by 1; the disable lands before the SECOND ASIN's first
+	// iteration and stops the pass there.
+	for _, asin := range []string{"B0AAA00002", "B0AAA00003"} {
+		if _, _, found := readASINRegion(t, db, asin); found {
+			t.Errorf("%s was settled despite the mid-scan disable; want unsettled", asin)
+		}
+	}
+	// The first ASIN must have been settled (its probe completed before the
+	// disable), proving the pass ran and stopped at the right boundary.
+	if _, _, found := readASINRegion(t, db, "B0AAA00001"); !found {
+		t.Error("B0AAA00001 was not settled; want the pass to have completed the first ASIN")
 	}
 }

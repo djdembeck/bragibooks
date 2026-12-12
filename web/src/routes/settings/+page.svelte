@@ -131,6 +131,11 @@
 	// (settings.m4b_merge_binary) is mutated by the input before the save,
 	// so comparing the response against it can never detect a swap.
 	let serverConfirmedBinary = $state('');
+	// The last audnexus base URL the SERVER confirmed. Same draft-vs-confirmed
+	// rule as serverConfirmedBinary: the input is two-way bound, so the draft
+	// already holds the operator's new value before a save reads it; a
+	// draft-to-draft comparison can never detect a registry change.
+	let serverConfirmedAudnexusBaseUrl = $state('');
 
 	function resetQuotaCheck() {
 		quotaRequest?.abort();
@@ -211,6 +216,7 @@
 			// Seed the swap-detection baseline from the server's confirmed
 			// value (see serverConfirmedBinary below).
 			serverConfirmedBinary = settings.m4b_merge_binary;
+			serverConfirmedAudnexusBaseUrl = settings.audnexus_base_url ?? '';
 		});
 		// The background check runs once per page load so the operator never
 		// has to click for the key's quota and permissions. A key-changing
@@ -418,15 +424,19 @@
 	});
 
 	async function refreshAsinRegion() {
-		if (!settings?.region_normalization_enabled || asinRegionSaved !== true) return;
+		if (!settings?.region_normalization_enabled || asinRegionSaved !== true || asinRegionRefreshing) return;
 		asinRegionRefreshError = null;
+		asinRegionRefreshing = true;
 		try {
 			const res = await post<AsinRegionStatus>('/asin-region/refresh', {});
 			if (res?.state) {
-				asinRegionRefreshing = true;
 				asinRegionStatus = res;
+				asinRegionRefreshing = ['queued', 'running'].includes(res.state.status);
+			} else {
+				asinRegionRefreshing = false;
 			}
 		} catch (e) {
+			asinRegionRefreshing = false;
 			asinRegionRefreshError = toCleanedError(e).message;
 		}
 	}
@@ -759,6 +769,11 @@
 		}
 
 		const wroteKey = !settings.audiobookdb_api_key_env_managed && settings.audiobookdb_api_key !== undefined;
+		// Compare against the SERVER-confirmed baseline, not the draft: the
+		// audnexus input is two-way bound, so the draft already holds the
+		// operator's new value before this save reads it (the same
+		// draft-vs-confirmed trap serverConfirmedBinary documents).
+		const previousAudnexusBaseUrl = serverConfirmedAudnexusBaseUrl;
 		// A key-changing save may fail after the server stores it (a lost
 		// response or a rollback failure), so clear the quota and permission
 		// results before the PUT: they belong to a key the server may no
@@ -818,6 +833,20 @@
 			indexingSaved = (updated ?? settings).indexing_enabled === true;
 			outputIndexSaved = (updated ?? settings).output_indexing_enabled === true;
 			asinRegionSaved = (updated ?? settings).region_normalization_enabled === true;
+			const savedAudnexusBaseUrl = updated?.audnexus_base_url ?? settings.audnexus_base_url;
+			if (asinRegionSaved && savedAudnexusBaseUrl !== previousAudnexusBaseUrl) {
+				void get<AsinRegionStatus>('/asin-region')
+					.then((st) => {
+						if (settings?.region_normalization_enabled && settings.audnexus_base_url === savedAudnexusBaseUrl) {
+							asinRegionStatus = st;
+							asinRegionRefreshing = ['queued', 'running'].includes(st.state.status);
+						}
+					})
+					.catch(() => {});
+			}
+			// Advance the confirmed baseline to the value the server just
+			// stored, so the NEXT save detects a change against the truth.
+			serverConfirmedAudnexusBaseUrl = savedAudnexusBaseUrl ?? '';
 			// G4: reconcile the checkbox with the confirmed effective value.
 			// A DIRECTORIES_OUTPUT_INDEXING_ENABLED=true pin makes the server
 			// return output_indexing_enabled: true even when the draft

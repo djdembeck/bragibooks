@@ -1962,7 +1962,10 @@ func (h *Handler) listIndexedChildren(dir string) ([]IndexedDirectoryEntry, bool
 			asinSet[ie.Evidence.ASIN.Value] = true
 		}
 	}
-	if len(asinSet) > 0 {
+	// Gate on the live setting: after the operator disables region
+	// normalization, the listing must serve source-ASIN behavior even when a
+	// mapping is still stored (kept for a re-enable).
+	if len(asinSet) > 0 && h.asinRegionEnabled() {
 		asins := make([]string, 0, len(asinSet))
 		for a := range asinSet {
 			asins = append(asins, a)

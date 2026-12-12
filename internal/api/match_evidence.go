@@ -1177,8 +1177,11 @@ func (h *Handler) attachSourceProjections(books []models.BookWithPeople) {
 		log.Printf("attach source projections: read rows: %v", err)
 	}
 
-	// Enrich the projections with the stored US variant.
-	if len(asinSet) > 0 {
+	// Enrich the projections with the stored US variant — only while the
+	// region-normalization feature is live. After the operator disables it,
+	// Match must fall back to the source ASIN even when a mapping is still
+	// stored (the mappings are kept for a re-enable).
+	if len(asinSet) > 0 && h.asinRegionEnabled() {
 		asins := make([]string, 0, len(asinSet))
 		for a := range asinSet {
 			asins = append(asins, a)
@@ -1188,6 +1191,17 @@ func (h *Handler) attachSourceProjections(books []models.BookWithPeople) {
 			enrichSourceASINRegion(regions, book.SourceASIN)
 		}
 	}
+}
+
+// asinRegionEnabled reports whether ASIN region normalization is live. It is
+// nil-safe: a Handler built without the service (or without a config manager)
+// reports disabled, so stored-mapping consumers fall back to source-ASIN
+// behavior instead of panicking or enriching unconditionally.
+func (h *Handler) asinRegionEnabled() bool {
+	if h.svc == nil || h.svc.AsinRegionSvc == nil || h.svc.Config == nil {
+		return false
+	}
+	return h.svc.AsinRegionSvc.Enabled()
 }
 
 // GetMatchEvidence handles GET /api/books/{id}/match-evidence with the
@@ -1237,14 +1251,19 @@ func (h *Handler) GetMatchEvidence(w http.ResponseWriter, r *http.Request) {
 }
 
 // lookupUSVariant returns the stored US-region counterpart of the snapshot's
-// source ASIN, or "" when the snapshot carries no present ASIN or no mapping
-// is stored.
+// source ASIN, or "" when the snapshot carries no present ASIN, no mapping is
+// stored, or region normalization is disabled. Gating on the live setting
+// restores source-ASIN behavior after the operator disables the feature
+// (stored mappings are kept for a re-enable).
 func (h *Handler) lookupUSVariant(snap *audio.SourceMetadata) string {
 	if snap == nil {
 		return ""
 	}
 	proj := deriveSourceASIN(snap)
 	if proj == nil || proj.Status != models.SourceASINPresent || proj.Value == "" {
+		return ""
+	}
+	if !h.asinRegionEnabled() {
 		return ""
 	}
 	regions := attachASINRegion(h.svc.DB, []string{proj.Value})

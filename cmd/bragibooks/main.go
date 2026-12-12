@@ -243,30 +243,39 @@ func main() {
 	// settings flag. A cold index (fresh DB, new root) would be useless on
 	// first Import visit, so a warm boot schedules one incremental scan.
 	indexSvc := api.NewIndexService(database, cfgMgr, ffprobePath)
-	go indexSvc.Run(ctx)
-	if indexSvc.Enabled() {
-		indexSvc.RequestScan()
-	}
 
 	outputIndexSvc := api.NewOutputIndexService(database, cfgMgr, ffprobePath)
-	go outputIndexSvc.Run(ctx)
-	if outputIndexSvc.Enabled() {
-		outputIndexSvc.RequestScan()
-	}
 
 	// ASIN region normalization: one background scanner, opt-in via the
 	// settings flag. A warm boot with the feature enabled schedules one
 	// scan so the stored mappings converge on the current library.
 	asinRegionSvc := api.NewAsinRegionService(database, cfgMgr)
-	go asinRegionSvc.Run(ctx)
-	if asinRegionSvc.Enabled() {
-		asinRegionSvc.RequestScan()
-	}
+
 	// Index-commit trigger: a source-index scan that commits new/changed
 	// rows may introduce a source ASIN the normalization service has not
 	// seen. Fire the callback (non-blocking) so the ASIN region service
 	// picks it up even when the snapshot-publication path did not run.
+	//
+	// Install the callback BEFORE indexSvc.Run starts: the index worker
+	// reads OnScanCommitted on every commit, so assigning it after the
+	// worker is running is an unsynchronized read/write (a data race), and
+	// a startup commit landing first would miss the trigger.
 	indexSvc.OnScanCommitted = func() {
+		asinRegionSvc.RequestScan()
+	}
+
+	// Start the index worker and its boot scan.
+	go indexSvc.Run(ctx)
+	if indexSvc.Enabled() {
+		indexSvc.RequestScan()
+	}
+	go outputIndexSvc.Run(ctx)
+	if outputIndexSvc.Enabled() {
+		outputIndexSvc.RequestScan()
+	}
+	// Start the ASIN region worker and its boot scan.
+	go asinRegionSvc.Run(ctx)
+	if asinRegionSvc.Enabled() {
 		asinRegionSvc.RequestScan()
 	}
 

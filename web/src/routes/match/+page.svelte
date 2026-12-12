@@ -373,8 +373,9 @@
 		// the admission it was handed, so a stale callback can never touch
 		// a newer admission's slot.
 		const seq = candidate.seq;
+		const expectedCandidate = candidate;
 		lookupQueue.onAdmit(id, (admission) => {
-			if (candidate.seq !== seq || candidates.find((c) => c.bookId === id) !== candidate) {
+			if (candidate.seq !== seq || candidates.find((c) => c.bookId === id) !== expectedCandidate) {
 				lookupQueue.settle(admission);
 				return;
 			}
@@ -383,8 +384,22 @@
 			candidate.loading = true;
 			// Re-read the row's source evidence before the lookup so a
 			// normalization mapping that landed after the page loaded is not
-			// stale: the ASIN fast path reads the fresh US variant.
-			void refreshSourceEvidence(candidate).finally(() => startLookup(candidate, admission));
+			// stale: the ASIN fast path reads the fresh US variant. The GET
+			// is the stale-prone window: a manual pick (selectResult) bumps
+			// candidate.seq while it is pending. Capture the generation now
+			// (before the GET) and re-check it when the refresh settles: a
+			// pick that superseded this admission must release the slot and
+			// NOT start a lookup that would bump seq again and overwrite the
+			// manual choice. autoMatch has not run yet at this point, so
+			// candidate.seq still reflects only a competing pick.
+			const refreshSeq = candidate.seq;
+			void refreshSourceEvidence(candidate).finally(() => {
+				if (candidate.seq !== refreshSeq) {
+					lookupQueue.settle(admission);
+					return;
+				}
+				startLookup(candidate, admission);
+			});
 		});
 		return false;
 	}
@@ -1082,6 +1097,7 @@
 		// could not load.
 		let stage: MatchAttempt['kind'] = 'asin';
 		let stageQuery: string | undefined;
+		let stageNormalized = false;
 		try {
 			// ASIN fast path: resolve directly when the source carries a
 			// present, unambiguous ASIN. When a stored US variant exists, look
@@ -1103,6 +1119,7 @@
 			for (const candidateAsin of lookupOrder) {
 				stageQuery = candidateAsin;
 				const isNormalized = candidateAsin === usAsin && usAsin !== sourceAsin;
+				stageNormalized = isNormalized;
 				const result = await searchByASIN(candidateAsin);
 				if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
 				recordAttempt(candidate, {
@@ -1290,7 +1307,12 @@
 			// error line names WHERE the sequence broke (the search that
 			// could not reach the catalog, or the record fetch that could
 			// not load), not just that something failed.
-			recordAttempt(candidate, { kind: stage, query: stageQuery, outcome: 'failed' });
+			recordAttempt(candidate, {
+				kind: stage,
+				query: stageQuery,
+				outcome: 'failed',
+				normalized: stage === 'asin' ? stageNormalized : undefined
+			});
 			// A terminal failure releases the slot. A 429 is not terminal:
 			// startLookup's pauseFor releases it and owns the attempt count.
 			// Settling here would reset the count to zero before pauseFor
@@ -2169,8 +2191,22 @@
 			candidate.loading = true;
 			// Re-read the row's source evidence before the lookup so a
 			// normalization mapping that landed after the page loaded is not
-			// stale: the ASIN fast path reads the fresh US variant.
-			void refreshSourceEvidence(candidate).finally(() => startLookup(candidate, admission));
+			// stale: the ASIN fast path reads the fresh US variant. Capture
+			// the generation before the stale-prone GET and re-check it when
+			// the refresh settles: a manual pick (selectResult) that bumped
+			// seq during the GET supersedes this retry, so release the slot
+			// instead of starting a lookup that would bump seq again and
+			// overwrite the pick. autoMatch has not run yet here, so a
+			// plain manual retry (no competing pick) leaves seq unchanged
+			// and still reaches startLookup.
+			const refreshSeq = candidate.seq;
+			void refreshSourceEvidence(candidate).finally(() => {
+				if (candidate.seq !== refreshSeq) {
+					lookupQueue.settle(admission);
+					return;
+				}
+				startLookup(candidate, admission);
+			});
 		});
 		lookupQueue.requeue(candidate.bookId);
 		announceRetry(`Retrying ${candidate.title}.`, candidate.bookId);

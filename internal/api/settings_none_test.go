@@ -898,8 +898,47 @@ func TestUpdateSettingsAudnexusBaseURLValidation(t *testing.T) {
 	if code := put(`{"audnexus_base_url":"https://[invalid"}`); code != 400 {
 		t.Errorf("malformed URL: want 400, got %d", code)
 	}
+	// A URL with userinfo (embedded credentials) is rejected: the Settings
+	// responses serialize the URL verbatim, so a credential would be echoed
+	// back to every client.
+	if code := put(`{"audnexus_base_url":"https://user:pass@registry.example.test"}`); code != 400 {
+		t.Errorf("userinfo URL: want 400, got %d", code)
+	}
 	// A valid URL is accepted.
 	if code := put(`{"audnexus_base_url":"https://registry.example.test"}`); code != 200 {
 		t.Errorf("valid URL: want 200, got %d", code)
+	}
+}
+
+// TestUpdateSettingsAudnexusBaseURLTrimmed pins that a submitted audnexus
+// base URL with surrounding whitespace is stored TRIMMED: the validated
+// value, the persisted value, and the changed-map entry must all agree
+// (the raw request value is never stored verbatim).
+func TestUpdateSettingsAudnexusBaseURLTrimmed(t *testing.T) {
+	h := newSettingsTestService(t, newSettingsTestDB(t))
+	r := buildSettingsRouter(h)
+
+	body := `{"audnexus_base_url":"  https://registry.example.test  "}`
+	req := httptest.NewRequest("PUT", "/api/settings", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("PUT trimmed URL: want 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if out["audnexus_base_url"] != "https://registry.example.test" {
+		t.Errorf("PUT response audnexus_base_url = %v; want the trimmed URL", out["audnexus_base_url"])
+	}
+
+	var stored string
+	if err := h.svc.DB.QueryRow(`SELECT audnexus_base_url FROM settings WHERE id = 1`).Scan(&stored); err != nil {
+		t.Fatalf("read settings row: %v", err)
+	}
+	if stored != "https://registry.example.test" {
+		t.Errorf("DB audnexus_base_url = %q; want the trimmed URL", stored)
 	}
 }
