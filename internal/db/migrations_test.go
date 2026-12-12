@@ -1039,3 +1039,70 @@ func TestRunMigrationsV27V28Converge(t *testing.T) {
 		}
 	})
 }
+
+// TestRunMigrationsV30ToV31PinsThePortableSnapshotColumns pins the v31
+// portable-metadata cutover: a pre-v31 book_snapshots row (scalar
+// series_name/series_position, no language/isbn/release_date/series columns)
+// upgrades with the new columns present and the scalar columns dropped. The
+// existing row is RE-CAPTURED, not backfilled: its scalar series values do
+// NOT migrate into the new series list column (decision 10), so the row reads
+// the empty/[] defaults until the next Match save re-captures it.
+func TestRunMigrationsV30ToV31PinsThePortableSnapshotColumns(t *testing.T) {
+	// v30 shape: apply the production migrations up to (excluding) v31.
+	old := migrations
+	migrations = migrations[:30]
+	defer func() { migrations = old }()
+
+	db := openTestDB(t)
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations to v30: %v", err)
+	}
+	if hasColumn(t, db, "book_snapshots", "language") {
+		t.Fatal("v30 fixture already has the language column")
+	}
+	if !hasColumn(t, db, "book_snapshots", "series_name") {
+		t.Fatal("v30 fixture must still carry the scalar series_name column")
+	}
+	// A book with a scalar series value (the tempting backfill source) and
+	// a snapshot row captured before the portable columns existed.
+	if _, err := db.Exec(`INSERT INTO books (id, title, status, series) VALUES (1, 'Legacy Book', 'matched', 'The Series, 2')`); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO book_snapshots (book_id, title, authors, narrators, series_name, series_position)
+		VALUES (1, 'Legacy Book', '[]', '[]', 'The Series', '2')`); err != nil {
+		t.Fatalf("seed snapshot: %v", err)
+	}
+
+	// Upgrade: restore the full list; only v31 is pending.
+	migrations = old
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations v30->v31: %v", err)
+	}
+
+	for _, col := range []string{"language", "isbn", "release_date", "series"} {
+		if !hasColumn(t, db, "book_snapshots", col) {
+			t.Errorf("book_snapshots.%s missing after v31", col)
+		}
+	}
+	for _, col := range []string{"series_name", "series_position"} {
+		if hasColumn(t, db, "book_snapshots", col) {
+			t.Errorf("book_snapshots.%s must be dropped after v31", col)
+		}
+	}
+	// No backfill: the existing row reads the empty/[] defaults until the
+	// next Match save re-captures it (the scalar values are NOT migrated).
+	var (
+		language, isbn, releaseDate, series string
+	)
+	if err := db.QueryRow(
+		`SELECT language, isbn, release_date, series FROM book_snapshots WHERE book_id = 1`,
+	).Scan(&language, &isbn, &releaseDate, &series); err != nil {
+		t.Fatalf("read snapshot portable columns: %v", err)
+	}
+	if language != "" || isbn != "" || releaseDate != "" {
+		t.Errorf("historical snapshot language/isbn/release_date = %q/%q/%q, want all '' (no backfill)", language, isbn, releaseDate)
+	}
+	if series != "[]" {
+		t.Errorf("historical snapshot series = %q, want '[]' (no backfill of the scalar series values)", series)
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1135,6 +1136,77 @@ func TestJobJSONContainsASINReleaseIDOnlyWhenPresent(t *testing.T) {
 	}
 }
 
+// TestJobJSONWireSchema2AndPortableFields pins the engine wire contract for
+// job schema 2: the serialized job carries schema_version 2, the series LIST
+// (not the retired scalar series_name/series_position), and the language/isbn
+// keys, with the flat per-field policies (including language/isbn) present.
+// The engine is deny_unknown_fields, so a stray scalar series key or a
+// missing policy would be a wire break.
+func TestJobJSONWireSchema2AndPortableFields(t *testing.T) {
+	jf := JobFileForSuppliedTest()
+	jf.Policies = audio.UpstreamOnlyPolicies((&BookSnapshot{
+		Title: "T", Authors: []string{"A"},
+		Series:   []SnapshotSeriesEntry{{Name: "The Series", Position: "2"}},
+		Language: "English", ISBN: "9781234567890",
+	}).toSupplied())
+	jf.InputSupplied = (&BookSnapshot{
+		Title: "T", Authors: []string{"A"},
+		Series:   []SnapshotSeriesEntry{{Name: "The Series", Position: "2"}},
+		Language: "English", ISBN: "9781234567890",
+	}).toSupplied()
+	b, err := audio.JobFileJSON(jf)
+	if err != nil {
+		t.Fatalf("JobFileJSON: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(b, &doc); err != nil {
+		t.Fatalf("unmarshal job: %v", err)
+	}
+	if v, present := doc["schema_version"]; !present || v != float64(audio.JobSchemaVersion) {
+		t.Errorf("schema_version = %v (present=%v); want %d", v, present, audio.JobSchemaVersion)
+	}
+	supplied, ok := doc["input_supplied"].(map[string]any)
+	if !ok {
+		t.Fatalf("job has no input_supplied object: %s", b)
+	}
+	// The series LIST, not the retired scalars.
+	series, present := supplied["series"]
+	if !present {
+		t.Fatalf("input_supplied has no series list: %s", b)
+	}
+	list, ok := series.([]any)
+	if !ok || len(list) != 1 {
+		t.Fatalf("series = %v; want a one-entry list", series)
+	}
+	entry, ok := list[0].(map[string]any)
+	if !ok || entry["name"] != "The Series" || entry["position"] != "2" {
+		t.Errorf("series[0] = %v; want {name: The Series, position: 2}", list[0])
+	}
+	if _, scalar := supplied["series_name"]; scalar {
+		t.Errorf("retired scalar series_name serialized into job JSON: %s", b)
+	}
+	if _, scalar := supplied["series_position"]; scalar {
+		t.Errorf("retired scalar series_position serialized into job JSON: %s", b)
+	}
+	if lang, present := supplied["language"]; !present || lang != "English" {
+		t.Errorf("language = %v (present=%v); want English", lang, present)
+	}
+	if isbn, present := supplied["isbn"]; !present || isbn != "9781234567890" {
+		t.Errorf("isbn = %v (present=%v); want 9781234567890", isbn, present)
+	}
+	// The flat per-field policies carry language/isbn (upstream-only writes
+	// them because the snapshot carries values).
+	if lang, present := doc["language"]; !present || lang != "write" {
+		t.Errorf("language policy = %v (present=%v); want write", lang, present)
+	}
+	if isbn, present := doc["isbn"]; !present || isbn != "write" {
+		t.Errorf("isbn policy = %v (present=%v); want write", isbn, present)
+	}
+	if s, present := doc["series"]; !present || s != "write" {
+		t.Errorf("series policy = %v (present=%v); want write", s, present)
+	}
+}
+
 // TestUpdateBookUnknownIDDoesNotLeakLock pins the existence probe: a PUT for
 // an unknown id returns 404 BEFORE acquiring the per-book lock, so no
 // permanent bookCoversMu entry is inserted (lockBookCoverDirect uses
@@ -1216,4 +1288,165 @@ func TestCaptureSnapshotPublisherNoReleaseNoFallback(t *testing.T) {
 	if s.Publisher != "Old Press" {
 		t.Errorf("degraded snapshot publisher = %q; want 'Old Press' (the Match-written book-row fallback serves the degraded case)", s.Publisher)
 	}
+}
+
+// TestCaptureSnapshotCapturesSeriesLanguageISBN pins the portable-metadata
+// capture: the book-level series list (from Book.Series, NOT the release and
+// NOT the books.series display string), the release-level ISBN, and the
+// language all land in the snapshot and persist through a load. The series
+// include list must carry "series" — an allowlist without it omits the
+// relation and every capture would write an empty list (P0).
+func TestCaptureSnapshotCapturesSeriesLanguageISBN(t *testing.T) {
+	h := newTestHandler(t)
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/books/42":
+			// The include list is an allowlist: the stub asserts "series" is
+			// requested, and returns the book-level series relation.
+			if r.URL.Query().Get("include") == "" || !containsToken(r.URL.Query().Get("include"), "series") {
+				t.Errorf("GetBook include = %q; want it to carry the series relation", r.URL.Query().Get("include"))
+			}
+			fmt.Fprint(w, `{"id":"42","title":"Seed Book","series":[{"seriesId":"s1","series":{"id":"s1","title":"The Series"},"position":2}]}`)
+		case "/releases/5":
+			fmt.Fprint(w, `{"id":"5","title":"Seed Book","isbn":"9781234567890","language":{"name":"English"}}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	av := &atomic.Value{}
+	av.Store(audiobookdb.NewClient("k", srv.URL))
+	h.svc.AudiobookDB = av
+
+	if _, err := h.svc.DB.Exec(
+		"INSERT INTO books (id, title, status, audiobookdb_book_id, audiobookdb_release_id) VALUES (1, 'Seed Book', 'matched', '42', '5')",
+	); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+
+	w := doUpdateBook(t, h, 1, UpdateBookRequest{Title: ptrStr("Seed Book")})
+	if w.Code != http.StatusOK {
+		t.Fatalf("save = %d; want 200", w.Code)
+	}
+	s, err := h.loadSnapshot(1)
+	if err != nil {
+		t.Fatalf("load snapshot: %v", err)
+	}
+	if len(s.Series) != 1 || s.Series[0].Name != "The Series" || s.Series[0].Position != "2" {
+		t.Fatalf("series = %+v; want one entry {The Series, 2} captured from the book-level relation", s.Series)
+	}
+	if s.ISBN != "9781234567890" {
+		t.Errorf("isbn = %q; want the release's isbn", s.ISBN)
+	}
+	if s.Language != "English" {
+		t.Errorf("language = %q; want the release's language name", s.Language)
+	}
+
+	// The series list persists as a JSON array column and reloads intact.
+	var seriesCol string
+	if err := h.svc.DB.QueryRow(`SELECT series FROM book_snapshots WHERE book_id = 1`).Scan(&seriesCol); err != nil {
+		t.Fatalf("read series column: %v", err)
+	}
+	if seriesCol != `[{"name":"The Series","position":"2"}]` {
+		t.Errorf("series column = %q; want the JSON array form", seriesCol)
+	}
+}
+
+// TestCaptureSnapshotRetainsSeriesAndISBN pins the P1 retention fix: a
+// routine status flip (a catalog-relevant save with the catalog down) must
+// NOT erase the book-level series list or the release-level ISBN. Both are
+// retained like genres/cover/chapters/subtitle.
+func TestCaptureSnapshotRetainsSeriesAndISBN(t *testing.T) {
+	h := newTestHandler(t)
+	av := &atomic.Value{}
+	av.Store(audiobookdb.NewClient("k", "http://127.0.0.1:1")) // catalog down
+	h.svc.AudiobookDB = av
+	h.svc.CoversDir = t.TempDir()
+
+	if _, err := h.svc.DB.Exec(
+		"INSERT INTO books (id, title, status, audiobookdb_book_id, audiobookdb_release_id) VALUES (1, 'Seed Book', 'matched', '42', '5')",
+	); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+	if _, err := h.svc.DB.Exec(
+		`INSERT INTO book_snapshots (book_id, audiobookdb_book_id, audiobookdb_release_id, title,
+			authors, narrators, series, isbn, genres, cover_file, chapters, captured_at)
+		 VALUES (1, '42', '5', 'Seed Book', '[]', '[]',
+		   '[{"name":"The Series","position":"2"}]', '9781234567890', '[]', '', '[]', datetime("now"))`,
+	); err != nil {
+		t.Fatalf("seed snapshot row: %v", err)
+	}
+
+	// A catalog-relevant save with the catalog down: enrichment is skipped,
+	// so the series and ISBN must be retained from the existing row.
+	w := doUpdateBook(t, h, 1, UpdateBookRequest{Title: ptrStr("Edited Title")})
+	if w.Code != http.StatusOK {
+		t.Fatalf("catalog-down save = %d; want 200", w.Code)
+	}
+	s, err := h.loadSnapshot(1)
+	if err != nil {
+		t.Fatalf("load snapshot: %v", err)
+	}
+	if len(s.Series) != 1 || s.Series[0].Name != "The Series" || s.Series[0].Position != "2" {
+		t.Errorf("series = %+v; want the retained book-level series list (a routine status flip must not erase it)", s.Series)
+	}
+	if s.ISBN != "9781234567890" {
+		t.Errorf("isbn = %q; want the retained release-level ISBN", s.ISBN)
+	}
+}
+
+// TestToSuppliedMapsSeriesLanguageISBN pins the toSupplied wire mapping: the
+// captured series list crosses to the engine as a list (each entry {name,
+// position?}, a blank position omitted), and language/ISBN are forwarded as
+// pointers. ReleaseDate is deliberately NOT carried.
+func TestToSuppliedMapsSeriesLanguageISBN(t *testing.T) {
+	s := &BookSnapshot{
+		Title:    "T",
+		Authors:  []string{},
+		Series:   []SnapshotSeriesEntry{{Name: "The Series", Position: "2"}, {Name: "No Position"}},
+		Language: "English",
+		ISBN:     "9781234567890",
+	}
+	m := s.toSupplied()
+	if len(m.Series) != 2 {
+		t.Fatalf("toSupplied series = %+v; want two entries", m.Series)
+	}
+	if m.Series[0].Name != "The Series" || m.Series[0].Position == nil || *m.Series[0].Position != "2" {
+		t.Errorf("series[0] = %+v; want {The Series, 2}", m.Series[0])
+	}
+	if m.Series[1].Name != "No Position" || m.Series[1].Position != nil {
+		t.Errorf("series[1] = %+v; want {No Position, nil} (blank position omitted)", m.Series[1])
+	}
+	if m.Language == nil || *m.Language != "English" {
+		t.Errorf("toSupplied language = %v; want English", m.Language)
+	}
+	if m.ISBN == nil || *m.ISBN != "9781234567890" {
+		t.Errorf("toSupplied isbn = %v; want 9781234567890", m.ISBN)
+	}
+
+	// Blank/absent values are omitted (nil), never sent as "".
+	s2 := &BookSnapshot{Title: "T", Authors: []string{}, Language: "  ", ISBN: ""}
+	m2 := s2.toSupplied()
+	if m2.Language != nil {
+		t.Errorf("blank language: toSupplied language = %v; want nil (omitted)", m2.Language)
+	}
+	if m2.ISBN != nil {
+		t.Errorf("blank isbn: toSupplied isbn = %v; want nil (omitted)", m2.ISBN)
+	}
+	if len(m2.Series) != 0 {
+		t.Errorf("no series: toSupplied series = %+v; want empty", m2.Series)
+	}
+}
+
+// containsToken reports whether a comma-separated include list carries a
+// token, for the capture test's allowlist assertion.
+func containsToken(list, token string) bool {
+	for _, part := range strings.Split(list, ",") {
+		if strings.TrimSpace(part) == token {
+			return true
+		}
+	}
+	return false
 }

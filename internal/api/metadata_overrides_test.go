@@ -1201,3 +1201,44 @@ func TestMetadataOverridePublisherClearFreezesPin(t *testing.T) {
 		t.Fatalf("engine publisher policy = %q, want clear", jf.Policies.Publisher)
 	}
 }
+
+// TestMetadataOverridePartialSeriesKeepsOtherHalf pins the P1 partial-override
+// fix: editing ONLY the series position (series_name left empty) must NOT
+// clear the series name, and editing ONLY the name must NOT clear the
+// position. The stored override row keeps both scalars; an empty one means
+// "untouched", so the effective state takes the untouched half from the
+// current effective first entry. Only a blank resulting name clears the
+// series.
+func TestMetadataOverridePartialSeriesKeepsOtherHalf(t *testing.T) {
+	// Catalog snapshot: Series X (2).
+	snap := &BookSnapshot{Title: "Catalog Title", Series: []SnapshotSeriesEntry{{Name: "Series X", Position: "2"}}}
+
+	// (a) Position-only edit: the name is untouched, so the effective name
+	// stays "Series X" and the position becomes the edited value.
+	eff, _ := applyMetadataOverride(snap, &MetadataOverride{SeriesPos: "5"})
+	if eff.SeriesName() != "Series X" {
+		t.Fatalf("position-only override: series name = %q, want the untouched catalog name \"Series X\"", eff.SeriesName())
+	}
+	if eff.SeriesPosition() != "5" {
+		t.Fatalf("position-only override: series position = %q, want the edited \"5\"", eff.SeriesPosition())
+	}
+
+	// (b) Name-only edit: the position is untouched, so the effective
+	// position stays "2" and the name becomes the edited value.
+	eff, _ = applyMetadataOverride(snap, &MetadataOverride{SeriesName: "Other Series"})
+	if eff.SeriesName() != "Other Series" {
+		t.Fatalf("name-only override: series name = %q, want the edited \"Other Series\"", eff.SeriesName())
+	}
+	if eff.SeriesPosition() != "2" {
+		t.Fatalf("name-only override: series position = %q, want the untouched catalog position \"2\"", eff.SeriesPosition())
+	}
+
+	// (c) A blank name with a position still clears: SetSeries treats a blank
+	// name as "no series", so the position-only path with an empty effective
+	// name clears rather than inventing a name.
+	empty := &BookSnapshot{Title: "Catalog Title"}
+	eff, _ = applyMetadataOverride(empty, &MetadataOverride{SeriesPos: "5"})
+	if len(eff.Series) != 0 {
+		t.Fatalf("blank-name position-only override: series = %+v, want empty (a blank name clears)", eff.Series)
+	}
+}

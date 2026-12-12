@@ -434,9 +434,20 @@ func (h *Handler) captureSnapshotUnlocked(ctx context.Context, bookID int64, cha
 		sameBook := existing.ADBBookID != "" && existing.ADBBookID == snap.ADBBookID
 		if sameBook {
 			snap.Genres, snap.CoverFile = existing.Genres, existing.CoverFile
+			// The series list is BOOK-level content: retain it across a
+			// degraded capture or a skipped enrichment like genres/cover,
+			// so a routine status flip does not erase the series atoms.
+			if len(snap.Series) == 0 {
+				snap.Series = existing.Series
+			}
 		}
 		if sameBook && existing.ADBReleaseID != "" && existing.ADBReleaseID == snap.ADBReleaseID {
 			snap.Chapters = existing.Chapters
+			// ISBN is RELEASE-level content: retain it when the release id
+			// is unchanged, like the chapters above.
+			if snap.ISBN == "" {
+				snap.ISBN = existing.ISBN
+			}
 		}
 		// The subtitle is RELEASE-level content: retain it only when it
 		// belongs to the SAME release this capture names (both release
@@ -484,7 +495,11 @@ func (h *Handler) captureSnapshotUnlocked(ctx context.Context, bookID int64, cha
 	// backfill below and stored a row with genres=null, which every later
 	// save then retained (a page that then crashed on the null join).
 	if (changed || existing == nil) && snap.ADBBookID != "" {
-		if book, err := h.getAudiobookDB().GetBook(ctx, snap.ADBBookID, "genres,images"); err == nil && book != nil {
+		// The include list is an ALLOWLIST: "genres,images" alone omits the
+		// series relation, so seriesFromBook would always see nil and every
+		// capture would write an empty series list (clearing the series
+		// atoms under upstream-only). "series" must be in the list.
+		if book, err := h.getAudiobookDB().GetBook(ctx, snap.ADBBookID, "genres,images,series"); err == nil && book != nil {
 			snap.Genres = genreTitles(book.Genres)
 			// The series list is BOOK-level content: it lives on the
 			// AudiobookDB book (Book.Series), NOT on the release (which
@@ -556,7 +571,7 @@ func (h *Handler) captureSnapshotUnlocked(ctx context.Context, bookID int64, cha
 		// by, an earlier full enrichment — a first capture took the branch
 		// above). Best-effort, like the main path: a catalog failure keeps
 		// the row coverless.
-		if book, err := h.getAudiobookDB().GetBook(ctx, snap.ADBBookID, "genres,images"); err == nil && book != nil {
+		if book, err := h.getAudiobookDB().GetBook(ctx, snap.ADBBookID, "genres,images,series"); err == nil && book != nil {
 			if h.svc.CoversDir != "" {
 				// No release fetch on this path: the local-only backfill
 				// touches no release-derived field, and the persisted

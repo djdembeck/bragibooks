@@ -2566,24 +2566,6 @@
 		return typeof value === 'string' ? value.trim() : '';
 	}
 
-	/** Mirror of the server's splitSeries (internal/api/snapshot.go): the
-	 *  stored books.series string is "Name #N" (or several, comma-joined);
-	 *  the last " #" separates name from position, a leading "#N" with no
-	 *  name is an empty name. Keeping the preview's re-parse identical to
-	 *  capture is what guarantees the previewed name matches the saved
-	 *  snapshot's name. Trimming uses Go's unicode.IsSpace set (trimSegment)
-	 *  rather than String.prototype.trim — the server trims with
-	 *  strings.TrimSpace, and the two disagree on U+0085, which would let a
-	 *  series name carry into the saved snapshot while vanishing from the
-	 *  previewed one (or vice versa). */
-	function splitSeries(series: string): [string, string] {
-		series = trimSegment(series);
-		if (!series) return ['', ''];
-		const i = series.lastIndexOf(' #');
-		if (i >= 0) return [trimSegment(series.slice(0, i)), trimSegment(series.slice(i + 2))];
-		return [series, ''];
-	}
-
 	/** Upstream sends series positions as a number, a string, or an object
 	 *  carrying `value`/`label`. Accept those forms, never invent one. */
 	function seriesPositionValue(series: unknown): string {
@@ -3041,9 +3023,15 @@
 		if (ov.authors !== null) base.authors = ov.authors;
 		if (ov.narrators !== null) base.narrators = ov.narrators;
 		// Independent of each other, exactly as the server's override
-		// layer composes them: each field applies on its own.
-		if (ov.series_name) base.series_name = ov.series_name;
-		if (ov.series_position) base.series_position = ov.series_position;
+		// layer composes them: each field applies on its own. A non-empty
+		// scalar replaces the preview's series list with that one entry
+		// (the server's effective snapshot carries the override as the
+		// first entry of the list).
+		if (ov.series_name || ov.series_position) {
+			const entry: { name: string; position?: string } = { name: ov.series_name };
+			if (ov.series_position) entry.position = ov.series_position;
+			base.series = [entry];
+		}
 		if (ov.year !== null) base.year = ov.year;
 		if (ov.genres !== null) base.genres = ov.genres;
 		// Cleared fields keep their captured values: the server's
@@ -3104,23 +3092,21 @@
 		if (release?.id) meta.release_id = release.id;
 		const year = Number(yearOf(releaseDate));
 		if (Number.isFinite(year) && year > 0) meta.year = year;
-		// Same series normalization the save captures: the stored books.series
-		// field is ALL named series entries comma-joined as "Name #N", and
-		// capture re-parses that string. A preview on only the first entry
-		// would diverge from the saved snapshot whenever a book has more
-		// than one named series.
-		const seriesName = (book.series ?? [])
+		// The same series list the server capture builds (seriesFromBook in
+		// internal/api/snapshot.go): EVERY named entry, in catalog order,
+		// each {name, position?}. The engine's wire schema 2 carries the
+		// list, not the retired scalar series_name/series_position, and the
+		// {series_name}/{series_position} path tokens read the first entry —
+		// so the preview must send the list the queued job will send.
+		const series = (book.series ?? [])
 			.map((entry) => {
 				const name = seriesRecordName(entry);
-				if (!name) return '';
+				if (!name) return null;
 				const position = seriesPositionValue(entry);
-				return [name, position ? `#${position}` : ''].filter(Boolean).join(' ');
+				return position ? { name, position } : { name };
 			})
-			.filter(Boolean)
-			.join(', ');
-		const [firstSeriesName, firstSeriesPosition] = splitSeries(seriesName);
-		if (firstSeriesName) meta.series_name = firstSeriesName;
-		if (firstSeriesPosition) meta.series_position = firstSeriesPosition;
+			.filter((entry): entry is { name: string; position?: string } => entry !== null);
+		if (series.length) meta.series = series;
 		// Same genre normalization the saved snapshot uses (genreTitles in
 		// internal/api/snapshot.go): the FULL ordered list, each title
 		// trimmed by goTrim (Go's unicode.IsSpace set), blanks dropped.
@@ -4726,7 +4712,7 @@
 									{#if selectedSubtitle(c)}
 										<p class="match__subtitle">{selectedSubtitle(c)}</p>
 									{/if}
-									{#if book.disambiguation}
+									{#if book.disambiguation && book.disambiguation !== selectedSubtitle(c)}
 										<p class="match__disambig">{book.disambiguation}</p>
 									{/if}
 									<p class="match__author">{@render fieldEvidence(c, 'author', selectedAuthors(c))}</p>

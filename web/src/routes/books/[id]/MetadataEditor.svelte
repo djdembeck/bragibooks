@@ -367,11 +367,20 @@
 		};
 		const subtitle = d.subtitle || (snapshot?.subtitle ?? '');
 		if (subtitle) metaPayload.subtitle = subtitle;
+		// The series list the queued job will send: the draft's edited
+		// entry wins, else the snapshot's captured first entry. The engine's
+		// wire schema 2 carries the list, not the retired scalar
+		// series_name/series_position, and the {series_name}/{series_position}
+		// tokens read the first entry — so the preview must send the list
+		// the run sends.
 		const snapSeries = seriesPairOf(snapshot);
 		const seriesName = d.series_name || snapSeries.name;
-		if (seriesName) metaPayload.series_name = seriesName;
 		const seriesPosition = d.series_position || snapSeries.position;
-		if (seriesPosition) metaPayload.series_position = seriesPosition;
+		if (seriesName || seriesPosition) {
+			const entry: { name: string; position?: string } = { name: seriesName };
+			if (seriesPosition) entry.position = seriesPosition;
+			metaPayload.series = [entry];
+		}
 		const description = d.description || (snapshot?.description ?? '');
 		if (description) metaPayload.description = description;
 		const genres = d.genres ?? (snapshot?.genres ?? []);
