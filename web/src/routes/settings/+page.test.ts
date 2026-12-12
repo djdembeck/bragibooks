@@ -368,7 +368,7 @@ describe('settings metadata write selection rendering', () => {
 	let component: Record<string, any>;
 	const ALL_FIELDS = [
 		'title', 'subtitle', 'authors', 'narrators',
-		'series', 'description', 'genres', 'year', 'publisher', 'cover'
+		'series', 'description', 'genres', 'year', 'publisher', 'language', 'isbn', 'cover'
 	];
 
 	beforeEach(async () => {

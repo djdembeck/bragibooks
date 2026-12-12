@@ -323,6 +323,103 @@ describe('match engine-preview payload', () => {
 	});
 });
 
+describe('match record display', () => {
+	let target: HTMLElement;
+	let mountTarget: HTMLElement | null = null;
+	let component: Record<string, any>;
+
+	beforeEach(() => {
+		getMock.mockReset();
+		postMock.mockReset();
+		putMock.mockReset();
+		gotoMock.mockReset();
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		unmount(component);
+		target.remove();
+	});
+
+	async function mountAndSettle() {
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(
+			() => {
+				const paths = getMock.mock.calls.map((c) => c[0] as string);
+				return (
+					paths.some((p) => p.startsWith('/search/releases/')) ||
+					paths.some((p) => p.startsWith('/search/books/'))
+				);
+			},
+			{ timeout: 4000, interval: 5 }
+		);
+	}
+
+	async function enterFocused() {
+		const modes = mountTarget?.querySelectorAll<HTMLButtonElement>('button.match__mode') ?? [];
+		expect(modes[modes.length - 1]?.textContent).toBe('Focused review');
+		modes[modes.length - 1]!.click();
+		flushSync();
+	}
+
+	it('shows the release subtitle as a visible field next to the title', async () => {
+		wireApi();
+		await mountAndSettle();
+		await enterFocused();
+		const subtitle = mountTarget?.querySelector('.match__subtitle');
+		expect(subtitle?.textContent).toBe('Rel Sub');
+	});
+
+	it('falls back to the book subtitle when the release carries none', async () => {
+		wireApi({}, { subtitle: '' });
+		await mountAndSettle();
+		await enterFocused();
+		expect(mountTarget?.querySelector('.match__subtitle')?.textContent).toBe('Book Sub');
+	});
+
+	it('renders no subtitle field when the record carries none', async () => {
+		wireApi({ subtitle: null, disambiguation: null }, { subtitle: '' });
+		await mountAndSettle();
+		await enterFocused();
+		expect(mountTarget?.querySelector('.match__subtitle')).toBeNull();
+	});
+
+	it('shows the identifier group with ASIN, ISBN, and the AbDB ids', async () => {
+		wireApi(
+			{ external: [{ type: 'amazon', id: 'B00B5HZGUG' }] },
+			{ isbn: '9781234567897' }
+		);
+		await mountAndSettle();
+		await enterFocused();
+		const group = mountTarget?.querySelector('.match__identifiers');
+		expect(group).not.toBeNull();
+		const text = group?.textContent ?? '';
+		expect(text).toContain('B00B5HZGUG');
+		expect(text).toContain('9781234567897');
+		expect(text).toContain('b1');
+		expect(text).toContain('r1');
+	});
+
+	it('shows a quiet empty state for a missing identifier', async () => {
+		// The stock fixture: no external ASIN, no isbn. The AbDB ids are
+		// present; ASIN and ISBN render the quiet empty state.
+		wireApi();
+		await mountAndSettle();
+		await enterFocused();
+		const group = mountTarget?.querySelector('.match__identifiers');
+		expect(group).not.toBeNull();
+		const empties = group?.querySelectorAll('.match__identifier-empty') ?? [];
+		expect(empties).toHaveLength(2);
+		for (const el of empties) {
+			expect(el.textContent).toBe('None');
+		}
+	});
+});
+
 describe('match ASIN fast path', () => {
 	let target: HTMLElement;
 	let mountTarget: HTMLElement | null = null;

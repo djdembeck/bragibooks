@@ -147,9 +147,9 @@ if "--version" in sys.argv:
     print("m4b-merge 2.3.1")
     sys.exit(0)
 if "--capabilities" in sys.argv:
-    print(json.dumps({"schema_version":1,"resolver_version":"3","default_path_format":"{author}/{title}",
+    print(json.dumps({"schema_version":2,"resolver_version":"4","default_path_format":"{author}/{title}",
       "path_tokens":[{"name":n,"value":n,"example":n} for n in ("author","authors","narrator","narrators","title","subtitle","series_name","series_position","year","genre","metadata_id","book_id","asin","release_id")],
-      "field_policies":{"values":["write","preserve","clear"],"scalar_fields":["title","subtitle","authors","narrators","series","description","genres","year","publisher"]},
+      "field_policies":{"values":["write","preserve","clear"],"scalar_fields":["title","subtitle","authors","narrators","series","description","genres","year","publisher","language","isbn"]},
       "cover_policies":{"constraint":"str","variants":["write_url","preserve","clear"]},
       "chapter_policies":{"constraint":"str","variants":["write","preserve","clear"]},
       "extra_atom_policies":{"constraint":"str","variants":["preserve","clear"]}}))
@@ -164,10 +164,10 @@ def rendered_path():
     return "/".join(part for part in parts if part != "{subtitle}") + ".m4b"
 if "--job-preview" in sys.argv:
     rel = rendered_path()
-    print(json.dumps({"schema_version":1,"resolver_version":"3","path_format":jf["path_format"],"relative_path":rel,"metadata":None}))
+    print(json.dumps({"schema_version":2,"resolver_version":"4","path_format":jf["path_format"],"relative_path":rel,"metadata":None}))
     sys.exit(0)
 if os.environ.get("BRAGI_UPGRADE_REVIEW_FAIL"):
-    print(json.dumps({"schema_version":1,"resolver_version":"3","status":"failed","groups":[{"group":"main","outcome":"failed","artifacts":[],"files_moved":False,"error":"forced failure"}]}))
+    print(json.dumps({"schema_version":2,"resolver_version":"4","status":"failed","groups":[{"group":"main","outcome":"failed","artifacts":[],"files_moved":False,"error":"forced failure"}]}))
     sys.exit(1)
 root = jf["output_root"]
 rel = rendered_path()
@@ -175,7 +175,7 @@ if os.environ.get("BRAGI_UPGRADE_REVIEW_WRONG_PATH"):
     rel = "Author/Unexpected.m4b"
 os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
 with open(os.path.join(root, rel), "w") as f: f.write("new processed media")
-doc = json.dumps({"schema_version":1,"resolver_version":"3","status":"succeeded","groups":[{"group":"main","outcome":"succeeded","artifacts":[{"relative_path":rel,"kind":"audio","exists":True}],"files_moved":True}]})
+doc = json.dumps({"schema_version":2,"resolver_version":"4","status":"succeeded","groups":[{"group":"main","outcome":"succeeded","artifacts":[{"relative_path":rel,"kind":"audio","exists":True}],"files_moved":True}]})
 print(doc)
 `
 	if err := os.WriteFile(binary, []byte(script), 0o755); err != nil {

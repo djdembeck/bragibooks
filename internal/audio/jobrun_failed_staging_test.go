@@ -37,7 +37,7 @@ if "--version" in sys.argv:
     print("m4b-merge 2.3.2")
     sys.exit(0)
 if "--capabilities" in sys.argv:
-    print(json.dumps({"schema_version": 1, "resolver_version": "3",
+    print(json.dumps({"schema_version": 2, "resolver_version": "4",
         "default_path_format": "{author}/{title}",
         "path_tokens": [{"name": "metadata_id", "value": "m", "example": "M"},
             {"name": "book_id", "value": "b", "example": "B"},
@@ -48,7 +48,7 @@ if "--capabilities" in sys.argv:
             {"name": "title", "value": "t", "example": "T"}],
         "field_policies": {"values": ["write", "preserve", "clear"],
             "scalar_fields": ["title", "subtitle", "authors", "narrators",
-                "series", "description", "genres", "year", "publisher"]},
+                "series", "description", "genres", "year", "publisher", "language", "isbn"]},
         "cover_policies": {"constraint": "str", "variants": ["write_url", "preserve", "clear"]},
         "chapter_policies": {"constraint": "str", "variants": ["write", "preserve", "clear"]},
         "extra_atom_policies": {"constraint": "str", "variants": ["preserve", "clear"]}}))
@@ -65,8 +65,8 @@ staging = os.path.join(book_dir, ".m4b-merge-staging-%d-%d-0.m4b" % (os.getpid()
 with open(staging, "wb") as f:
     f.write(b"staged output")
 ` + hold + `print(json.dumps({
-    "schema_version": 1,
-    "resolver_version": "3",
+    "schema_version": 2,
+    "resolver_version": "4",
     "status": ` + pyQuote(status) + `,
     "pid": os.getpid(),
     "error": None,
@@ -114,7 +114,7 @@ func TestRunJobFailedGroupCleansOnlyItsOwnStaging(t *testing.T) {
 	jf.OutputRoot = root
 	res, err := proc.RunJob(context.Background(), "failed-group", jf, JobRunOptions{
 		OutputRoot: root,
-		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		Identity:   EngineIdentity{SchemaVersion: JobSchemaVersion, ResolverVersion: PinnedEngineResolverVersion},
 	})
 	if err == nil {
 		t.Fatal("RunJob = nil error; want the group failure")
@@ -187,7 +187,7 @@ func TestRunJobUnconfirmedOutcomePreservesStaging(t *testing.T) {
 			jf.OutputRoot = root
 			res, err := proc.RunJob(context.Background(), "unconfirmed-"+tc.name, jf, JobRunOptions{
 				OutputRoot: root,
-				Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+				Identity:   EngineIdentity{SchemaVersion: JobSchemaVersion, ResolverVersion: PinnedEngineResolverVersion},
 			})
 			if err == nil {
 				t.Fatal("RunJob = nil error; want the non-success outcome")
@@ -242,12 +242,12 @@ func TestRunJobCancelledFailurePreservesStaging(t *testing.T) {
 	res, runErr := (&Processor{}).finishJobRun(
 		&JobRunResult{ExitCode: 1},
 		machineResult{
-			SchemaVersion:   1,
-			ResolverVersion: "3",
+			SchemaVersion:   JobSchemaVersion,
+			ResolverVersion: PinnedEngineResolverVersion,
 			Status:          "failed",
 			Groups:          []mGroup{{Group: "main", Outcome: "failed"}},
 		},
-		JobRunOptions{Identity: EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"}},
+		JobRunOptions{Identity: EngineIdentity{SchemaVersion: JobSchemaVersion, ResolverVersion: PinnedEngineResolverVersion}},
 		canonicalRoot, outputRoot, 4242, true, map[string]bool{}, true, "", nil, "", true, false,
 	)
 	if runErr == nil {
@@ -281,7 +281,7 @@ func TestRunJobDrainTimeoutFailurePreservesStaging(t *testing.T) {
 	jf.OutputRoot = root
 	res, runErr := proc.RunJob(context.Background(), "draintimeout", jf, JobRunOptions{
 		OutputRoot: root,
-		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		Identity:   EngineIdentity{SchemaVersion: JobSchemaVersion, ResolverVersion: PinnedEngineResolverVersion},
 	})
 	if runErr == nil {
 		t.Fatal("RunJob = nil error; want the failure")

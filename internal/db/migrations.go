@@ -559,6 +559,27 @@ CREATE TABLE IF NOT EXISTS output_index_state (
 );
 `,
 	},
+	{
+		// v31: the portable-metadata snapshot columns. The snapshot's series
+		// becomes a JSON array list column (the engine's series list, like
+		// authors/genres/chapters), and the capture gains language, isbn, and
+		// the full release date (display-only; it never crosses to the
+		// engine). The scalar series_name/series_position columns are dropped:
+		// the runner skips a drop when the column is already absent, and a
+		// fresh database (v15 never applied) simply has no such columns.
+		// Existing snapshot rows get the empty/[] defaults until they are
+		// re-captured on the next Match save (decision 10: recapture, no
+		// backfill of the scalar series values into the list column).
+		version: 31,
+		sql: `
+ALTER TABLE book_snapshots ADD COLUMN language TEXT NOT NULL DEFAULT '';
+ALTER TABLE book_snapshots ADD COLUMN isbn TEXT NOT NULL DEFAULT '';
+ALTER TABLE book_snapshots ADD COLUMN release_date TEXT NOT NULL DEFAULT '';
+ALTER TABLE book_snapshots ADD COLUMN series TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE book_snapshots DROP COLUMN series_name;
+ALTER TABLE book_snapshots DROP COLUMN series_position;
+`,
+	},
 }
 
 // RunMigrations applies all pending schema migrations in order.

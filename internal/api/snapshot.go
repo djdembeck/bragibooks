@@ -44,6 +44,16 @@ type SnapshotChapter struct {
 	DurationMillis uint64 `json:"duration_millis"`
 }
 
+// SnapshotSeriesEntry is the stored form of one series the book belongs to:
+// the series name and its optional position. The list order is the catalog
+// order; the first non-blank entry is the canonical one the engine writes to
+// the series/series-part atoms and the ©grp entry. It mirrors the engine's
+// wire series entry, so the captured list crosses to the engine unchanged.
+type SnapshotSeriesEntry struct {
+	Name     string `json:"name"`
+	Position string `json:"position"`
+}
+
 // BookSnapshot is the durable per-book capture. Authors/Narrators are
 // ORDERED arrays: the engine joins them with ", " and orders path segments
 // by array position, so the operator's ordering is the output ordering
@@ -66,19 +76,31 @@ type BookSnapshot struct {
 	// title and subtitle write selections are backed by their own values —
 	// a title-only write must preserve this component, not erase it (M1's
 	// independent title/subtitle policies).
-	Subtitle       string   `json:"subtitle"`
-	Authors        []string `json:"authors"`
-	Narrators      []string `json:"narrators"`
-	SeriesName     string   `json:"series_name"`
-	SeriesPosition string   `json:"series_position"`
-	Description    string   `json:"description"`
-	Genres         []string `json:"genres"`
-	Year           *int     `json:"year"`
+	Subtitle    string                `json:"subtitle"`
+	Authors     []string              `json:"authors"`
+	Narrators   []string              `json:"narrators"`
+	Series      []SnapshotSeriesEntry `json:"series"`
+	Description string                `json:"description"`
+	Genres      []string              `json:"genres"`
+	Year        *int                  `json:"year"`
 	// Publisher is the captured publisher (the selected release's publisher
 	// credits, the same release.PublisherName() path the Match evidence
 	// uses). Empty means no publisher was captured. It feeds the engine's
 	// publisher write policy (©pub).
 	Publisher string `json:"publisher"`
+	// Language is the captured language (the selected release's language,
+	// falling back to the book's). Empty means no language was captured. It
+	// feeds the engine's language write policy (the freeform language atom).
+	Language string `json:"language"`
+	// ISBN is the captured ISBN (the selected release's isbn). Empty means
+	// no ISBN was captured. It feeds the engine's ISBN write policy (the
+	// freeform isbn atom).
+	ISBN string `json:"isbn"`
+	// ReleaseDate is the selected release's full release date, captured
+	// verbatim for Match-page display ONLY. It is deliberately NOT carried
+	// to the engine (decision 7: ©day stays the year; a full-date atom would
+	// overwrite the ©day-derived date key). Empty means no date was captured.
+	ReleaseDate string `json:"release_date"`
 	// CoverFile is a filename under the covers directory: an immutable
 	// local artwork reference. At run time it is staged into the job's
 	// staging root (the engine's asset root) and embedded by local-file
@@ -87,6 +109,39 @@ type BookSnapshot struct {
 	CoverFile  string            `json:"cover_file"`
 	Chapters   []SnapshotChapter `json:"chapters"`
 	CapturedAt string            `json:"captured_at"`
+}
+
+// SeriesName returns the first series entry's name, or "" when the list is
+// empty. It is the scalar read the manual-metadata editor and the override
+// layer use: the editor edits ONE series value, and the engine's canonical
+// series/series-part atoms and ©grp entry take the first entry, so the first
+// entry is the scalar the editor surfaces. A list with no entries reads as
+// no series.
+func (s *BookSnapshot) SeriesName() string {
+	if len(s.Series) == 0 {
+		return ""
+	}
+	return s.Series[0].Name
+}
+
+// SeriesPosition returns the first series entry's position, or "" when the
+// list is empty or the first entry carries no position.
+func (s *BookSnapshot) SeriesPosition() string {
+	if len(s.Series) == 0 {
+		return ""
+	}
+	return s.Series[0].Position
+}
+
+// SetSeries replaces the series list with a single entry (name, position).
+// An empty name clears the list: the editor's "no series" state. It is the
+// scalar write the override layer uses to apply an edited series value.
+func (s *BookSnapshot) SetSeries(name, position string) {
+	if strings.TrimSpace(name) == "" {
+		s.Series = nil
+		return
+	}
+	s.Series = []SnapshotSeriesEntry{{Name: name, Position: position}}
 }
 
 // toSupplied converts a snapshot into the engine's input_supplied payload.
@@ -114,11 +169,20 @@ func (s *BookSnapshot) toSupplied() audio.SuppliedMetadata {
 		sub := strings.TrimSpace(s.Subtitle)
 		meta.Subtitle = &sub
 	}
-	if s.SeriesName != "" {
-		meta.SeriesName = &s.SeriesName
-	}
-	if s.SeriesPosition != "" {
-		meta.SeriesPosition = &s.SeriesPosition
+	// The series list crosses to the engine unchanged: each captured entry
+	// becomes a wire entry, and a blank position is omitted (the engine
+	// treats a blank/absent position as absent). ReleaseDate is deliberately
+	// NOT carried: it is Match-page display only (decision 7).
+	if len(s.Series) > 0 {
+		series := make([]audio.SuppliedSeriesEntry, 0, len(s.Series))
+		for _, entry := range s.Series {
+			wire := audio.SuppliedSeriesEntry{Name: entry.Name}
+			if pos := strings.TrimSpace(entry.Position); pos != "" {
+				wire.Position = &pos
+			}
+			series = append(series, wire)
+		}
+		meta.Series = series
 	}
 	if s.Description != "" {
 		meta.Description = &s.Description
@@ -129,6 +193,12 @@ func (s *BookSnapshot) toSupplied() audio.SuppliedMetadata {
 	}
 	if p := strings.TrimSpace(s.Publisher); p != "" {
 		meta.Publisher = &p
+	}
+	if lang := strings.TrimSpace(s.Language); lang != "" {
+		meta.Language = &lang
+	}
+	if isbn := strings.TrimSpace(s.ISBN); isbn != "" {
+		meta.ISBN = &isbn
 	}
 	if s.ADBBookID != "" {
 		meta.BookID = &s.ADBBookID
@@ -288,13 +358,13 @@ func (h *Handler) captureSnapshot(ctx context.Context, bookID int64, changed boo
 // the row the caller just wrote.
 func (h *Handler) captureSnapshotUnlocked(ctx context.Context, bookID int64, changed bool, snapshotASIN *string) (catalogDegraded bool, err error) {
 	var (
-		title, description, series, releaseDate, coverURL string
-		adbBook, adbRelease                               sql.NullString
+		title, description, releaseDate, language, coverURL string
+		adbBook, adbRelease                                 sql.NullString
 	)
 	if err := h.svc.DB.QueryRow(
-		"SELECT title, description, series, release_date, audiobookdb_book_id, audiobookdb_release_id, COALESCE(cover_image_url, '') FROM books WHERE id = ?",
+		"SELECT title, description, release_date, language, audiobookdb_book_id, audiobookdb_release_id, COALESCE(cover_image_url, '') FROM books WHERE id = ?",
 		bookID,
-	).Scan(&title, &description, &series, &releaseDate, &adbBook, &adbRelease, &coverURL); err == sql.ErrNoRows {
+	).Scan(&title, &description, &releaseDate, &language, &adbBook, &adbRelease, &coverURL); err == sql.ErrNoRows {
 		return false, fmt.Errorf("book %d not found", bookID)
 	} else if err != nil {
 		return false, fmt.Errorf("load book for snapshot: %w", err)
@@ -319,8 +389,9 @@ func (h *Handler) captureSnapshotUnlocked(ctx context.Context, bookID int64, cha
 		Authors:      authors,
 		Narrators:    narrators,
 		Year:         parseYear(releaseDate),
+		Language:     strings.TrimSpace(language),
+		ReleaseDate:  strings.TrimSpace(releaseDate),
 	}
-	snap.SeriesName, snap.SeriesPosition = splitSeries(series)
 	// The publisher is captured from the SELECTED release's publisher
 	// credits (the same release.PublisherName() path the Match evidence
 	// uses), so the snapshot's value is exactly what the operator saw at
@@ -415,6 +486,12 @@ func (h *Handler) captureSnapshotUnlocked(ctx context.Context, bookID int64, cha
 	if (changed || existing == nil) && snap.ADBBookID != "" {
 		if book, err := h.getAudiobookDB().GetBook(ctx, snap.ADBBookID, "genres,images"); err == nil && book != nil {
 			snap.Genres = genreTitles(book.Genres)
+			// The series list is BOOK-level content: it lives on the
+			// AudiobookDB book (Book.Series), NOT on the release (which
+			// carries no series) and NOT in the books.series display string.
+			// An empty book-level series list stays empty (decision 10:
+			// recapture, no backfill from the old scalar columns).
+			snap.Series = seriesFromBook(book)
 			// Fetch the selected release's details (chapters + images) so
 			// the cover can resolve to the SAME image Match selected: the
 			// release's artwork wins over the book's, and the cover must be
@@ -438,6 +515,20 @@ func (h *Handler) captureSnapshotUnlocked(ctx context.Context, bookID int64, cha
 					}
 					if own := strings.TrimSpace(rel.Subtitle); own != "" {
 						snap.Subtitle = own
+					}
+					// ISBN is RELEASE-level content: the selected release's
+					// own isbn. When no release or no isbn is present the
+					// field stays empty and no atom is written.
+					if rel.ISBN != nil {
+						if isbn := strings.TrimSpace(*rel.ISBN); isbn != "" {
+							snap.ISBN = isbn
+						}
+					}
+					// Language is RELEASE-level content: the selected
+					// release's language name, falling back to the book row's
+					// language column when the release carries none.
+					if lang := strings.TrimSpace(rel.Language.Name); lang != "" {
+						snap.Language = lang
 					}
 				} else if rerr != nil {
 					log.Printf("snapshot %d: release details unavailable: %v", bookID, rerr)
@@ -578,15 +669,16 @@ func (h *Handler) upsertSnapshot(s *BookSnapshot) error {
 	narrators, _ := json.Marshal(s.Narrators)
 	genres, _ := json.Marshal(s.Genres)
 	chapters, _ := json.Marshal(s.Chapters)
+	series, _ := json.Marshal(s.Series)
 	var year sql.NullInt64
 	if s.Year != nil {
 		year = sql.NullInt64{Int64: int64(*s.Year), Valid: true}
 	}
 	_, err := h.svc.DB.Exec(
 		`INSERT INTO book_snapshots (book_id, audiobookdb_book_id, audiobookdb_release_id, asin,
-	   title, subtitle, authors, narrators, series_name, series_position, description,
-	   genres, year, publisher, cover_file, chapters, captured_at)
-	 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+	   title, subtitle, authors, narrators, series, description,
+	   genres, year, publisher, language, isbn, release_date, cover_file, chapters, captured_at)
+	 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
 	 ON CONFLICT(book_id) DO UPDATE SET
 	   audiobookdb_book_id=excluded.audiobookdb_book_id,
 	   audiobookdb_release_id=excluded.audiobookdb_release_id,
@@ -594,14 +686,16 @@ func (h *Handler) upsertSnapshot(s *BookSnapshot) error {
 	   title=excluded.title,
 	   subtitle=excluded.subtitle,
 	   authors=excluded.authors, narrators=excluded.narrators,
-	   series_name=excluded.series_name, series_position=excluded.series_position,
+	   series=excluded.series,
 	   description=excluded.description, genres=excluded.genres, year=excluded.year,
 	   publisher=excluded.publisher,
+	   language=excluded.language, isbn=excluded.isbn, release_date=excluded.release_date,
 	   cover_file=excluded.cover_file, chapters=excluded.chapters, captured_at=datetime('now')`,
 		s.BookID, s.ADBBookID, s.ADBReleaseID, s.ASIN,
 		s.Title, s.Subtitle,
-		string(authors), string(narrators), s.SeriesName, s.SeriesPosition,
-		s.Description, string(genres), year, s.Publisher, s.CoverFile, string(chapters),
+		string(authors), string(narrators), string(series),
+		s.Description, string(genres), year, s.Publisher, s.Language, s.ISBN, s.ReleaseDate,
+		s.CoverFile, string(chapters),
 	)
 	if err != nil {
 		return fmt.Errorf("upsert snapshot: %w", err)
@@ -619,21 +713,21 @@ func (h *Handler) loadSnapshot(bookID int64) (*BookSnapshot, error) {
 // capture, usable by both the API handler and the processing worker.
 func loadBookSnapshot(db *sql.DB, bookID int64) (*BookSnapshot, error) {
 	var (
-		adbBook, adbRelease, asin, title, subtitle, seriesName, seriesPosition, description string
-		authorsJSON, narratorsJSON, genresJSON, chaptersJSON                                string
-		coverFile, publisher                                                                string
-		year, bookIDCol                                                                     sql.NullInt64
-		capturedAt                                                                          sql.NullString
+		adbBook, adbRelease, asin, title, subtitle, description, language, isbn, releaseDate string
+		authorsJSON, narratorsJSON, genresJSON, chaptersJSON, seriesJSON                     string
+		coverFile, publisher                                                                 string
+		year, bookIDCol                                                                      sql.NullInt64
+		capturedAt                                                                           sql.NullString
 	)
 	err := db.QueryRow(
 		`SELECT book_id, audiobookdb_book_id, audiobookdb_release_id, asin, title,
-		        subtitle, authors, narrators, series_name, series_position, description, genres,
-		        year, publisher, cover_file, chapters, captured_at
+		        subtitle, authors, narrators, series, description, genres,
+		        year, publisher, language, isbn, release_date, cover_file, chapters, captured_at
 		 FROM book_snapshots WHERE book_id = ?`,
 		bookID,
 	).Scan(&bookIDCol, &adbBook, &adbRelease, &asin, &title, &subtitle, &authorsJSON,
-		&narratorsJSON, &seriesName, &seriesPosition, &description, &genresJSON,
-		&year, &publisher, &coverFile, &chaptersJSON, &capturedAt)
+		&narratorsJSON, &seriesJSON, &description, &genresJSON,
+		&year, &publisher, &language, &isbn, &releaseDate, &coverFile, &chaptersJSON, &capturedAt)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -642,8 +736,8 @@ func loadBookSnapshot(db *sql.DB, bookID int64) (*BookSnapshot, error) {
 	}
 	s := &BookSnapshot{
 		BookID: bookIDCol.Int64, ADBBookID: adbBook, ADBReleaseID: adbRelease,
-		ASIN: asin, Title: title, Subtitle: subtitle, SeriesName: seriesName,
-		SeriesPosition: seriesPosition, Description: description,
+		ASIN: asin, Title: title, Subtitle: subtitle, Description: description,
+		Language: language, ISBN: isbn, ReleaseDate: releaseDate,
 		Publisher: publisher, CoverFile: coverFile, CapturedAt: capturedAt.String,
 	}
 	if year.Valid {
@@ -673,6 +767,17 @@ func loadBookSnapshot(db *sql.DB, bookID int64) (*BookSnapshot, error) {
 	}
 	if s.Genres == nil {
 		s.Genres = []string{}
+	}
+	// The series list is a JSON array column (like authors/genres/chapters).
+	// A stored "null" normalizes to the empty slice; a MALFORMED value is
+	// corruption and fails closed, like the chapters array below.
+	if seriesJSON != "" {
+		if err := json.Unmarshal([]byte(seriesJSON), &s.Series); err != nil {
+			return nil, fmt.Errorf("load snapshot: corrupt series column for book %d: %w", bookID, err)
+		}
+	}
+	if s.Series == nil {
+		s.Series = []SnapshotSeriesEntry{}
 	}
 	// A MALFORMED chapters value is corruption, not a valid empty list: a
 	// silent [] would read as the engine's explicit "clear" at run time and
@@ -836,6 +941,10 @@ func buildEngineJob(ctx context.Context, args jobArgs, jobID string, snap BookSn
 				jf.Policies.Year = p
 			case "publisher":
 				jf.Policies.Publisher = p
+			case "language":
+				jf.Policies.Language = p
+			case "isbn":
+				jf.Policies.ISBN = p
 			}
 		}
 	}
@@ -1097,18 +1206,31 @@ func orderedNames(people []models.Person) []string {
 	return out
 }
 
-// splitSeries parses the books.series display string "Name #1" into its
-// name and position parts. A name without a trailing "#N" yields just the
-// name; a leading "#N" with no name is treated as an empty name.
-func splitSeries(series string) (name, position string) {
-	series = strings.TrimSpace(series)
-	if series == "" {
-		return "", ""
+// seriesFromBook converts the selected AudiobookDB BOOK's series list (the
+// authoritative series source; the release carries no series) into the
+// stored snapshot form. The list order is the catalog order; each entry's
+// name is trimmed and a blank name is dropped (a blank name is absent, so it
+// is never canonical). An empty book-level series list stays empty: there is
+// no backfill from the old scalar series columns (decision 10).
+func seriesFromBook(book *audiobookdb.Book) []SnapshotSeriesEntry {
+	if book == nil {
+		return nil
 	}
-	if i := strings.LastIndex(series, " #"); i >= 0 {
-		return strings.TrimSpace(series[:i]), strings.TrimSpace(series[i+2:])
+	out := make([]SnapshotSeriesEntry, 0, len(book.Series))
+	for _, s := range book.Series {
+		name := ""
+		if s.Series != nil {
+			name = strings.TrimSpace(s.Series.Title)
+		}
+		if name == "" {
+			continue
+		}
+		out = append(out, SnapshotSeriesEntry{Name: name, Position: s.PositionString()})
 	}
-	return series, ""
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // parseYear extracts a four-digit year from a date string (YYYY, YYYY-MM-DD,

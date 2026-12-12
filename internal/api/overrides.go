@@ -441,11 +441,8 @@ func applyMetadataOverride(snap *BookSnapshot, o *MetadataOverride) (BookSnapsho
 	if o.Narrators != nil {
 		eff.Narrators = append([]string(nil), o.Narrators...)
 	}
-	if o.SeriesName != "" {
-		eff.SeriesName = o.SeriesName
-	}
-	if o.SeriesPos != "" {
-		eff.SeriesPosition = o.SeriesPos
+	if o.SeriesName != "" || o.SeriesPos != "" {
+		eff.SetSeries(o.SeriesName, o.SeriesPos)
 	}
 	if o.Description != "" {
 		eff.Description = o.Description

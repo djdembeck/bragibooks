@@ -53,14 +53,14 @@ func TestWindowsFileModeFinalizesSymlink(t *testing.T) {
 
 	result := &JobRunResult{ExitCode: 0}
 	opts := JobRunOptions{
-		Identity: EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		Identity: EngineIdentity{SchemaVersion: JobSchemaVersion, ResolverVersion: PinnedEngineResolverVersion},
 		fileModeHooks: fileModeHooks{
 			symlinkTargetTrusted: func(string, fileID) bool { return true },
 		},
 	}
 	got, err := (&Processor{}).finishJobRun(result, machineResult{
-		SchemaVersion:   1,
-		ResolverVersion: "3",
+		SchemaVersion:   JobSchemaVersion,
+		ResolverVersion: PinnedEngineResolverVersion,
 		Status:          "succeeded",
 		Groups: []mGroup{{
 			Group:   "main",

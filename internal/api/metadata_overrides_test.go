@@ -36,8 +36,8 @@ func newOverrideTestHandler(t *testing.T) *Handler {
 		t.Fatal(err)
 	}
 	year := 2019
-	if _, err := db.Exec(`INSERT INTO book_snapshots (book_id, title, authors, narrators, series_name, series_position, description, year)
-		VALUES (1, 'Catalog Title', '["Auth One","Auth Two"]', '["Narr A"]', 'Series X', '2', 'Catalog description', ?)`, year); err != nil {
+	if _, err := db.Exec(`INSERT INTO book_snapshots (book_id, title, authors, narrators, series, description, year)
+		VALUES (1, 'Catalog Title', '["Auth One","Auth Two"]', '["Narr A"]', '[{"name":"Series X","position":"2"}]', 'Catalog description', ?)`, year); err != nil {
 		t.Fatal(err)
 	}
 	return h
@@ -252,8 +252,8 @@ func TestMetadataOverrideScalarClearKeepsValueForNaming(t *testing.T) {
 	if state.Effective.Title != "Catalog Title" {
 		t.Fatalf("effective title = %q, want the catalog title kept for naming", state.Effective.Title)
 	}
-	if state.Effective.SeriesName != "Series X" || state.Effective.SeriesPosition != "2" {
-		t.Fatalf("effective series = %q (%q), want kept for naming", state.Effective.SeriesName, state.Effective.SeriesPosition)
+	if state.Effective.SeriesName() != "Series X" || state.Effective.SeriesPosition() != "2" {
+		t.Fatalf("effective series = %q (%q), want kept for naming", state.Effective.SeriesName(), state.Effective.SeriesPosition())
 	}
 	if state.Effective.Year == nil || *state.Effective.Year != 2019 {
 		t.Fatalf("effective year = %v, want 2019 kept for naming", state.Effective.Year)

@@ -2611,6 +2611,37 @@
 		);
 	}
 
+	/** The subtitle the selected record carries, with the SAME precedence
+	 *  the server capture uses (subtitleFromCatalog): the selected release's
+	 *  own subtitle when present, then the book's, then the book's
+	 *  disambiguation. '' when the record carries none. The Match page shows
+	 *  it as a visible field next to the title; the engine-preview payload
+	 *  (captureMetadata) resolves the same value for a {subtitle} scheme. */
+	function selectedSubtitle(candidate: MatchCandidate): string {
+		const book = candidate.details.book;
+		const release = candidate.details.release;
+		return (
+			[release?.subtitle, book?.subtitle, book?.disambiguation]
+				.map((v) => trimSegment(v ?? ''))
+				.find((v) => v !== '') ?? ''
+		);
+	}
+
+	/** The compact identifier group the Match page shows: ASIN, ISBN,
+	 *  AudiobookDB book id, and AudiobookDB release id. Each is the value
+	 *  the selected record carries; '' when the record has none (the group
+	 *  renders a quiet empty state). No internal IDs or keys beyond these. */
+	function selectedIdentifiers(candidate: MatchCandidate): { asin: string; isbn: string; bookId: string; releaseId: string } {
+		const book = candidate.details.book;
+		const release = candidate.details.release;
+		return {
+			asin: extractAsin(book?.external) ?? extractAsin(release?.external) ?? '',
+			isbn: release?.isbn?.trim() ?? '',
+			bookId: book?.id?.trim() ?? '',
+			releaseId: release?.id?.trim() ?? ''
+		};
+	}
+
 	function selectedAuthors(candidate: MatchCandidate): string {
 		return (
 			roleNames(candidate.details.book, candidate.details.release, 'author') ||
@@ -4008,6 +4039,16 @@
 	<a class="match__provenance" href={`https://audiobookdb.org/books/${id}`} target="_blank" rel="noopener noreferrer" aria-label="AudiobookDB catalog record (opens in a new tab)">AbDB<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6m0-6L10 14M10 4H4v16h16v-6" /></svg></a>
 {/snippet}
 
+{#snippet identifierGroup(c: MatchCandidate)}
+	{@const ids = selectedIdentifiers(c)}
+	<dl class="match__identifiers" aria-label="Identifiers">
+		<div><dt>ASIN</dt><dd>{#if ids.asin}<code>{ids.asin}</code>{:else}<span class="match__identifier-empty">None</span>{/if}</dd></div>
+		<div><dt>ISBN</dt><dd>{#if ids.isbn}<code>{ids.isbn}</code>{:else}<span class="match__identifier-empty">None</span>{/if}</dd></div>
+		<div><dt>AbDB book</dt><dd>{#if ids.bookId}<code>{ids.bookId}</code>{:else}<span class="match__identifier-empty">None</span>{/if}</dd></div>
+		<div><dt>AbDB release</dt><dd>{#if ids.releaseId}<code>{ids.releaseId}</code>{:else}<span class="match__identifier-empty">None</span>{/if}</dd></div>
+	</dl>
+{/snippet}
+
 {#snippet outputPreview(c: MatchCandidate)}
 	<div class="match__output">
 		<span class="match__output-label">Output preview</span>
@@ -4682,10 +4723,14 @@
 									{#if book.title && book.title !== selectedTitle(c)}
 										<p class="match__book-title">{book.title}</p>
 									{/if}
+									{#if selectedSubtitle(c)}
+										<p class="match__subtitle">{selectedSubtitle(c)}</p>
+									{/if}
 									{#if book.disambiguation}
 										<p class="match__disambig">{book.disambiguation}</p>
 									{/if}
 									<p class="match__author">{@render fieldEvidence(c, 'author', selectedAuthors(c))}</p>
+									{@render identifierGroup(c)}
 									<dl class="match__meta">
 										<div class="match__meta-primary"><dt>Narrator</dt><dd>{@render fieldEvidence(c, 'narrator', selectedNarrators(c) || 'Unavailable')}</dd></div>
 										<div class="match__meta-primary"><dt>Runtime</dt><dd>{@render fieldEvidence(c, 'runtime', runtimeLabel(releaseRuntimeMs(release)) || 'Unavailable')}</dd></div>
@@ -6285,6 +6330,14 @@ aria-expanded={expanded}
 		color: var(--m-muted);
 	}
 
+	.match__subtitle {
+		margin: 0 0 4px;
+		font-size: 14px;
+		font-weight: 500;
+		color: var(--m-ink-2);
+		overflow-wrap: anywhere;
+	}
+
 	.match__disambig {
 		margin: 0 0 6px;
 		font-size: 13.5px;
@@ -6297,6 +6350,40 @@ aria-expanded={expanded}
 		color: var(--m-ink-2);
 		margin: 0 0 14px;
 		overflow-wrap: anywhere;
+	}
+
+	.match__identifiers {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+		gap: 8px 18px;
+		margin: 0 0 14px;
+	}
+
+	.match__identifiers div {
+		min-width: 0;
+	}
+
+	.match__identifiers dt {
+		font-size: 11px;
+		color: var(--m-muted);
+		margin-bottom: 2px;
+	}
+
+	.match__identifiers dd {
+		margin: 0;
+		font-size: 12.5px;
+		overflow-wrap: anywhere;
+	}
+
+	.match__identifiers code {
+		font-family: var(--m-mono, ui-monospace, monospace);
+		font-size: 12px;
+		color: var(--m-ink-2);
+	}
+
+	.match__identifier-empty {
+		color: var(--m-muted);
+		font-style: italic;
 	}
 
 	.match__meta {
