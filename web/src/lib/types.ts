@@ -568,8 +568,15 @@ export interface BookMetadataSnapshot {
 	subtitle: string;
 	authors: string[];
 	narrators: string[];
-	series_name: string;
-	series_position: string;
+	/** The captured series list (the engine's wire shape): each entry is a
+	 *  name and an optional position. The first non-blank entry is the
+	 *  canonical one the engine writes. Empty when the book carries none. */
+	series: { name: string; position: string }[];
+	language: string;
+	isbn: string;
+	/** The selected release's full release date, captured for display only;
+	 *  it never crosses to the engine. */
+	release_date: string;
 	description: string;
 	genres: string[];
 	year: number | null;

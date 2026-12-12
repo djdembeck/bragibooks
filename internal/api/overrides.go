@@ -441,11 +441,22 @@ func applyMetadataOverride(snap *BookSnapshot, o *MetadataOverride) (BookSnapsho
 	if o.Narrators != nil {
 		eff.Narrators = append([]string(nil), o.Narrators...)
 	}
-	if o.SeriesName != "" {
-		eff.SeriesName = o.SeriesName
-	}
-	if o.SeriesPos != "" {
-		eff.SeriesPosition = o.SeriesPos
+	if o.SeriesName != "" || o.SeriesPos != "" {
+		// A PARTIAL edit (only one scalar filled) must not clear the other
+		// half: the stored override row keeps both scalars, and an empty one
+		// means "untouched", not "cleared". For each empty half, take the
+		// current effective first entry's value; only when the resulting
+		// name is blank does the series clear.
+		name, pos := o.SeriesName, o.SeriesPos
+		if name == "" {
+			name = eff.SeriesName()
+		}
+		if pos == "" {
+			pos = eff.SeriesPosition()
+		}
+		if name != "" || pos != "" {
+			eff.SetSeries(name, pos)
+		}
 	}
 	if o.Description != "" {
 		eff.Description = o.Description

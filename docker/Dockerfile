@@ -26,13 +26,14 @@ RUN apt-get update && \
     mkdir -p /config /input /output
 WORKDIR /app
 COPY --from=builder /build/bragibooks /usr/local/bin/
-# The authoritative processing snapshot requires engine v2.3.1: schema 1
-# jobs, resolver 3, the canonical {book_id} and supplied {metadata_id} tokens
-# plus the {asin} and {release_id} naming tokens in supplied mode, and plural
-# people tokens (verified at startup via --capabilities, not the version
-# string alone).
+# The authoritative processing snapshot requires engine v2.5.0: schema 2
+# jobs, resolver 4, the portable metadata atoms (subtitle, series list,
+# ASIN, language, ISBN), the canonical {book_id} and supplied {metadata_id}
+# tokens plus the {asin} and {release_id} naming tokens in supplied mode,
+# and plural people tokens (verified at startup via --capabilities, not the
+# version string alone).
 # Pinned to the multi-arch INDEX digest, not an architecture manifest digest.
-COPY --from=ghcr.io/djdembeck/m4b-merge:v2.4.3@sha256:f4b5ac1579df9c80a131ef2e13317ca80eb3ecb8efbe3ed6765c3baac87878f8 /usr/local/bin/m4b-merge /usr/local/bin/
+COPY --from=ghcr.io/djdembeck/m4b-merge:v2.5.0@sha256:d48be54e785779c2ccbb3f98bb50c44a158bd7199382b5a0a770ff3e80a2fd18 /usr/local/bin/m4b-merge /usr/local/bin/
 COPY docker/entrypoint.sh /usr/local/bin/bragibooks-entrypoint
 RUN chmod 0755 /usr/local/bin/bragibooks-entrypoint
 # The image runs as root by default (matching the legacy image); the

@@ -54,7 +54,7 @@ func TestFileModeSymlinkChecksCompletedDirSource(t *testing.T) {
 
 	res, err := proc.RunJob(context.Background(), "filemode-completed-symlink", jf, JobRunOptions{
 		OutputRoot:  root,
-		Identity:    EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		Identity:    EngineIdentity{SchemaVersion: JobSchemaVersion, ResolverVersion: PinnedEngineResolverVersion},
 		SourceRoots: []string{srcDir},
 	})
 	if err != nil {
@@ -118,7 +118,7 @@ func TestFileModeGroupWritableSidecarCleanupWarning(t *testing.T) {
 	jf.OutputRoot = root
 	res, err := proc.RunJob(context.Background(), "filemode-gw-sidecar", jf, JobRunOptions{
 		OutputRoot:  root,
-		Identity:    EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		Identity:    EngineIdentity{SchemaVersion: JobSchemaVersion, ResolverVersion: PinnedEngineResolverVersion},
 		SourceRoots: []string{srcDir},
 		fileModeHooks: fileModeHooks{
 			// Refuse the empty sidecar recovery directory removal, the way
@@ -179,7 +179,7 @@ func TestFileModeSidecarRestoreFailureStillFails(t *testing.T) {
 	jf.OutputRoot = root
 	res, err := proc.RunJob(context.Background(), "filemode-sidecar-restore-fail", jf, JobRunOptions{
 		OutputRoot:  root,
-		Identity:    EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		Identity:    EngineIdentity{SchemaVersion: JobSchemaVersion, ResolverVersion: PinnedEngineResolverVersion},
 		SourceRoots: []string{srcDir},
 		fileModeHooks: fileModeHooks{
 			// Delete the sidecar's backup file right after it is secured, so
@@ -236,7 +236,7 @@ func TestFileModeNoReplaceInstallRefusesClobber(t *testing.T) {
 			const sentinel = "re-occupied sentinel"
 			res, err := proc.RunJob(context.Background(), "filemode-noreplace-"+mode, jf, JobRunOptions{
 				OutputRoot:  root,
-				Identity:    EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+				Identity:    EngineIdentity{SchemaVersion: JobSchemaVersion, ResolverVersion: PinnedEngineResolverVersion},
 				SourceRoots: []string{srcDir},
 				fileModeHooks: fileModeHooks{
 					// Re-occupy the output name right after the claim, so
@@ -287,7 +287,7 @@ func TestFileModeStagingDirectoryNotPrivateFallsBack(t *testing.T) {
 	var rejectedDir string
 	res, err := proc.RunJob(context.Background(), "filemode-untrusted-staging", jf, JobRunOptions{
 		OutputRoot:  root,
-		Identity:    EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		Identity:    EngineIdentity{SchemaVersion: JobSchemaVersion, ResolverVersion: PinnedEngineResolverVersion},
 		SourceRoots: []string{srcDir},
 		fileModeHooks: fileModeHooks{
 			stagingDirectoryTrusted: func(dir *os.File) bool {

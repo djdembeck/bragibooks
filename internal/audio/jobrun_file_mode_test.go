@@ -18,7 +18,7 @@ import (
 func newFileModeProcessor(t *testing.T, mode string) (*Processor, string) {
 	t.Helper()
 	dir := t.TempDir()
-	bin := writeJobProtocolBinary(t, dir, "3")
+	bin := writeJobProtocolBinary(t, dir, "4")
 	proc := NewProcessor(bin, "", "", 1, "{author}/{title}", "info", mode)
 	return proc, bin
 }
@@ -47,7 +47,7 @@ func runFileModeJob(t *testing.T, proc *Processor, srcName, srcBytes string) (*J
 	jf.OutputRoot = root
 	res, err := proc.RunJob(context.Background(), "filemode", jf, JobRunOptions{
 		OutputRoot:  root,
-		Identity:    EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		Identity:    EngineIdentity{SchemaVersion: JobSchemaVersion, ResolverVersion: PinnedEngineResolverVersion},
 		SourceRoots: []string{srcDir},
 	})
 	if err != nil {
@@ -166,7 +166,7 @@ func TestFileModeSymlinkedSourceFallsBackToCopy(t *testing.T) {
 			jf.OutputRoot = root
 			res, err := proc.RunJob(context.Background(), "filemode-srclink", jf, JobRunOptions{
 				OutputRoot:  root,
-				Identity:    EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+				Identity:    EngineIdentity{SchemaVersion: JobSchemaVersion, ResolverVersion: PinnedEngineResolverVersion},
 				SourceRoots: []string{srcDir},
 			})
 			if err != nil {
@@ -204,7 +204,7 @@ func TestFileModeMultiInputFallsBackToCopy(t *testing.T) {
 	jf.OutputRoot = root
 	res, err := proc.RunJob(context.Background(), "filemode-multi", jf, JobRunOptions{
 		OutputRoot: root,
-		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		Identity:   EngineIdentity{SchemaVersion: JobSchemaVersion, ResolverVersion: PinnedEngineResolverVersion},
 	})
 	if err != nil {
 		t.Fatalf("RunJob: %v", err)
@@ -251,7 +251,7 @@ func TestFileModeSourceMissingFallsBackToCopy(t *testing.T) {
 	jf.OutputRoot = root
 	res, err := proc.RunJob(context.Background(), "filemode-missing", jf, JobRunOptions{
 		OutputRoot: root,
-		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		Identity:   EngineIdentity{SchemaVersion: JobSchemaVersion, ResolverVersion: PinnedEngineResolverVersion},
 	})
 	if err != nil {
 		t.Fatalf("RunJob: %v", err)
@@ -365,7 +365,7 @@ func TestFileModeMoveSourceReplacementKeepsProcessedCopy(t *testing.T) {
 	jf.OutputRoot = root
 	res, err := proc.RunJob(context.Background(), "filemode-replaced-source", jf, JobRunOptions{
 		OutputRoot:  root,
-		Identity:    EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		Identity:    EngineIdentity{SchemaVersion: JobSchemaVersion, ResolverVersion: PinnedEngineResolverVersion},
 		SourceRoots: []string{sourceRoot},
 	})
 	if err != nil {
@@ -452,7 +452,7 @@ func TestRunJobRejectsPostValidationArtifactReplacement(t *testing.T) {
 	jf.OutputRoot = root
 	res, err := proc.RunJob(context.Background(), "artifact-replaced-after-validation", jf, JobRunOptions{
 		OutputRoot: root,
-		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		Identity:   EngineIdentity{SchemaVersion: JobSchemaVersion, ResolverVersion: PinnedEngineResolverVersion},
 		fileModeHooks: fileModeHooks{afterArtifactValidation: func() {
 			dir := filepath.Join(root, "Author")
 			output := filepath.Join(dir, "Title.m4b")
@@ -504,7 +504,7 @@ func TestFileModeRejectsPostPublishSymlinkTargetReplacement(t *testing.T) {
 	hookCalled := false
 	res, err := proc.RunJob(context.Background(), "filemode-postpublish-source-swap", jf, JobRunOptions{
 		OutputRoot:  root,
-		Identity:    EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		Identity:    EngineIdentity{SchemaVersion: JobSchemaVersion, ResolverVersion: PinnedEngineResolverVersion},
 		SourceRoots: []string{sourceRoot},
 		fileModeHooks: fileModeHooks{afterFileModeApply: func(string) {
 			hookCalled = true
@@ -557,7 +557,7 @@ func TestFileModeSymlinkRollbackFailureReturnsRecoveryError(t *testing.T) {
 	jf.OutputRoot = root
 	res, err := proc.RunJob(context.Background(), "filemode-rollback-failure", jf, JobRunOptions{
 		OutputRoot:  root,
-		Identity:    EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		Identity:    EngineIdentity{SchemaVersion: JobSchemaVersion, ResolverVersion: PinnedEngineResolverVersion},
 		SourceRoots: []string{sourceRoot},
 		fileModeHooks: fileModeHooks{
 			afterSymlinkInstall: func() {
@@ -649,7 +649,7 @@ func TestFileModeSourceOutsideAuthorizedRootFallsBack(t *testing.T) {
 	jf.OutputRoot = root
 	res, err := proc.RunJob(context.Background(), "filemode-outside-source", jf, JobRunOptions{
 		OutputRoot:  root,
-		Identity:    EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		Identity:    EngineIdentity{SchemaVersion: JobSchemaVersion, ResolverVersion: PinnedEngineResolverVersion},
 		SourceRoots: []string{inputRoot},
 	})
 	if err != nil {
@@ -683,7 +683,7 @@ func TestFileModeSymlinkFallsBackForWritableSourceDirectory(t *testing.T) {
 	jf.OutputRoot = root
 	res, err := proc.RunJob(context.Background(), "filemode-untrusted-symlink", jf, JobRunOptions{
 		OutputRoot:  root,
-		Identity:    EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		Identity:    EngineIdentity{SchemaVersion: JobSchemaVersion, ResolverVersion: PinnedEngineResolverVersion},
 		SourceRoots: []string{sourceRoot},
 	})
 	if err != nil {
