@@ -1044,9 +1044,12 @@ func TestRunMigrationsV27V28Converge(t *testing.T) {
 // portable-metadata cutover: a pre-v31 book_snapshots row (scalar
 // series_name/series_position, no language/isbn/release_date/series columns)
 // upgrades with the new columns present and the scalar columns dropped. The
-// existing row is RE-CAPTURED, not backfilled: its scalar series values do
-// NOT migrate into the new series list column (decision 10), so the row reads
-// the empty/[] defaults until the next Match save re-captures it.
+// FIRST scalar series entry is backfilled into the list column before the
+// drop (finding F1): a book queued after the upgrade WITHOUT a Match save
+// would otherwise run as a fresh resolver-4 job with an empty series list,
+// dropping the {series_name}/{series_position} path segments and clearing the
+// series atoms under upstream-only. language/isbn/release_date stay ” (they
+// are re-captured on the next Match save, not backfilled).
 func TestRunMigrationsV30ToV31PinsThePortableSnapshotColumns(t *testing.T) {
 	// v30 shape: apply the production migrations up to (excluding) v31.
 	old := migrations
@@ -1063,14 +1066,23 @@ func TestRunMigrationsV30ToV31PinsThePortableSnapshotColumns(t *testing.T) {
 	if !hasColumn(t, db, "book_snapshots", "series_name") {
 		t.Fatal("v30 fixture must still carry the scalar series_name column")
 	}
-	// A book with a scalar series value (the tempting backfill source) and
-	// a snapshot row captured before the portable columns existed.
+	// A book with a scalar series value (the backfill source) and a snapshot
+	// row captured before the portable columns existed.
 	if _, err := db.Exec(`INSERT INTO books (id, title, status, series) VALUES (1, 'Legacy Book', 'matched', 'The Series, 2')`); err != nil {
 		t.Fatalf("seed book: %v", err)
 	}
 	if _, err := db.Exec(`INSERT INTO book_snapshots (book_id, title, authors, narrators, series_name, series_position)
 		VALUES (1, 'Legacy Book', '[]', '[]', 'The Series', '2')`); err != nil {
 		t.Fatalf("seed snapshot: %v", err)
+	}
+	// A second snapshot with NO scalar series (the empty-name guard): its
+	// list column must stay '[]', not gain a blank-named entry.
+	if _, err := db.Exec(`INSERT INTO books (id, title, status) VALUES (2, 'No Series Book', 'matched')`); err != nil {
+		t.Fatalf("seed book 2: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO book_snapshots (book_id, title, authors, narrators, series_name, series_position)
+		VALUES (2, 'No Series Book', '[]', '[]', '', '')`); err != nil {
+		t.Fatalf("seed snapshot 2: %v", err)
 	}
 
 	// Upgrade: restore the full list; only v31 is pending.
@@ -1089,8 +1101,8 @@ func TestRunMigrationsV30ToV31PinsThePortableSnapshotColumns(t *testing.T) {
 			t.Errorf("book_snapshots.%s must be dropped after v31", col)
 		}
 	}
-	// No backfill: the existing row reads the empty/[] defaults until the
-	// next Match save re-captures it (the scalar values are NOT migrated).
+	// The scalar series is backfilled into the list column; the other
+	// portable columns stay '' (re-captured, not backfilled).
 	var (
 		language, isbn, releaseDate, series string
 	)
@@ -1100,9 +1112,56 @@ func TestRunMigrationsV30ToV31PinsThePortableSnapshotColumns(t *testing.T) {
 		t.Fatalf("read snapshot portable columns: %v", err)
 	}
 	if language != "" || isbn != "" || releaseDate != "" {
-		t.Errorf("historical snapshot language/isbn/release_date = %q/%q/%q, want all '' (no backfill)", language, isbn, releaseDate)
+		t.Errorf("historical snapshot language/isbn/release_date = %q/%q/%q, want all '' (re-captured, not backfilled)", language, isbn, releaseDate)
+	}
+	if series != `[{"name":"The Series","position":"2"}]` {
+		t.Errorf("historical snapshot series = %q, want the backfilled first scalar entry", series)
+	}
+	// The empty-scalar-name row stays '[]' (the guard skips it).
+	if err := db.QueryRow(`SELECT series FROM book_snapshots WHERE book_id = 2`).Scan(&series); err != nil {
+		t.Fatalf("read snapshot 2 series: %v", err)
 	}
 	if series != "[]" {
-		t.Errorf("historical snapshot series = %q, want '[]' (no backfill of the scalar series values)", series)
+		t.Errorf("no-scalar-series snapshot series = %q, want '[]' (the backfill guard skips a blank series_name)", series)
+	}
+}
+
+// TestRunMigrationsV31ReapplyAfterDropsIsSafe pins the migration runner's
+// idempotency for the v31 series backfill: on a database where v31 has
+// already run and the scalar series_name/series_position columns are already
+// dropped, re-applying v31 (simulating a lost migration_log row) must NOT
+// fail on the missing columns — the guarded UPDATE is skipped and the
+// backfilled series list survives intact.
+func TestRunMigrationsV31ReapplyAfterDropsIsSafe(t *testing.T) {
+	// Apply the full production set once (v31 runs, scalars dropped, series
+	// backfilled), then seed a row and re-run with the v31 log row removed so
+	// v31 is re-attempted against the already-migrated schema.
+	db := openTestDB(t)
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations (first pass): %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO books (id, title, status) VALUES (1, 'Backfilled Book', 'matched')`); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO book_snapshots (book_id, title, authors, narrators, series)
+		VALUES (1, 'Backfilled Book', '[]', '[]', '[{"name":"The Series","position":"2"}]')`); err != nil {
+		t.Fatalf("seed snapshot: %v", err)
+	}
+	// Drop the v31 log row so the next RunMigrations re-attempts v31.
+	if _, err := db.Exec(`DELETE FROM migration_log WHERE name = 'v31'`); err != nil {
+		t.Fatalf("drop v31 log row: %v", err)
+	}
+	// The scalar columns are already gone, so the guarded UPDATE must be
+	// skipped (not fail). Re-applying must succeed and leave the backfilled
+	// series list intact.
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations re-apply after drops: %v", err)
+	}
+	var series string
+	if err := db.QueryRow(`SELECT series FROM book_snapshots WHERE book_id = 1`).Scan(&series); err != nil {
+		t.Fatalf("read series after re-apply: %v", err)
+	}
+	if series != `[{"name":"The Series","position":"2"}]` {
+		t.Errorf("series after re-apply = %q, want the intact backfilled list", series)
 	}
 }

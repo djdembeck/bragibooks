@@ -1295,7 +1295,10 @@ func TestCaptureSnapshotPublisherNoReleaseNoFallback(t *testing.T) {
 // NOT the books.series display string), the release-level ISBN, and the
 // language all land in the snapshot and persist through a load. The series
 // include list must carry "series" — an allowlist without it omits the
-// relation and every capture would write an empty list (P0).
+// relation and every capture would write an empty list (P0). The release
+// include list must carry "language" — an allowlist without it leaves
+// rel.Language.Name empty in production, so the capture would never see the
+// release's language (finding F2).
 func TestCaptureSnapshotCapturesSeriesLanguageISBN(t *testing.T) {
 	h := newTestHandler(t)
 	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
@@ -1310,7 +1313,28 @@ func TestCaptureSnapshotCapturesSeriesLanguageISBN(t *testing.T) {
 			}
 			fmt.Fprint(w, `{"id":"42","title":"Seed Book","series":[{"seriesId":"s1","series":{"id":"s1","title":"The Series"},"position":2}]}`)
 		case "/releases/5":
-			fmt.Fprint(w, `{"id":"5","title":"Seed Book","isbn":"9781234567890","language":{"name":"English"}}`)
+			// The release endpoint is called twice: once for the publisher
+			// credits (include "publishers") and once for the enrichment
+			// (include "chapterDetail,images,language"). The enrichment call
+			// is the one that must carry "language" — an allowlist without it
+			// leaves rel.Language.Name empty in production, so the capture
+			// would never see the release's language (finding F2). The stub
+			// asserts the language relation ONLY on the enrichment call and
+			// returns the language ONLY when it is requested, mirroring how
+			// the /books/42 stub gates the series relation.
+			include := r.URL.Query().Get("include")
+			if containsToken(include, "chapterDetail") {
+				if !containsToken(include, "language") {
+					t.Errorf("GetRelease enrichment include = %q; want it to carry the language relation", include)
+				}
+				if containsToken(include, "language") {
+					fmt.Fprint(w, `{"id":"5","title":"Seed Book","isbn":"9781234567890","language":{"name":"English"}}`)
+				} else {
+					fmt.Fprint(w, `{"id":"5","title":"Seed Book","isbn":"9781234567890"}`)
+				}
+			} else {
+				fmt.Fprint(w, `{"id":"5","title":"Seed Book","isbn":"9781234567890"}`)
+			}
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -1394,6 +1418,63 @@ func TestCaptureSnapshotRetainsSeriesAndISBN(t *testing.T) {
 	}
 	if s.ISBN != "9781234567890" {
 		t.Errorf("isbn = %q; want the retained release-level ISBN", s.ISBN)
+	}
+}
+
+// TestCaptureSnapshotClearsRemovedISBN pins the F3 fix: on a SUCCESSFUL
+// release lookup, the release's ISBN always wins — including a blank/nil one.
+// A catalog that REMOVED the ISBN (or never carried one) must clear the
+// snapshot's ISBN, so a re-capture after the removal does not keep writing
+// the stale value. The previous same-release ISBN is retained ONLY when the
+// enrichment is skipped or fails (the catalog-down case above).
+func TestCaptureSnapshotClearsRemovedISBN(t *testing.T) {
+	h := newTestHandler(t)
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/books/42":
+			fmt.Fprint(w, `{"id":"42","title":"Seed Book"}`)
+		case "/releases/5":
+			// The release no longer carries an ISBN (removed from the
+			// catalog): the response has no isbn key at all.
+			fmt.Fprint(w, `{"id":"5","title":"Seed Book"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	av := &atomic.Value{}
+	av.Store(audiobookdb.NewClient("k", srv.URL))
+	h.svc.AudiobookDB = av
+	h.svc.CoversDir = t.TempDir()
+
+	if _, err := h.svc.DB.Exec(
+		"INSERT INTO books (id, title, status, audiobookdb_book_id, audiobookdb_release_id) VALUES (1, 'Seed Book', 'matched', '42', '5')",
+	); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+	// A pre-existing snapshot carrying the now-removed ISBN.
+	if _, err := h.svc.DB.Exec(
+		`INSERT INTO book_snapshots (book_id, audiobookdb_book_id, audiobookdb_release_id, title,
+			authors, narrators, isbn, genres, cover_file, chapters, captured_at)
+		 VALUES (1, '42', '5', 'Seed Book', '[]', '[]', '9781234567890', '[]', '', '[]', datetime("now"))`,
+	); err != nil {
+		t.Fatalf("seed snapshot row: %v", err)
+	}
+
+	// A catalog-relevant save with the catalog UP: the release lookup
+	// succeeds but carries no ISBN, so the snapshot's ISBN must be cleared.
+	w := doUpdateBook(t, h, 1, UpdateBookRequest{Title: ptrStr("Edited Title")})
+	if w.Code != http.StatusOK {
+		t.Fatalf("save = %d; want 200", w.Code)
+	}
+	s, err := h.loadSnapshot(1)
+	if err != nil {
+		t.Fatalf("load snapshot: %v", err)
+	}
+	if s.ISBN != "" {
+		t.Errorf("isbn = %q; want '' (the catalog removed the ISBN, so the re-capture must clear it)", s.ISBN)
 	}
 }
 

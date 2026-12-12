@@ -2317,6 +2317,32 @@ describe('match ASIN fast path', () => {
 		expect(body.publisher).toBe('');
 	});
 
+	it('sends an empty language when the selected release carries none', async () => {
+		// A selection whose release has no language must send the explicit
+		// empty string: omission is UNCHANGED, which would leave the book
+		// row's previous edition's language standing (the stale-language
+		// finding F4). The empty string clears it, same rule as asin/publisher
+		// above. The Go patch handler sets the column when the pointer is
+		// non-nil, and "" is non-nil, so it clears.
+		wireApi(
+			{},
+			{ language: null },
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' }, language: 'Old Language' }
+		);
+		await mountAndSettle();
+		includeAll();
+		const save = mountTarget?.querySelector<HTMLButtonElement>('button.match__save');
+		expect(save).not.toBeNull();
+		await waitSaveEnabled();
+		save!.click();
+		await vi.waitUntil(
+			() => putMock.mock.calls.length > 0,
+			{ timeout: 4000, interval: 5 }
+		);
+		const body = putMock.mock.calls[0][1] as Record<string, unknown>;
+		expect(body.language).toBe('');
+	});
+
 	it('keeps the by-ASIN book selected when the canonical detail fetch fails', async () => {
 		// The detail fetch (include set) repairs the by-asin payload with
 		// `external`/`series` for the save. A 500 there must NOT demote the
@@ -2887,6 +2913,102 @@ describe('match ASIN fast path', () => {
 			metadata: Record<string, unknown>;
 		};
 		expect(preview.metadata.title).toBe('Overridden Title');
+	});
+
+	it('composes a position-only series override with the base name (F5)', async () => {
+		// A position-only override must keep the base capture's series NAME,
+		// exactly as the server's applyMetadataOverride fills each empty half
+		// from the current effective value. The old preview sent an entry with
+		// an empty name and dropped the catalog position; the fix composes per
+		// half from the base's first series entry.
+		wireApi(
+			{ series: [{ seriesId: 's1', series: { id: 's1', title: 'The Series' }, position: 2 }] },
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } }
+		);
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books/7/metadata')) {
+				// A position-only override: series_name empty, series_position set.
+				return {
+					overrides: {
+						title: '', subtitle: '', authors: null, narrators: null,
+						series_name: '', series_position: '3',
+						description: '', genres: null, year: null, cleared: [],
+						cover_source: '', cover_file: '', cover_url: '', chapters: null, updated_at: ''
+					}
+				};
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		includeAll();
+		await waitSaveEnabled();
+		const preview = postMock.mock.calls.find((c) => c[0] === '/engine/preview')![1] as {
+			metadata: Record<string, unknown>;
+		};
+		const series = preview.metadata.series as { name: string; position?: string }[];
+		expect(series).toHaveLength(1);
+		expect(series[0].name).toBe('The Series');
+		expect(series[0].position).toBe('3');
+	});
+
+	it('composes a name-only series override with the base position (F5)', async () => {
+		// A name-only override must keep the base capture's series POSITION,
+		// exactly as the server's applyMetadataOverride fills each empty half
+		// from the current effective value. The old preview dropped the catalog
+		// position; the fix composes per half from the base's first entry.
+		wireApi(
+			{ series: [{ seriesId: 's1', series: { id: 's1', title: 'The Series' }, position: 2 }] },
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } }
+		);
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books/7/metadata')) {
+				// A name-only override: series_name set, series_position empty.
+				return {
+					overrides: {
+						title: '', subtitle: '', authors: null, narrators: null,
+						series_name: 'Renamed Series', series_position: '',
+						description: '', genres: null, year: null, cleared: [],
+						cover_source: '', cover_file: '', cover_url: '', chapters: null, updated_at: ''
+					}
+				};
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		includeAll();
+		await waitSaveEnabled();
+		const preview = postMock.mock.calls.find((c) => c[0] === '/engine/preview')![1] as {
+			metadata: Record<string, unknown>;
+		};
+		const series = preview.metadata.series as { name: string; position?: string }[];
+		expect(series).toHaveLength(1);
+		expect(series[0].name).toBe('Renamed Series');
+		expect(series[0].position).toBe('2');
+	});
+
+	it('emits no series position for a range position (F6)', async () => {
+		// A "1-4" range position is NOT a single integer: the queued snapshot's
+		// PositionString renders it as "" (only a parsed integer is re-emitted),
+		// so the preview must also emit NO position. The old preview rendered
+		// "1-4" while the queued job carried none.
+		wireApi(
+			{ series: [{ seriesId: 's1', series: { id: 's1', title: 'The Series' }, position: '1-4' }] },
+			{},
+			{ source_asin: { status: 'present', value: 'B00B5HZGUG' } }
+		);
+		await mountAndSettle();
+		await vi.waitFor(() => expect(postMock).toHaveBeenCalled(), { timeout: 4000 });
+		const preview = postMock.mock.calls.find((c) => c[0] === '/engine/preview')![1] as {
+			metadata: Record<string, unknown>;
+		};
+		const series = preview.metadata.series as { name: string; position?: string }[];
+		expect(series).toHaveLength(1);
+		expect(series[0].name).toBe('The Series');
+		expect(series[0].position).toBeUndefined();
 	});
 
 	it('clears a failed /settings GET on retry without reloading the batch', async () => {

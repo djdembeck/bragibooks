@@ -2567,22 +2567,35 @@
 	}
 
 	/** Upstream sends series positions as a number, a string, or an object
-	 *  carrying `value`/`label`. Accept those forms, never invent one. */
+	 *  carrying `value`/`label`. Accept those forms, but emit a position ONLY
+	 *  when it is a single integer — the SAME rule the queued snapshot uses
+	 *  (Go's BookInSeries.PositionString in internal/audiobookdb/types.go,
+	 *  which renders a parsed integer as a decimal string or "" for anything
+	 *  that is not one). A range like "1-4", a fractional value, or an
+	 *  unparseable shape produces NO position, so the preview payload matches
+	 *  the snapshot the engine receives (finding F6): a "1-4" preview must not
+	 *  render a position the queued job omits. */
 	function seriesPositionValue(series: unknown): string {
 		if (!series || typeof series !== 'object') return '';
 		const position = (series as Record<string, unknown>).position;
+		let text = '';
 		if (typeof position === 'number' && Number.isFinite(position)) {
-			return String(position);
-		}
-		if (typeof position === 'string' && position.trim()) return position.trim();
-		if (position && typeof position === 'object') {
+			text = String(position);
+		} else if (typeof position === 'string' && position.trim()) {
+			text = position.trim();
+		} else if (position && typeof position === 'object') {
 			const inner = position as Record<string, unknown>;
 			const value = inner.value ?? inner.label;
 			if (typeof value === 'number' || (typeof value === 'string' && value.trim())) {
-				return String(value).trim();
+				text = String(value).trim();
 			}
 		}
-		return '';
+		// Emit only a single integer. Go's strconv.Atoi (what PositionString
+		// uses) rejects a range ("1-4"), a fractional value ("1.0"), and any
+		// other non-integer text; mirror that exactly so the preview never
+		// carries a position the queued snapshot drops.
+		if (!/^-?\d+$/.test(text)) return '';
+		return text;
 	}
 
 	function selectedTitle(candidate: MatchCandidate): string {
@@ -3022,15 +3035,28 @@
 		if (ov.subtitle) base.subtitle = ov.subtitle;
 		if (ov.authors !== null) base.authors = ov.authors;
 		if (ov.narrators !== null) base.narrators = ov.narrators;
-		// Independent of each other, exactly as the server's override
-		// layer composes them: each field applies on its own. A non-empty
-		// scalar replaces the preview's series list with that one entry
-		// (the server's effective snapshot carries the override as the
-		// first entry of the list).
+		// Compose the series override PER HALF, exactly as the server's
+		// applyMetadataOverride does (internal/api/overrides.go): a partial
+		// edit (only one scalar filled) must not clear the other half — each
+		// empty half takes the current effective first entry's value, and
+		// only when the resulting name AND position are both blank does the
+		// series clear. A position-only override keeps the base name; a
+		// name-only override keeps the base position.
 		if (ov.series_name || ov.series_position) {
-			const entry: { name: string; position?: string } = { name: ov.series_name };
-			if (ov.series_position) entry.position = ov.series_position;
-			base.series = [entry];
+			const baseSeries = Array.isArray(base.series) ? base.series : [];
+			const baseEntry =
+				baseSeries.length > 0
+					? (baseSeries[0] as { name?: string; position?: string })
+					: { name: '', position: undefined };
+			const name = ov.series_name || (baseEntry.name ?? '');
+			const position = ov.series_position || (baseEntry.position ?? '');
+			if (name || position) {
+				const entry: { name: string; position?: string } = { name };
+				if (position) entry.position = position;
+				base.series = [entry];
+			} else {
+				base.series = [];
+			}
 		}
 		if (ov.year !== null) base.year = ov.year;
 		if (ov.genres !== null) base.genres = ov.genres;
@@ -3894,7 +3920,14 @@
 			// release is gone must CLEAR the stale publisher with the empty
 			// string, never leave the previous edition's publisher on the row.
 			publisher: release ? (publisherName(release) ?? '') : '',
-			language: release?.language?.name || undefined,
+			// ALWAYS send the language (never undefined) — same rule as
+			// asin/publisher above: omission is UNCHANGED, so a selection
+			// whose release carries no language must CLEAR the stale book-row
+			// language with the empty string, never leave the previous
+			// edition's language standing (finding F4). The Go patch handler
+			// sets the column when the pointer is non-nil, and "" is
+			// non-nil, so it clears.
+			language: release?.language?.name ?? '',
 			runtime_length_minutes: runtimeMs ? Math.round(runtimeMs / 60000) : undefined,
 			cover_image_url: selectedCover(candidate),
 			status: 'matched',

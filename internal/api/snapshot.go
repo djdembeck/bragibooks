@@ -448,6 +448,18 @@ func (h *Handler) captureSnapshotUnlocked(ctx context.Context, bookID int64, cha
 			if snap.ISBN == "" {
 				snap.ISBN = existing.ISBN
 			}
+			// Language is RELEASE-level content: retain the previously
+			// captured language when the release id is unchanged (finding
+			// F4). A status-only save skips the enrichment, so without this
+			// the capture init's books.language fallback would replace the
+			// catalog-captured language with the (possibly stale/empty) book
+			// row value. The book-row fallback stays for the book-only /
+			// first-capture case; a re-match to a DIFFERENT release does NOT
+			// pre-fill, so the book row's language cannot leak across
+			// editions.
+			if snap.Language == "" {
+				snap.Language = existing.Language
+			}
 		}
 		// The subtitle is RELEASE-level content: retain it only when it
 		// belongs to the SAME release this capture names (both release
@@ -513,7 +525,11 @@ func (h *Handler) captureSnapshotUnlocked(ctx context.Context, bookID int64, cha
 			// produced AFTER this fetch so release artwork is available.
 			var release *audiobookdb.Release
 			if snap.ADBReleaseID != "" {
-				if rel, rerr := h.getAudiobookDB().GetRelease(ctx, snap.ADBReleaseID, "chapterDetail,images"); rerr == nil && rel != nil {
+				// The include list is an ALLOWLIST: "language" must be
+				// requested or rel.Language.Name is always empty in
+				// production (finding F2). "chapterDetail,images" alone
+				// omits the language relation.
+				if rel, rerr := h.getAudiobookDB().GetRelease(ctx, snap.ADBReleaseID, "chapterDetail,images,language"); rerr == nil && rel != nil {
 					release = rel
 					if rel.ChapterDetail != nil {
 						if chs, ok := chaptersFromADB(rel.ChapterDetail.Chapters); ok {
@@ -532,12 +548,15 @@ func (h *Handler) captureSnapshotUnlocked(ctx context.Context, bookID int64, cha
 						snap.Subtitle = own
 					}
 					// ISBN is RELEASE-level content: the selected release's
-					// own isbn. When no release or no isbn is present the
-					// field stays empty and no atom is written.
+					// own isbn. On a SUCCESSFUL release lookup the release's
+					// value ALWAYS wins — including a blank/nil one, so a
+					// catalog that REMOVED the ISBN clears it (finding F3).
+					// The previous same-release ISBN (pre-loaded above) is
+					// kept ONLY when this enrichment is skipped or fails.
 					if rel.ISBN != nil {
-						if isbn := strings.TrimSpace(*rel.ISBN); isbn != "" {
-							snap.ISBN = isbn
-						}
+						snap.ISBN = strings.TrimSpace(*rel.ISBN)
+					} else {
+						snap.ISBN = ""
 					}
 					// Language is RELEASE-level content: the selected
 					// release's language name, falling back to the book row's
