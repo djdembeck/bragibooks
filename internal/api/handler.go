@@ -199,7 +199,10 @@ func (h *Handler) catalogCache() *catalogCache {
 	h.catalogCacheMu.Lock()
 	defer h.catalogCacheMu.Unlock()
 	if h.catalogCacheStore == nil {
-		h.catalogCacheStore = &catalogCache{entries: map[string]catalogCacheEntry{}}
+		h.catalogCacheStore = &catalogCache{
+			entries:     map[string]catalogCacheEntry{},
+			generations: map[string]uint64{},
+		}
 	}
 	return h.catalogCacheStore
 }

@@ -1141,9 +1141,20 @@ func (h *Handler) GetMatchEvidence(w http.ResponseWriter, r *http.Request) {
 	// without refresh) plus the snapshot hash. When the snapshot is absent
 	// the report is still cached (it is a valid "not read" report), keyed
 	// with snapVersion "none".
+	//
+	// A snapshot READ error (not a missing row) must NOT share the "none"
+	// key: the report it produces says the snapshot could not be read, and
+	// storing it under the absent-snapshot key would serve that failed
+	// report to every later request until the TTL — even after the DB
+	// recovers — and would overwrite a legitimate "not read" entry. Read
+	// errors get their own version ("read-error"); the report itself still
+	// answers (degraded, never verified), and a later request after
+	// recovery computes the real snapshot version and misses it.
 	snap, snapVersion, malformed := loadSourceMetadataSnapshotVersion(h.svc.DB, bookID)
-	if snapVersion == "" {
+	if snapVersion == "" && !malformed {
 		snapVersion = "none"
+	} else if snapVersion == "" {
+		snapVersion = "read-error"
 	}
 	selection := models.MatchEvidenceSelection{BookID: catalogBookID}
 	if releaseID != "" {
@@ -1168,9 +1179,16 @@ func (h *Handler) GetMatchEvidence(w http.ResponseWriter, r *http.Request) {
 	// upstream failed (fetchMatchCatalog swallows every GetBook/GetRelease
 	// error into matchCatalog.LookupErr), so a status-only check would
 	// cache a DEGRADED report (every identifier lookup_failed) for the TTL.
+	//
+	// The generation fence guards the late-store race: an ordinary request
+	// captures the key's generation before it fetches; a concurrent refresh
+	// that completes bumps it, so the ordinary request's stale report is
+	// refused instead of overwriting the fresh one.
+	refresh := r.URL.Query().Has("refresh")
+	gen := cache.generation(key)
 	cat := h.fetchMatchCatalog(r.Context(), catalogBookID, releaseID)
 	report := buildMatchEvidence(snap, cat, malformed, selection)
-	writeJSONCached(w, http.StatusOK, report, cache, key, cat.usable())
+	writeJSONCached(w, http.StatusOK, report, cache, key, cat.usable(), refresh, gen)
 }
 
 // loadSourceMetadataSnapshot reads one book's stored snapshot. A missing

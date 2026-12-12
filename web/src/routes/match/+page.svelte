@@ -55,7 +55,7 @@
 		getSettledRow,
 		listCachedRowIds,
 		setSettledRow,
-		patchEvidence,
+		nextSeq,
 		getChoices,
 		setChoices,
 		invalidateLookup,
@@ -378,7 +378,6 @@
 			asinPick: candidate.asinPick,
 			attempts: $state.snapshot(candidate.attempts),
 			searchResults: $state.snapshot(candidate.searchResults),
-			evidence: $state.snapshot(candidate.evidence),
 			error: candidate.error,
 			releaseError: candidate.releaseError
 		});
@@ -957,6 +956,11 @@
 	// share one sequenced path.
 	export async function loadSettings() {
 		const seq = ++settingsSeq;
+		// The mount lease this request belongs to: the module-scoped
+		// catalog-source state may only be mutated by a LIVE mount. A
+		// destroyed instance's delayed /settings response must not roll the
+		// fingerprint back or clear a newer mount's valid cache entries.
+		const lease = mountLease;
 		settingsLoading = true;
 		try {
 			const settings = await get<Settings>('/settings');
@@ -970,10 +974,15 @@
 			// the key). Cached rows fetched from the PREVIOUS source would
 			// show stale data after a return: sync the fingerprint, which
 			// clears every cached lookup (keeping the operator's choices)
-			// when it CHANGED. The first call just stores.
-			syncCatalogSource(
-				(settings.audiobookdb_base_url ?? '') + '|' + (settings.audiobookdb_api_key_id ?? '')
-			);
+			// when it CHANGED. The first call just stores. A destroyed
+			// instance's late response must NOT touch the module-scoped
+			// source state: a newer mount may already hold the current
+			// fingerprint and valid entries.
+			if (isMounted(lease)) {
+				syncCatalogSource(
+					(settings.audiobookdb_base_url ?? '') + '|' + (settings.audiobookdb_api_key_id ?? '')
+				);
+			}
 		} catch (e) {
 			// A refresh failure must INVALIDATE the active settings: leaving
 			// a previous outputScheme/outputDir in place would keep previews
@@ -1086,18 +1095,29 @@
 						descriptionOverflow: false,
 						pickNotice: null as string | null
 					};
-					if (!valid) return base;
+					// The operator's choices apply to the base row WHETHER OR
+					// NOT the lookup entry is valid: an unsettled row (a forced
+					// lookup navigated away mid-flight, or an input/catalog-source
+					// invalidation) must keep the inclusion and override the
+					// operator already made, or a later save would omit them.
 					const choices = getChoices(book.id);
-					// Keep the cached evidence ONLY when its selection matches
-					// the hydrated selection; otherwise currentEvidence would
-					// discard it and the fresh source-only base.evidence would
-					// be shadowed by a truthy stale report.
-					const evidenceMatches =
-						valid.evidence &&
-						valid.evidence.selection.bookId === valid.selectedBookId &&
-						valid.evidence.selection.releaseId === valid.selectedReleaseId;
-					return {
+					const withChoices = {
 						...base,
+						included: choices?.included ?? base.included,
+						upstreamOverride: choices?.overrideDirty
+							? (choices.upstreamOverride ?? null)
+							: (book.upstream_override ?? null),
+						overrideDirty: choices?.overrideDirty ?? false
+					};
+					if (!valid) return withChoices;
+					return {
+						...withChoices,
+						// The cached run generation carries over: a hydrated
+						// row's seq is the generation that committed it, so a
+						// later run on this row allocates a NEW generation
+						// (nextSeq) strictly above it and never repeats the
+						// seq a dead instance's in-flight response carries.
+						seq: valid.seq,
 						selectedBookId: valid.selectedBookId,
 						selectedReleaseId: valid.selectedReleaseId,
 						// detailLoaded carried EXACTLY (may be false).
@@ -1106,14 +1126,8 @@
 						asinPick: valid.asinPick,
 						attempts: valid.attempts,
 						searchResults: valid.searchResults,
-						evidence: evidenceMatches ? valid.evidence : base.evidence,
 						error: valid.error,
-						releaseError: valid.releaseError,
-						included: choices?.included ?? base.included,
-						upstreamOverride: choices?.overrideDirty
-							? (choices.upstreamOverride ?? null)
-							: (book.upstream_override ?? null),
-						overrideDirty: choices?.overrideDirty ?? false
+						releaseError: valid.releaseError
 					};
 				});
 				if (!isMounted(lease)) return;
@@ -1142,6 +1156,15 @@
 						candidate.attempts == null
 					) {
 						enqueueLookup(candidate);
+					} else if (candidate.selectedBookId) {
+						// A hydrated row keeps its selection but the session
+						// cache never stores the evidence report (the report
+						// carries no snapshot version, so a cached report
+						// could never be checked against the book's CURRENT
+						// snapshot). Re-fetch the selection-scoped report so
+						// a remount shows the evidence built against the
+						// current snapshot instead of a possibly-stale one.
+						void loadEvidence(candidate, false);
 					}
 				}
 			} catch (e) {
@@ -1216,7 +1239,7 @@
 	}
 
 	async function autoMatch(candidate: MatchCandidate, admission: LookupAdmission, force = false): Promise<AutoMatchOutcome> {
-		const seq = ++candidate.seq;
+		const seq = (candidate.seq = nextSeq());
 		// The run's catalog-source generation, captured ONCE at its start:
 		// every return carries it, and commitSettled refuses to write when
 		// the current generation has moved past it. A Settings source change
@@ -1485,8 +1508,12 @@
 		let remaining = AUTO_RELEASE_REQUEST_BUDGET;
 		for (const option of book.releases) {
 			// A forced run deleted its release memos above, so every forced
-			// release counts as uncached: the budget still bounds forced fetches.
-			if ((!force && !releaseRequests.has(option.id)) && --remaining < 0) return null;
+			// release counts as uncached: the budget must still bound forced
+			// fetches. The decrement runs for EVERY option (a forced run
+			// counts each sibling it would fetch), so a forced run over a
+			// book with more releases than the budget stops like a normal
+			// run instead of spending one request per sibling.
+			if ((!force || !releaseRequests.has(option.id)) && --remaining < 0) return null;
 		}
 		// Only the title-gated book gets this budget. Stop on the first missing
 		// detail rather than guessing from the siblings that did load.
@@ -2038,7 +2065,14 @@
 		// REQUIRED: a by-ASIN fallback hit is loaded but UNVERIFIED (lacking
 		// `external`), so re-picking it must not take this fast path — that
 		// would keep the hit canonical-true and Verify could never repair it.
+		// A FORCED re-pick must NEVER take this fast path: the forced flag
+		// exists so the pick issues a real request with refresh=1 (the
+		// server cache re-fetches). Returning the already-loaded record
+		// would silently ignore force and keep a stale canonical detail
+		// (and its evidence) alive. The fast path stays for the UNFORCED
+		// re-selection of the loaded record.
 		const sameLoaded =
+			!force &&
 			candidate.details.book?.id === bookId &&
 			candidate.selectedBookId === bookId &&
 			candidate.details.detailLoaded &&
@@ -2080,7 +2114,13 @@
 			return;
 		}
 
-		const seq = ++candidate.seq;
+		const seq = (candidate.seq = nextSeq());
+		// The fetch's catalog-source generation, captured ONCE at fetch
+		// start (like autoMatch's outcome.gen): the commit fences on the
+		// generation the fetch was BUILT under. A Settings source change
+		// landing mid-fetch must refuse this commit, not be read as the
+		// current generation at settlement time.
+		const gen = captureGeneration();
 		// The manual pick supersedes the queued/cooldown run: clear the
 		// queue-owned state the row carried while it waited. retryPending
 		// would leave the progress count stuck ("1 lookup in progress" with
@@ -2246,8 +2286,9 @@
 				// and the catch's rollback path: the finally runs for both,
 				// and the guard bails while loading is still set. Never place
 				// a commit in the try or catch (the guard would bail on
-				// loading).
-				commitSettled(candidate, mountLease, captureGeneration());
+				// loading). The gen is the one captured at fetch START: a
+				// source change that landed mid-fetch refuses the commit.
+				commitSettled(candidate, mountLease, gen);
 			}
 		}
 	}
@@ -2269,7 +2310,11 @@
 		// early returns: invalidating before them would drop a valid entry
 		// with no commit to restore it.
 		invalidateLookup(candidate.bookId);
-		const seq = ++candidate.seq;
+		const seq = (candidate.seq = nextSeq());
+		// The fetch's catalog-source generation, captured ONCE at fetch
+		// start: the commit fences on the generation the fetch was BUILT
+		// under, so a Settings source change mid-fetch refuses the commit.
+		const gen = captureGeneration();
 		candidate.selectedReleaseId = releaseId;
 		candidate.releaseError = null;
 		candidate.releaseLoading = true;
@@ -2299,8 +2344,10 @@
 		} finally {
 			if (seq === candidate.seq) candidate.releaseLoading = false;
 			// One commit covers the success path (details swapped) and the
-			// failure path (releaseError set).
-			if (seq === candidate.seq) commitSettled(candidate, mountLease, captureGeneration());
+			// failure path (releaseError set). The gen is the one captured
+			// at fetch START: a source change that landed mid-fetch refuses
+			// the commit.
+			if (seq === candidate.seq) commitSettled(candidate, mountLease, gen);
 		}
 	}
 
@@ -3574,12 +3621,6 @@
 		if (!bookId || candidate.details.book?.id !== bookId) return;
 		const releaseId = candidate.selectedReleaseId;
 		const seq = candidate.seq;
-		// Capture the catalog-source generation BEFORE the fetch: the patch
-		// must fence to the generation the request was BUILT under. A
-		// response that lands after a source change carries the OLD
-		// generation, so patchEvidence refuses it instead of overwriting a
-		// newer entry with stale evidence.
-		const gen = captureGeneration();
 		const params = new URLSearchParams({ book_id: bookId });
 		if (releaseId) params.set('release_id', releaseId);
 		// A forced re-fetch (a pick, an edition change) re-fetches the
@@ -3598,14 +3639,17 @@
 				return;
 			}
 			candidate.evidence = report;
-			// Upgrade the session cache's entry when the selection-scoped
-			// report arrives. patchEvidence patches ONLY an existing entry
-			// whose stored seq, selected ids, AND generation match; it never
-			// inserts. It is EXEMPT from the lease/identity guard: this GET
-			// is a plain get (not getCatalog), so it is not aborted by the
-			// catalogController and can land after endMount; the
-			// seq+selection+generation fence makes the patch safe.
-			patchEvidence(candidate.bookId, seq, bookId, releaseId, report, gen);
+			// The session cache deliberately does NOT store the evidence
+			// report: the server versions its cache by the book's
+			// source-snapshot hash, but the report itself carries no
+			// snapshot version and the pending list exposes none, so a
+			// cached report could never be checked against the book's
+			// CURRENT snapshot. A reprobe that changed an embedded release
+			// id or title would keep the lookup fingerprint and hydrate a
+			// stale report (e.g. a stale exact-edition badge). The row's
+			// own evidence is the live report; on remount the row re-runs
+			// its lookup and re-fetches evidence against the current
+			// snapshot instead of serving a possibly-stale one.
 		} catch {
 			// Keep the source-only list report.
 		}

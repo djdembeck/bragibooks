@@ -29,7 +29,6 @@
  */
 
 import type { CleanedAdbError } from '#lib/adbError.js';
-import type { MatchEvidenceReport } from '#lib/matchEvidence.js';
 import type { AudiobookDBBook, AudiobookDBRelease } from '#lib/types.js';
 
 /** Structural copy of the page's CandidateDetails (+page.svelte). */
@@ -64,7 +63,6 @@ export interface SettledRow {
 	asinPick: boolean;
 	attempts: CachedAttempt[] | null;
 	searchResults: AudiobookDBBook[];
-	evidence: MatchEvidenceReport | undefined;
 	error: CleanedAdbError | null;
 	releaseError: CleanedAdbError | null;
 }
@@ -84,6 +82,24 @@ const choices = new Map<number, RowChoices>();
 let catalogSourceFp: string | null = null;
 let sourceGeneration = 0;
 const mountedLeases = new Set<symbol>();
+// The highest run generation any instance has reached. candidate.seq is
+// per-component and restarts at 0 on every remount, so a fresh run would
+// repeat the seq numbers a dead instance's in-flight evidence request
+// still carries. The patchEvidence fence compares the stored entry's seq
+// with the response's seq, so a stale response (old mount, seq 1) could
+// pass that check against a new run that also reached seq 1 with the same
+// selection and overwrite the fresh evidence. nextSeq floors every new run
+// above the highest generation this tab has seen, so identities never
+// repeat across mounts.
+let seqFloor = 0;
+
+/** Allocates the next run generation for a row. Monotonic across the whole
+ *  tab: every run ever started raises the floor, so a remount's first run
+ *  never repeats a dead instance's seq. */
+export function nextSeq(): number {
+	seqFloor += 1;
+	return seqFloor;
+}
 
 /** Starts one component instance's lease. Every commit a live run makes
  *  checks its lease: a destroyed instance's late settle must not write the
@@ -139,31 +155,6 @@ export function setSettledRow(bookId: number, row: SettledRow): void {
 	lookup.set(bookId, row);
 }
 
-/** Patches ONLY an existing entry whose selection, seq, AND generation all
- *  match; returns whether it applied. EXEMPT from the lease/identity guard:
- *  the loadEvidence response uses a plain get (not getCatalog), so it is not
- *  aborted by the page's catalogController and can land after endMount; the
- *  stored seq + selection + generation fence makes the patch safe, and it
- *  never inserts, so a late evidence response that lands after the instance
- *  died can still upgrade an existing entry. */
-export function patchEvidence(
-	bookId: number,
-	seq: number,
-	bookIdSel: string,
-	releaseIdSel: string | null,
-	report: MatchEvidenceReport,
-	gen: number
-): boolean {
-	if (gen !== sourceGeneration) return false;
-	const entry = lookup.get(bookId);
-	if (!entry) return false;
-	if (entry.seq !== seq) return false;
-	if (entry.selectedBookId !== bookIdSel) return false;
-	if ((entry.selectedReleaseId ?? null) !== (releaseIdSel ?? null)) return false;
-	entry.evidence = report;
-	return true;
-}
-
 export function getChoices(bookId: number): RowChoices | undefined {
 	return choices.get(bookId);
 }
@@ -204,5 +195,6 @@ export function resetMatchSession(): void {
 	choices.clear();
 	catalogSourceFp = null;
 	sourceGeneration = 0;
+	seqFloor = 0;
 	mountedLeases.clear();
 }

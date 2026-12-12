@@ -272,6 +272,14 @@ func TestCatalogCacheEvidenceInvalidatedBySnapshot(t *testing.T) {
 // rule: a catalog-source change (a new base URL) clears the cache (the
 // next call re-fetches); an unrelated save (num_cpus) with the key AND
 // base URL identical keeps it (ShareStatusFrom preserves the identity).
+//
+// UpdateSettings rebuilds the catalog client from the LIVE config, so the
+// test must align Config AND the live client on the same stub endpoint/key
+// BEFORE warming: otherwise the rebuilt client points at the default
+// (env-dependent) endpoint, ShareStatusFrom does NOT preserve the identity,
+// the cache clears on every save, and a later call reaches an external
+// endpoint. A SECOND stub endpoint proves the source-change clear without
+// any external network.
 func TestCatalogCacheSettingsClearsOnlyOnIdentityChange(t *testing.T) {
 	var hits int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -280,11 +288,29 @@ func TestCatalogCacheSettingsClearsOnlyOnIdentityChange(t *testing.T) {
 		fmt.Fprint(w, `{"id":"WQQDcMBQ3qUT","title":"The Martian"}`)
 	}))
 	t.Cleanup(srv.Close)
+	// The second stub endpoint for the source-change assertion: a different
+	// base URL is a real catalog-source change, served locally. Its hit
+	// counter proves the post-change call reached the NEW endpoint (the
+	// cache was cleared), not the original stub.
+	var otherHits int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&otherHits, 1)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"WQQDcMBQ3qUT","title":"The Martian"}`)
+	}))
+	t.Cleanup(other.Close)
 	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
 
 	// The settings-flow harness: a real ConfigManager (UpdateSettings
 	// reads the live config through it) with a throwaway save target.
 	h := newSettingsTestService(t, newSettingsTestDB(t))
+	// Align the LIVE config on the stub endpoint/key so the client UpdateSettings
+	// rebuilds points back at the counting stub, not the default endpoint.
+	live := h.svc.Config.Config()
+	aligned := *live
+	aligned.APIKey.BaseURL = srv.URL
+	aligned.APIKey.APIKey = "k"
+	h.svc.Config.Store(&aligned)
 	// Point the client at the counting upstream so the cache keys and the
 	// re-fetch target are the test's own server.
 	h.svc.AudiobookDB.Store(audiobookdb.NewClient("k", srv.URL))
@@ -315,18 +341,107 @@ func TestCatalogCacheSettingsClearsOnlyOnIdentityChange(t *testing.T) {
 		t.Fatalf("upstream hits = %d after warm-up; want 1", hits)
 	}
 
-	// An unrelated save (num_cpus) keeps the cache: the key AND base URL
-	// are unchanged, so ShareStatusFrom preserves the identity.
+	// An unrelated save (num_cpus) keeps the cache: the rebuilt client's key
+	// AND base URL are unchanged (the live config points at the stub), so
+	// ShareStatusFrom preserves the identity and the cache survives.
 	putSettings(`{"num_cpus":2}`)
 	call()
 	if hits := atomic.LoadInt32(&hits); hits != 1 {
 		t.Errorf("upstream hits = %d after an unrelated save; want 1 (the cache was cleared)", hits)
 	}
 
-	// A real catalog-source change clears it: the next call re-fetches.
-	putSettings(`{"audiobookdb_base_url":"` + srv.URL + `"}`)
+	// A real catalog-source change (a new base URL) clears it: the next call
+	// re-fetches. The second stub proves the change locally — the post-change
+	// call must reach the NEW endpoint (its hit counter rises), which only
+	// happens when the cache was cleared and the client was rebuilt.
+	putSettings(`{"audiobookdb_base_url":"` + other.URL + `"}`)
 	call()
-	if hits := atomic.LoadInt32(&hits); hits != 2 {
-		t.Errorf("upstream hits = %d after a base-URL change; want 2 (the cache was not cleared)", hits)
+	if otherHits := atomic.LoadInt32(&otherHits); otherHits != 1 {
+		t.Errorf("second-stub hits = %d after a base-URL change; want 1 (the cache was not cleared)", otherHits)
+	}
+}
+
+// TestCatalogCacheLateOrdinaryStoreCannotOverwriteRefresh pins the
+// late-store fence: an ordinary request that misses the cache and fetches
+// OLD upstream data, while a concurrent refresh=1 request fetches FRESH
+// data and stores it, must NOT overwrite the refreshed entry when the
+// ordinary request finishes last. The ordinary request captured the key's
+// generation before it fetched; the refresh bumps it, so the ordinary
+// store is refused and the fresh body survives for the rest of the TTL.
+// Sequential refreshes still replace the entry (each bump moves the
+// generation forward).
+func TestCatalogCacheLateOrdinaryStoreCannotOverwriteRefresh(t *testing.T) {
+	// Two stub bodies: the ordinary request fetches "OLD", the refresh
+	// fetches "FRESH". The handler gates each request so the ordering is
+	// deterministic: ordinary starts, refresh starts, refresh finishes,
+	// ordinary finishes LAST.
+	oldBody := `{"id":"OLD123456","title":"Old"}`
+	freshBody := `{"id":"FRESH123","title":"Fresh"}`
+	var ordinaryStarted, refreshStarted, releaseOrdinary, releaseRefresh = make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var mode int32 // 0 = serve old, 1 = serve fresh
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.LoadInt32(&mode) == 0 {
+			// The ordinary request's fetch: signal start, then hold until
+			// released so it finishes AFTER the refresh.
+			close(ordinaryStarted)
+			<-releaseOrdinary
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, oldBody)
+			return
+		}
+		// The refresh request's fetch: signal start, then hold until
+		// released so it finishes BEFORE the ordinary request.
+		close(refreshStarted)
+		<-releaseRefresh
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, freshBody)
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+
+	h := newTestHandler(t)
+	av := &syncValue{}
+	av.Store(audiobookdb.NewClient("k", srv.URL))
+	h.svc.AudiobookDB = av
+
+	ordinaryDone := make(chan int, 1)
+	refreshDone := make(chan int, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		h.GetBookByASIN(w, asinPathRequest(t, "B00B5HZGUG", ""))
+		ordinaryDone <- w.Code
+	}()
+	<-ordinaryStarted
+	go func() {
+		atomic.StoreInt32(&mode, 1)
+		w := httptest.NewRecorder()
+		h.GetBookByASIN(w, asinPathRequest(t, "B00B5HZGUG", "refresh=1"))
+		refreshDone <- w.Code
+	}()
+	<-refreshStarted
+	// The refresh finishes first and stores the fresh body.
+	close(releaseRefresh)
+	if code := <-refreshDone; code != http.StatusOK {
+		t.Fatalf("refresh status = %d; want 200", code)
+	}
+	// The ordinary request finishes LAST with the stale body.
+	close(releaseOrdinary)
+	if code := <-ordinaryDone; code != http.StatusOK {
+		t.Fatalf("ordinary status = %d; want 200", code)
+	}
+
+	// A third ordinary call must serve the FRESH body: the ordinary
+	// request's stale store was refused by the generation fence.
+	w := httptest.NewRecorder()
+	h.GetBookByASIN(w, asinPathRequest(t, "B00B5HZGUG", ""))
+	if w.Code != http.StatusOK {
+		t.Fatalf("third status = %d; want 200: %s", w.Code, w.Body)
+	}
+	var book map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &book); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if book["id"] != "FRESH123" {
+		t.Errorf("third body id = %v; want FRESH123 (the stale ordinary store overwrote the refresh)", book["id"])
 	}
 }

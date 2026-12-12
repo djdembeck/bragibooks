@@ -48,6 +48,14 @@ type catalogCacheEntry struct {
 type catalogCache struct {
 	mu      sync.RWMutex
 	entries map[string]catalogCacheEntry
+	// generation counts refresh completions per key. A refresh request
+	// stamps a generation BEFORE it fetches upstream; its ordinary
+	// sibling requests stamped the pre-refresh generation when they began.
+	// When the refresh completes it bumps the generation past their stamp,
+	// so their late unconditional store is refused and the fresh entry
+	// survives. Sequential refreshes re-stamp every generation, so a later
+	// refresh still replaces an earlier one.
+	generations map[string]uint64
 }
 
 // catalogCacheTTL bounds an entry's lifetime. The bound is enforced on
@@ -87,11 +95,50 @@ func (c *catalogCache) lookup(key string) ([]byte, string, bool) {
 	return entry.body, entry.contentType, true
 }
 
-// store records a successful (200) response body under key. Every insert
-// sweeps entries older than the TTL first (the bound is linear and cheap).
+// generation returns the current refresh generation for key (0 when the key
+// has never been refreshed). An ordinary request captures this before it
+// fetches so its late store can be fenced.
+func (c *catalogCache) generation(key string) uint64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.generations[key]
+}
+
+// bumpGeneration marks key as refreshed by the current generation: every
+// ordinary request that captured an earlier generation is now superseded,
+// and its storeIfFresh is refused. A refresh calls this right before its
+// unconditional store, so a later refresh still replaces an earlier one
+// (each bump moves the generation forward) while an ordinary request that
+// was in flight during the refresh cannot overwrite the fresh entry.
+func (c *catalogCache) bumpGeneration(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.generations[key]++
+}
+
+// store records a successful (200) response body under key unconditionally
+// (the refresh path). Every insert sweeps entries older than the TTL first
+// (the bound is linear and cheap).
 func (c *catalogCache) store(key string, body []byte, contentType string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.storeLocked(key, body, contentType)
+}
+
+// storeIfFresh records body under key ONLY when key's generation has not
+// moved since the caller captured gen. A refresh that completed after the
+// caller began bumps the generation, so this stale store is refused and the
+// refreshed entry survives for the rest of the TTL.
+func (c *catalogCache) storeIfFresh(key string, body []byte, contentType string, gen uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.generations[key] != gen {
+		return
+	}
+	c.storeLocked(key, body, contentType)
+}
+
+func (c *catalogCache) storeLocked(key string, body []byte, contentType string) {
 	now := time.Now()
 	for k, entry := range c.entries {
 		if now.Sub(entry.storedAt) >= catalogCacheTTL {
@@ -106,6 +153,7 @@ func (c *catalogCache) clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.entries = map[string]catalogCacheEntry{}
+	c.generations = map[string]uint64{}
 }
 
 // clearEvidenceForBook drops every entry whose key's path is
@@ -139,7 +187,14 @@ func (c *catalogCache) clearEvidenceForBook(bookID int64) {
 // nothing. The store argument lets each caller apply its own gate: the
 // search handlers pass true (a 200 from them is always a genuine success);
 // GetMatchEvidence passes cat.usable() (a degraded 200 is never stored).
-func writeJSONCached(w http.ResponseWriter, status int, v any, cache *catalogCache, key string, store bool) {
+//
+// The refresh flag and gen fence the store against a concurrent refresh:
+// a refresh request (refresh=true) bumps the key's generation and stores
+// unconditionally, superseding any ordinary request that was in flight; an
+// ordinary request stores ONLY when the key's generation has not moved
+// since it captured gen (storeIfFresh), so a refresh that completed while
+// it fetched cannot be overwritten by its stale body.
+func writeJSONCached(w http.ResponseWriter, status int, v any, cache *catalogCache, key string, store bool, refresh bool, gen uint64) {
 	body, err := json.Marshal(v)
 	if err != nil {
 		writeJSON(w, status, v)
@@ -149,6 +204,11 @@ func writeJSONCached(w http.ResponseWriter, status int, v any, cache *catalogCac
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
 	if status == http.StatusOK && store && cache != nil {
-		cache.store(key, body, "application/json")
+		if refresh {
+			cache.bumpGeneration(key)
+			cache.store(key, body, "application/json")
+		} else {
+			cache.storeIfFresh(key, body, "application/json", gen)
+		}
 	}
 }
