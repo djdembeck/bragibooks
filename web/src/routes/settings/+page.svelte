@@ -551,11 +551,13 @@
 		genres: 'Genre',
 		year: 'Year',
 		publisher: 'Publisher',
+		language: 'Language',
+		isbn: 'ISBN',
 		cover: 'Cover art'
 	};
 	const FIELD_ORDER = [
 		'title', 'subtitle', 'authors', 'narrators', 'series',
-		'description', 'genres', 'year', 'publisher', 'cover'
+		'description', 'genres', 'year', 'publisher', 'language', 'isbn', 'cover'
 	];
 	const engineFields = $derived(getEngineCapabilities()?.field_policies?.scalar_fields ?? []);
 	const selectionFields = $derived(FIELD_ORDER.filter((f) => f === 'cover' || engineFields.includes(f)));

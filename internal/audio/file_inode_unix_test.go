@@ -82,7 +82,7 @@ func TestFileModeSymlinkTrustFailureKeepsProcessedCopy(t *testing.T) {
 	jf.OutputRoot = root
 	res, err := proc.RunJob(context.Background(), "filemode-untrusted-owner", jf, JobRunOptions{
 		OutputRoot:    root,
-		Identity:      EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		Identity:      EngineIdentity{SchemaVersion: JobSchemaVersion, ResolverVersion: PinnedEngineResolverVersion},
 		SourceRoots:   []string{srcDir},
 		fileModeHooks: fileModeHooks{symlinkTargetTrusted: func(string, fileID) bool { return !untrustedOwner }},
 	})

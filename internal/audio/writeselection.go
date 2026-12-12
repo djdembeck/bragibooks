@@ -13,7 +13,7 @@ import (
 // ignored by an engine that dropped a field.
 var SupportedWriteFields = []string{
 	"title", "subtitle", "authors", "narrators", "series", "description", "genres", "year",
-	"publisher",
+	"publisher", "language", "isbn",
 }
 
 // FieldCover is the selection member for the cover write policy. Cover is a
@@ -185,6 +185,8 @@ func WritePolicyFor(selection []string, m SuppliedMetadata) WritePolicies {
 		Genres:      WritePolicyValuePreserve,
 		Year:        WritePolicyValuePreserve,
 		Publisher:   WritePolicyValuePreserve,
+		Language:    WritePolicyValuePreserve,
+		ISBN:        WritePolicyValuePreserve,
 	}
 	if selected["title"] && strings.TrimSpace(m.Title) != "" {
 		p.Title = WritePolicyValueWrite
@@ -198,7 +200,7 @@ func WritePolicyFor(selection []string, m SuppliedMetadata) WritePolicies {
 	if selected["narrators"] && len(m.Narrators) > 0 {
 		p.Narrators = WritePolicyValueWrite
 	}
-	if selected["series"] && m.SeriesName != nil && strings.TrimSpace(*m.SeriesName) != "" {
+	if selected["series"] && hasSeriesValue(m.Series) {
 		p.Series = WritePolicyValueWrite
 	}
 	if selected["description"] && m.Description != nil && strings.TrimSpace(*m.Description) != "" {
@@ -212,6 +214,12 @@ func WritePolicyFor(selection []string, m SuppliedMetadata) WritePolicies {
 	}
 	if selected["publisher"] && m.Publisher != nil && strings.TrimSpace(*m.Publisher) != "" {
 		p.Publisher = WritePolicyValueWrite
+	}
+	if selected["language"] && m.Language != nil && strings.TrimSpace(*m.Language) != "" {
+		p.Language = WritePolicyValueWrite
+	}
+	if selected["isbn"] && m.ISBN != nil && strings.TrimSpace(*m.ISBN) != "" {
+		p.ISBN = WritePolicyValueWrite
 	}
 	return p
 }

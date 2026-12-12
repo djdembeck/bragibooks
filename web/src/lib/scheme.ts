@@ -83,9 +83,25 @@ export function buildSuppliedMetadata(tokens: EngineToken[]): Record<string, unk
 	// book_id is a Bragi-shaped sample instead (see above): every job
 	// supplies the canonical AudiobookDB id, not the engine's catalog-id
 	// example.
-	for (const key of ['subtitle', 'series_name', 'series_position', 'year', 'asin', 'release_id']) {
+	for (const key of ['subtitle', 'year', 'asin', 'release_id']) {
 		const v = value(key);
 		if (v) meta[key] = key === 'year' ? Number(v) : v;
+	}
+	// The series list the wire schema 2 carries: the engine's wire schema
+	// retired the scalar series_name/series_position in favour of a
+	// {name, position?} list, and the {series_name}/{series_position} path
+	// tokens read the first entry. Build the sample list from the engine's
+	// own token examples so a {series_name}/{series_position} Settings
+	// example renders the segment a queued job would (absent tokens = no
+	// list, matching toSupplied's omitempty omission).
+	{
+		const name = value('series_name');
+		if (name) {
+			const entry: { name: string; position?: string } = { name };
+			const position = value('series_position');
+			if (position) entry.position = position;
+			meta['series'] = [entry];
+		}
 	}
 	if (has('book_id')) meta['book_id'] = SAMPLE_BOOK_ID;
 	if (has('metadata_id')) meta['metadata_id'] = SAMPLE_METADATA_ID;

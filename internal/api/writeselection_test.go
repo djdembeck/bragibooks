@@ -192,7 +192,7 @@ func TestValidateWriteSelectionRejectsCorrupted(t *testing.T) {
 	if err := validateWriteSelection(writeURL); err != nil {
 		t.Fatalf("write_url cover selection rejected: %v", err)
 	}
-	badField := &WriteSelection{Fields: []string{"isbn"}, Cover: audio.WritePolicyValuePreserve, Chapters: audio.ChaptersPolicyValuePreserve}
+	badField := &WriteSelection{Fields: []string{"bogus_field"}, Cover: audio.WritePolicyValuePreserve, Chapters: audio.ChaptersPolicyValuePreserve}
 	if err := validateWriteSelection(badField); err == nil {
 		t.Fatal("unknown field accepted")
 	}

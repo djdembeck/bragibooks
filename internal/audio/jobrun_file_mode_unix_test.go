@@ -42,7 +42,7 @@ func runFileModeJobWithModeParent(t *testing.T, proc *Processor, srcName, srcByt
 	jf.OutputRoot = root
 	res, err := proc.RunJob(context.Background(), "filemode-gw", jf, JobRunOptions{
 		OutputRoot:    root,
-		Identity:      EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		Identity:      EngineIdentity{SchemaVersion: JobSchemaVersion, ResolverVersion: PinnedEngineResolverVersion},
 		SourceRoots:   []string{srcDir},
 		fileModeHooks: hooks,
 	})
@@ -159,7 +159,7 @@ func TestFileModeMoveOccupiedSourcePathRetainsRecovery(t *testing.T) {
 	jf.OutputRoot = root
 	res, err := proc.RunJob(context.Background(), "filemode-occupied-source", jf, JobRunOptions{
 		OutputRoot:  root,
-		Identity:    EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		Identity:    EngineIdentity{SchemaVersion: JobSchemaVersion, ResolverVersion: PinnedEngineResolverVersion},
 		SourceRoots: []string{srcDir},
 		fileModeHooks: fileModeHooks{
 			sidecarCleanupRemove: func(*sidecarBackup) error { return unix.EACCES },

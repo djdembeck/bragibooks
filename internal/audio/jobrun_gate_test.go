@@ -36,7 +36,7 @@ if "--capabilities" in sys.argv:
     if override:
         print(override)
         sys.exit(0)
-    print(json.dumps({"schema_version": 1, "resolver_version": "` + resolverVersion + `",
+    print(json.dumps({"schema_version": 2, "resolver_version": "` + resolverVersion + `",
         "default_path_format": "{author}/{title}",
         "path_tokens": [{"name": "metadata_id", "value": "m", "example": "M"},
             {"name": "book_id", "value": "b", "example": "B"},
@@ -47,7 +47,7 @@ if "--capabilities" in sys.argv:
             {"name": "title", "value": "t", "example": "T"}],
         "field_policies": {"values": ["write", "preserve", "clear"],
             "scalar_fields": ["title", "subtitle", "authors", "narrators",
-                "series", "description", "genres", "year", "publisher"]},
+                "series", "description", "genres", "year", "publisher", "language", "isbn"]},
         "cover_policies": {"constraint": "str", "variants": ["write_url", "preserve", "clear"]},
         "chapter_policies": {"constraint": "str", "variants": ["write", "preserve", "clear"]}, "extra_atom_policies": {"constraint": "str", "variants": ["preserve", "clear"]}}))
     sys.exit(0)
@@ -96,7 +96,7 @@ replacement = os.environ.get("BRAGI_TEST_REPLACE_SOURCE")
 if replacement and jf.get("inputs"):
     os.replace(replacement, jf["inputs"][0])
 print(json.dumps({
-    "schema_version": 1,
+    "schema_version": 2,
     "resolver_version": "` + resolverVersion + `",
     "status": "succeeded",
     "groups": [{
@@ -126,9 +126,9 @@ func jobFileForRunTest() JobFile {
 }
 
 func TestRunJobRequestsSupportedProcessingStamps(t *testing.T) {
-	baseCaps := `{"schema_version":1,"resolver_version":"3","default_path_format":"{author}/{title}",` +
+	baseCaps := `{"schema_version":2,"resolver_version":"4","default_path_format":"{author}/{title}",` +
 		`"path_tokens":[{"name":"metadata_id","value":"m","example":"M"},{"name":"book_id","value":"b","example":"B"},{"name":"authors","value":"a","example":"A"},{"name":"narrators","value":"n","example":"N"},{"name":"asin","value":"s","example":"S"},{"name":"release_id","value":"r","example":"R"},{"name":"title","value":"t","example":"T"}],` +
-		`"field_policies":{"values":["write","preserve","clear"],"scalar_fields":["title","subtitle","authors","narrators","series","description","genres","year","publisher"]},` +
+		`"field_policies":{"values":["write","preserve","clear"],"scalar_fields":["title","subtitle","authors","narrators","series","description","genres","year","publisher","language","isbn"]},` +
 		`"cover_policies":{"constraint":"str","variants":["write_url","preserve","clear"]},` +
 		`"chapter_policies":{"constraint":"str","variants":["write","preserve","clear"]},` +
 		`"extra_atom_policies":{"constraint":"str","variants":["preserve","clear"]}`
@@ -155,7 +155,7 @@ func TestRunJobRequestsSupportedProcessingStamps(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("BRAGI_TEST_CAPABILITIES_JSON", "")
 			dir := t.TempDir()
-			bin := writeJobProtocolBinary(t, dir, "3")
+			bin := writeJobProtocolBinary(t, dir, "4")
 			if tt.capability != "" {
 				caps := baseCaps + tt.capability + `}`
 				t.Setenv("BRAGI_TEST_CAPABILITIES_JSON", caps)
@@ -186,7 +186,7 @@ func TestRunJobRequestsSupportedProcessingStamps(t *testing.T) {
 			jf.OutputRoot = root
 			if _, err := proc.RunJob(context.Background(), "stamps", jf, JobRunOptions{
 				OutputRoot:  root,
-				Identity:    EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+				Identity:    EngineIdentity{SchemaVersion: JobSchemaVersion, ResolverVersion: PinnedEngineResolverVersion},
 				SourceRoots: sourceRoots,
 			}); err != nil {
 				t.Fatalf("RunJob: %v", err)
@@ -261,7 +261,7 @@ func TestRunJobRefusesIdentityMismatchBeforeLaunch(t *testing.T) {
 // be silently discarded by the structured-job cutover.
 func TestRunJobForwardsNumCPUs(t *testing.T) {
 	dir := t.TempDir()
-	bin := writeJobProtocolBinary(t, dir, "3")
+	bin := writeJobProtocolBinary(t, dir, "4")
 	proc := NewProcessor(bin, t.TempDir(), "", 4, "{author}/{title}", "info", "")
 	root := t.TempDir()
 
@@ -272,7 +272,7 @@ func TestRunJobForwardsNumCPUs(t *testing.T) {
 	jf.OutputRoot = root
 	res, err := proc.RunJob(context.Background(), "cpus1", jf, JobRunOptions{
 		OutputRoot: root,
-		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		Identity:   EngineIdentity{SchemaVersion: JobSchemaVersion, ResolverVersion: PinnedEngineResolverVersion},
 	})
 	if err != nil {
 		t.Fatalf("RunJob: %v", err)
@@ -293,7 +293,7 @@ func TestRunJobForwardsNumCPUs(t *testing.T) {
 // the engine applies its own available-parallelism default.
 func TestRunJobOmitsZeroNumCPUs(t *testing.T) {
 	dir := t.TempDir()
-	bin := writeJobProtocolBinary(t, dir, "3")
+	bin := writeJobProtocolBinary(t, dir, "4")
 	proc := NewProcessor(bin, t.TempDir(), "", 0, "{author}/{title}", "info", "")
 	root := t.TempDir()
 
@@ -304,7 +304,7 @@ func TestRunJobOmitsZeroNumCPUs(t *testing.T) {
 	jf.OutputRoot = root
 	if _, err := proc.RunJob(context.Background(), "cpus0", jf, JobRunOptions{
 		OutputRoot: root,
-		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		Identity:   EngineIdentity{SchemaVersion: JobSchemaVersion, ResolverVersion: PinnedEngineResolverVersion},
 	}); err != nil {
 		t.Fatalf("RunJob: %v", err)
 	}
@@ -343,7 +343,7 @@ func TestProbeCapabilitiesAppliesOwnTimeout(t *testing.T) {
 // could).
 func TestRunJobRefusesPreexistingJobFileSymlink(t *testing.T) {
 	dir := t.TempDir()
-	bin := writeJobProtocolBinary(t, dir, "3")
+	bin := writeJobProtocolBinary(t, dir, "4")
 	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info", "")
 	root := t.TempDir()
 
@@ -368,7 +368,7 @@ func TestRunJobRefusesPreexistingJobFileSymlink(t *testing.T) {
 
 	res, err := proc.RunJob(context.Background(), "sym1", jobFileForRunTest(), JobRunOptions{
 		OutputRoot: root,
-		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		Identity:   EngineIdentity{SchemaVersion: JobSchemaVersion, ResolverVersion: PinnedEngineResolverVersion},
 	})
 	if res != nil {
 		t.Fatalf("RunJob returned result %v on a pre-existing job-file symlink", res)
@@ -394,7 +394,7 @@ func TestRunJobRefusesPreexistingJobFileSymlink(t *testing.T) {
 // stays recoverable, instead of validating and publishing it.
 func TestRunJobSucceededDocNonzeroExitIsFailure(t *testing.T) {
 	dir := t.TempDir()
-	bin := writeJobProtocolBinary(t, dir, "3", 3) // succeeded doc, exit 3
+	bin := writeJobProtocolBinary(t, dir, "4", 3) // succeeded doc, exit 3
 	proc := NewProcessor(bin, t.TempDir(), "", 1, "{author}/{title}", "info", "")
 	root := t.TempDir()
 
@@ -402,7 +402,7 @@ func TestRunJobSucceededDocNonzeroExitIsFailure(t *testing.T) {
 	jf.OutputRoot = root
 	res, err := proc.RunJob(context.Background(), "exit3", jf, JobRunOptions{
 		OutputRoot: root,
-		Identity:   EngineIdentity{SchemaVersion: 1, ResolverVersion: "3"},
+		Identity:   EngineIdentity{SchemaVersion: JobSchemaVersion, ResolverVersion: PinnedEngineResolverVersion},
 	})
 	if err == nil {
 		t.Fatal("RunJob = nil error; want a failure for a succeeded document with a nonzero exit")

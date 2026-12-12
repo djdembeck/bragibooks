@@ -2566,41 +2566,36 @@
 		return typeof value === 'string' ? value.trim() : '';
 	}
 
-	/** Mirror of the server's splitSeries (internal/api/snapshot.go): the
-	 *  stored books.series string is "Name #N" (or several, comma-joined);
-	 *  the last " #" separates name from position, a leading "#N" with no
-	 *  name is an empty name. Keeping the preview's re-parse identical to
-	 *  capture is what guarantees the previewed name matches the saved
-	 *  snapshot's name. Trimming uses Go's unicode.IsSpace set (trimSegment)
-	 *  rather than String.prototype.trim — the server trims with
-	 *  strings.TrimSpace, and the two disagree on U+0085, which would let a
-	 *  series name carry into the saved snapshot while vanishing from the
-	 *  previewed one (or vice versa). */
-	function splitSeries(series: string): [string, string] {
-		series = trimSegment(series);
-		if (!series) return ['', ''];
-		const i = series.lastIndexOf(' #');
-		if (i >= 0) return [trimSegment(series.slice(0, i)), trimSegment(series.slice(i + 2))];
-		return [series, ''];
-	}
-
 	/** Upstream sends series positions as a number, a string, or an object
-	 *  carrying `value`/`label`. Accept those forms, never invent one. */
+	 *  carrying `value`/`label`. Accept those forms, but emit a position ONLY
+	 *  when it is a single integer — the SAME rule the queued snapshot uses
+	 *  (Go's BookInSeries.PositionString in internal/audiobookdb/types.go,
+	 *  which renders a parsed integer as a decimal string or "" for anything
+	 *  that is not one). A range like "1-4", a fractional value, or an
+	 *  unparseable shape produces NO position, so the preview payload matches
+	 *  the snapshot the engine receives (finding F6): a "1-4" preview must not
+	 *  render a position the queued job omits. */
 	function seriesPositionValue(series: unknown): string {
 		if (!series || typeof series !== 'object') return '';
 		const position = (series as Record<string, unknown>).position;
+		let text = '';
 		if (typeof position === 'number' && Number.isFinite(position)) {
-			return String(position);
-		}
-		if (typeof position === 'string' && position.trim()) return position.trim();
-		if (position && typeof position === 'object') {
+			text = String(position);
+		} else if (typeof position === 'string' && position.trim()) {
+			text = position.trim();
+		} else if (position && typeof position === 'object') {
 			const inner = position as Record<string, unknown>;
 			const value = inner.value ?? inner.label;
 			if (typeof value === 'number' || (typeof value === 'string' && value.trim())) {
-				return String(value).trim();
+				text = String(value).trim();
 			}
 		}
-		return '';
+		// Emit only a single integer. Go's strconv.Atoi (what PositionString
+		// uses) rejects a range ("1-4"), a fractional value ("1.0"), and any
+		// other non-integer text; mirror that exactly so the preview never
+		// carries a position the queued snapshot drops.
+		if (!/^-?\d+$/.test(text)) return '';
+		return text;
 	}
 
 	function selectedTitle(candidate: MatchCandidate): string {
@@ -2609,6 +2604,37 @@
 			candidate.details.book?.title ||
 			candidate.title
 		);
+	}
+
+	/** The subtitle the selected record carries, with the SAME precedence
+	 *  the server capture uses (subtitleFromCatalog): the selected release's
+	 *  own subtitle when present, then the book's, then the book's
+	 *  disambiguation. '' when the record carries none. The Match page shows
+	 *  it as a visible field next to the title; the engine-preview payload
+	 *  (captureMetadata) resolves the same value for a {subtitle} scheme. */
+	function selectedSubtitle(candidate: MatchCandidate): string {
+		const book = candidate.details.book;
+		const release = candidate.details.release;
+		return (
+			[release?.subtitle, book?.subtitle, book?.disambiguation]
+				.map((v) => trimSegment(v ?? ''))
+				.find((v) => v !== '') ?? ''
+		);
+	}
+
+	/** The compact identifier group the Match page shows: ASIN, ISBN,
+	 *  AudiobookDB book id, and AudiobookDB release id. Each is the value
+	 *  the selected record carries; '' when the record has none (the group
+	 *  renders a quiet empty state). No internal IDs or keys beyond these. */
+	function selectedIdentifiers(candidate: MatchCandidate): { asin: string; isbn: string; bookId: string; releaseId: string } {
+		const book = candidate.details.book;
+		const release = candidate.details.release;
+		return {
+			asin: extractAsin(book?.external) ?? extractAsin(release?.external) ?? '',
+			isbn: release?.isbn?.trim() ?? '',
+			bookId: book?.id?.trim() ?? '',
+			releaseId: release?.id?.trim() ?? ''
+		};
 	}
 
 	function selectedAuthors(candidate: MatchCandidate): string {
@@ -3009,10 +3035,32 @@
 		if (ov.subtitle) base.subtitle = ov.subtitle;
 		if (ov.authors !== null) base.authors = ov.authors;
 		if (ov.narrators !== null) base.narrators = ov.narrators;
-		// Independent of each other, exactly as the server's override
-		// layer composes them: each field applies on its own.
-		if (ov.series_name) base.series_name = ov.series_name;
-		if (ov.series_position) base.series_position = ov.series_position;
+		// Compose the series override PER HALF, exactly as the server's
+		// applyMetadataOverride does (internal/api/overrides.go): a partial
+		// edit (only one scalar filled) must not clear the other half — each
+		// empty half takes the current effective first entry's value. The
+		// entry is emitted only when the RESOLVED NAME is non-blank, exactly
+		// as Go's BookSnapshot.SetSeries does (internal/api/snapshot.go):
+		// an empty name clears the list even when a position is set. So a
+		// position-only override on a selection with no catalog series
+		// clears (no nameless entry), while a position-only override on a
+		// named series keeps the name and applies the position.
+		if (ov.series_name || ov.series_position) {
+			const baseSeries = Array.isArray(base.series) ? base.series : [];
+			const baseEntry =
+				baseSeries.length > 0
+					? (baseSeries[0] as { name?: string; position?: string })
+					: { name: '', position: undefined };
+			const name = ov.series_name || (baseEntry.name ?? '');
+			const position = ov.series_position || (baseEntry.position ?? '');
+			if (goTrim(name) !== '') {
+				const entry: { name: string; position?: string } = { name };
+				if (position) entry.position = position;
+				base.series = [entry];
+			} else {
+				base.series = [];
+			}
+		}
 		if (ov.year !== null) base.year = ov.year;
 		if (ov.genres !== null) base.genres = ov.genres;
 		// Cleared fields keep their captured values: the server's
@@ -3073,23 +3121,21 @@
 		if (release?.id) meta.release_id = release.id;
 		const year = Number(yearOf(releaseDate));
 		if (Number.isFinite(year) && year > 0) meta.year = year;
-		// Same series normalization the save captures: the stored books.series
-		// field is ALL named series entries comma-joined as "Name #N", and
-		// capture re-parses that string. A preview on only the first entry
-		// would diverge from the saved snapshot whenever a book has more
-		// than one named series.
-		const seriesName = (book.series ?? [])
+		// The same series list the server capture builds (seriesFromBook in
+		// internal/api/snapshot.go): EVERY named entry, in catalog order,
+		// each {name, position?}. The engine's wire schema 2 carries the
+		// list, not the retired scalar series_name/series_position, and the
+		// {series_name}/{series_position} path tokens read the first entry —
+		// so the preview must send the list the queued job will send.
+		const series = (book.series ?? [])
 			.map((entry) => {
 				const name = seriesRecordName(entry);
-				if (!name) return '';
+				if (!name) return null;
 				const position = seriesPositionValue(entry);
-				return [name, position ? `#${position}` : ''].filter(Boolean).join(' ');
+				return position ? { name, position } : { name };
 			})
-			.filter(Boolean)
-			.join(', ');
-		const [firstSeriesName, firstSeriesPosition] = splitSeries(seriesName);
-		if (firstSeriesName) meta.series_name = firstSeriesName;
-		if (firstSeriesPosition) meta.series_position = firstSeriesPosition;
+			.filter((entry): entry is { name: string; position?: string } => entry !== null);
+		if (series.length) meta.series = series;
 		// Same genre normalization the saved snapshot uses (genreTitles in
 		// internal/api/snapshot.go): the FULL ordered list, each title
 		// trimmed by goTrim (Go's unicode.IsSpace set), blanks dropped.
@@ -3877,7 +3923,14 @@
 			// release is gone must CLEAR the stale publisher with the empty
 			// string, never leave the previous edition's publisher on the row.
 			publisher: release ? (publisherName(release) ?? '') : '',
-			language: release?.language?.name || undefined,
+			// ALWAYS send the language (never undefined) — same rule as
+			// asin/publisher above: omission is UNCHANGED, so a selection
+			// whose release carries no language must CLEAR the stale book-row
+			// language with the empty string, never leave the previous
+			// edition's language standing (finding F4). The Go patch handler
+			// sets the column when the pointer is non-nil, and "" is
+			// non-nil, so it clears.
+			language: release?.language?.name ?? '',
 			runtime_length_minutes: runtimeMs ? Math.round(runtimeMs / 60000) : undefined,
 			cover_image_url: selectedCover(candidate),
 			status: 'matched',
@@ -4006,6 +4059,16 @@
 
 {#snippet provenance(id: string)}
 	<a class="match__provenance" href={`https://audiobookdb.org/books/${id}`} target="_blank" rel="noopener noreferrer" aria-label="AudiobookDB catalog record (opens in a new tab)">AbDB<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6m0-6L10 14M10 4H4v16h16v-6" /></svg></a>
+{/snippet}
+
+{#snippet identifierGroup(c: MatchCandidate)}
+	{@const ids = selectedIdentifiers(c)}
+	<dl class="match__identifiers" aria-label="Identifiers">
+		<div><dt>ASIN</dt><dd>{#if ids.asin}<code>{ids.asin}</code>{:else}<span class="match__identifier-empty">None</span>{/if}</dd></div>
+		<div><dt>ISBN</dt><dd>{#if ids.isbn}<code>{ids.isbn}</code>{:else}<span class="match__identifier-empty">None</span>{/if}</dd></div>
+		<div><dt>AbDB book</dt><dd>{#if ids.bookId}<code>{ids.bookId}</code>{:else}<span class="match__identifier-empty">None</span>{/if}</dd></div>
+		<div><dt>AbDB release</dt><dd>{#if ids.releaseId}<code>{ids.releaseId}</code>{:else}<span class="match__identifier-empty">None</span>{/if}</dd></div>
+	</dl>
 {/snippet}
 
 {#snippet outputPreview(c: MatchCandidate)}
@@ -4682,10 +4745,14 @@
 									{#if book.title && book.title !== selectedTitle(c)}
 										<p class="match__book-title">{book.title}</p>
 									{/if}
-									{#if book.disambiguation}
+									{#if selectedSubtitle(c)}
+										<p class="match__subtitle">{selectedSubtitle(c)}</p>
+									{/if}
+									{#if book.disambiguation && book.disambiguation !== selectedSubtitle(c)}
 										<p class="match__disambig">{book.disambiguation}</p>
 									{/if}
 									<p class="match__author">{@render fieldEvidence(c, 'author', selectedAuthors(c))}</p>
+									{@render identifierGroup(c)}
 									<dl class="match__meta">
 										<div class="match__meta-primary"><dt>Narrator</dt><dd>{@render fieldEvidence(c, 'narrator', selectedNarrators(c) || 'Unavailable')}</dd></div>
 										<div class="match__meta-primary"><dt>Runtime</dt><dd>{@render fieldEvidence(c, 'runtime', runtimeLabel(releaseRuntimeMs(release)) || 'Unavailable')}</dd></div>
@@ -6285,6 +6352,14 @@ aria-expanded={expanded}
 		color: var(--m-muted);
 	}
 
+	.match__subtitle {
+		margin: 0 0 4px;
+		font-size: 14px;
+		font-weight: 500;
+		color: var(--m-ink-2);
+		overflow-wrap: anywhere;
+	}
+
 	.match__disambig {
 		margin: 0 0 6px;
 		font-size: 13.5px;
@@ -6297,6 +6372,40 @@ aria-expanded={expanded}
 		color: var(--m-ink-2);
 		margin: 0 0 14px;
 		overflow-wrap: anywhere;
+	}
+
+	.match__identifiers {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+		gap: 8px 18px;
+		margin: 0 0 14px;
+	}
+
+	.match__identifiers div {
+		min-width: 0;
+	}
+
+	.match__identifiers dt {
+		font-size: 11px;
+		color: var(--m-muted);
+		margin-bottom: 2px;
+	}
+
+	.match__identifiers dd {
+		margin: 0;
+		font-size: 12.5px;
+		overflow-wrap: anywhere;
+	}
+
+	.match__identifiers code {
+		font-family: var(--m-mono, ui-monospace, monospace);
+		font-size: 12px;
+		color: var(--m-ink-2);
+	}
+
+	.match__identifier-empty {
+		color: var(--m-muted);
+		font-style: italic;
 	}
 
 	.match__meta {

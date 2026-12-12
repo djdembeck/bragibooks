@@ -101,8 +101,7 @@ describe('buildSuppliedMetadata', () => {
 			title: 'The Great Gatsby',
 			authors: ['F. Scott Fitzgerald'],
 			narrators: ['N. Narrator'],
-			series_name: 'A Series',
-			series_position: '2',
+			series: [{ name: 'A Series', position: '2' }],
 			year: 1925,
 			book_id: SAMPLE_BOOK_ID,
 			metadata_id: SAMPLE_METADATA_ID,
@@ -110,6 +109,11 @@ describe('buildSuppliedMetadata', () => {
 			release_id: 'rel123abc456',
 			genres: ['Fiction']
 		});
+	});
+
+	it('omits the series list when no series_name token is advertised', () => {
+		const meta = buildSuppliedMetadata(tokens); // no series_name token
+		expect(meta.series).toBeUndefined();
 	});
 
 	it('samples metadata_id with the Bragi-shaped AudiobookDB id, not the engine example', () => {

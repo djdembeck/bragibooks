@@ -143,6 +143,25 @@
 		reloadToken++;
 	}
 
+	/** The scalar series pair a draft source carries. The snapshot/effective
+	 *  state stores the series as a LIST (the engine's wire shape); the
+	 *  override row stores it as scalars. The first non-blank list entry is
+	 *  the canonical one the engine writes, so it is the scalar the editor
+	 *  surfaces. Returns '' / '' when the source carries no series. */
+	function seriesPairOf(
+		source: BookMetadataResponse['effective'] | BookMetadataResponse['overrides'] | null | undefined
+	): { name: string; position: string } {
+		if (!source) return { name: '', position: '' };
+		if ('series' in source && Array.isArray(source.series)) {
+			const entry = source.series.find((s) => s.name.trim() !== '');
+			return entry ? { name: entry.name, position: entry.position } : { name: '', position: '' };
+		}
+		if ('series_name' in source) {
+			return { name: source.series_name ?? '', position: source.series_position ?? '' };
+		}
+		return { name: '', position: '' };
+	}
+
 	function draftFrom(resp: BookMetadataResponse): BookMetadataDraft {
 		const ov = resp.overrides;
 		// Scalars, lists and year prefill from the server-computed
@@ -159,13 +178,14 @@
 		// Cleared / cover / chapters keep the OVERRIDE's tri-state: the
 		// effective state cannot express "no override" for them.
 		const source = resp.effective ?? resp.snapshot ?? ov;
+		const series = seriesPairOf(source);
 		return {
 			title: source?.title ?? '',
 			subtitle: source?.subtitle ?? '',
 			authors: [...(source?.authors ?? [])],
 			narrators: [...(source?.narrators ?? [])],
-			series_name: source?.series_name ?? '',
-			series_position: source?.series_position ?? '',
+			series_name: series.name,
+			series_position: series.position,
 			description: source?.description ?? '',
 			genres: [...(source?.genres ?? [])],
 			year: source?.year ?? null,
@@ -347,10 +367,20 @@
 		};
 		const subtitle = d.subtitle || (snapshot?.subtitle ?? '');
 		if (subtitle) metaPayload.subtitle = subtitle;
-		const seriesName = d.series_name || (snapshot?.series_name ?? '');
-		if (seriesName) metaPayload.series_name = seriesName;
-		const seriesPosition = d.series_position || (snapshot?.series_position ?? '');
-		if (seriesPosition) metaPayload.series_position = seriesPosition;
+		// The series list the queued job will send: the draft's edited
+		// entry wins, else the snapshot's captured first entry. The engine's
+		// wire schema 2 carries the list, not the retired scalar
+		// series_name/series_position, and the {series_name}/{series_position}
+		// tokens read the first entry — so the preview must send the list
+		// the run sends.
+		const snapSeries = seriesPairOf(snapshot);
+		const seriesName = d.series_name || snapSeries.name;
+		const seriesPosition = d.series_position || snapSeries.position;
+		if (seriesName || seriesPosition) {
+			const entry: { name: string; position?: string } = { name: seriesName };
+			if (seriesPosition) entry.position = seriesPosition;
+			metaPayload.series = [entry];
+		}
 		const description = d.description || (snapshot?.description ?? '');
 		if (description) metaPayload.description = description;
 		const genres = d.genres ?? (snapshot?.genres ?? []);
@@ -1136,8 +1166,10 @@
 		subtitle: '',
 		authors: [],
 		narrators: [],
-		series_name: '',
-		series_position: '',
+		series: [],
+		language: '',
+		isbn: '',
+		release_date: '',
 		description: '',
 		genres: [],
 		year: null,
