@@ -69,6 +69,13 @@ type Services struct {
 	// wiring leaves it nil.
 	IntakeLookupPause func()
 
+	// IntakeRegisterPause is a test hook run INSIDE the intake critical
+	// section after a fresh row is inserted and BEFORE its probe
+	// generation is registered: a blocking hook pins the insert→register
+	// window so a competing source-path PUT can be observed against it.
+	// Production wiring leaves it nil.
+	IntakeRegisterPause func()
+
 	// CoverStarted (test-only, production nil) fires at the TOP of
 	// attachSourceCover, before the cover extraction: a blocking hook
 	// pins the cover pass, so a rewrite landing while it is held is
@@ -107,8 +114,28 @@ type Services struct {
 	// that reuses a book whose source pass is still running waits on the
 	// registry's channel OUTSIDE the intake lock, so the 201 does not
 	// return before the book's source metadata (ASIN, authors) is
-	// readable — Match reads it once.
-	probeWaiters map[int64]chan struct{}
+	// readable — Match reads it once. Each entry carries the generation
+	// of the registration that installed it, so a probe only ever closes
+	// ITS OWN waiter and only publishes source metadata while its
+	// registration is still the current one.
+	probeWaiters map[int64]probeWaiterEntry
+	// probeWaiterSeq issues registration generations. Monotonic for the
+	// service's lifetime so a generation is never reused after its entry
+	// is removed. Guarded by probeMu.
+	probeWaiterSeq uint64
+	// probeBookMu serializes, PER BOOK, probe registration against source
+	// metadata publication. probeMu only guards the in-memory registry:
+	// the publish path resolves symlinks and writes SQLite, so holding the
+	// service-wide registry lock across that work would let one slow
+	// source mount stall every other book's probes. Entries are never
+	// removed (the same idiom as ProcessingService.bookCoversMu).
+	probeBookMu sync.Map // bookID (int64) -> *sync.Mutex
+	// probeAbandonedGen records the newest generation that ENDED without
+	// running its probe (UpdateBook's failure paths). A waiter that
+	// followed that generation must not treat the closed channel as a
+	// completed probe: no snapshot exists for it. Cleared by the next
+	// registration and by a normal completion. Guarded by probeMu.
+	probeAbandonedGen map[int64]uint64
 
 	// probeSem bounds concurrent source probes service-wide: the probes
 	// run outside the intake lock, so without the shared channel every
