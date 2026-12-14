@@ -891,6 +891,18 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	newAdbClient.ShareStatusFrom(previousAdbClient)
 	h.svc.AudiobookDB.Store(newAdbClient)
 
+	// A real catalog-source change (a new key or a new base URL — the
+	// identity token changes whenever either does) clears the catalog
+	// response cache: cached rows fetched from the previous source would
+	// show stale data. ShareStatusFrom preserves the identity when the key
+	// AND base URL are unchanged, so saving an unrelated setting (input
+	// dir, CPUs, metadata policy) keeps the cache. Do NOT reassign the
+	// cache field (data race + stale window): call the existing cache's
+	// own locked clear() through the lazy accessor.
+	if previousAdbClient == nil || previousAdbClient.KeyIdentity() != newAdbClient.KeyIdentity() {
+		h.catalogCache().clear()
+	}
+
 	// Scan trigger: turning the index on, or re-pointing the input root
 	// while it is on, schedules a (re)scan so the index tracks the new
 	// root. When DIRECTORIES_INDEXING_ENABLED forces the flag on at boot,

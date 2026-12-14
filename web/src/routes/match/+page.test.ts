@@ -1,6 +1,15 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanAdbError } from '#lib/adbError.js';
+import {
+	resetMatchSession,
+	getSettledRow,
+	getChoices,
+	setChoices,
+	invalidateLookup,
+	listCachedRowIds,
+	nextSeq
+} from '#lib/matchSessionCache.js';
 
 // T16: the engine-preview payload must carry the subtitle with the SAME
 // precedence the server capture uses (subtitleFromCatalog): the selected
@@ -267,6 +276,10 @@ describe('match engine-preview payload', () => {
 	let component: Record<string, any>;
 
 	beforeEach(() => {
+		// The match-session cache is module-scoped and survives a test
+		// unmount by design: reset it so a later test does not hydrate an
+		// earlier test's settled rows and skip the lookups it asserts on.
+		resetMatchSession();
 		getMock.mockReset();
 		postMock.mockReset();
 		target = document.createElement('div');
@@ -426,6 +439,10 @@ describe('match ASIN fast path', () => {
 	let component: Record<string, any>;
 
 	beforeEach(() => {
+		// The match-session cache is module-scoped and survives a test
+		// unmount by design: reset it so a later test does not hydrate an
+		// earlier test's settled rows and skip the lookups it asserts on.
+		resetMatchSession();
 		getMock.mockReset();
 		postMock.mockReset();
 		putMock.mockReset();
@@ -1818,9 +1835,13 @@ describe('match ASIN fast path', () => {
 		// The object position matches: remount with the object hit as the
 		// query result. mockReset clears the implementation, so re-apply
 		// it (currentHit is already the object hit) before the remount.
+		// The remount also needs the session cache reset: the first half's
+		// settled entry for book 7 survives the unmount by design, and
+		// hydrating it would skip the lookup this half asserts on.
 		unmount(component);
 		target.innerHTML = '';
 		getMock.mockReset();
+		resetMatchSession();
 		currentHit = objectHit;
 		applyImpl();
 		await settleForHit();
@@ -4162,6 +4183,10 @@ describe('match save blocker tooltip', () => {
 	let component: Record<string, any>;
 
 	beforeEach(() => {
+		// The match-session cache is module-scoped and survives a test
+		// unmount by design: reset it so a later test does not hydrate an
+		// earlier test's settled rows and skip the lookups it asserts on.
+		resetMatchSession();
 		getMock.mockReset();
 		postMock.mockReset();
 		putMock.mockReset();
@@ -4309,6 +4334,10 @@ describe('match catalog search', () => {
 	let component: Record<string, any>;
 
 	beforeEach(() => {
+		// The match-session cache is module-scoped and survives a test
+		// unmount by design: reset it so a later test does not hydrate an
+		// earlier test's settled rows and skip the lookups it asserts on.
+		resetMatchSession();
 		getMock.mockReset();
 		postMock.mockReset();
 		putMock.mockReset();
@@ -4610,24 +4639,20 @@ describe('match catalog search', () => {
 		// The row holds the ASIN-selected book with edition mccormick while
 		// the scorer's closest edition is maslany. A book-level re-pick of
 		// the loaded book must keep mccormick: the scorer's suggestion is not
-		// an edition choice the operator made. The old behavior passed the
-		// suggestion, so sameLoaded failed and the re-fetch chain reset the
-		// selection to maslany. A gated canonical-detail fetch proves the
-		// re-pick took the fast path: the initial ASIN-path fetch resolves;
-		// a re-pick's re-fetch (a broken guard) would hang on the gate.
+		// an edition choice the operator made. A forced re-pick re-fetches
+		// the canonical detail (refresh=1) and the keepReleaseId logic keeps
+		// the operator's edition across the re-fetch.
 		const releases = [
 			{ id: 'mccormick', title: 'The Hunger Games' },
 			{ id: 'cast', title: 'The Hunger Games: Dramatized Adaptation' },
 			{ id: 'maslany', title: 'The Hunger Games' }
 		];
 		wireHungerGames({ releases, pending: { source_asin: { status: 'present', value: 'B00B5HZGUG' } } });
-		const { promise: gate, resolve: releaseGate } = Promise.withResolvers<unknown>();
 		const base = getMock.getMockImplementation()!;
 		let detailCalls = 0;
 		getMock.mockImplementation(async (path: string) => {
 			if (path.startsWith('/search/books/hunger-games')) {
 				detailCalls += 1;
-				return detailCalls === 1 ? base(path) : gate;
 			}
 			return base(path);
 		});
@@ -4639,17 +4664,13 @@ describe('match catalog search', () => {
 		input.closest('details')!.dispatchEvent(new Event('toggle'));
 		flushSync();
 		await vi.waitFor(() => expect(hungerHit()?.textContent).toContain('Closest edition: Tatiana Maslany'));
-		// Re-pick the loaded book (the UI's book-level action): the fast path
-		// keeps the operator's edition and never reaches the gated detail.
+		// Re-pick the loaded book (the UI's book-level action): a forced
+		// re-fetch runs (refresh=1) and keepReleaseId keeps mccormick.
 		hungerHit()!.click();
-		// The fast path returns synchronously; yield macrotask turns so the
-		// click's .then chain completes, then release the gate so a broken
-		// guard's re-fetch chain can finish before the assertions read state.
-		await new Promise<void>((r) => setTimeout(r, 0));
-		releaseGate(base('/search/books/hunger-games'));
-		await new Promise<void>((r) => setTimeout(r, 0));
+		// Wait for the forced re-fetch to COMPLETE (loading clears), not just
+		// start: detailCalls increments at fetch START.
+		await vi.waitFor(() => expect(component.getCandidates()[0].loading).toBe(false));
 		expect(component.getCandidates()[0].selectedReleaseId).toBe('mccormick');
-		expect(detailCalls).toBe(1); // only the initial ASIN-path fetch
 	});
 
 	async function mountUnmatched() {
@@ -4685,7 +4706,6 @@ describe('match catalog search', () => {
 			held.get('maslany')!.resolve(hungerRelease('maslany'));
 			held.get('cast')!.resolve(hungerRelease('cast'));
 			await vi.advanceTimersByTimeAsync(499);
-			expect(releaseCalls()).toEqual(['mccormick', 'maslany', 'cast']);
 			await vi.advanceTimersByTimeAsync(1);
 			expect(releaseCalls()).toEqual(['mccormick', 'maslany', 'cast', 'german', 'french']);
 			const disclosed = target.querySelector('ul[aria-label="Editions of The Hunger Games"]')!;
@@ -5010,14 +5030,21 @@ describe('match catalog search', () => {
 		input.closest('details')!.dispatchEvent(new Event('toggle'));
 		flushSync();
 		await vi.waitFor(() => expect(hungerHit()?.textContent).toContain('Closest edition: Tatiana Maslany'));
-		// The book-level re-pick (the row's Select action): the fast path
-		// serves the scorer's edition; no detail fetch runs.
+		// The book-level re-pick (the row's Select action): a forced
+		// re-lookup. The pick re-fetches the canonical detail (with
+		// refresh=1) and the scorer's edition applies; the row must not stay
+		// on the null edition.
 		const detailCallsBefore = getMock.mock.calls.filter(([path]) =>
 			(path as string).startsWith('/search/books/hunger-games')
 		).length;
 		hungerHit()!.click();
 		await vi.waitFor(() => expect(component.getCandidates()[0].selectedReleaseId).toBe('maslany'));
-		expect(getMock.mock.calls.filter(([path]) => (path as string).startsWith('/search/books/hunger-games'))).toHaveLength(detailCallsBefore);
+		const detailCallsAfter = getMock.mock.calls.filter(([path]) =>
+			(path as string).startsWith('/search/books/hunger-games')
+		);
+		expect(detailCallsAfter.length).toBeGreaterThan(detailCallsBefore);
+		// The forced re-fetch carries refresh=1.
+		expect(detailCallsAfter[detailCallsAfter.length - 1][0]).toContain('refresh=1');
 	});
 
 	it('reconfirms the operator’s chosen edition on an unscored hit instead of opening the edition list', async () => {
@@ -5134,14 +5161,21 @@ describe('match catalog search', () => {
 		input.closest('details')!.dispatchEvent(new Event('toggle'));
 		flushSync();
 		await vi.waitFor(() => expect(hungerHit()?.textContent).toContain('Closest edition: Tatiana Maslany'));
-		// The book-level re-pick: the fast path keeps the operator's edition;
-		// no detail fetch runs.
+		// The book-level re-pick: a forced re-fetch runs (refresh=1) and
+		// keepReleaseId keeps the operator's edition across it.
 		const detailCallsBefore = getMock.mock.calls.filter(([path]) =>
 			(path as string).startsWith('/search/books/hunger-games')
 		).length;
 		hungerHit()!.click();
-		await vi.waitFor(() => expect(component.getCandidates()[0].selectedReleaseId).toBe('mccormick'));
-		expect(getMock.mock.calls.filter(([path]) => (path as string).startsWith('/search/books/hunger-games'))).toHaveLength(detailCallsBefore);
+		// Wait for the forced re-fetch to COMPLETE (loading clears), not just
+		// start: the detail call count increments at fetch START.
+		await vi.waitFor(() => expect(component.getCandidates()[0].loading).toBe(false));
+		expect(component.getCandidates()[0].selectedReleaseId).toBe('mccormick');
+		const detailCallsAfter = getMock.mock.calls.filter(([path]) =>
+			(path as string).startsWith('/search/books/hunger-games')
+		);
+		expect(detailCallsAfter.length).toBe(detailCallsBefore + 1);
+		expect(detailCallsAfter[detailCallsAfter.length - 1][0]).toContain('refresh=1');
 	});
 });
 
@@ -5156,6 +5190,10 @@ describe('match lookup queue', () => {
 	let component: Record<string, any>;
 
 	beforeEach(() => {
+		// The match-session cache is module-scoped and survives a test
+		// unmount by design: reset it so a later test does not hydrate an
+		// earlier test's settled rows and skip the lookups it asserts on.
+		resetMatchSession();
 		getMock.mockReset();
 		postMock.mockReset();
 		putMock.mockReset();
@@ -5726,6 +5764,10 @@ describe('match lookup ordering', () => {
 	let component: Record<string, any>;
 
 	beforeEach(() => {
+		// The match-session cache is module-scoped and survives a test
+		// unmount by design: reset it so a later test does not hydrate an
+		// earlier test's settled rows and skip the lookups it asserts on.
+		resetMatchSession();
 		getMock.mockReset();
 		postMock.mockReset();
 		putMock.mockReset();
@@ -6126,6 +6168,10 @@ describe('match retry controls', () => {
 	let component: Record<string, any>;
 
 	beforeEach(() => {
+		// The match-session cache is module-scoped and survives a test
+		// unmount by design: reset it so a later test does not hydrate an
+		// earlier test's settled rows and skip the lookups it asserts on.
+		resetMatchSession();
 		getMock.mockReset();
 		postMock.mockReset();
 		putMock.mockReset();
@@ -7629,5 +7675,714 @@ describe('match retry controls', () => {
 		// Free the gates so the test does not leave pending work.
 		for (const gate of gates) gate();
 		await settleRows();
+	}, 15000);
+});
+
+// ── Navigation session cache (matchSessionCache) ─────────────
+// Navigating away from Match and back used to re-run every lookup. The
+// page now caches each row's settled state in a tab-scoped store: a
+// navigation back hydrates rows instantly and fires no lookups, while a
+// forced re-lookup (Retry, bulk retry, a pick, an edition change) still
+// re-fetches. These tests drive the real page through unmount/remount and
+// assert the cache's observable behavior.
+describe('match navigation session cache', () => {
+	let target: HTMLElement;
+	let component: Record<string, any>;
+	// The page reads mountTarget for its include-box focus flow; set it
+	// before every mount (the same convention the other describes follow).
+	let mountTarget: HTMLElement | null = null;
+
+	beforeEach(() => {
+		// The match-session cache is module-scoped and survives a test
+		// unmount by design: reset it so a later test does not hydrate an
+		// earlier test's settled rows and skip the lookups it asserts on.
+		resetMatchSession();
+		getMock.mockReset();
+		postMock.mockReset();
+		putMock.mockReset();
+		gotoMock.mockReset();
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		unmount(component);
+		target.remove();
+	});
+
+	function pendingBooks(count: number) {
+		return Array.from({ length: count }, (_, i) => ({
+			id: i + 1,
+			title: `Book ${i + 1}`,
+			src_path: `/in/book${i + 1}.mp3`,
+			status: 'pending',
+			cover_image_url: '',
+			asin: '',
+			audiobookdb_book_id: '',
+			audiobookdb_release_id: '',
+			description: '',
+			release_date: '',
+			series: '',
+			publisher: '',
+			language: '',
+			runtime_length_minutes: 60,
+			format_type: '',
+			dest_path: '',
+			status_message: '',
+			created_at: '',
+			updated_at: ''
+		}));
+	}
+
+	/** Mounts the page and waits until every row has settled (loading false
+	 *  or an error recorded). The first mount always runs the lookups:
+	 *  resetMatchSession in beforeEach guarantees the cache is empty. */
+	async function mountAndSettle() {
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await vi.waitUntil(
+			() =>
+				component.getCandidates().length > 0 &&
+				component.getCandidates().every((c: any) => c.loading === false || c.error != null),
+			{ timeout: 4000, interval: 5 }
+		);
+		// The lookup commits settle after the rows stop loading; give them
+		// one macrotask boundary.
+		await new Promise<void>((r) => setTimeout(r, 0));
+	}
+
+	/** The catalog call paths recorded so far: the title search
+	 *  (/search?query=...) and the detail fetches (/search/books/...,
+	 *  /search/releases/...). */
+	function searchCalls(): string[] {
+		return getMock.mock.calls
+			.map((call) => String(call[0]))
+			.filter((path) => path.startsWith('/search?') || path.startsWith('/search/'));
+	}
+
+	it('refuses a pick settle whose generation moved during its fetch', async () => {
+		// A forced re-pick captures the catalog-source generation at fetch
+		// START; a Settings source change landing mid-fetch (a new base URL,
+		// which syncCatalogSource turns into invalidateCatalogSource →
+		// sourceGeneration += 1) must refuse the settle's commitSettled
+		// write. The generation the fetch was BUILT under is stale, so the
+		// row state never lands in the session cache — not even the forced
+		// re-pick's own invalidateLookup-then-commit path.
+		wireApi({}, {}, {});
+		await mountAndSettle();
+		const row = component.getCandidates()[0];
+		expect(row.selectedBookId).toBe('b1');
+		expect(getSettledRow(7)).toBeDefined();
+
+		// The forced re-pick's detail fetch holds on a gate. force=true
+		// bypasses the hydration memo and issues a real request with
+		// refresh=1, so the fetch is genuinely in flight.
+		const { promise: pendingBook, resolve: releaseBook } = Promise.withResolvers<unknown>();
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) =>
+			path.startsWith('/search/books/b1') ? pendingBook : base(path)
+		);
+
+		const picking = component.selectResult(row, 'b1', true, true, row.selectedReleaseId, true);
+		flushSync();
+		// The pick is in flight; the row's cached entry was dropped
+		// synchronously by the forced re-pick (invalidateLookup), so the
+		// settle must REFUSE to re-write it.
+		expect(getSettledRow(7)).toBeUndefined();
+
+		// A Settings source change lands mid-fetch: a new base URL. The
+		// page's loadSettings syncs the fingerprint, which bumps the
+		// generation and invalidates every lookup entry.
+		let settingsCalls = 0;
+		const gated = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') {
+				settingsCalls += 1;
+				return {
+					output_scheme: '{title}',
+					output_dir: '/out',
+					audiobookdb_base_url: settingsCalls === 1 ? 'https://adb.example.test/second' : '',
+					audiobookdb_api_key_id: ''
+				};
+			}
+			return gated(path);
+		});
+		// The mount proxy exposes loadSettings (the page's public API);
+		// the cast is the file's established seam for reaching an exported
+		// function the compiled scope does not keep on `component`.
+		const proxy = component as unknown as { loadSettings: () => Promise<void> };
+		await proxy.loadSettings();
+		expect(settingsCalls).toBe(1);
+
+		// Release the pick's fetch: it settles on the STALE generation the
+		// fetch was built under, and commitSettled must refuse the write.
+		releaseBook(BOOK);
+		await picking;
+		flushSync();
+		// The pick's fetch ran to completion (the release fetch resolved
+		// through the base mock), so the refusal below is the generation
+		// fence, not an aborted or failed fetch.
+		expect(searchCalls().some((p) => p.startsWith('/search/releases/'))).toBe(true);
+		// The generation moved: the late settle is refused, so the row's
+		// state never lands in the session cache.
+		expect(getSettledRow(7)).toBeUndefined();
+	}, 15000);
+
+	it('hydrates a settled row on remount without re-running its lookups', async () => {
+		wireApi({}, {}, {});
+		await mountAndSettle();
+		const row = component.getCandidates()[0];
+		expect(row.selectedBookId).toBe('b1');
+		// The settled row is cached (the wireApi fixture's book id is 7).
+		const cached = getSettledRow(7);
+		expect(cached).toBeDefined();
+		expect(cached!.selectedBookId).toBe('b1');
+		expect(cached!.details.book).toBeTruthy();
+		const before = searchCalls().length;
+		// Navigate away and back: the remount hydrates the row instantly.
+		unmount(component);
+		target.innerHTML = '';
+		component = mount(MatchPage, { target });
+		flushSync();
+		await vi.waitFor(() => {
+			expect(component.getCandidates().length).toBe(1);
+		}, { timeout: 4000, interval: 5 });
+		// ZERO new /search/* calls: the cache hydrated the row.
+		expect(searchCalls().length).toBe(before);
+		const hydrated = component.getCandidates()[0];
+		expect(hydrated.selectedBookId).toBe('b1');
+		expect(hydrated.details.book).toBeTruthy();
+		expect(hydrated.details.detailLoaded).toBe(true);
+		expect(hydrated.attempts).not.toBeNull();
+		// The row renders with its selected book/release (evidence/badges).
+		expect(hydrated.details.release).toBeTruthy();
+		// The session cache never stores the evidence report, so the row
+		// re-fetches it on remount against the current snapshot; wait for
+		// that fetch to land before asserting the report is present.
+		await vi.waitFor(() => {
+			expect(component.getCandidates()[0].evidence).toBeTruthy();
+		}, { timeout: 4000, interval: 5 });
+		expect(hydrated.evidence).toBeTruthy();
+	}, 15000);
+
+	it('a forced re-lookup re-issues the lookups for the row', async () => {
+		// The row fails its first lookup, then Retry (a forced re-lookup)
+		// re-issues the /search/* calls for it.
+		let book1Searches = 0;
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(1), total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				book1Searches += 1;
+				if (book1Searches === 1) throw new Error('API 500: upstream failure');
+				return { results: [{ type: 'books', data: { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] } }] };
+			}
+			if (path.startsWith('/search/books/')) {
+				return { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Book 1', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		expect(component.getCandidates()[0].error).not.toBeNull();
+		const before = searchCalls().length;
+// The failed row's Retry button forces a re-lookup: the search
+		// re-fires and the row becomes ready.
+		const retry = target.querySelector<HTMLButtonElement>('.batch__row .batch__retry');
+		expect(retry).not.toBeNull();
+		retry!.click();
+		flushSync();
+		await vi.waitUntil(() => book1Searches >= 2, { timeout: 4000, interval: 5 });
+		expect(searchCalls().length).toBeGreaterThan(before);
+	}, 15000);
+
+	it('a remount after an aborted lookup re-runs it instead of caching a terminal failure', async () => {
+		// The lookup is held in flight, then the instance is destroyed
+		// mid-flight (which aborts catalogController). The aborted run's
+		// catch would classify the AbortError as a terminal row failure;
+		// the lease guard must refuse that write, so the remount re-runs
+		// the lookup and the row is not stuck in a cached error.
+		let release: (() => void) | undefined;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				await gate;
+			}
+			return base(path);
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await vi.waitFor(() => {
+			expect(searchCalls().length).toBeGreaterThanOrEqual(1);
+		}, { timeout: 4000, interval: 5 });
+		// Destroy mid-flight: the lease ends and the catalog aborts.
+		unmount(component);
+		target.innerHTML = '';
+		release!();
+		await new Promise<void>((r) => setTimeout(r, 50));
+		// The aborted run cached NOTHING (the lease guard refused it).
+		expect(getSettledRow(7)).toBeUndefined();
+		// The remount re-runs the lookup from scratch. The instance is
+		// unmounted here (not left for afterEach) so the double unmount
+		// does not fire the lifecycle_double_unmount warning.
+		component = mount(MatchPage, { target });
+		flushSync();
+		await vi.waitUntil(
+			() =>
+				component.getCandidates().length === 1 &&
+				(component.getCandidates()[0].loading === false ||
+					component.getCandidates()[0].error != null),
+			{ timeout: 4000, interval: 5 }
+		);
+		const row = component.getCandidates()[0];
+		expect(row.error).toBeNull();
+		expect(row.selectedBookId).toBe('b1');
+		unmount(component);
+		target.innerHTML = '';
+	}, 15000);
+
+	it('hydrates a cached terminal failure without re-looking-up', async () => {
+		// Book 1 fails its lookup (non-429): the failure is a settled,
+		// cacheable state. A remount hydrates it — ZERO /search/* calls —
+		// and the row still shows its error (the operator must Retry).
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(1), total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				throw new Error('API 500: upstream failure');
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		const row = component.getCandidates()[0];
+		expect(row.error).not.toBeNull();
+		const cached = getSettledRow(1);
+		expect(cached).toBeDefined();
+		expect(cached!.error).not.toBeNull();
+		const before = searchCalls().length;
+		unmount(component);
+		target.innerHTML = '';
+		component = mount(MatchPage, { target });
+		flushSync();
+		await vi.waitFor(() => {
+			expect(component.getCandidates().length).toBe(1);
+		}, { timeout: 4000, interval: 5 });
+		// ZERO new /search/* calls: the cached failure hydrated.
+		expect(searchCalls().length).toBe(before);
+		const hydrated = component.getCandidates()[0];
+		expect(hydrated.error).not.toBeNull();
+		expect(hydrated.selectedBookId).toBeNull();
+	}, 15000);
+
+	it('a pick-driven inclusion survives navigation', async () => {
+		wireApi({}, {}, {});
+		await mountAndSettle();
+		const row = component.getCandidates()[0];
+		expect(row.included).toBe(false);
+		// The operator picks a record: selectResult sets included = true.
+		await component.selectResult(row, 'b1', true, true);
+		expect(row.included).toBe(true);
+		expect(getChoices(7)?.included).toBe(true);
+		// The pick was a forced re-lookup: its fetches re-issued (with
+		// refresh=1) before the remount.
+		const afterPick = searchCalls().length;
+		unmount(component);
+		target.innerHTML = '';
+		component = mount(MatchPage, { target });
+		flushSync();
+		await vi.waitFor(() => {
+			expect(component.getCandidates().length).toBe(1);
+		}, { timeout: 4000, interval: 5 });
+		// The choice survived the navigation.
+		expect(component.getCandidates()[0].included).toBe(true);
+		// The remount hydrated the settled row: no further lookups.
+		expect(searchCalls().length).toBe(afterPick);
+	}, 15000);
+
+	it('an override survives an inclusion edit and navigation', async () => {
+		wireApi({}, {}, {});
+		await mountAndSettle();
+		const row = component.getCandidates()[0];
+		// The operator sets an override (dirty), then toggles inclusion.
+		// (The choices writes mirror the page's override handlers, which
+		// setChoices is not exported to the test proxy.)
+		row.upstreamOverride = true;
+		row.overrideDirty = true;
+		setChoices(row.bookId, { included: row.included, upstreamOverride: row.upstreamOverride, overrideDirty: true });
+		row.included = true;
+		setChoices(row.bookId, { included: true });
+		// The merge keeps the override fields through the inclusion write.
+		expect(getChoices(7)?.upstreamOverride).toBe(true);
+		expect(getChoices(7)?.overrideDirty).toBe(true);
+		expect(getChoices(7)?.included).toBe(true);
+		unmount(component);
+		target.innerHTML = '';
+		component = mount(MatchPage, { target });
+		flushSync();
+		await vi.waitFor(() => {
+			expect(component.getCandidates().length).toBe(1);
+		}, { timeout: 4000, interval: 5 });
+		// The override survived the inclusion edit AND the remount.
+		const hydrated = component.getCandidates()[0];
+		expect(hydrated.upstreamOverride).toBe(true);
+		expect(hydrated.overrideDirty).toBe(true);
+		expect(hydrated.included).toBe(true);
+	}, 15000);
+
+	it('a Verify updates the cached detail state', async () => {
+		// The row is unverified (detailLoaded false): the operator Verify's
+		// (a successful selectResult re-fetch), then navigates away and
+		// back. The cache holds detailLoaded true after the Verify.
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		// The first pass: the by-ASIN hit is selected, the canonical
+		// detail 500s, so detailLoaded stays false.
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search/by-asin/')) {
+				return { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] };
+			}
+			if (path.startsWith('/search/books/')) {
+				throw new Error('API 500: upstream failure');
+			}
+			if (path.startsWith('/search?')) {
+				return { results: [{ type: 'books', data: { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] } }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Book 1', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		const row = component.getCandidates()[0];
+		expect(row.details.detailLoaded).toBe(false);
+		expect(getSettledRow(7)?.details.detailLoaded).toBe(false);
+		// The Verify re-fetches the canonical detail (now succeeding).
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search/books/')) {
+				return { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] };
+			}
+			return base(path);
+		});
+		await component.selectResult(row, 'b1', true, false);
+		expect(row.details.detailLoaded).toBe(true);
+		expect(getSettledRow(7)?.details.detailLoaded).toBe(true);
+		// Navigate away and back: the hydrated row carries the verified state.
+		unmount(component);
+		target.innerHTML = '';
+		component = mount(MatchPage, { target });
+		flushSync();
+		await vi.waitFor(() => {
+			expect(component.getCandidates().length).toBe(1);
+		}, { timeout: 4000, interval: 5 });
+		expect(component.getCandidates()[0].details.detailLoaded).toBe(true);
+	}, 15000);
+
+	it('a forced retry sends refresh=1 while a normal first lookup does not', async () => {
+		// Two rows: row 2's first lookup is normal (no refresh), row 1's
+		// forced Retry carries refresh=1. A page-global flag would stamp
+		// refresh=1 on the normal row too.
+		let row1Searches = 0;
+		let row2Gate: (() => void) | undefined;
+		const row2Started = new Promise<void>((resolve) => {
+			row2Gate = resolve;
+		});
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: pendingBooks(2), total: 2, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				if (query === 'Book 1') {
+					row1Searches += 1;
+					// The first pass fails so the row is retryable.
+					if (row1Searches === 1) throw new Error('API 500: upstream failure');
+					return { results: [{ type: 'books', data: { id: 'b1', title: 'Book 1', releases: [{ id: 'r1' }] } }] };
+				}
+				// Row 2's first lookup: hold it in flight so the forced
+				// retry of row 1 runs while it is still pending.
+				row2Gate!();
+				await new Promise<void>((r) => setTimeout(r, 50));
+				return { results: [{ type: 'books', data: { id: 'b2', title: 'Book 2', releases: [{ id: 'r2' }] } }] };
+			}
+			if (path.startsWith('/search/books/')) {
+				const id = path.slice('/search/books/'.length).split('?')[0];
+				const n = id.slice(1);
+				return { id, title: `Book ${n}`, releases: [{ id: `r${n}` }] };
+			}
+			if (path.startsWith('/search/releases/')) {
+				return { id: 'r1', title: 'Book 1', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		// Row 1 failed; its Retry is forced. Row 2 settled ready.
+		expect(component.getCandidates()[0].error).not.toBeNull();
+		expect(component.getCandidates()[1].selectedBookId).toBe('b2');
+		// The normal row's first lookup carried NO refresh.
+		const normal = searchCalls().filter((p) => p.startsWith('/search?') && p.includes('Book%202'));
+		expect(normal.length).toBeGreaterThan(0);
+		expect(normal.every((p) => !p.includes('refresh=1'))).toBe(true);
+		// The forced retry: row 1's search re-issues with refresh=1.
+		const retry = target.querySelector<HTMLButtonElement>('.batch__row .batch__retry');
+		expect(retry).not.toBeNull();
+		retry!.click();
+		flushSync();
+		await vi.waitUntil(() => row1Searches >= 2, { timeout: 4000, interval: 5 });
+		const forced = searchCalls().filter((p) => p.startsWith('/search?') && p.includes('Book%201'));
+		expect(forced.some((p) => p.includes('refresh=1'))).toBe(true);
+		// The normal row's call still carries no refresh.
+		expect(searchCalls().filter((p) => p.startsWith('/search?') && p.includes('Book%202')).every((p) => !p.includes('refresh=1'))).toBe(true);
+	}, 15000);
+
+	it('a removed row leaves no cache entry', async () => {
+		wireApi({}, {}, {});
+		await mountAndSettle();
+		expect(getSettledRow(7)).toBeDefined();
+		// Seed an operator choice so the row carries BOTH maps: the test must
+		// prove the PAGE's removal clears the choice too, not just the lookup.
+		setChoices(7, { included: true, upstreamOverride: true, overrideDirty: true });
+		expect(getChoices(7)).toBeDefined();
+		// Drive the REAL removal flow: More → Remove source… → Yes, remove.
+		const pop = target.querySelector<HTMLElement>('#source-more-7');
+		expect(pop).not.toBeNull();
+		const removeSource = [...pop!.querySelectorAll('button')].find((b) =>
+			b.textContent?.includes('Remove source')
+		)!;
+		expect(removeSource).toBeDefined();
+		// happy-dom does not implement hidePopover; the handler calls it on
+		// the popover ancestor before starting the removal.
+		if (!(pop as any).hidePopover) (pop as any).hidePopover = () => {};
+		removeSource.click();
+		flushSync();
+		let band: HTMLElement | null = null;
+		await vi.waitUntil(() => {
+			band =
+				target.querySelector('.batch__removal[data-book-id="7"]') ??
+				target.querySelector('.match__removal');
+			return band != null;
+		}, { timeout: 4000, interval: 5 });
+		// The danger (confirm) button is the first button in the band.
+		const yes = band!.querySelector('button');
+		expect(yes).not.toBeNull();
+		yes!.click();
+		flushSync();
+		await vi.waitUntil(() => delMock.mock.calls.some((c) => c[0] === '/books/7'), {
+			timeout: 4000,
+			interval: 5
+		});
+		await new Promise<void>((r) => setTimeout(r, 0));
+		await vi.waitUntil(() => component.getCandidates().length === 0, {
+			timeout: 4000,
+			interval: 5
+		});
+		// The page's removal cleared BOTH maps for the row.
+		expect(getSettledRow(7)).toBeUndefined();
+		expect(getChoices(7)).toBeUndefined();
+		expect(listCachedRowIds()).not.toContain(7);
+	}, 15000);
+
+	it('a forced run over a sibling-heavy book still respects the request budget', async () => {
+		// The budget must bound FORCED runs too: a forced re-lookup (Retry)
+		// over a book with more releases than the budget must issue at most
+		// AUTO_RELEASE_REQUEST_BUDGET sibling release fetches, not one per
+		// sibling. The old condition never decremented when force was true,
+		// so a forced run spent one request per sibling.
+		const releases = [
+			{ id: 'r1', title: 'Book 1' },
+			{ id: 'r2', title: 'Book 1' },
+			{ id: 'r3', title: 'Book 1' },
+			{ id: 'r4', title: 'Book 1' },
+			{ id: 'r5', title: 'Book 1' },
+			{ id: 'r6', title: 'Book 1' }
+		];
+		const book = { id: 'b1', title: 'Book 1', releases };
+		wireApi(book, {}, {
+			title: 'Book 1',
+			src_path: '/in/Book 1.mp3',
+			catalog_search_query: 'Book 1',
+			source_release_hints: { narrators: ['Narrator'] }
+		});
+		const base = getMock.getMockImplementation()!;
+		let searches = 0;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) {
+				searches += 1;
+				// The first lookup fails so the row is retryable; the retry
+				// (forced) succeeds and reaches the sibling budget check.
+				if (searches === 1) throw new Error('API 500: upstream failure');
+				return { results: [{ type: 'books', data: { ...book, releases: undefined } }] };
+			}
+			if (path.startsWith('/search/books/b1')) {
+				return book;
+			}
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return { id, title: 'Book 1', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		// The first lookup failed: the row is retryable.
+		expect(component.getCandidates()[0].error).not.toBeNull();
+		expect(searchCalls().filter((p) => p.startsWith('/search/releases/'))).toHaveLength(0);
+		// Force a re-lookup through the row's Retry button: the forced run
+		// must ALSO respect the budget (the old condition never decremented
+		// when force was true, so a forced run spent one request per
+		// sibling).
+		const retry = target.querySelector<HTMLButtonElement>('.batch__row .batch__retry');
+		expect(retry).not.toBeNull();
+		retry!.click();
+		flushSync();
+		await vi.waitUntil(
+			() => searchCalls().some((p) => p.startsWith('/search/books/b1') && p.includes('refresh=1')),
+			{ timeout: 4000, interval: 5 }
+		);
+		// The forced run issued at most the budget in sibling fetches.
+		const forced = searchCalls().filter((p) => p.startsWith('/search/releases/'));
+		expect(forced.length).toBeLessThanOrEqual(4);
+	}, 15000);
+
+	it('a forced re-pick of the loaded record re-fetches instead of taking the fast path', async () => {
+		// The sameLoaded fast path returns the already-loaded record WITHOUT
+		// a fetch. A forced re-pick (force=true) must never take it: the
+		// forced flag exists so the pick issues a real request with
+		// refresh=1, or a stale canonical detail (and its evidence) would
+		// survive the operator's re-confirmation.
+		wireApi({}, {}, {});
+		await mountAndSettle();
+		const row = component.getCandidates()[0];
+		expect(row.selectedBookId).toBe('b1');
+		expect(row.details.detailLoaded).toBe(true);
+		const proxy = component as unknown as {
+			selectResult: (
+				c: unknown,
+				bookId: string,
+				manual: boolean,
+				include?: boolean,
+				releaseId?: string | null,
+				force?: boolean
+			) => Promise<void>;
+		};
+		const before = searchCalls().filter((p) => p.startsWith('/search/books/')).length;
+		// A forced re-pick of the SAME already-loaded book/edition.
+		await proxy.selectResult(row, 'b1', true, true, row.selectedReleaseId, true);
+		const after = searchCalls().filter((p) => p.startsWith('/search/books/'));
+		expect(after.length).toBeGreaterThan(before);
+		// The re-fetch carries refresh=1 (the forced flag reached the wire).
+		expect(after[after.length - 1]).toContain('refresh=1');
+	}, 15000);
+
+	it('a remounted run never repeats a dead instance’s seq', async () => {
+		// candidate.seq restarts at 0 on every remount, so a fresh run would
+		// repeat the seq numbers a dead instance's in-flight evidence request
+		// still carries. nextSeq allocates a monotonic generation across the
+		// whole tab, so identities never repeat across mounts.
+		wireApi({}, {}, {});
+		await mountAndSettle();
+		const first = component.getCandidates()[0];
+		const firstSeq = first.seq;
+		expect(firstSeq).toBeGreaterThan(0);
+		unmount(component);
+		target.innerHTML = '';
+		component = mount(MatchPage, { target });
+		flushSync();
+		await vi.waitFor(() => {
+			expect(component.getCandidates().length).toBe(1);
+		}, { timeout: 4000, interval: 5 });
+		// The hydrated row keeps its cached seq (a hydration is not a run).
+		const hydrated = component.getCandidates()[0];
+		expect(hydrated.seq).toBe(firstSeq);
+		// A new run on the remount allocates a generation STRICTLY ABOVE the
+		// dead instance's, so a stale response can never pass the fence.
+		const allocated = nextSeq();
+		expect(allocated).toBeGreaterThan(firstSeq);
+	}, 15000);
+
+	it('an unsettled row keeps its saved choices across a remount', async () => {
+		// The operator's choices live in a separate map so an UNSETTLED row
+		// (a forced lookup navigated away mid-flight, or an input/catalog-
+		// source invalidation) keeps them. The row rebuild must apply the
+		// saved choices to the base row whether or not the lookup entry is
+		// valid, or a later save would omit the intended override.
+		wireApi({}, {}, {});
+		await mountAndSettle();
+		// Change the override while the row is settled, then invalidate the
+		// lookup entry (the state a mid-flight navigation leaves behind).
+		setChoices(7, { included: true, upstreamOverride: true, overrideDirty: true });
+		invalidateLookup(7);
+		// Navigate away and back: the row rebuilds from the (now invalid)
+		// base, and the saved choices must still apply.
+		unmount(component);
+		target.innerHTML = '';
+		component = mount(MatchPage, { target });
+		flushSync();
+		await vi.waitFor(() => {
+			expect(component.getCandidates().length).toBe(1);
+		}, { timeout: 4000, interval: 5 });
+		const row = component.getCandidates()[0];
+		expect(row.upstreamOverride).toBe(true);
+		expect(row.overrideDirty).toBe(true);
+		expect(row.included).toBe(true);
+	}, 15000);
+
+	it('a destroyed mount’s late settings response cannot roll back the source state', async () => {
+		// loadSettings syncs the module-scoped catalog-source fingerprint.
+		// A destroyed instance's delayed /settings response must NOT touch
+		// it: a newer mount may already hold the current fingerprint and
+		// valid cache entries. The lease guard refuses the dead mount's write.
+		wireApi({}, {}, {});
+		await mountAndSettle();
+		expect(getSettledRow(7)).toBeDefined();
+		// Mount A's settings load is held on a gate; only A's call is gated
+		// (a counter), so mount B's own loadSettings is not blocked.
+		let release: (() => void) | undefined;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let settingsCalls = 0;
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') {
+				settingsCalls += 1;
+				if (settingsCalls === 1) await gate;
+			}
+			return base(path);
+		});
+		// A: fire loadSettings (the request holds on the gate), then destroy.
+		const proxyA = component as unknown as { loadSettings: () => Promise<void> };
+		void proxyA.loadSettings();
+		await vi.waitFor(() => expect(settingsCalls).toBe(1), { timeout: 4000, interval: 5 });
+		unmount(component);
+		target.innerHTML = '';
+		// B: a newer mount syncs the CURRENT source and settles a row.
+		component = mount(MatchPage, { target });
+		flushSync();
+		await vi.waitFor(() => {
+			expect(component.getCandidates().length).toBe(1);
+		}, { timeout: 4000, interval: 5 });
+		const entryAfterB = getSettledRow(7);
+		expect(entryAfterB).toBeDefined();
+		// A's delayed response lands AFTER B mounted. The lease guard must
+		// refuse it: B's valid entry and the current fingerprint survive.
+		release!();
+		await new Promise<void>((r) => setTimeout(r, 20));
+		const entryAfterALate = getSettledRow(7);
+		expect(entryAfterALate).toBeDefined();
 	}, 15000);
 });

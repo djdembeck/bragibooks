@@ -48,6 +48,25 @@ func (h *Handler) SearchAudiobookdb(w http.ResponseWriter, r *http.Request) {
 	skip := parseIntQueryParam(r, "skip", 0)
 	take := parseIntQueryParam(r, "take", 20)
 
+	// The catalog response cache: a request carrying refresh skips the
+	// cache lookup and re-fetches upstream; a successful 200 then upserts
+	// the fresh body under the canonical key.
+	cache := h.catalogCache()
+	identity := h.getAudiobookDBNilSafe().KeyIdentity()
+	key := canonicalCatalogKey(identity, r.URL)
+	// The refresh flag decides the store path; an ordinary request
+	// captures the key's generation so a concurrent refresh supersedes its late store.
+	refresh := r.URL.Query().Has("refresh")
+	gen := cache.generation(key)
+	if !r.URL.Query().Has("refresh") {
+		if body, contentType, ok := cache.lookup(key); ok {
+			w.Header().Set("Content-Type", contentType)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+			return
+		}
+	}
+
 	resp, err := h.getAudiobookDB().Search(r.Context(), query, types, skip, take)
 	if err != nil {
 		if writeUpstreamRateLimit(w, "audiobookdb search", err) {
@@ -57,7 +76,7 @@ func (h *Handler) SearchAudiobookdb(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, resp)
+	writeJSONCached(w, http.StatusOK, resp, cache, key, true, refresh, gen)
 }
 
 // GetBookFromDB handles GET /api/search/books/:id.
@@ -74,6 +93,22 @@ func (h *Handler) GetBookFromDB(w http.ResponseWriter, r *http.Request) {
 		include = "external,genres,people,releases,series,tags,images"
 	}
 
+	cache := h.catalogCache()
+	identity := h.getAudiobookDBNilSafe().KeyIdentity()
+	key := canonicalCatalogKey(identity, r.URL)
+	// The refresh flag decides the store path; an ordinary request
+	// captures the key's generation so a concurrent refresh supersedes its late store.
+	refresh := r.URL.Query().Has("refresh")
+	gen := cache.generation(key)
+	if !r.URL.Query().Has("refresh") {
+		if body, contentType, ok := cache.lookup(key); ok {
+			w.Header().Set("Content-Type", contentType)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+			return
+		}
+	}
+
 	book, err := h.getAudiobookDB().GetBook(r.Context(), id, include)
 	if err != nil {
 		if writeUpstreamRateLimit(w, "get book", err) {
@@ -83,7 +118,7 @@ func (h *Handler) GetBookFromDB(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, book)
+	writeJSONCached(w, http.StatusOK, book, cache, key, true, refresh, gen)
 }
 
 // GetReleaseFromDB handles GET /api/search/releases/:id.
@@ -100,6 +135,22 @@ func (h *Handler) GetReleaseFromDB(w http.ResponseWriter, r *http.Request) {
 		include = "book,chapterDetail,external,images,language,people,publishers"
 	}
 
+	cache := h.catalogCache()
+	identity := h.getAudiobookDBNilSafe().KeyIdentity()
+	key := canonicalCatalogKey(identity, r.URL)
+	// The refresh flag decides the store path; an ordinary request
+	// captures the key's generation so a concurrent refresh supersedes its late store.
+	refresh := r.URL.Query().Has("refresh")
+	gen := cache.generation(key)
+	if !r.URL.Query().Has("refresh") {
+		if body, contentType, ok := cache.lookup(key); ok {
+			w.Header().Set("Content-Type", contentType)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+			return
+		}
+	}
+
 	release, err := h.getAudiobookDB().GetRelease(r.Context(), id, include)
 	if err != nil {
 		if writeUpstreamRateLimit(w, "get release", err) {
@@ -109,7 +160,7 @@ func (h *Handler) GetReleaseFromDB(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, release)
+	writeJSONCached(w, http.StatusOK, release, cache, key, true, refresh, gen)
 }
 
 // GetBookByASIN handles GET /api/search/by-asin/:asin.
@@ -130,6 +181,21 @@ func (h *Handler) GetBookByASIN(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "asin must be 10 uppercase alphanumeric characters")
 		return
 	}
+	cache := h.catalogCache()
+	identity := h.getAudiobookDBNilSafe().KeyIdentity()
+	key := canonicalCatalogKey(identity, r.URL)
+	// The refresh flag decides the store path; an ordinary request
+	// captures the key's generation so a concurrent refresh supersedes its late store.
+	refresh := r.URL.Query().Has("refresh")
+	gen := cache.generation(key)
+	if !r.URL.Query().Has("refresh") {
+		if body, contentType, ok := cache.lookup(key); ok {
+			w.Header().Set("Content-Type", contentType)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+			return
+		}
+	}
 	book, err := h.getAudiobookDB().GetBookByASIN(r.Context(), asin)
 	if err != nil {
 		switch {
@@ -145,5 +211,5 @@ func (h *Handler) GetBookByASIN(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	writeJSON(w, http.StatusOK, book)
+	writeJSONCached(w, http.StatusOK, book, cache, key, true, refresh, gen)
 }
