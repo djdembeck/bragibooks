@@ -974,3 +974,58 @@ func TestLoadAudiobookDBKeyDBRecoveryOnRestart(t *testing.T) {
 		t.Fatalf("restart recovery API key = %q, want user-saved-key", got)
 	}
 }
+
+// TestLoadSettingsFromDBRegionNormalizationEnvExclusion pins that the
+// region-normalization keys are excluded from the env path entirely: BOTH a
+// valid and a malformed REGION_NORMALIZATION_ENABLED /
+// REGION_NORMALIZATION_AUDNEXUS_BASE_URL env value leave the loaded settings
+// equal to the DB values and do not affect unrelated YAML keys. The DB row
+// and YAML file are the sole readers; no env lookup is performed.
+func TestLoadSettingsFromDBRegionNormalizationEnvExclusion(t *testing.T) {
+	tests := []struct {
+		name        string
+		envEnabled  string // value for REGION_NORMALIZATION_ENABLED; "" = unset
+		envBaseURL  string // value for REGION_NORMALIZATION_AUDNEXUS_BASE_URL; "" = unset
+		dbEnabled   int
+		dbBaseURL   string
+		wantEnabled bool
+		wantBaseURL string
+	}{
+		// (a) No env: the stored DB values are restored.
+		{"no-env-restores-db", "", "", 1, "https://db.example.test", true, "https://db.example.test"},
+		// (b) A VALID env value must NOT override the DB row (the keys are
+		// excluded from the env path).
+		{"valid-env-ignored", "true", "https://env.example.test", 0, "https://db.example.test", false, "https://db.example.test"},
+		// (c) A MALFORMED env value must NOT affect the loaded settings and
+		// must not fail the config load.
+		{"malformed-env-ignored", "not-a-bool", "::::invalid::::", 1, "https://db.example.test", true, "https://db.example.test"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.envEnabled != "" {
+				t.Setenv("REGION_NORMALIZATION_ENABLED", tc.envEnabled)
+			}
+			if tc.envBaseURL != "" {
+				t.Setenv("REGION_NORMALIZATION_AUDNEXUS_BASE_URL", tc.envBaseURL)
+			}
+			dbh, cm := newStartupTestEnv(t)
+			if _, err := dbh.Exec(
+				"UPDATE settings SET region_normalization_enabled = ?, audnexus_base_url = ? WHERE id = 1",
+				tc.dbEnabled, tc.dbBaseURL,
+			); err != nil {
+				t.Fatal(err)
+			}
+
+			loadSettingsFromDB(dbh, cm)
+
+			got := cm.Config().RegionNormalization
+			if got.Enabled != tc.wantEnabled {
+				t.Fatalf("Enabled = %v, want %v (env must be excluded; DB governs)", got.Enabled, tc.wantEnabled)
+			}
+			if got.AudnexusBaseURL != tc.wantBaseURL {
+				t.Fatalf("AudnexusBaseURL = %q, want %q (env must be excluded; DB governs)", got.AudnexusBaseURL, tc.wantBaseURL)
+			}
+		})
+	}
+}

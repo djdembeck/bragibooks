@@ -1165,3 +1165,131 @@ func TestRunMigrationsV31ReapplyAfterDropsIsSafe(t *testing.T) {
 		t.Errorf("series after re-apply = %q, want the intact backfilled list", series)
 	}
 }
+
+// TestRunMigrationsRegionNormalizationIdempotent verifies v32/v33 apply
+// idempotently: a fresh DB has asin_region, asin_region_state, and the two
+// settings columns; re-applying skips the existing columns (the bare
+// ADD COLUMN guard) and the existing tables (IF NOT EXISTS).
+func TestRunMigrationsRepairsPreMergeVersionLogs(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*testing.T, *sql.DB)
+	}{
+		{
+			name: "develop portable metadata",
+			setup: func(t *testing.T, db *sql.DB) {
+				old := migrations
+				migrations = old[:31]
+				migrations[30].version = 31
+				migrations[30].sql = `ALTER TABLE book_snapshots ADD COLUMN language TEXT NOT NULL DEFAULT '';
+ALTER TABLE book_snapshots ADD COLUMN isbn TEXT NOT NULL DEFAULT '';
+ALTER TABLE book_snapshots ADD COLUMN release_date TEXT NOT NULL DEFAULT '';
+ALTER TABLE book_snapshots ADD COLUMN series TEXT NOT NULL DEFAULT '[]';
+-- MIGRATION-SKIP-UNLESS book_snapshots(series_name, series_position)
+UPDATE book_snapshots SET series = json_array(json_object('name', series_name, 'position', series_position)) WHERE series = '[]' AND series_name != '';
+ALTER TABLE book_snapshots DROP COLUMN series_name;
+ALTER TABLE book_snapshots DROP COLUMN series_position;`
+				defer func() { migrations = old }()
+				if err := RunMigrations(db); err != nil {
+					t.Fatalf("apply develop migrations: %v", err)
+				}
+				migrations = old
+			},
+		},
+		{
+			name: "feature ASIN region",
+			setup: func(t *testing.T, db *sql.DB) {
+				old := migrations
+				migrations = old[:33]
+				migrations = migrations[:32]
+				migrations[30].version = 31
+				migrations[30].sql = `ALTER TABLE settings ADD COLUMN region_normalization_enabled BOOLEAN NOT NULL DEFAULT 0;
+ALTER TABLE settings ADD COLUMN audnexus_base_url TEXT NOT NULL DEFAULT 'https://api.audnex.us';`
+				migrations[31].version = 32
+				migrations[31].sql = `CREATE TABLE IF NOT EXISTS asin_region (
+    asin TEXT PRIMARY KEY,
+    region TEXT NOT NULL DEFAULT '',
+    us_asin TEXT NOT NULL DEFAULT '',
+    normalized_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS asin_region_state (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    status TEXT NOT NULL DEFAULT 'never',
+    detail TEXT NOT NULL DEFAULT '',
+    generation INTEGER NOT NULL DEFAULT 0,
+    total INTEGER NOT NULL DEFAULT 0,
+    normalized INTEGER NOT NULL DEFAULT 0,
+    failed INTEGER NOT NULL DEFAULT 0,
+    last_run_at TEXT NOT NULL DEFAULT ''
+);`
+				defer func() { migrations = old }()
+				if err := RunMigrations(db); err != nil {
+					t.Fatalf("apply feature migrations: %v", err)
+				}
+				migrations = old
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openTestDB(t)
+			tc.setup(t, db)
+			if err := RunMigrations(db); err != nil {
+				t.Fatalf("upgrade pre-merge database: %v", err)
+			}
+			for _, col := range []string{"language", "isbn", "release_date", "series"} {
+				if !hasColumn(t, db, "book_snapshots", col) {
+					t.Errorf("book_snapshots.%s missing after upgrade", col)
+				}
+			}
+			for _, col := range []string{"region_normalization_enabled", "audnexus_base_url"} {
+				if !hasColumn(t, db, "settings", col) {
+					t.Errorf("settings.%s missing after upgrade", col)
+				}
+			}
+			for _, table := range []string{"asin_region", "asin_region_state"} {
+				var count int
+				if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&count); err != nil {
+					t.Fatal(err)
+				}
+				if count != 1 {
+					t.Errorf("table %s count = %d, want 1", table, count)
+				}
+			}
+		})
+	}
+}
+
+func TestRunMigrationsRegionNormalizationIdempotent(t *testing.T) {
+	db, err := sql.Open("sqlite", "file::memory:")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("first RunMigrations: %v", err)
+	}
+	// Re-apply: the bare ADD COLUMN statements must be skipped when the
+	// column exists, and CREATE TABLE IF NOT EXISTS is a no-op.
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("re-apply RunMigrations: %v", err)
+	}
+
+	for _, check := range []struct {
+		query string
+		want  int
+	}{
+		{"SELECT COUNT(*) FROM pragma_table_info('settings') WHERE name='region_normalization_enabled'", 1},
+		{"SELECT COUNT(*) FROM pragma_table_info('settings') WHERE name='audnexus_base_url'", 1},
+		{"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='asin_region'", 1},
+		{"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='asin_region_state'", 1},
+	} {
+		var n int
+		if err := db.QueryRow(check.query).Scan(&n); err != nil {
+			t.Fatalf("check %q: %v", check.query, err)
+		}
+		if n != check.want {
+			t.Errorf("%s = %d; want %d", check.query, n, check.want)
+		}
+	}
+}

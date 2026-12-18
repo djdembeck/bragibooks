@@ -1382,3 +1382,196 @@ describe('settings AudiobookDB API key status', () => {
 	});
 });
 
+describe('settings ASIN-region normalization', () => {
+	let target: HTMLElement;
+	let component: Record<string, any>;
+
+	beforeEach(() => {
+		vi.useFakeTimers();
+		getMock.mockReset();
+		postMock.mockReset();
+		putMock.mockReset();
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		unmount(component);
+		target.remove();
+		vi.useRealTimers();
+	});
+
+	function enabledSettings(audnexusBaseUrl: string): Settings {
+		return {
+			...settingsFixture(),
+			indexing_enabled: false,
+			output_indexing_enabled: false,
+			region_normalization_enabled: true,
+			audnexus_base_url: audnexusBaseUrl
+		};
+	}
+
+	type RegionStatusResponse = {
+		enabled: boolean;
+		state: {
+			status: 'queued' | 'running' | 'done';
+			generation: number;
+			normalized: number;
+			total: number;
+			failed: number;
+			detail: string;
+		};
+	};
+
+	function regionStatus(
+		status: RegionStatusResponse['state']['status'],
+		normalized = 0,
+		total = 0
+	): RegionStatusResponse {
+		return {
+			enabled: true,
+			state: { status, generation: 4, normalized, total, failed: 0, detail: '' }
+		};
+	}
+
+	async function mountPage(
+		settings = enabledSettings('https://api.audnex.us'),
+		statusForRead: () => RegionStatusResponse = () => regionStatus('done', 1)
+	) {
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return settings;
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/asin-region') return statusForRead();
+			return {};
+		});
+		component = mount(SettingsPage, { target });
+		flushSync();
+		await vi.advanceTimersByTimeAsync(250); // delayedLoad
+		await vi.waitUntil(
+			() => getMock.mock.calls.some((call) => call[0] === '/asin-region'),
+			{ timeout: 2000, interval: 5 }
+		);
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		const summary = [...target.querySelectorAll<HTMLElement>('.settings-advanced__summary')].find(
+			(el) => el.textContent?.includes('ASIN region normalization')
+		);
+		if (!summary) throw new Error('ASIN region settings section not rendered');
+		summary.click();
+		flushSync();
+	}
+
+	function statusLabel(): HTMLElement {
+		const status = target.querySelector<HTMLElement>('.settings-index-status [role="status"]');
+		if (!status) throw new Error('ASIN region status not rendered');
+		return status;
+	}
+
+	function normalizeButton(): HTMLButtonElement {
+		const button = [...target.querySelectorAll<HTMLButtonElement>('button')].find((el) =>
+			el.textContent?.includes('Normalize now')
+		);
+		if (!button) throw new Error('Normalize now button not rendered');
+		return button;
+	}
+
+	function asinRegionReadCount(): number {
+		return getMock.mock.calls.filter((call) => call[0] === '/asin-region').length;
+	}
+
+	it.each([
+		{ status: 'queued' as const, normalized: 0, total: 0, refreshing: true, label: 'Normalization queued — starting…' },
+		{ status: 'running' as const, normalized: 2, total: 5, refreshing: true, label: 'Normalizing ASINs — 2 of 5' },
+		{ status: 'done' as const, normalized: 4, total: 0, refreshing: false, label: '4 ASINs normalized.' }
+	])('renders and refreshes the normalization status for a $status response', async ({ status, normalized, total, refreshing, label }) => {
+		await mountPage(enabledSettings('https://api.audnex.us'), () => regionStatus('running', 2, 5));
+		expect(statusLabel().textContent).toContain('Normalizing ASINs — 2 of 5');
+
+		postMock.mockResolvedValue(regionStatus(status, normalized, total));
+		normalizeButton().click();
+		await vi.waitUntil(
+			() => postMock.mock.calls.some((call) => call[0] === '/asin-region/refresh'),
+			{ timeout: 2000, interval: 5 }
+		);
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+
+		expect(postMock).toHaveBeenCalledWith('/asin-region/refresh', {});
+		expect(statusLabel().textContent).toContain(label);
+		expect(normalizeButton().disabled).toBe(refreshing);
+	});
+
+	it('re-fetches the status after saving a changed Audnexus URL', async () => {
+		const originalUrl = 'https://api.audnex.us';
+		const changedUrl = 'https://registry.example';
+		let saveStarted = false;
+		await mountPage(enabledSettings(originalUrl), () =>
+			saveStarted ? regionStatus('running', 3, 8) : regionStatus('done', 1)
+		);
+		const readsBeforeSave = asinRegionReadCount();
+		const input = target.querySelector<HTMLInputElement>('#audnexus_base_url');
+		if (!input) throw new Error('Audnexus base URL input not rendered');
+		input.value = changedUrl;
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		flushSync();
+		putMock.mockImplementation(async (_path: string, body: Record<string, unknown>) => ({
+			...settingsFixture(),
+			...body,
+			indexing_enabled: false,
+			output_indexing_enabled: false,
+			region_normalization_enabled: true
+		}));
+		saveStarted = true;
+		const save = [...target.querySelectorAll<HTMLButtonElement>('button')].find((button) =>
+			button.textContent?.includes('Save settings')
+		);
+		if (!save) throw new Error('Save settings button not rendered');
+		save.click();
+		await vi.waitUntil(() => target.querySelector('.settings-save__result--ok') !== null, {
+			timeout: 2000,
+			interval: 5
+		});
+		await vi.waitUntil(() => asinRegionReadCount() > readsBeforeSave, { timeout: 2000, interval: 5 });
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+
+		expect(putMock.mock.calls[0][0]).toBe('/settings');
+		expect((putMock.mock.calls[0][1] as Record<string, unknown>).audnexus_base_url).toBe(changedUrl);
+		expect(asinRegionReadCount()).toBeGreaterThan(readsBeforeSave);
+		expect(statusLabel().textContent).toContain('Normalizing ASINs — 3 of 8');
+		expect(normalizeButton().disabled).toBe(true);
+	});
+
+	it('does not re-fetch the status when the saved Audnexus URL is unchanged', async () => {
+		const currentUrl = 'https://api.audnex.us';
+		let saveStarted = false;
+		await mountPage(enabledSettings(currentUrl), () =>
+			saveStarted ? regionStatus('running', 3, 8) : regionStatus('done', 1)
+		);
+		const readsBeforeSave = asinRegionReadCount();
+		putMock.mockImplementation(async (_path: string, body: Record<string, unknown>) => ({
+			...settingsFixture(),
+			...body,
+			indexing_enabled: false,
+			output_indexing_enabled: false,
+			region_normalization_enabled: true,
+			audnexus_base_url: currentUrl
+		}));
+		saveStarted = true;
+		const save = [...target.querySelectorAll<HTMLButtonElement>('button')].find((button) =>
+			button.textContent?.includes('Save settings')
+		);
+		if (!save) throw new Error('Save settings button not rendered');
+		save.click();
+		await vi.waitUntil(() => target.querySelector('.settings-save__result--ok') !== null, {
+			timeout: 2000,
+			interval: 5
+		});
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+
+		expect(asinRegionReadCount()).toBe(readsBeforeSave);
+		expect(statusLabel().textContent).toContain('1 ASINs normalized.');
+	});
+});
+
