@@ -269,6 +269,19 @@ func (b BookInSeries) MarshalJSON() ([]byte, error) {
 	return json.Marshal(wire)
 }
 
+// PositionString renders the parsed integer position as a decimal string, or
+// "" when the record carries no single integer position (an absent/null
+// value, or a "1-4" range). It mirrors MarshalJSON's rule: only a parsed
+// position is re-emitted, so a range or absent position never invents a
+// "Name #0". The snapshot's series capture uses it so the stored position is
+// exactly the one the catalog carried.
+func (b BookInSeries) PositionString() string {
+	if !b.hasPosition {
+		return ""
+	}
+	return strconv.Itoa(int(b.Position))
+}
+
 // flexInt accepts a JSON number or an object whose "value"/"label" field is
 // a number or string-encoded number, as upstream series positions vary. A
 // position that is not a plain integer (a "1-4" range, a null, an

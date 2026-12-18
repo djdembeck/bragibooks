@@ -559,6 +559,37 @@ CREATE TABLE IF NOT EXISTS output_index_state (
 );
 `,
 	},
+	{
+		// v31: the portable-metadata snapshot columns. The snapshot's series
+		// becomes a JSON array list column (the engine's series list, like
+		// authors/genres/chapters), and the capture gains language, isbn, and
+		// the full release date (display-only; it never crosses to the
+		// engine). The scalar series_name/series_position columns are dropped:
+		// the runner skips a drop when the column is already absent, and a
+		// fresh database (v15 never applied) simply has no such columns.
+		//
+		// BEFORE the drop, the first scalar series entry is backfilled into
+		// the list column (finding F1): a book queued after the upgrade
+		// WITHOUT a Match save runs as a fresh resolver-4 job whose series
+		// list is empty, so the {series_name}/{series_position} path segments
+		// would vanish and an upstream-only job would clear the series atoms.
+		// The backfill carries the operator's stored series across the
+		// cutover; rows with no scalar series_name stay '[]' (re-captured on
+		// the next Match save). The UPDATE is guarded (series = '[]' AND
+		// series_name != '') so it is idempotent, and the runner skips it when
+		// the scalar columns are already gone (a re-apply after a lost log row).
+		version: 31,
+		sql: `
+ALTER TABLE book_snapshots ADD COLUMN language TEXT NOT NULL DEFAULT '';
+ALTER TABLE book_snapshots ADD COLUMN isbn TEXT NOT NULL DEFAULT '';
+ALTER TABLE book_snapshots ADD COLUMN release_date TEXT NOT NULL DEFAULT '';
+ALTER TABLE book_snapshots ADD COLUMN series TEXT NOT NULL DEFAULT '[]';
+-- MIGRATION-SKIP-UNLESS book_snapshots(series_name, series_position)
+UPDATE book_snapshots SET series = json_array(json_object('name', series_name, 'position', series_position)) WHERE series = '[]' AND series_name != '';
+ALTER TABLE book_snapshots DROP COLUMN series_name;
+ALTER TABLE book_snapshots DROP COLUMN series_position;
+`,
+	},
 }
 
 // RunMigrations applies all pending schema migrations in order.
@@ -679,6 +710,12 @@ var alterAddColumnRe = regexp.MustCompile(`(?is)^ALTER\s+TABLE\s+(\w+)\s+ADD\s+(
 // alterDropColumnRe recognizes a bare ALTER TABLE ... DROP COLUMN statement.
 var alterDropColumnRe = regexp.MustCompile(`(?is)^ALTER\s+TABLE\s+(\w+)\s+DROP\s+(?:COLUMN\s+)?(\w+)`)
 
+// migrationSkipGuardRe recognizes the self-annotating skip guard a guarded
+// data-migration statement carries: a leading line comment of the form
+// "-- MIGRATION-SKIP-UNLESS <table>(<col>, <col>, ...)". It captures the
+// target table and the comma-separated column list the statement requires.
+var migrationSkipGuardRe = regexp.MustCompile(`(?is)^--\s*MIGRATION-SKIP-UNLESS\s+(\w+)\s*\(([^)]*)\)`)
+
 // columnExistsInTable reports via pragma_table_info whether table carries
 // the named column; false on any query error.
 func columnExistsInTable(tx *sql.Tx, table, column string) bool {
@@ -697,7 +734,7 @@ func columnExistsInTable(tx *sql.Tx, table, column string) bool {
 //
 // Statements carrying "IF NOT EXISTS" are self-guarding and MUST run (they
 // are the idempotent form), so the only forms worth prechecking are the two
-// bare ALTER TABLE column statements:
+// bare ALTER TABLE column statements and the annotated guarded-UPDATE form:
 //   - "ADD COLUMN" (migrations v2-v5): skipped when the column already
 //     exists, making a re-invocation after a lost log row safe.
 //   - "DROP COLUMN" (migration v10's cleanup of the superseded v9 book
@@ -706,6 +743,15 @@ func columnExistsInTable(tx *sql.Tx, table, column string) bool {
 //     the already-dropped column. A fresh database (v9 never applied)
 //     simply has no such columns and the drops are skipped too; a database
 //     that already ran the old unreleased v9 gets them removed.
+//   - a guarded UPDATE (migration v31's series backfill), annotated with a
+//     leading "-- MIGRATION-SKIP-UNLESS <table>(<cols>)" line comment: the
+//     comment names the columns the statement requires on <table>. When any
+//     named column is already absent, the statement is a no-op on the
+//     current schema and is skipped, so re-applying v31 after a lost log
+//     row — with series_name/series_position already dropped — never fails
+//     on the missing columns. The guard is explicit (it never guesses which
+//     columns a bare UPDATE reads), so an unannotated UPDATE is never
+//     skipped.
 //
 // Any other bare, non-idempotent statement is executed and would fail
 // loudly if its object already exists — the intended behavior for a
@@ -720,6 +766,18 @@ func stmtIsSkippable(tx *sql.Tx, stmt string) bool {
 	}
 	if m := alterDropColumnRe.FindStringSubmatch(stmt); m != nil {
 		return !columnExistsInTable(tx, m[1], m[2])
+	}
+	if m := migrationSkipGuardRe.FindStringSubmatch(stmt); m != nil {
+		table, colList := m[1], m[2]
+		for _, col := range strings.Split(colList, ",") {
+			col = strings.TrimSpace(col)
+			if col == "" {
+				continue
+			}
+			if !columnExistsInTable(tx, table, col) {
+				return true
+			}
+		}
 	}
 	return false
 }
