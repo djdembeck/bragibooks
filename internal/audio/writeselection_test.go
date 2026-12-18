@@ -20,7 +20,12 @@ func TestNormalizeSelectableFieldsTrimsDedupesAndRejectsUnknown(t *testing.T) {
 		t.Fatal("uppercase field accepted; the vocabulary is case-sensitive")
 	}
 
-	if _, err := NormalizeSelectableFields([]string{"title", "isbn"}); err == nil {
+	// isbn is a supported field (engine >= 2.5.0); a genuinely unknown field
+	// is still rejected with an error naming it.
+	if _, err := NormalizeSelectableFields([]string{"title", "isbn"}); err != nil {
+		t.Fatalf("isbn is a supported field; NormalizeSelectableFields rejected it: %v", err)
+	}
+	if _, err := NormalizeSelectableFields([]string{"title", "bogus_field"}); err == nil {
 		t.Fatal("unknown field accepted, want an error naming it")
 	} else if err.Error() == "" {
 		t.Fatal("error is empty")
@@ -75,6 +80,8 @@ func TestWritePolicyForWritesSelectedWithValuesPreservesRest(t *testing.T) {
 		Genres:      WritePolicyValuePreserve,
 		Year:        WritePolicyValuePreserve,
 		Publisher:   WritePolicyValuePreserve,
+		Language:    WritePolicyValuePreserve,
+		ISBN:        WritePolicyValuePreserve,
 	}
 	if got != want {
 		t.Fatalf("WritePolicyFor = %+v, want %+v", got, want)

@@ -560,24 +560,55 @@ CREATE TABLE IF NOT EXISTS output_index_state (
 `,
 	},
 	{
-		// v31: ASIN region normalization settings. The two new columns
+		// v31: the portable-metadata snapshot columns. The snapshot's series
+		// becomes a JSON array list column (the engine's series list, like
+		// authors/genres/chapters), and the capture gains language, isbn, and
+		// the full release date (display-only; it never crosses to the
+		// engine). The scalar series_name/series_position columns are dropped:
+		// the runner skips a drop when the column is already absent, and a
+		// fresh database (v15 never applied) simply has no such columns.
+		//
+		// BEFORE the drop, the first scalar series entry is backfilled into
+		// the list column (finding F1): a book queued after the upgrade
+		// WITHOUT a Match save runs as a fresh resolver-4 job whose series
+		// list is empty, so the {series_name}/{series_position} path segments
+		// would vanish and an upstream-only job would clear the series atoms.
+		// The backfill carries the operator's stored series across the
+		// cutover; rows with no scalar series_name stay '[]' (re-captured on
+		// the next Match save). The UPDATE is guarded (series = '[]' AND
+		// series_name != '') so it is idempotent, and the runner skips it when
+		// the scalar columns are already gone (a re-apply after a lost log row).
+		version: 31,
+		sql: `
+ALTER TABLE book_snapshots ADD COLUMN language TEXT NOT NULL DEFAULT '';
+ALTER TABLE book_snapshots ADD COLUMN isbn TEXT NOT NULL DEFAULT '';
+ALTER TABLE book_snapshots ADD COLUMN release_date TEXT NOT NULL DEFAULT '';
+ALTER TABLE book_snapshots ADD COLUMN series TEXT NOT NULL DEFAULT '[]';
+-- MIGRATION-SKIP-UNLESS book_snapshots(series_name, series_position)
+UPDATE book_snapshots SET series = json_array(json_object('name', series_name, 'position', series_position)) WHERE series = '[]' AND series_name != '';
+ALTER TABLE book_snapshots DROP COLUMN series_name;
+ALTER TABLE book_snapshots DROP COLUMN series_position;
+`,
+	},
+	{
+		// v32: ASIN region normalization settings. The two new columns
 		// follow the same YAML → DB → defaults precedence as
 		// indexing_enabled (no env pin): the bare ADD COLUMN statements
 		// are auto-skipped when the column exists (idempotent re-apply).
-		version: 31,
+		version: 32,
 		sql: `
 ALTER TABLE settings ADD COLUMN region_normalization_enabled BOOLEAN NOT NULL DEFAULT 0;
 ALTER TABLE settings ADD COLUMN audnexus_base_url TEXT NOT NULL DEFAULT 'https://api.audnex.us';
 `,
 	},
 	{
-		// v32: ASIN region registry. asin_region maps a library ASIN to
+		// v33: ASIN region registry. asin_region maps a library ASIN to
 		// its own region and its US counterpart; asin_region_state
 		// persists the normalization scan's progress. region is the
 		// ASIN's own region (us when the ASIN already resolves in the US
 		// region); us_asin is the US counterpart (empty when the ASIN is
 		// already US, or when no US counterpart was found).
-		version: 32,
+		version: 33,
 		sql: `
 CREATE TABLE IF NOT EXISTS asin_region (
     asin TEXT PRIMARY KEY,
@@ -629,20 +660,106 @@ func RunMigrations(db *sql.DB) error {
 		return migrations[i].version < migrations[j].version
 	})
 
+	if applied["v31"] || applied["v32"] {
+		for _, version := range []int{31, 32, 33} {
+			if err := replayRenumberedMigration(db, version); err != nil {
+				return err
+			}
+		}
+	}
+
 	for _, m := range migrations {
-		if applied[fmt.Sprintf("v%d", m.version)] {
+		name := fmt.Sprintf("v%d", m.version)
+		if applied[name] {
 			continue
 		}
 
-		log.Printf("Applying migration v%d", m.version)
+		log.Printf("Applying migration %s", name)
 
-		name := fmt.Sprintf("v%d", m.version)
 		if err := applyMigration(db, name, m.sql); err != nil {
 			return fmt.Errorf("migration v%d failed: %w", m.version, err)
 		}
 	}
 
 	return nil
+}
+
+// replayRenumberedMigration repairs databases that applied either side of
+// the v31 version collision before the ASIN migrations were renumbered.
+// Schema guards make replay safe when the other side already ran.
+func replayRenumberedMigration(db *sql.DB, version int) error {
+	var stmts string
+	switch version {
+	case 31:
+		if columnExistsDB(db, "settings", "region_normalization_enabled") && columnExistsDB(db, "settings", "audnexus_base_url") {
+			return nil
+		}
+		stmts = `
+ALTER TABLE settings ADD COLUMN region_normalization_enabled BOOLEAN NOT NULL DEFAULT 0;
+ALTER TABLE settings ADD COLUMN audnexus_base_url TEXT NOT NULL DEFAULT 'https://api.audnex.us';
+`
+	case 32:
+		if tableExistsDB(db, "asin_region") && tableExistsDB(db, "asin_region_state") && columnExistsDB(db, "settings", "region_normalization_enabled") && columnExistsDB(db, "settings", "audnexus_base_url") {
+			return nil
+		}
+		stmts = `
+ALTER TABLE settings ADD COLUMN region_normalization_enabled BOOLEAN NOT NULL DEFAULT 0;
+ALTER TABLE settings ADD COLUMN audnexus_base_url TEXT NOT NULL DEFAULT 'https://api.audnex.us';
+CREATE TABLE IF NOT EXISTS asin_region (
+    asin TEXT PRIMARY KEY,
+    region TEXT NOT NULL DEFAULT '',
+    us_asin TEXT NOT NULL DEFAULT '',
+    normalized_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS asin_region_state (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    status TEXT NOT NULL DEFAULT 'never',
+    detail TEXT NOT NULL DEFAULT '',
+    generation INTEGER NOT NULL DEFAULT 0,
+    total INTEGER NOT NULL DEFAULT 0,
+    normalized INTEGER NOT NULL DEFAULT 0,
+    failed INTEGER NOT NULL DEFAULT 0,
+    last_run_at TEXT NOT NULL DEFAULT ''
+);
+`
+	case 33:
+		if columnExistsDB(db, "book_snapshots", "language") && columnExistsDB(db, "book_snapshots", "isbn") && columnExistsDB(db, "book_snapshots", "release_date") && columnExistsDB(db, "book_snapshots", "series") && !columnExistsDB(db, "book_snapshots", "series_name") && !columnExistsDB(db, "book_snapshots", "series_position") {
+			return nil
+		}
+		stmts = `
+ALTER TABLE book_snapshots ADD COLUMN language TEXT NOT NULL DEFAULT '';
+ALTER TABLE book_snapshots ADD COLUMN isbn TEXT NOT NULL DEFAULT '';
+ALTER TABLE book_snapshots ADD COLUMN release_date TEXT NOT NULL DEFAULT '';
+ALTER TABLE book_snapshots ADD COLUMN series TEXT NOT NULL DEFAULT '[]';
+-- MIGRATION-SKIP-UNLESS book_snapshots(series_name, series_position)
+UPDATE book_snapshots SET series = json_array(json_object('name', series_name, 'position', series_position)) WHERE series = '[]' AND series_name != '';
+ALTER TABLE book_snapshots DROP COLUMN series_name;
+ALTER TABLE book_snapshots DROP COLUMN series_position;
+`
+	default:
+		return nil
+	}
+
+	if err := applyMigration(db, fmt.Sprintf("replay-v%d", version), stmts); err != nil {
+		return fmt.Errorf("replay renumbered migration v%d: %w", version, err)
+	}
+	return nil
+}
+
+func columnExistsDB(db *sql.DB, table, column string) bool {
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?", table, column).Scan(&count); err != nil {
+		return false
+	}
+	return count > 0
+}
+
+func tableExistsDB(db *sql.DB, table string) bool {
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?", table).Scan(&count); err != nil {
+		return false
+	}
+	return count > 0
 }
 
 // applyMigration executes stmts in one transaction, ending with the
@@ -717,6 +834,12 @@ var alterAddColumnRe = regexp.MustCompile(`(?is)^ALTER\s+TABLE\s+(\w+)\s+ADD\s+(
 // alterDropColumnRe recognizes a bare ALTER TABLE ... DROP COLUMN statement.
 var alterDropColumnRe = regexp.MustCompile(`(?is)^ALTER\s+TABLE\s+(\w+)\s+DROP\s+(?:COLUMN\s+)?(\w+)`)
 
+// migrationSkipGuardRe recognizes the self-annotating skip guard a guarded
+// data-migration statement carries: a leading line comment of the form
+// "-- MIGRATION-SKIP-UNLESS <table>(<col>, <col>, ...)". It captures the
+// target table and the comma-separated column list the statement requires.
+var migrationSkipGuardRe = regexp.MustCompile(`(?is)^--\s*MIGRATION-SKIP-UNLESS\s+(\w+)\s*\(([^)]*)\)`)
+
 // columnExistsInTable reports via pragma_table_info whether table carries
 // the named column; false on any query error.
 func columnExistsInTable(tx *sql.Tx, table, column string) bool {
@@ -735,7 +858,7 @@ func columnExistsInTable(tx *sql.Tx, table, column string) bool {
 //
 // Statements carrying "IF NOT EXISTS" are self-guarding and MUST run (they
 // are the idempotent form), so the only forms worth prechecking are the two
-// bare ALTER TABLE column statements:
+// bare ALTER TABLE column statements and the annotated guarded-UPDATE form:
 //   - "ADD COLUMN" (migrations v2-v5): skipped when the column already
 //     exists, making a re-invocation after a lost log row safe.
 //   - "DROP COLUMN" (migration v10's cleanup of the superseded v9 book
@@ -744,6 +867,15 @@ func columnExistsInTable(tx *sql.Tx, table, column string) bool {
 //     the already-dropped column. A fresh database (v9 never applied)
 //     simply has no such columns and the drops are skipped too; a database
 //     that already ran the old unreleased v9 gets them removed.
+//   - a guarded UPDATE (migration v31's series backfill), annotated with a
+//     leading "-- MIGRATION-SKIP-UNLESS <table>(<cols>)" line comment: the
+//     comment names the columns the statement requires on <table>. When any
+//     named column is already absent, the statement is a no-op on the
+//     current schema and is skipped, so re-applying v31 after a lost log
+//     row — with series_name/series_position already dropped — never fails
+//     on the missing columns. The guard is explicit (it never guesses which
+//     columns a bare UPDATE reads), so an unannotated UPDATE is never
+//     skipped.
 //
 // Any other bare, non-idempotent statement is executed and would fail
 // loudly if its object already exists — the intended behavior for a
@@ -758,6 +890,18 @@ func stmtIsSkippable(tx *sql.Tx, stmt string) bool {
 	}
 	if m := alterDropColumnRe.FindStringSubmatch(stmt); m != nil {
 		return !columnExistsInTable(tx, m[1], m[2])
+	}
+	if m := migrationSkipGuardRe.FindStringSubmatch(stmt); m != nil {
+		table, colList := m[1], m[2]
+		for _, col := range strings.Split(colList, ",") {
+			col = strings.TrimSpace(col)
+			if col == "" {
+				continue
+			}
+			if !columnExistsInTable(tx, table, col) {
+				return true
+			}
+		}
 	}
 	return false
 }
