@@ -342,6 +342,7 @@ describe('match record display', () => {
 	let component: Record<string, any>;
 
 	beforeEach(() => {
+		resetMatchSession();
 		getMock.mockReset();
 		postMock.mockReset();
 		putMock.mockReset();
@@ -498,11 +499,8 @@ describe('match ASIN fast path', () => {
 		flushSync();
 	}
 
-	// Lets the fire-and-forget save's catch + re-throw run, then yields one
-	// MACROtask turn (setTimeout 0, as in mountAndSettle) so Node's
-	// unhandledRejection-detection tick (a nextTick) fires while the test's
-	// handler is still registered — removing the handler before that tick
-	// would surface the abort's rejection as an unhandled error.
+	// Lets a fire-and-forget page action settle, then yields one MACROtask
+	// turn so pending state updates finish before the assertion.
 	async function drain() {
 		await new Promise<void>((r) => setTimeout(r, 0));
 	}
@@ -3450,6 +3448,50 @@ describe('match ASIN fast path', () => {
 		const body = putMock.mock.calls[0][1] as Record<string, unknown>;
 		expect(body.asin).toBe('B00B5HZGUG');
 		expect(putMock.mock.calls.length).toBe(1);
+	});
+
+	it('clears choices only for rows whose partial save succeeds', async () => {
+		wireApi({}, {}, {}, undefined, {}, {}, undefined, [
+			{ id: 8, title: 'Winter’s Lament', src_path: '/in/Winter’s Lament copy.mp3' }
+		]);
+		const failure = Promise.withResolvers<void>();
+		putMock.mockImplementation(async (path: string) => {
+			if (path === '/books/8') {
+				await failure.promise;
+				throw new Error('API 500: save failed');
+			}
+			return {};
+		});
+		await mountAndSettle();
+		await vi.waitUntil(
+			() => component.getCandidates().length === 2 && component.getCandidates().every((c: {
+				loading: boolean;
+				retryPending: boolean;
+				details: { book: unknown | null };
+				error: unknown;
+			}) => !c.loading && !c.retryPending && (c.details.book !== null || c.error !== null)),
+			{ timeout: 4000, interval: 5 }
+		);
+		includeAll();
+		await waitSaveEnabled();
+		saveButton()!.click();
+		try {
+			await vi.waitUntil(
+				() => putMock.mock.calls.length === 2 && getChoices(7) === undefined,
+				{ timeout: 4000, interval: 5 }
+			);
+			expect(getChoices(8)?.included).toBe(true);
+		} finally {
+			failure.resolve();
+		}
+		await vi.waitUntil(() => target.querySelector('.match__alert') != null, {
+			timeout: 4000,
+			interval: 5
+		});
+		// The successful row is retired; the rejected row retains the choice
+		// needed to retry the partial save without changing the operator's set.
+		expect(getChoices(7)).toBeUndefined();
+		expect(getChoices(8)?.included).toBe(true);
 	});
 
 	it('select all ready applies exactly the ready rows and clears the rest', async () => {
@@ -7761,76 +7803,112 @@ describe('match navigation session cache', () => {
 			.filter((path) => path.startsWith('/search?') || path.startsWith('/search/'));
 	}
 
-	it('refuses a pick settle whose generation moved during its fetch', async () => {
-		// A forced re-pick captures the catalog-source generation at fetch
-		// START; a Settings source change landing mid-fetch (a new base URL,
-		// which syncCatalogSource turns into invalidateCatalogSource →
-		// sourceGeneration += 1) must refuse the settle's commitSettled
-		// write. The generation the fetch was BUILT under is stale, so the
-		// row state never lands in the session cache — not even the forced
-		// re-pick's own invalidateLookup-then-commit path.
+	it('keeps the new-source cache commit when an older pick settles late', async () => {
+		// Settings can swap the catalog source while an old-source pick is in
+		// flight. The new source must rebuild live proposals and commit its
+		// own details before the old pick settles; that stale response must
+		// not replace the new-source cache entry.
 		wireApi({}, {}, {});
-		await mountAndSettle();
-		const row = component.getCandidates()[0];
-		expect(row.selectedBookId).toBe('b1');
-		expect(getSettledRow(7)).toBeDefined();
-
-		// The forced re-pick's detail fetch holds on a gate. force=true
-		// bypasses the hydration memo and issues a real request with
-		// refresh=1, so the fetch is genuinely in flight.
-		const { promise: pendingBook, resolve: releaseBook } = Promise.withResolvers<unknown>();
-		const base = getMock.getMockImplementation()!;
-		getMock.mockImplementation(async (path: string) =>
-			path.startsWith('/search/books/b1') ? pendingBook : base(path)
-		);
-
-		const picking = component.selectResult(row, 'b1', true, true, row.selectedReleaseId, true);
-		flushSync();
-		// The pick is in flight; the row's cached entry was dropped
-		// synchronously by the forced re-pick (invalidateLookup), so the
-		// settle must REFUSE to re-write it.
-		expect(getSettledRow(7)).toBeUndefined();
-
-		// A Settings source change lands mid-fetch: a new base URL. The
-		// page's loadSettings syncs the fingerprint, which bumps the
-		// generation and invalidates every lookup entry.
+		const { promise: pendingA, resolve: releaseA } = Promise.withResolvers<unknown>();
+		const { promise: pendingB, resolve: releaseB } = Promise.withResolvers<unknown>();
+		let source: 'A' | 'B' = 'A';
 		let settingsCalls = 0;
-		const gated = getMock.getMockImplementation()!;
+		let bDetailStarted = false;
+		const sourceHistory: string[] = [];
+		const base = getMock.getMockImplementation()!;
 		getMock.mockImplementation(async (path: string) => {
 			if (path === '/settings') {
-				settingsCalls += 1;
+				settingsCalls++;
+				source = settingsCalls === 1 ? 'A' : 'B';
+				const baseUrl = `https://adb-${source.toLowerCase()}.example.test`;
+				const keyId = `key-${source}`;
+				sourceHistory.push(`${baseUrl}|${keyId}`);
 				return {
 					output_scheme: '{title}',
 					output_dir: '/out',
-					audiobookdb_base_url: settingsCalls === 1 ? 'https://adb.example.test/second' : '',
-					audiobookdb_api_key_id: ''
+					audiobookdb_base_url: baseUrl,
+					audiobookdb_api_key_id: keyId
 				};
 			}
-			return gated(path);
+			if (path.startsWith('/search/books/b1')) {
+				if (path.includes('refresh=1')) return pendingA;
+				if (source === 'B') {
+					bDetailStarted = true;
+					return pendingB;
+				}
+				return { ...BOOK, disambiguation: 'source A detail' };
+			}
+			return base(path);
 		});
-		// The mount proxy exposes loadSettings (the page's public API);
-		// the cast is the file's established seam for reaching an exported
-		// function the compiled scope does not keep on `component`.
+		await mountAndSettle();
+		const row = component.getCandidates()[0];
+		expect(row.selectedBookId).toBe('b1');
+		expect(row.details.book.disambiguation).toBe('source A detail');
+		expect(getSettledRow(7)).toBeDefined();
+
+		// Hold a forced old-source pick after its request starts. User choices
+		// are already saved independently from the lookup entry.
+		setChoices(7, { included: true, upstreamOverride: true, overrideDirty: true });
+		row.included = true;
+		row.upstreamOverride = true;
+		row.overrideDirty = true;
+		const picking = component.selectResult(row, 'b1', true, true, row.selectedReleaseId, true);
+		await vi.waitUntil(
+			() => searchCalls().some((p) => p.startsWith('/search/books/b1') && p.includes('refresh=1')),
+			{ timeout: 4000, interval: 5 }
+		);
+		expect(getSettledRow(7)).toBeUndefined();
+
+		// Retry settings switches from source A to B. It must reload the live
+		// proposal from B, keep the operator's choices, and block Save while
+		// B's canonical detail is still in flight.
 		const proxy = component as unknown as { loadSettings: () => Promise<void> };
 		await proxy.loadSettings();
-		expect(settingsCalls).toBe(1);
-
-		// Release the pick's fetch: it settles on the STALE generation the
-		// fetch was built under, and commitSettled must refuse the write.
-		releaseBook(BOOK);
-		await picking;
-		flushSync();
-		// The pick's fetch ran to completion (the release fetch resolved
-		// through the base mock), so the refusal below is the generation
-		// fence, not an aborted or failed fetch.
-		expect(searchCalls().some((p) => p.startsWith('/search/releases/'))).toBe(true);
-		// The generation moved: the late settle is refused, so the row's
-		// state never lands in the session cache.
+		expect(settingsCalls).toBe(3); // initial A, retry B, reload B
+		expect(sourceHistory.slice(0, 3)).toEqual([
+			'https://adb-a.example.test|key-A',
+			'https://adb-b.example.test|key-B',
+			'https://adb-b.example.test|key-B'
+		]);
+		await vi.waitUntil(() => bDetailStarted, { timeout: 4000, interval: 5 });
+		const refreshed = component.getCandidates()[0];
+		expect(refreshed.included).toBe(true);
+		expect(refreshed.upstreamOverride).toBe(true);
+		expect(refreshed.overrideDirty).toBe(true);
+		expect(refreshed.details.book).toBeNull();
+		expect(target.querySelector<HTMLButtonElement>('button.match__save')?.disabled).toBe(true);
 		expect(getSettledRow(7)).toBeUndefined();
+
+		releaseB({ ...BOOK, disambiguation: 'source B detail' });
+		await vi.waitUntil(
+			() => getSettledRow(7)?.details.book?.disambiguation === 'source B detail',
+			{ timeout: 4000, interval: 5 }
+		);
+		// The new-source result is committed before A is allowed to settle.
+		releaseA({ ...BOOK, disambiguation: 'late source A detail' });
+		await picking;
+		expect(getSettledRow(7)?.details.book?.disambiguation).toBe('source B detail');
 	}, 15000);
 
 	it('hydrates a settled row on remount without re-running its lookups', async () => {
 		wireApi({}, {}, {});
+		let evidenceCalls = 0;
+		const evidencePaths: string[] = [];
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.includes('/match-evidence')) {
+				evidenceCalls++;
+				evidencePaths.push(path);
+				return {
+					sourceRead: { status: 'read', detail: `snapshot-${evidenceCalls}` },
+					selection: { bookId: 'b1', releaseId: 'r1' },
+					origin: 'title',
+					identifiers: [],
+					comparisons: {}
+				};
+			}
+			return base(path);
+		});
 		await mountAndSettle();
 		const row = component.getCandidates()[0];
 		expect(row.selectedBookId).toBe('b1');
@@ -7839,7 +7917,11 @@ describe('match navigation session cache', () => {
 		expect(cached).toBeDefined();
 		expect(cached!.selectedBookId).toBe('b1');
 		expect(cached!.details.book).toBeTruthy();
+		await vi.waitFor(() => {
+			expect(row.evidence?.sourceRead.detail).toBe('snapshot-1');
+		}, { timeout: 4000, interval: 5 });
 		const before = searchCalls().length;
+		const beforeEvidence = evidenceCalls;
 		// Navigate away and back: the remount hydrates the row instantly.
 		unmount(component);
 		target.innerHTML = '';
@@ -7861,9 +7943,106 @@ describe('match navigation session cache', () => {
 		// re-fetches it on remount against the current snapshot; wait for
 		// that fetch to land before asserting the report is present.
 		await vi.waitFor(() => {
-			expect(component.getCandidates()[0].evidence).toBeTruthy();
+			expect(evidenceCalls).toBeGreaterThan(beforeEvidence);
+			expect(hydrated.evidence?.sourceRead.detail).toBe('snapshot-2');
 		}, { timeout: 4000, interval: 5 });
-		expect(hydrated.evidence).toBeTruthy();
+		expect(evidencePaths[1]).toContain('/books/7/match-evidence?book_id=b1&release_id=r1');
+		expect(hydrated.evidence?.sourceRead.detail).toBe('snapshot-2');
+	}, 15000);
+
+	it('re-runs lookup when the stored title ordinal changes under a fixed catalog query', async () => {
+		wireApi({}, {}, {});
+		let pendingTitle = '01 Apex Shifter Omnibus';
+		const sourceRow = () => ({
+			...pendingBooks(1)[0],
+			title: pendingTitle,
+			catalog_search_query: '01 Apex Shifter Omnibus'
+		});
+		const hits = [
+			{ id: 'b1', title: 'Apex Shifter Omnibus', series: [{ seriesId: 's1', position: 1 }] },
+			{ id: 'b2', title: 'Apex Shifter Omnibus', series: [{ seriesId: 's1', position: 2 }] }
+		];
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books: [sourceRow()], total: 1, page: 0, limit: 100 };
+			}
+			if (path.startsWith('/search?')) {
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				return { results: query.startsWith('01 ') ? [] : hits.map((data) => ({ type: 'books', data })) };
+			}
+			if (path.startsWith('/search/books/')) {
+				const id = path.slice('/search/books/'.length).split('?')[0];
+				const index = id === 'b1' ? 1 : 2;
+				return {
+					...BOOK,
+					id,
+					title: 'Apex Shifter Omnibus',
+					releases: [{ id: `r${index}` }],
+					series: [{ seriesId: 's1', position: index }]
+				};
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		expect(component.getCandidates()[0].selectedBookId).toBe('b1');
+		const searchesBefore = searchCalls().filter((path) => path.startsWith('/search?')).length;
+		unmount(component);
+		target.innerHTML = '';
+		pendingTitle = '02 Apex Shifter Omnibus';
+		component = mount(MatchPage, { target });
+		flushSync();
+		await vi.waitUntil(
+			() => component.getCandidates().length === 1 && component.getCandidates()[0].loading === false,
+			{ timeout: 4000, interval: 5 }
+		);
+		expect(searchCalls().filter((path) => path.startsWith('/search?')).length).toBeGreaterThan(searchesBefore);
+		expect(component.getCandidates()[0].selectedBookId).toBe('b2');
+	}, 15000);
+
+	it('preserves cached choices when an offset-paginated snapshot omits a row', async () => {
+		wireApi({}, {}, {});
+		let listing: 'single' | 'shifted' = 'single';
+		const shifted = pendingBooks(101).map((book, index) => ({
+			...book,
+			id: 1000 + index,
+			title: `Shifted ${index + 1}`,
+			src_path: `/in/shifted-${index + 1}.mp3`
+		}));
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				if (listing === 'single') {
+					return { books: pendingBooks(1), total: 1, page: 0, limit: 100 };
+				}
+				const page = Number(new URLSearchParams(path.split('?')[1]).get('page') ?? '0');
+				return {
+					books: page === 0 ? shifted.slice(0, 100) : shifted.slice(100),
+					total: shifted.length,
+					page,
+					limit: 100
+				};
+			}
+			if (path.startsWith('/search?')) return { results: [] };
+			return base(path);
+		});
+		await mountAndSettle();
+		const include = target.querySelector<HTMLInputElement>('input[aria-label^="Include"]');
+		expect(include).not.toBeNull();
+		include!.click();
+		flushSync();
+		expect(getChoices(1)?.included).toBe(true);
+		unmount(component);
+		target.innerHTML = '';
+		listing = 'shifted';
+		component = mount(MatchPage, { target });
+		flushSync();
+		await vi.waitUntil(() => component.getCandidates().length === shifted.length, {
+			timeout: 4000,
+			interval: 5
+		});
+		expect(component.getCandidates().some((c: { bookId: number }) => c.bookId === 1)).toBe(false);
+		expect(getChoices(1)?.included).toBe(true);
 	}, 15000);
 
 	it('a forced re-lookup re-issues the lookups for the row', async () => {
@@ -7986,6 +8165,128 @@ describe('match navigation session cache', () => {
 		const hydrated = component.getCandidates()[0];
 		expect(hydrated.error).not.toBeNull();
 		expect(hydrated.selectedBookId).toBeNull();
+	}, 15000);
+
+	it('bounds remount evidence requests and observes the shared catalog cooldown', async () => {
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		let phase: 'initial' | 'remount' = 'initial';
+		let initialEvidenceCalls = 0;
+		let remountEvidenceCalls = 0;
+		let activeEvidence = 0;
+		let maxActiveEvidence = 0;
+		const remountStarts: number[] = [];
+		const releaseRemountResponses = Promise.withResolvers<void>();
+		const report = (detail: string) => ({
+			sourceRead: { status: 'read', detail },
+			selection: { bookId: 'b1', releaseId: 'r1' },
+			origin: 'title',
+			identifiers: [],
+			comparisons: {}
+		});
+		type EvidenceRow = { evidence?: { sourceRead: { detail: string } } };
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return {
+					books: pendingBooks(8).map((book) => ({ ...book, title: 'Winter’s Lament' })),
+					total: 8,
+					page: 0,
+					limit: 100
+				};
+			}
+			if (path.includes('/match-evidence')) {
+				if (phase === 'initial') {
+					initialEvidenceCalls++;
+					return report('initial snapshot');
+				}
+				const call = ++remountEvidenceCalls;
+				remountStarts.push(performance.now());
+				activeEvidence++;
+				maxActiveEvidence = Math.max(maxActiveEvidence, activeEvidence);
+				try {
+					if (call === 1) throw new ApiErrorStub(429, 'rate limited', 60);
+					await releaseRemountResponses.promise;
+					return report('fresh remount snapshot');
+				} finally {
+					activeEvidence--;
+				}
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		await vi.waitUntil(
+			() => component.getCandidates().every((c: EvidenceRow) => c.evidence?.sourceRead.detail === 'initial snapshot'),
+			{ timeout: 4000, interval: 5 }
+		);
+		expect(initialEvidenceCalls).toBe(8);
+		unmount(component);
+		target.innerHTML = '';
+		phase = 'remount';
+		component = mount(MatchPage, { target });
+		flushSync();
+		await vi.waitUntil(
+			() => component.getCandidates().length === 8 && remountEvidenceCalls >= 4,
+			{ timeout: 4000, interval: 5 }
+		);
+		expect(maxActiveEvidence).toBe(3);
+		expect(remountStarts[3] - remountStarts[0]).toBeGreaterThanOrEqual(40);
+		releaseRemountResponses.resolve();
+		await vi.waitUntil(() => remountEvidenceCalls === 8, { timeout: 4000, interval: 5 });
+		expect(component.getCandidates().slice(1).every(
+			(c: EvidenceRow) => c.evidence?.sourceRead.detail === 'fresh remount snapshot'
+		)).toBe(true);
+	}, 15000);
+
+	it('hides replaced evidence and restores it when detail refresh fails', async () => {
+		wireApi({}, {}, {});
+		const { promise: pendingEvidence, resolve: releaseEvidence } = Promise.withResolvers<unknown>();
+		let evidenceCalls = 0;
+		let failDetailRefresh = false;
+		const base = getMock.getMockImplementation()!;
+		const report = (detail: string) => ({
+			sourceRead: { status: 'read', detail },
+			selection: { bookId: 'b1', releaseId: 'r1' },
+			origin: 'title',
+			identifiers: [],
+			comparisons: {}
+		});
+		getMock.mockImplementation(async (path: string) => {
+			if (path.includes('/match-evidence')) {
+				evidenceCalls++;
+				if (evidenceCalls === 1) return report('old report');
+				if (evidenceCalls === 2) return pendingEvidence;
+				return report('later report');
+			}
+			if (failDetailRefresh && path.startsWith('/search/books/b1') && path.includes('refresh=1')) {
+				throw new Error('API 500: detail refresh failed');
+			}
+			return base(path);
+		});
+		await mountAndSettle();
+		const row = component.getCandidates()[0];
+		await vi.waitUntil(() => row.evidence?.sourceRead.detail === 'old report', {
+			timeout: 4000,
+			interval: 5
+		});
+
+		const refreshing = component.selectResult(row, 'b1', true, true, row.selectedReleaseId, true);
+		await vi.waitUntil(() => evidenceCalls === 2, { timeout: 4000, interval: 5 });
+		// The book id and edition are unchanged, but their details were
+		// replaced; the old report must not remain visible during the refresh.
+		expect(row.evidence).toBeUndefined();
+		releaseEvidence(report('fresh report'));
+		await refreshing;
+		await vi.waitUntil(() => row.evidence?.sourceRead.detail === 'fresh report', {
+			timeout: 4000,
+			interval: 5
+		});
+
+		failDetailRefresh = true;
+		await component.selectResult(row, 'b1', true, false, row.selectedReleaseId, true);
+		// A failed refresh rolls back to the previous details and its matching
+		// evidence report rather than leaving either missing or mismatched.
+		expect(row.details.book?.id).toBe('b1');
+		expect(row.evidence?.sourceRead.detail).toBe('fresh report');
 	}, 15000);
 
 	it('a pick-driven inclusion survives navigation', async () => {
@@ -8148,6 +8449,55 @@ describe('match navigation session cache', () => {
 		expect(forced.some((p) => p.includes('refresh=1'))).toBe(true);
 		// The normal row's call still carries no refresh.
 		expect(searchCalls().filter((p) => p.startsWith('/search?') && p.includes('Book%202')).every((p) => !p.includes('refresh=1'))).toBe(true);
+	}, 15000);
+
+	it('does not recreate choices when a pick settles after row deletion', async () => {
+		wireApi({}, {}, {});
+		await mountAndSettle();
+		const row = component.getCandidates()[0];
+		setChoices(7, { included: false, upstreamOverride: true, overrideDirty: true });
+		const { promise: lateBook, resolve: releaseLateBook } = Promise.withResolvers<unknown>();
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) =>
+			path.startsWith('/search/books/b1') && path.includes('refresh=1') ? lateBook : base(path)
+		);
+		const picking = component.selectResult(row, 'b1', true, true, row.selectedReleaseId, true);
+		await vi.waitUntil(
+			() => searchCalls().some((path) => path.startsWith('/search/books/b1') && path.includes('refresh=1')),
+			{ timeout: 4000, interval: 5 }
+		);
+
+		// Remove the row through its reachable confirmation controls while the
+		// pick's canonical detail request is still pending.
+		const pop = target.querySelector<HTMLElement>('#source-more-7');
+		expect(pop).not.toBeNull();
+		const removeSource = [...pop!.querySelectorAll('button')].find((button) =>
+			button.textContent?.includes('Remove source')
+		)!;
+		if (!(pop as HTMLElement & { hidePopover?: () => void }).hidePopover) {
+			(pop as HTMLElement & { hidePopover: () => void }).hidePopover = () => {};
+		}
+		removeSource.click();
+		flushSync();
+		await vi.waitUntil(() => target.querySelector('.batch__removal[data-book-id="7"]') != null, {
+			timeout: 4000,
+			interval: 5
+		});
+		target.querySelector<HTMLButtonElement>('.batch__removal[data-book-id="7"] [data-yes]')!.click();
+		await vi.waitUntil(() => delMock.mock.calls.some((call) => call[0] === '/books/7'), {
+			timeout: 4000,
+			interval: 5
+		});
+		await vi.waitUntil(() => component.getCandidates().length === 0, {
+			timeout: 4000,
+			interval: 5
+		});
+		expect(getChoices(7)).toBeUndefined();
+
+		releaseLateBook(BOOK);
+		await picking;
+		expect(getChoices(7)).toBeUndefined();
+		expect(getSettledRow(7)).toBeUndefined();
 	}, 15000);
 
 	it('a removed row leaves no cache entry', async () => {

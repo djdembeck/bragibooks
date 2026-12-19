@@ -227,6 +227,8 @@
 	const catalogController = new AbortController();
 	const releaseWaiters: (() => void)[] = [];
 	let activeReleaseRequests = 0;
+	const evidenceWaiters: (() => void)[] = [];
+	let activeEvidenceRequests = 0;
 	// Rows the operator has reviewed or acted on (a manual pick, an
 	// inclusion edit, or a removal). A reviewed row keeps its original
 	// place in the render order; the other rows reorder around it so
@@ -951,6 +953,43 @@
 	let settingsSeq = 0;
 	let settingsLoading = $state(false);
 	let upstreamDefault = $state(true);
+	function invalidateLiveCatalogProposals() {
+		bookRequests.clear();
+		releaseRequests.clear();
+		hydration = {};
+		editionDetails = {};
+		searchGeneration++;
+		searchResults = [];
+		searchError = null;
+		searched = false;
+		searching = false;
+		expandedSearchBookId = null;
+		for (const candidate of candidates) {
+			setChoices(candidate.bookId, {
+				included: candidate.included,
+				...(candidate.overrideDirty
+					? { upstreamOverride: candidate.upstreamOverride, overrideDirty: true }
+					: {})
+			});
+			candidate.seq = nextSeq();
+			candidate.selectedBookId = null;
+			candidate.selectedReleaseId = null;
+			candidate.details = { book: null, release: null, detailLoaded: false };
+			candidate.evidence = undefined;
+			candidate.searchResults = [];
+			candidate.attempts = null;
+			candidate.error = null;
+			candidate.errorSeq = 0;
+			candidate.releaseError = null;
+			candidate.releaseLoading = false;
+			candidate.loading = false;
+			candidate.retryPending = false;
+			candidate.cooldown = null;
+			candidate.manualPick = false;
+			candidate.asinPick = false;
+			candidate.pickNotice = null;
+		}
+	}
 	// Exported (part of the component's public API, exposed on the Svelte 5
 	// mount() proxy) so the "Retry settings" action and a concurrent reload
 	// share one sequenced path.
@@ -979,9 +1018,16 @@
 			// source state: a newer mount may already hold the current
 			// fingerprint and valid entries.
 			if (isMounted(lease)) {
-				syncCatalogSource(
+				const sourceChanged = syncCatalogSource(
 					(settings.audiobookdb_base_url ?? '') + '|' + (settings.audiobookdb_api_key_id ?? '')
 				);
+				if (sourceChanged && candidates.length > 0) {
+					// Existing details and reports belong to the previous source.
+					// Clear them synchronously so Save is blocked before the new
+					// pending snapshot and catalog proposals are rebuilt.
+					invalidateLiveCatalogProposals();
+					if (initialLoadComplete) await loadPending();
+				}
 			}
 		} catch (e) {
 			// A refresh failure must INVALIDATE the active settings: leaving
@@ -1030,7 +1076,9 @@
 				// rest), so page through the API until the total is reached.
 				const pageLimit = 100;
 				const books: BookWithPeople[] = [];
+				let listingUsedMultiplePages = false;
 				for (let page = 0; ; page++) {
+					if (page > 0) listingUsedMultiplePages = true;
 					const response = await get<BooksListResponse>(
 						`/books?status=pending&page=${page}&limit=${pageLimit}`
 					);
@@ -1039,11 +1087,15 @@
 					const total = Number.isFinite(response.total) ? response.total : books.length;
 					if (books.length >= total || (response.books || []).length === 0) break;
 				}
-				// Prune cached rows the pending list no longer carries
-				// (removed, or no longer pending) from BOTH maps.
-				const pendingIds = new Set(books.map((b) => b.id));
-				for (const id of listCachedRowIds()) {
-					if (!pendingIds.has(id)) forgetRow(id);
+				// Offset pagination can shift while rows are added or removed:
+				// an absent id in a multi-page snapshot is not proof that the
+				// row left pending. Only a single-page listing provides a
+				// complete enough identity set to prune cached rows safely.
+				if (!listingUsedMultiplePages) {
+					const pendingIds = new Set(books.map((b) => b.id));
+					for (const id of listCachedRowIds()) {
+						if (!pendingIds.has(id)) forgetRow(id);
+					}
 				}
 				candidates = books.map((book) => {
 					const fp = fingerprintOf(book);
@@ -1184,6 +1236,7 @@
 		return JSON.stringify({
 			asin: book.source_asin?.value ?? '',
 			query: book.catalog_search_query?.trim() || stripExtension(book.title),
+			ordinal: sourcePositionFromText(book.title),
 			authors: book.source_authors ?? [],
 			hints: book.source_release_hints ?? null,
 			path: book.src_path
@@ -1196,6 +1249,7 @@
 		return JSON.stringify({
 			asin: candidate.sourceAsin?.value ?? '',
 			query: candidate.catalogSearchQuery.trim() || stripExtension(candidate.title),
+			ordinal: sourcePositionFromText(candidate.title),
 			authors: candidate.sourceAuthors,
 			hints: candidate.sourceReleaseHints ?? null,
 			path: candidate.srcPath
@@ -2054,7 +2108,7 @@
 		// A save in flight preflights and builds payloads from the current
 		// selection; swapping the selection mid-save would let the preflight
 		// restore a stale book onto the new release. Block re-selection.
-		if (saving || removingMany) return;
+		if (saving || removingMany || !candidates.includes(candidate)) return;
 		// Inclusion edits made while this pick's fetches are pending win: the
 		// row's box and the batch bar stay live during loading, and this pick
 		// must not silently undo the operator's latest choice.
@@ -2168,6 +2222,7 @@
 			details: candidate.details,
 			manualPick: candidate.manualPick,
 			asinPick: candidate.asinPick,
+			evidence: candidate.evidence,
 			// The edition error is rolled back with the selection: a failed
 			// pick must not leave the row in a half-errored state.
 			releaseError: candidate.releaseError
@@ -2186,6 +2241,7 @@
 		batch.failCount.delete(candidate.bookId);
 		delete previewErrors[candidate.bookId];
 		candidate.details = { book: null, release: null, detailLoaded: false };
+		candidate.evidence = undefined;
 		candidate.manualPick = manual;
 		closePicker();
 		try {
@@ -2212,12 +2268,12 @@
 				book = await getBookDetail(bookId, force);
 				detailLoaded = true;
 			}
-			if (seq !== candidate.seq) return;
+			if (seq !== candidate.seq || !candidates.includes(candidate)) return;
 			const nextReleaseId = releaseId && book.releases?.some((option) => option.id === releaseId)
 				? releaseId
 				: selectReleaseId(book, keepReleaseId);
 			const release = nextReleaseId ? await getReleaseDetail(nextReleaseId, force) : null;
-			if (seq !== candidate.seq) return;
+			if (seq !== candidate.seq || !candidates.includes(candidate)) return;
 			candidate.details = { book, release, detailLoaded };
 			candidate.selectedReleaseId = release?.id ?? null;
 			// A manual pick is the operator's confirmation of this record, so
@@ -2247,7 +2303,8 @@
 			// (it had no previous record to keep). The FULL selection is
 			// restored — selectedBookId/selectedReleaseId as well as
 			// details — so a verified row is not dropped from the save set.
-			if (seq === candidate.seq) {
+			if (seq === candidate.seq && candidates.includes(candidate)) {
+				candidate.evidence = priorSelection.evidence;
 				if (priorSelection.details.book != null) {
 					candidate.selectedBookId = priorSelection.selectedBookId;
 					candidate.selectedReleaseId = priorSelection.selectedReleaseId;
@@ -2273,13 +2330,13 @@
 				}
 			}
 		} finally {
-			if (seq === candidate.seq) candidate.loading = false;
+			if (seq === candidate.seq && candidates.includes(candidate)) candidate.loading = false;
 			// Announce the settled outcome so the live region does not stay
 			// stuck on "Retrying…" after the re-fetch finished: a
 			// screen-reader user learns whether the retry recovered the row.
 			// The notice is NOT retired here: the outcome must reach the live
 			// region first, and a later user action retires it.
-			if (seq === candidate.seq) {
+			if (seq === candidate.seq && candidates.includes(candidate)) {
 				clearRetryNoticeIf(candidate.bookId);
 				announceRetry(retryOutcomeText(candidate), candidate.bookId);
 				// One commit covers BOTH the success path (details swapped)
@@ -3657,11 +3714,38 @@
 		});
 	}
 
+	async function getEvidence<T>(
+		candidate: MatchCandidate,
+		seq: number,
+		bookId: string,
+		releaseId: string | null,
+		path: string
+	): Promise<T | null> {
+		if (activeEvidenceRequests >= RELEASE_REQUEST_CONCURRENCY) {
+			await new Promise<void>((resume) => evidenceWaiters.push(resume));
+		} else {
+			activeEvidenceRequests++;
+		}
+		try {
+			if (
+				catalogController.signal.aborted ||
+				!candidates.includes(candidate) ||
+				seq !== candidate.seq ||
+				candidate.selectedBookId !== bookId ||
+				candidate.selectedReleaseId !== releaseId
+			) return null;
+			return await getCatalog<T>(path);
+		} finally {
+			const next = evidenceWaiters.shift();
+			if (next) next();
+			else activeEvidenceRequests--;
+		}
+	}
+
 	/** Load the selection-scoped evidence report after the catalog record
-	 *  settles. The pending list only states the source read state; the
-	 *  identifiers and source-vs-catalog comparisons are derived against the
-	 *  selected record. A failed request leaves that source-only report in
-	 *  place, so the read banner never regresses to "not read". */
+	 *  settles. Reports have no source-snapshot version, so an existing
+	 *  selection report cannot be trusted across a refreshed detail load or
+	 *  remount. Requests share the catalog cooldown and a bounded queue. */
 	async function loadEvidence(candidate: MatchCandidate, force = false) {
 		const bookId = candidate.selectedBookId;
 		if (!bookId || candidate.details.book?.id !== bookId) return;
@@ -3675,9 +3759,12 @@
 		// key.
 		let path = `/books/${candidate.bookId}/match-evidence?${params.toString()}`;
 		if (force) path = withRefresh(path);
+		candidate.evidence = undefined;
 		try {
-			const report = await get<MatchEvidenceReport>(path);
+			const report = await getEvidence<MatchEvidenceReport>(candidate, seq, bookId, releaseId, path);
 			if (
+				report === null ||
+				!candidates.includes(candidate) ||
 				seq !== candidate.seq ||
 				candidate.selectedBookId !== bookId ||
 				candidate.selectedReleaseId !== releaseId
@@ -3697,7 +3784,7 @@
 			// its lookup and re-fetches evidence against the current
 			// snapshot instead of serving a possibly-stale one.
 		} catch {
-			// Keep the source-only list report.
+			// Do not retain an older selection report after its details changed.
 		}
 	}
 
@@ -4204,6 +4291,10 @@
 			await Promise.all(
 				payloads.map(async (p) => {
 					await put<BookWithPeople>(`/books/${p.bookId}`, p.body);
+					// A partial batch may contain both successful and failed PUTs.
+					// Retire only the rows the server actually accepted; failed
+					// rows keep their operator choices for the next attempt.
+					forgetRow(p.bookId);
 				})
 			);
 			await goto('/process');
@@ -4227,7 +4318,8 @@
 				pageRetry = null;
 				pageRetryHidden = false;
 			}
-			throw e;
+			// pageError owns the user-visible failure and recovery action; the
+			// fire-and-forget Save handler has no caller that can consume a rejection.
 		} finally {
 			saving = false;
 		}

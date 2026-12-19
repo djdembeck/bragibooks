@@ -934,32 +934,24 @@ func TestGetMatchEvidenceSnapshotReadErrorNotStoredUnderNone(t *testing.T) {
 // an ordinary evidence request that misses the cache and fetches OLD
 // catalog data, while a concurrent refresh=1 request fetches FRESH data
 // and stores its report, must NOT overwrite the refreshed entry when the
-// ordinary request finishes last. GetMatchEvidence captures the key's
-// generation before it fetches (cache.generation(key)); the refresh
-// bumps it, so the ordinary request's stale store is refused by
-// writeJSONCached's storeIfFresh gate and the refreshed report survives
-// for the rest of the TTL.
+// ordinary request finishes last. GetMatchEvidence captures the cache
+// revision before its fetch; atomic refresh publication advances that
+// revision, so the ordinary request's stale report is refused and the
+// refreshed report remains available for the rest of the TTL.
 func TestEvidenceCacheLateOrdinaryStoreCannotOverwriteRefresh(t *testing.T) {
-	var ordinaryStarted, refreshStarted, releaseOrdinary, releaseRefresh = make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+	ordinaryStarted, refreshStarted := make(chan struct{}), make(chan struct{})
+	releaseOrdinary, releaseRefresh := make(chan struct{}), make(chan struct{})
+	unblockOrdinary := closeCatalogTestGate(releaseOrdinary)
+	unblockRefresh := closeCatalogTestGate(releaseRefresh)
 	var mode int32 // 0 = serve OLD, 1 = serve FRESH
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Capture the mode AND the served body ONCE at entry: the refresh
-		// flips the mode while this request may still be waiting on its
-		// gate, so a later read would see the refresh's value and serve the
-		// wrong body. The title carries the request's body so a later
-		// ordinary call proves WHICH report the cache serves: the refreshed
-		// one or the stale one the ordinary request built.
 		var body string
 		if atomic.LoadInt32(&mode) == 0 {
 			body = `{"id":"book-a","title":"OLD"}`
-			// The ordinary request's fetch: signal start, then hold until
-			// released so it finishes AFTER the refresh.
 			close(ordinaryStarted)
 			<-releaseOrdinary
 		} else {
 			body = `{"id":"book-a","title":"FRESH"}`
-			// The refresh request's fetch: signal start, then hold until
-			// released so it finishes BEFORE the ordinary request.
 			close(refreshStarted)
 			<-releaseRefresh
 		}
@@ -970,62 +962,70 @@ func TestEvidenceCacheLateOrdinaryStoreCannotOverwriteRefresh(t *testing.T) {
 	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
 
 	h := newTestHandler(t)
-	// Seed a book with a complete snapshot so both reports are usable
-	// (usable() gates the evidence store).
 	seedBookWithASINMetadata(t, h, 1, "pending", "", completeSourceSnap(map[string]audio.SourceField{
 		audio.FieldTitle: {Values: []string{"The Book"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
 	}))
-	// Point the handler at the gated stub.
 	client := new(atomic.Value)
 	client.Store(audiobookdb.NewClient("", srv.URL))
 	h.svc.AudiobookDB = client
 
-	call := func(query string) models.MatchEvidence {
-		t.Helper()
-		req := newMatchEvidenceRequest(t, "1", query)
+	ordinaryDone, refreshDone := make(chan catalogTestResponse, 1), make(chan catalogTestResponse, 1)
+	ordinaryFinished, refreshFinished := make(chan struct{}), make(chan struct{})
+	var refreshLaunched atomic.Bool
+	t.Cleanup(func() {
+		unblockOrdinary()
+		unblockRefresh()
+		waitCatalogTestWorker(t, ordinaryFinished, "ordinary evidence")
+		if refreshLaunched.Load() {
+			waitCatalogTestWorker(t, refreshFinished, "refresh evidence")
+		}
+	})
+	ordinaryRequest := newMatchEvidenceRequest(t, "1", "?book_id=book-a")
+	refreshRequest := newMatchEvidenceRequest(t, "1", "?book_id=book-a&refresh=1")
+	go func() {
+		defer close(ordinaryFinished)
 		w := httptest.NewRecorder()
-		h.GetMatchEvidence(w, req)
-		if w.Code != http.StatusOK {
-			t.Fatalf("status = %d; want 200 — body: %s", w.Code, w.Body.String())
+		h.GetMatchEvidence(w, ordinaryRequest)
+		ordinaryDone <- catalogTestResponse{status: w.Code, body: w.Body.String()}
+	}()
+	waitCatalogTestSignal(t, ordinaryStarted, "ordinary evidence upstream request")
+	refreshLaunched.Store(true)
+	go func() {
+		defer close(refreshFinished)
+		atomic.StoreInt32(&mode, 1)
+		w := httptest.NewRecorder()
+		h.GetMatchEvidence(w, refreshRequest)
+		refreshDone <- catalogTestResponse{status: w.Code, body: w.Body.String()}
+	}()
+	waitCatalogTestSignal(t, refreshStarted, "refresh evidence upstream request")
+
+	decode := func(result catalogTestResponse, label string) models.MatchEvidence {
+		t.Helper()
+		if result.status != http.StatusOK {
+			t.Fatalf("%s status = %d; want 200: %s", label, result.status, result.body)
 		}
 		var report models.MatchEvidence
-		if err := json.NewDecoder(w.Body).Decode(&report); err != nil {
-			t.Fatalf("decode: %v", err)
+		if err := json.Unmarshal([]byte(result.body), &report); err != nil {
+			t.Fatalf("decode %s report: %v", label, err)
 		}
 		return report
 	}
 
-	// The ordinary request starts and holds on the gate (it fetched the
-	// OLD data and captured generation 0 before it fetched).
-	ordinaryDone := make(chan models.MatchEvidence, 1)
-	go func() {
-		ordinaryDone <- call("?book_id=book-a")
-	}()
-	<-ordinaryStarted
-	// The refresh request starts (it bypasses the lookup and re-fetches
-	// the FRESH data).
-	refreshDone := make(chan models.MatchEvidence, 1)
-	go func() {
-		atomic.StoreInt32(&mode, 1)
-		refreshDone <- call("?book_id=book-a&refresh=1")
-	}()
-	<-refreshStarted
-	// The refresh finishes first and stores the fresh report.
-	close(releaseRefresh)
-	refreshed := <-refreshDone
+	unblockRefresh()
+	refreshed := decode(<-refreshDone, "refresh")
 	if refreshed.Comparisons["title"].Selected == nil || *refreshed.Comparisons["title"].Selected != "FRESH" {
 		t.Fatalf("refresh title selected = %v; want FRESH", refreshed.Comparisons["title"].Selected)
 	}
-	// The ordinary request finishes LAST with the stale report.
-	close(releaseOrdinary)
-	ordinary := <-ordinaryDone
+	unblockOrdinary()
+	ordinary := decode(<-ordinaryDone, "ordinary")
 	if ordinary.Comparisons["title"].Selected == nil || *ordinary.Comparisons["title"].Selected != "OLD" {
 		t.Fatalf("ordinary title selected = %v; want OLD (the gate did not hold the ordinary fetch)", ordinary.Comparisons["title"].Selected)
 	}
 
-	// A third ordinary call must serve the FRESH report: the ordinary
-	// request's stale store was refused by the generation fence.
-	third := call("?book_id=book-a")
+	thirdRequest := newMatchEvidenceRequest(t, "1", "?book_id=book-a")
+	w := httptest.NewRecorder()
+	h.GetMatchEvidence(w, thirdRequest)
+	third := decode(catalogTestResponse{status: w.Code, body: w.Body.String()}, "third")
 	if third.Comparisons["title"].Selected == nil || *third.Comparisons["title"].Selected != "FRESH" {
 		t.Errorf("third title selected = %v; want FRESH (the stale ordinary store overwrote the refresh)", third.Comparisons["title"].Selected)
 	}

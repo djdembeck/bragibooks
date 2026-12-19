@@ -43,12 +43,13 @@ import (
 //
 // State-changing (POST/PUT/PATCH/DELETE) requests additionally pass a
 // double-submit-cookie CSRF check: the client echoes the server-set
-// bragibooks_csrf cookie in an X-CSRF-Token header. Requests authenticated
-// by an explicit "Bearer" Authorization header are exempt — browsers never
-// attach that header to cross-origin requests, so they cannot be forged
-// by a third-party page. Any other Authorization value does not exempt
-// the request; its token then rides the auto-attached cookie and takes
-// the CSRF guard.
+// bragibooks_csrf cookie in an X-CSRF-Token header. Catalog refresh GETs
+// also require this check because they bypass the response cache and spend
+// upstream quota. Requests authenticated by an explicit "Bearer"
+// Authorization header are exempt — browsers never attach that header to
+// cross-origin requests, so they cannot be forged by a third-party page.
+// Any other Authorization value does not exempt the request; its token then
+// rides the auto-attached cookie and takes the CSRF guard.
 //
 // The access rule, given the current {Enabled, KeyDigest} state (read per
 // request, so runtime toggles apply without a restart):
@@ -356,7 +357,11 @@ const csrfHeaderName = "X-CSRF-Token"
 // Safe methods receive the cookie when absent and pass through unchanged.
 func csrfGuard(w http.ResponseWriter, r *http.Request, next http.Handler) {
 	ensureCSRFCookie(r, w)
-	if methodAllowedWithoutToken(r.Method) {
+	// Forced catalog refreshes are GET requests, but they deliberately bypass
+	// the cache and spend upstream quota. Treat a refresh query like a
+	// state-changing request for CSRF purposes; explicit Bearer requests are
+	// exempted by RequireAdminWithState before reaching this guard.
+	if methodAllowedWithoutToken(r.Method) && !r.URL.Query().Has("refresh") {
 		next.ServeHTTP(w, r)
 		return
 	}
@@ -371,8 +376,8 @@ func csrfGuard(w http.ResponseWriter, r *http.Request, next http.Handler) {
 	next.ServeHTTP(w, r)
 }
 
-// methodAllowedWithoutToken reports whether a method is safe under the
-// CSRF rule: no state change is expected, so no token is required.
+// methodAllowedWithoutToken reports methods that are normally safe under the
+// CSRF rule. csrfGuard still requires a token for forced refresh requests.
 func methodAllowedWithoutToken(method string) bool {
 	switch method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace:

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,9 +29,9 @@ import (
 // - Evidence exception: GetMatchEvidence always answers 200 even when the
 //   upstream failed, so its store is gated on matchCatalog.usable() — a
 //   degraded report is never cached.
-// - Canonical key: the catalog client's live KeyIdentity prefix + path +
-//   sorted query with "refresh" removed, so the key is stable regardless of
-//   param order and never matches across a catalog-source change.
+// - Canonical key: the selected catalog client's KeyIdentity prefix + path +
+//   normalized response-affecting query parameters, so unused params cannot
+//   fragment the cache and entries never match across source changes.
 // - Refresh bypass: a request carrying a refresh query param skips the
 //   cache LOOKUP (it re-fetches upstream). On a successful 200 it then
 //   STORES the fresh body under the canonical key, so the operator's forced
@@ -46,169 +47,277 @@ type catalogCacheEntry struct {
 }
 
 type catalogCache struct {
-	mu      sync.RWMutex
-	entries map[string]catalogCacheEntry
-	// generation counts refresh completions per key. A refresh request
-	// stamps a generation BEFORE it fetches upstream; its ordinary
-	// sibling requests stamped the pre-refresh generation when they began.
-	// When the refresh completes it bumps the generation past their stamp,
-	// so their late unconditional store is refused and the fresh entry
-	// survives. Sequential refreshes re-stamp every generation, so a later
-	// refresh still replaces an earlier one.
-	generations map[string]uint64
+	mu            sync.RWMutex
+	entries       map[string]catalogCacheEntry
+	retainedBytes int
+	// revision fences in-flight misses after a refresh or invalidation. It is
+	// process-wide rather than per-key, so refresh state has constant memory;
+	// an unrelated in-flight miss may lose a cache fill, never a response.
+	revision uint64
 }
 
-// catalogCacheTTL bounds an entry's lifetime. The bound is enforced on
-// every insert (a simple linear sweep under the write lock is fine: the
-// working set is a few hundred entries). No LRU, no background goroutine.
-const catalogCacheTTL = 24 * time.Hour
+// catalogCacheTTL bounds an entry's lifetime. Expired entries are removed on
+// lookup or insert; no background goroutine is needed.
+const (
+	catalogCacheTTL        = 24 * time.Hour
+	catalogCacheMaxEntries = 512
+	catalogCacheMaxBytes   = 32 << 20
+)
 
-// canonicalCatalogKey builds the cache key: the live KeyIdentity prefix +
-// path + sorted query with "refresh" removed. identity is "" when no
-// client is set. The identity prefix makes the cache correct across
-// catalog-source changes (a new client produces a new identity, so old
-// entries are never matched); the live read means the prefix always
-// follows the current client.
+// canonicalCatalogKey builds a key from the parameters that affect each
+// supported catalog response. `refresh` is an execution hint, not a response
+// input; unrelated query parameters are ignored. identity binds the key to
+// the exact catalog client selected for this request.
 func canonicalCatalogKey(identity string, u *url.URL) string {
+	values := u.Query()
 	q := url.Values{}
-	for k, vs := range u.Query() {
-		if k == "refresh" {
-			continue
+	switch {
+	case u.Path == "/api/search":
+		types := values.Get("types")
+		if types == "" {
+			types = "books"
 		}
-		q[k] = vs
+		parts := strings.Split(types, ",")
+		for i := range parts {
+			parts[i] = strings.TrimSpace(parts[i])
+		}
+		parts = uniqueSortedStrings(parts)
+		q.Set("query", values.Get("query"))
+		q.Set("types", strings.Join(parts, ","))
+		q.Set("skip", normalizedSearchSkip(values.Get("skip")))
+		q.Set("take", normalizedSearchTake(values.Get("take")))
+	case strings.HasPrefix(u.Path, "/api/search/books/"):
+		include := values.Get("include")
+		if include == "" {
+			include = "external,genres,people,releases,series,tags,images"
+		}
+		q.Set("include", include)
+	case strings.HasPrefix(u.Path, "/api/search/releases/"):
+		include := values.Get("include")
+		if include == "" {
+			include = "book,chapterDetail,external,images,language,people,publishers"
+		}
+		q.Set("include", include)
+	case strings.HasPrefix(u.Path, "/api/search/by-asin/"):
+		// The ASIN is part of the path; no query parameter changes its result.
+	case strings.HasPrefix(u.Path, "/api/books/") && strings.HasSuffix(u.Path, "/match-evidence"):
+		q.Set("book_id", strings.TrimSpace(values.Get("book_id")))
+		if releaseID := strings.TrimSpace(values.Get("release_id")); releaseID != "" {
+			q.Set("release_id", releaseID)
+		}
+	default:
+		for key, vs := range values {
+			if key != "refresh" {
+				q[key] = vs
+			}
+		}
 	}
 	return identity + " " + u.Path + "?" + q.Encode()
 }
 
+func normalizedSearchSkip(value string) string {
+	skip := normalizedSearchInt(value, 0)
+	if skip < 0 {
+		return "0"
+	}
+	return strconv.Itoa(skip)
+}
+
+func normalizedSearchTake(value string) string {
+	take := normalizedSearchInt(value, 20)
+	if take <= 0 || take > 500 {
+		return "500"
+	}
+	return strconv.Itoa(take)
+}
+
+func normalizedSearchInt(value string, defaultValue int) int {
+	if value != "" {
+		if parsed, err := strconv.Atoi(value); err == nil {
+			return parsed
+		}
+	}
+	return defaultValue
+}
+
+func uniqueSortedStrings(values []string) []string {
+	sort.Strings(values)
+	unique := values[:0]
+	for _, value := range values {
+		if len(unique) == 0 || unique[len(unique)-1] != value {
+			unique = append(unique, value)
+		}
+	}
+	return unique
+}
+
 // lookup returns the cached body for key, or false when absent/expired.
-// (Refresh requests never call lookup; they always re-fetch.)
+// Refresh requests never call lookup; they always re-fetch.
 func (c *catalogCache) lookup(key string) ([]byte, string, bool) {
+	body, contentType, ok, _ := c.lookupAtRevision(key)
+	return body, contentType, ok
+}
+
+// lookupAtRevision checks the cache and captures a matching revision
+// consistently. Hits use a shared lock; misses recheck under an exclusive
+// lock so refresh or clear cannot land between the final miss and its ticket.
+func (c *catalogCache) lookupAtRevision(key string) ([]byte, string, bool, uint64) {
 	c.mu.RLock()
-	defer c.mu.RUnlock()
 	entry, ok := c.entries[key]
-	if !ok {
-		return nil, "", false
+	if ok && time.Since(entry.storedAt) < catalogCacheTTL {
+		revision := c.revision
+		c.mu.RUnlock()
+		return entry.body, entry.contentType, true, revision
 	}
-	if time.Since(entry.storedAt) >= catalogCacheTTL {
-		return nil, "", false
-	}
-	return entry.body, entry.contentType, true
-}
+	c.mu.RUnlock()
 
-// generation returns the current refresh generation for key (0 when the key
-// has never been refreshed). An ordinary request captures this before it
-// fetches so its late store can be fenced.
-func (c *catalogCache) generation(key string) uint64 {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.generations[key]
-}
-
-// bumpGeneration marks key as refreshed by the current generation: every
-// ordinary request that captured an earlier generation is now superseded,
-// and its storeIfFresh is refused. A refresh calls this right before its
-// unconditional store, so a later refresh still replaces an earlier one
-// (each bump moves the generation forward) while an ordinary request that
-// was in flight during the refresh cannot overwrite the fresh entry.
-func (c *catalogCache) bumpGeneration(key string) {
+	// Misses and expired entries need the write lock so revision capture is
+	// atomic with any refresh or invalidation that races the lookup.
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.generations[key]++
+	entry, ok = c.entries[key]
+	if ok && time.Since(entry.storedAt) >= catalogCacheTTL {
+		c.deleteLocked(key)
+		ok = false
+	}
+	if !ok {
+		return nil, "", false, c.revision
+	}
+	return entry.body, entry.contentType, true, c.revision
 }
 
-// store records a successful (200) response body under key unconditionally
-// (the refresh path). Every insert sweeps entries older than the TTL first
-// (the bound is linear and cheap).
+// generation returns the current cache revision. A request captures it before
+// fetching so a refresh or invalidation can fence its late store.
+func (c *catalogCache) generation() uint64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.revision
+}
+
+// publishRefresh atomically advances the revision and publishes the refreshed
+// result. Ordinary misses captured before or during the refresh cannot store
+// after this operation and overwrite its response.
+func (c *catalogCache) publishRefresh(key string, body []byte, contentType string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.revision++
+	c.storeLocked(key, body, contentType)
+}
+
+// store records a response under key unconditionally. It is used for cache
+// setup and does not change the in-flight request revision.
 func (c *catalogCache) store(key string, body []byte, contentType string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.storeLocked(key, body, contentType)
 }
 
-// storeIfFresh records body under key ONLY when key's generation has not
-// moved since the caller captured gen. A refresh that completed after the
-// caller began bumps the generation, so this stale store is refused and the
-// refreshed entry survives for the rest of the TTL.
+// storeIfFresh records body only when no refresh or invalidation has occurred
+// since the caller captured gen.
 func (c *catalogCache) storeIfFresh(key string, body []byte, contentType string, gen uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.generations[key] != gen {
+	if c.revision != gen {
 		return
 	}
 	c.storeLocked(key, body, contentType)
 }
 
 func (c *catalogCache) storeLocked(key string, body []byte, contentType string) {
+	if c.entries == nil {
+		c.entries = make(map[string]catalogCacheEntry)
+	}
 	now := time.Now()
 	for k, entry := range c.entries {
 		if now.Sub(entry.storedAt) >= catalogCacheTTL {
-			delete(c.entries, k)
+			c.deleteLocked(k)
 		}
 	}
+
+	// Replacing an oversized refresh must also remove an older cached value;
+	// otherwise future non-refresh calls could keep serving stale data.
+	entryBytes := len(key) + cap(body) + len(contentType)
+	c.deleteLocked(key)
+	if entryBytes > catalogCacheMaxBytes {
+		return
+	}
+
+	for len(c.entries) >= catalogCacheMaxEntries || c.retainedBytes+entryBytes > catalogCacheMaxBytes {
+		oldestKey := ""
+		var oldest time.Time
+		for k, entry := range c.entries {
+			if oldestKey == "" || entry.storedAt.Before(oldest) {
+				oldestKey, oldest = k, entry.storedAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		c.deleteLocked(oldestKey)
+	}
+
 	c.entries[key] = catalogCacheEntry{body: body, contentType: contentType, storedAt: now}
+	c.retainedBytes += entryBytes
 }
 
-// clear drops every entry (catalog-source change).
+func (c *catalogCache) deleteLocked(key string) {
+	if entry, ok := c.entries[key]; ok {
+		c.retainedBytes -= len(key) + cap(entry.body) + len(entry.contentType)
+		delete(c.entries, key)
+	}
+}
+
+// clear drops every entry (catalog-source change) and fences all in-flight
+// stores, including requests that captured an otherwise identical key.
 func (c *catalogCache) clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.entries = map[string]catalogCacheEntry{}
-	c.generations = map[string]uint64{}
+	c.retainedBytes = 0
+	c.revision++
 }
 
 // clearEvidenceForBook drops every entry whose key's path is
-// /api/books/{bookID}/match-evidence (path-anchored, not a substring
-// match): a source-snapshot write or a book delete makes the evidence
-// report stale, and the entry must not keep serving it.
+// /api/books/{bookID}/match-evidence. A source-snapshot write or a book
+// delete also advances the revision so an older in-flight report cannot
+// repopulate the cleared cache entry.
 func (c *catalogCache) clearEvidenceForBook(bookID int64) {
 	prefix := "/api/books/" + strconv.FormatInt(bookID, 10) + "/match-evidence"
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for key := range c.entries {
-		// The key is "<identity> <path>?<query>": the path is everything
-		// between the first space and the first "?".
-		rest := key[strings.IndexByte(key, ' ')+1:]
-		path := rest
+		space := strings.IndexByte(key, ' ')
+		if space < 0 {
+			continue
+		}
+		path := key[space+1:]
 		if i := strings.IndexByte(path, '?'); i >= 0 {
 			path = path[:i]
 		}
 		if path == prefix {
-			delete(c.entries, key)
+			c.deleteLocked(key)
 		}
 	}
+	c.revision++
 }
 
-// writeJSONCached marshals v ONCE and writes it, storing the body under
-// key only when the caller's success gate passes (status == 200 && store).
-// The body is written exactly as marshaled — do NOT re-marshal after the
-// write (the json.Encoder appends a trailing newline a second
-// json.Marshal would not, so a re-marshal body would differ from the
-// served bytes). On a marshal error it falls back to writeJSON and stores
-// nothing. The store argument lets each caller apply its own gate: the
-// search handlers pass true (a 200 from them is always a genuine success);
-// GetMatchEvidence passes cat.usable() (a degraded 200 is never stored).
-//
-// The refresh flag and gen fence the store against a concurrent refresh:
-// a refresh request (refresh=true) bumps the key's generation and stores
-// unconditionally, superseding any ordinary request that was in flight; an
-// ordinary request stores ONLY when the key's generation has not moved
-// since it captured gen (storeIfFresh), so a refresh that completed while
-// it fetched cannot be overwritten by its stale body.
+// writeJSONCached marshals v once and writes the exact same body it stores.
+// The store argument gates degraded evidence reports; refresh publication is
+// atomic with its revision bump so an ordinary miss cannot store over it.
 func writeJSONCached(w http.ResponseWriter, status int, v any, cache *catalogCache, key string, store bool, refresh bool, gen uint64) {
 	body, err := json.Marshal(v)
 	if err != nil {
 		writeJSON(w, status, v)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_, _ = w.Write(body)
 	if status == http.StatusOK && store && cache != nil {
 		if refresh {
-			cache.bumpGeneration(key)
-			cache.store(key, body, "application/json")
+			cache.publishRefresh(key, body, "application/json")
 		} else {
 			cache.storeIfFresh(key, body, "application/json", gen)
 		}
 	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
 }

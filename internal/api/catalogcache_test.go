@@ -6,14 +6,18 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
 	"github.com/bragibooks/bragibooks/internal/audio"
 	"github.com/bragibooks/bragibooks/internal/audiobookdb"
+	"github.com/bragibooks/bragibooks/internal/config"
 )
 
 // asinPathRequest builds a GET /api/search/by-asin/{asin} request with the
@@ -29,6 +33,213 @@ func asinPathRequest(t *testing.T, asin string, query string) *http.Request {
 	ctx.URLParams.Keys = []string{"asin"}
 	ctx.URLParams.Values = []string{asin}
 	return req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, ctx))
+}
+
+type catalogTestResponse struct {
+	status int
+	body   string
+}
+
+func closeCatalogTestGate(ch chan struct{}) func() {
+	var once sync.Once
+	return func() { once.Do(func() { close(ch) }) }
+}
+
+func waitCatalogTestSignal(t *testing.T, ch <-chan struct{}, label string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for %s", label)
+	}
+}
+
+func waitCatalogTestWorker(t *testing.T, ch <-chan struct{}, label string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(10 * time.Second):
+		t.Errorf("timed out waiting for %s worker to finish", label)
+	}
+}
+
+// TestCanonicalCatalogKeyUsesResponseParameters pins endpoint-specific keying.
+func TestCanonicalCatalogKeyUsesResponseParameters(t *testing.T) {
+	key := func(target string) string {
+		t.Helper()
+		u, err := url.Parse(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return canonicalCatalogKey("client", u)
+	}
+
+	cases := []struct {
+		name, first, second string
+	}{
+		{
+			name:   "search ignores unused params and normalizes effective defaults",
+			first:  "/api/search?query=story&types=books%2C%20releases&skip=bad&unused=x",
+			second: "/api/search?query=story&types=books%2Creleases&skip=0&take=20&refresh=1",
+		},
+		{
+			name:   "search canonicalizes types as a trimmed set",
+			first:  "/api/search?query=story&types=books%2C%20releases%2Cbooks&skip=0&take=20",
+			second: "/api/search?query=story&types=releases%2Cbooks",
+		},
+		{
+			name:   "search clamps negative skip and nonpositive take",
+			first:  "/api/search?query=story&types=books&skip=-3&take=0",
+			second: "/api/search?query=story&types=books&skip=0&take=500",
+		},
+		{
+			name:   "search clamps take above upstream cap",
+			first:  "/api/search?query=story&take=501",
+			second: "/api/search?query=story&take=500",
+		},
+		{
+			name:   "search invalid take uses handler default",
+			first:  "/api/search?query=story&take=bad",
+			second: "/api/search?query=story&take=20",
+		},
+		{
+			name:   "book details ignore unused params and normalize default include",
+			first:  "/api/search/books/book-a?unused=x",
+			second: "/api/search/books/book-a?include=external%2Cgenres%2Cpeople%2Creleases%2Cseries%2Ctags%2Cimages",
+		},
+		{
+			name:   "release details ignore unused params and normalize default include",
+			first:  "/api/search/releases/release-a?unused=x",
+			second: "/api/search/releases/release-a?include=book%2CchapterDetail%2Cexternal%2Cimages%2Clanguage%2Cpeople%2Cpublishers",
+		},
+		{
+			name:   "ASIN lookup ignores query params",
+			first:  "/api/search/by-asin/B00B5HZGUG?unused=x&refresh=1",
+			second: "/api/search/by-asin/B00B5HZGUG",
+		},
+		{
+			name:   "evidence key keeps only trimmed selection",
+			first:  "/api/books/1/match-evidence?book_id=%20book-a%20&release_id=%20rel-a%20&unused=x",
+			second: "/api/books/1/match-evidence?book_id=book-a&release_id=rel-a&refresh=1",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if first, second := key(tc.first), key(tc.second); first != second {
+				t.Errorf("equivalent request keys differ:\n first: %s\nsecond: %s", first, second)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name, first, second string
+	}{
+		{
+			name:   "explicit whitespace type remains distinct from default books",
+			first:  "/api/search?query=story&types=%20",
+			second: "/api/search?query=story",
+		},
+		{
+			name:   "comma-only type set remains distinct from default books",
+			first:  "/api/search?query=story&types=,,",
+			second: "/api/search?query=story&types=books",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if first, second := key(tc.first), key(tc.second); first == second {
+				t.Errorf("different request keys collide: %s", first)
+			}
+		})
+	}
+}
+
+func TestCatalogCacheBoundsAndInvalidationFences(t *testing.T) {
+	cache := &catalogCache{}
+	for i := 0; i <= catalogCacheMaxEntries; i++ {
+		cache.store(fmt.Sprintf("entry-%d", i), []byte("body"), "application/json")
+	}
+	if got := len(cache.entries); got > catalogCacheMaxEntries {
+		t.Fatalf("entry count = %d; want at most %d", got, catalogCacheMaxEntries)
+	}
+	if cache.retainedBytes > catalogCacheMaxBytes {
+		t.Fatalf("retained bytes = %d; want at most %d", cache.retainedBytes, catalogCacheMaxBytes)
+	}
+
+	byteBound := &catalogCache{}
+	byteBound.store("first", make([]byte, catalogCacheMaxBytes/2), "application/json")
+	byteBound.store("second", make([]byte, catalogCacheMaxBytes/2), "application/json")
+	if len(byteBound.entries) != 1 || byteBound.retainedBytes > catalogCacheMaxBytes {
+		t.Fatalf("byte-bound cache retained %d entries and %d bytes", len(byteBound.entries), byteBound.retainedBytes)
+	}
+
+	oversized := &catalogCache{}
+	oversized.store("large", []byte("old response"), "application/json")
+	oldRevision := oversized.generation()
+	oversized.publishRefresh("large", make([]byte, catalogCacheMaxBytes), "application/json")
+	if _, _, ok := oversized.lookup("large"); ok {
+		t.Fatal("oversized refresh left the stale cached response in place")
+	}
+	oversized.storeIfFresh("large", []byte("late stale response"), "application/json", oldRevision)
+	if _, _, ok := oversized.lookup("large"); ok {
+		t.Fatal("stale in-flight store repopulated an oversized refresh key")
+	}
+	if oversized.retainedBytes > catalogCacheMaxBytes {
+		t.Fatalf("oversized refresh retained %d bytes", oversized.retainedBytes)
+	}
+
+	cleared := &catalogCache{}
+	cleared.store("same-key", []byte("old"), "application/json")
+	oldRevision = cleared.generation()
+	cleared.clear()
+	cleared.storeIfFresh("same-key", []byte("late"), "application/json", oldRevision)
+	if _, _, ok := cleared.lookup("same-key"); ok {
+		t.Fatal("cache clear did not fence an in-flight store")
+	}
+
+	evidence := &catalogCache{}
+	evidenceKey := "client /api/books/7/match-evidence?book_id=book-a"
+	evidence.store(evidenceKey, []byte("old report"), "application/json")
+	oldRevision = evidence.generation()
+	evidence.clearEvidenceForBook(7)
+	evidence.storeIfFresh(evidenceKey, []byte("late report"), "application/json", oldRevision)
+	if _, _, ok := evidence.lookup(evidenceKey); ok {
+		t.Fatal("evidence invalidation did not fence an in-flight report")
+	}
+}
+
+func TestCatalogRefreshRequiresCSRFUnlessBearerAuthenticated(t *testing.T) {
+	serve := func(state config.AdminAuthState, auth, cookie, header string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/search?query=story&refresh=1", nil)
+		req.RemoteAddr = "127.0.0.1:1234"
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		if cookie != "" {
+			req.AddCookie(&http.Cookie{Name: csrfCookieName, Value: cookie})
+		}
+		if header != "" {
+			req.Header.Set(csrfHeaderName, header)
+		}
+		w := httptest.NewRecorder()
+		RequireAdminWithState(func() config.AdminAuthState { return state })(okHandler()).ServeHTTP(w, req)
+		return w
+	}
+
+	if got := serve(config.AdminAuthState{}, "", "", ""); got.Code != http.StatusForbidden {
+		t.Fatalf("keyless refresh without CSRF = %d; want 403", got.Code)
+	}
+	normal := httptest.NewRequest(http.MethodGet, "/api/search?query=story", nil)
+	normal.RemoteAddr = "127.0.0.1:1234"
+	normalResponse := httptest.NewRecorder()
+	RequireAdminWithState(func() config.AdminAuthState { return config.AdminAuthState{} })(okHandler()).ServeHTTP(normalResponse, normal)
+	if normalResponse.Code != http.StatusOK {
+		t.Fatalf("keyless safe GET without CSRF = %d; want 200", normalResponse.Code)
+	}
+	bearerState := config.AdminAuthState{Enabled: true, KeyDigest: keyDigestOf("secret")}
+	if got := serve(bearerState, "Bearer secret", "", ""); got.Code != http.StatusOK {
+		t.Fatalf("Bearer refresh without CSRF = %d; want 200", got.Code)
+	}
 }
 
 // TestCatalogCacheHitAndRefresh pins the core server-cache contract: the
@@ -361,36 +572,105 @@ func TestCatalogCacheSettingsClearsOnlyOnIdentityChange(t *testing.T) {
 	}
 }
 
+// TestCatalogCacheClientSwapKeepsRequestIdentityBoundToItsClient pins one
+// request's client snapshot: swapping the configured client while its upstream
+// call is in flight cannot pair the first client's cache identity with the
+// second client's response, and later requests use the second identity.
+func TestCatalogCacheClientSwapKeepsRequestIdentityBoundToItsClient(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	unblock := closeCatalogTestGate(release)
+	var firstHits, secondHits int32
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&firstHits, 1)
+		close(started)
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"FIRST12345","title":"First"}`)
+	}))
+	t.Cleanup(first.Close)
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&secondHits, 1)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"SECOND1234","title":"Second"}`)
+	}))
+	t.Cleanup(second.Close)
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+
+	h := newTestHandler(t)
+	client := &syncValue{}
+	client.Store(audiobookdb.NewClient("first-key", first.URL))
+	h.svc.AudiobookDB = client
+	finished := make(chan struct{})
+	done := make(chan catalogTestResponse, 1)
+	t.Cleanup(func() {
+		unblock()
+		waitCatalogTestWorker(t, finished, "client-swap")
+	})
+	request := asinPathRequest(t, "B00B5HZGUG", "")
+	go func() {
+		defer close(finished)
+		w := httptest.NewRecorder()
+		h.GetBookByASIN(w, request)
+		done <- catalogTestResponse{status: w.Code, body: w.Body.String()}
+	}()
+	waitCatalogTestSignal(t, started, "first client upstream request")
+	client.Store(audiobookdb.NewClient("second-key", second.URL))
+	unblock()
+	firstResult := <-done
+	if firstResult.status != http.StatusOK {
+		t.Fatalf("first request status = %d; want 200: %s", firstResult.status, firstResult.body)
+	}
+	var firstBook map[string]any
+	if err := json.Unmarshal([]byte(firstResult.body), &firstBook); err != nil {
+		t.Fatalf("decode first response: %v", err)
+	}
+	if firstBook["id"] != "FIRST12345" {
+		t.Fatalf("first request returned %v; want FIRST12345", firstBook["id"])
+	}
+
+	w := httptest.NewRecorder()
+	h.GetBookByASIN(w, asinPathRequest(t, "B00B5HZGUG", ""))
+	if w.Code != http.StatusOK {
+		t.Fatalf("second request status = %d; want 200: %s", w.Code, w.Body)
+	}
+	var secondBook map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &secondBook); err != nil {
+		t.Fatalf("decode second response: %v", err)
+	}
+	if secondBook["id"] != "SECOND1234" {
+		t.Errorf("second request returned %v; want SECOND1234", secondBook["id"])
+	}
+	if got := atomic.LoadInt32(&firstHits); got != 1 {
+		t.Errorf("first client hits = %d; want 1", got)
+	}
+	if got := atomic.LoadInt32(&secondHits); got != 1 {
+		t.Errorf("second client hits = %d; want 1 (the first client's cache entry was reused)", got)
+	}
+}
+
 // TestCatalogCacheLateOrdinaryStoreCannotOverwriteRefresh pins the
 // late-store fence: an ordinary request that misses the cache and fetches
 // OLD upstream data, while a concurrent refresh=1 request fetches FRESH
 // data and stores it, must NOT overwrite the refreshed entry when the
-// ordinary request finishes last. The ordinary request captured the key's
-// generation before it fetched; the refresh bumps it, so the ordinary
-// store is refused and the fresh body survives for the rest of the TTL.
-// Sequential refreshes still replace the entry (each bump moves the
-// generation forward).
+// ordinary request finishes last. The ordinary request captured the cache
+// revision before its upstream fetch, so publishing the refresh fences its
+// late store and leaves the fresh body available for subsequent requests.
 func TestCatalogCacheLateOrdinaryStoreCannotOverwriteRefresh(t *testing.T) {
-	// Two stub bodies: the ordinary request fetches "OLD", the refresh
-	// fetches "FRESH". The handler gates each request so the ordering is
-	// deterministic: ordinary starts, refresh starts, refresh finishes,
-	// ordinary finishes LAST.
 	oldBody := `{"id":"OLD123456","title":"Old"}`
 	freshBody := `{"id":"FRESH123","title":"Fresh"}`
-	var ordinaryStarted, refreshStarted, releaseOrdinary, releaseRefresh = make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+	ordinaryStarted, refreshStarted := make(chan struct{}), make(chan struct{})
+	releaseOrdinary, releaseRefresh := make(chan struct{}), make(chan struct{})
+	unblockOrdinary := closeCatalogTestGate(releaseOrdinary)
+	unblockRefresh := closeCatalogTestGate(releaseRefresh)
 	var mode int32 // 0 = serve old, 1 = serve fresh
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if atomic.LoadInt32(&mode) == 0 {
-			// The ordinary request's fetch: signal start, then hold until
-			// released so it finishes AFTER the refresh.
 			close(ordinaryStarted)
 			<-releaseOrdinary
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, oldBody)
 			return
 		}
-		// The refresh request's fetch: signal start, then hold until
-		// released so it finishes BEFORE the ordinary request.
 		close(refreshStarted)
 		<-releaseRefresh
 		w.Header().Set("Content-Type", "application/json")
@@ -404,34 +684,47 @@ func TestCatalogCacheLateOrdinaryStoreCannotOverwriteRefresh(t *testing.T) {
 	av.Store(audiobookdb.NewClient("k", srv.URL))
 	h.svc.AudiobookDB = av
 
-	ordinaryDone := make(chan int, 1)
-	refreshDone := make(chan int, 1)
+	ordinaryDone, refreshDone := make(chan catalogTestResponse, 1), make(chan catalogTestResponse, 1)
+	ordinaryFinished, refreshFinished := make(chan struct{}), make(chan struct{})
+	var refreshLaunched atomic.Bool
+	t.Cleanup(func() {
+		unblockOrdinary()
+		unblockRefresh()
+		waitCatalogTestWorker(t, ordinaryFinished, "ordinary")
+		if refreshLaunched.Load() {
+			waitCatalogTestWorker(t, refreshFinished, "refresh")
+		}
+	})
+	ordinaryRequest := asinPathRequest(t, "B00B5HZGUG", "")
+	refreshRequest := asinPathRequest(t, "B00B5HZGUG", "refresh=1")
 	go func() {
+		defer close(ordinaryFinished)
 		w := httptest.NewRecorder()
-		h.GetBookByASIN(w, asinPathRequest(t, "B00B5HZGUG", ""))
-		ordinaryDone <- w.Code
+		h.GetBookByASIN(w, ordinaryRequest)
+		ordinaryDone <- catalogTestResponse{status: w.Code, body: w.Body.String()}
 	}()
-	<-ordinaryStarted
+	waitCatalogTestSignal(t, ordinaryStarted, "ordinary upstream request")
+	refreshLaunched.Store(true)
 	go func() {
+		defer close(refreshFinished)
 		atomic.StoreInt32(&mode, 1)
 		w := httptest.NewRecorder()
-		h.GetBookByASIN(w, asinPathRequest(t, "B00B5HZGUG", "refresh=1"))
-		refreshDone <- w.Code
+		h.GetBookByASIN(w, refreshRequest)
+		refreshDone <- catalogTestResponse{status: w.Code, body: w.Body.String()}
 	}()
-	<-refreshStarted
-	// The refresh finishes first and stores the fresh body.
-	close(releaseRefresh)
-	if code := <-refreshDone; code != http.StatusOK {
-		t.Fatalf("refresh status = %d; want 200", code)
+	waitCatalogTestSignal(t, refreshStarted, "refresh upstream request")
+
+	unblockRefresh()
+	refresh := <-refreshDone
+	if refresh.status != http.StatusOK {
+		t.Fatalf("refresh status = %d; want 200: %s", refresh.status, refresh.body)
 	}
-	// The ordinary request finishes LAST with the stale body.
-	close(releaseOrdinary)
-	if code := <-ordinaryDone; code != http.StatusOK {
-		t.Fatalf("ordinary status = %d; want 200", code)
+	unblockOrdinary()
+	ordinary := <-ordinaryDone
+	if ordinary.status != http.StatusOK {
+		t.Fatalf("ordinary status = %d; want 200: %s", ordinary.status, ordinary.body)
 	}
 
-	// A third ordinary call must serve the FRESH body: the ordinary
-	// request's stale store was refused by the generation fence.
 	w := httptest.NewRecorder()
 	h.GetBookByASIN(w, asinPathRequest(t, "B00B5HZGUG", ""))
 	if w.Code != http.StatusOK {

@@ -52,14 +52,16 @@ func (h *Handler) SearchAudiobookdb(w http.ResponseWriter, r *http.Request) {
 	// cache lookup and re-fetches upstream; a successful 200 then upserts
 	// the fresh body under the canonical key.
 	cache := h.catalogCache()
-	identity := h.getAudiobookDBNilSafe().KeyIdentity()
+	client := h.getAudiobookDB()
+	identity := client.KeyIdentity()
 	key := canonicalCatalogKey(identity, r.URL)
-	// The refresh flag decides the store path; an ordinary request
-	// captures the key's generation so a concurrent refresh supersedes its late store.
+	// Refresh bypasses lookup; the captured revision fences stale cache fills.
 	refresh := r.URL.Query().Has("refresh")
-	gen := cache.generation(key)
-	if !r.URL.Query().Has("refresh") {
-		if body, contentType, ok := cache.lookup(key); ok {
+	var gen uint64
+	if !refresh {
+		body, contentType, ok, revision := cache.lookupAtRevision(key)
+		gen = revision
+		if ok {
 			w.Header().Set("Content-Type", contentType)
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(body)
@@ -67,7 +69,7 @@ func (h *Handler) SearchAudiobookdb(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	resp, err := h.getAudiobookDB().Search(r.Context(), query, types, skip, take)
+	resp, err := client.Search(r.Context(), query, types, skip, take)
 	if err != nil {
 		if writeUpstreamRateLimit(w, "audiobookdb search", err) {
 			return
@@ -94,14 +96,16 @@ func (h *Handler) GetBookFromDB(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cache := h.catalogCache()
-	identity := h.getAudiobookDBNilSafe().KeyIdentity()
+	client := h.getAudiobookDB()
+	identity := client.KeyIdentity()
 	key := canonicalCatalogKey(identity, r.URL)
-	// The refresh flag decides the store path; an ordinary request
-	// captures the key's generation so a concurrent refresh supersedes its late store.
+	// Refresh bypasses lookup; the captured revision fences stale cache fills.
 	refresh := r.URL.Query().Has("refresh")
-	gen := cache.generation(key)
-	if !r.URL.Query().Has("refresh") {
-		if body, contentType, ok := cache.lookup(key); ok {
+	var gen uint64
+	if !refresh {
+		body, contentType, ok, revision := cache.lookupAtRevision(key)
+		gen = revision
+		if ok {
 			w.Header().Set("Content-Type", contentType)
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(body)
@@ -109,7 +113,7 @@ func (h *Handler) GetBookFromDB(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	book, err := h.getAudiobookDB().GetBook(r.Context(), id, include)
+	book, err := client.GetBook(r.Context(), id, include)
 	if err != nil {
 		if writeUpstreamRateLimit(w, "get book", err) {
 			return
@@ -136,14 +140,16 @@ func (h *Handler) GetReleaseFromDB(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cache := h.catalogCache()
-	identity := h.getAudiobookDBNilSafe().KeyIdentity()
+	client := h.getAudiobookDB()
+	identity := client.KeyIdentity()
 	key := canonicalCatalogKey(identity, r.URL)
-	// The refresh flag decides the store path; an ordinary request
-	// captures the key's generation so a concurrent refresh supersedes its late store.
+	// Refresh bypasses lookup; the captured revision fences stale cache fills.
 	refresh := r.URL.Query().Has("refresh")
-	gen := cache.generation(key)
-	if !r.URL.Query().Has("refresh") {
-		if body, contentType, ok := cache.lookup(key); ok {
+	var gen uint64
+	if !refresh {
+		body, contentType, ok, revision := cache.lookupAtRevision(key)
+		gen = revision
+		if ok {
 			w.Header().Set("Content-Type", contentType)
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(body)
@@ -151,7 +157,7 @@ func (h *Handler) GetReleaseFromDB(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	release, err := h.getAudiobookDB().GetRelease(r.Context(), id, include)
+	release, err := client.GetRelease(r.Context(), id, include)
 	if err != nil {
 		if writeUpstreamRateLimit(w, "get release", err) {
 			return
@@ -182,21 +188,23 @@ func (h *Handler) GetBookByASIN(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cache := h.catalogCache()
-	identity := h.getAudiobookDBNilSafe().KeyIdentity()
+	client := h.getAudiobookDB()
+	identity := client.KeyIdentity()
 	key := canonicalCatalogKey(identity, r.URL)
-	// The refresh flag decides the store path; an ordinary request
-	// captures the key's generation so a concurrent refresh supersedes its late store.
+	// Refresh bypasses lookup; the captured revision fences stale cache fills.
 	refresh := r.URL.Query().Has("refresh")
-	gen := cache.generation(key)
-	if !r.URL.Query().Has("refresh") {
-		if body, contentType, ok := cache.lookup(key); ok {
+	var gen uint64
+	if !refresh {
+		body, contentType, ok, revision := cache.lookupAtRevision(key)
+		gen = revision
+		if ok {
 			w.Header().Set("Content-Type", contentType)
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(body)
 			return
 		}
 	}
-	book, err := h.getAudiobookDB().GetBookByASIN(r.Context(), asin)
+	book, err := client.GetBookByASIN(r.Context(), asin)
 	if err != nil {
 		switch {
 		case errors.Is(err, audiobookdb.ErrInvalidASIN):

@@ -1137,8 +1137,8 @@ func (h *Handler) GetMatchEvidence(w http.ResponseWriter, r *http.Request) {
 	// can change WHILE an evidence request is in flight. A report built
 	// from snapshot S1 lands under a key no later request computes after
 	// S2, so the invalidation race cannot serve stale evidence. The key is
-	// the canonical catalog key (live identity prefix + path + sorted query
-	// without refresh) plus the snapshot hash. When the snapshot is absent
+	// the canonical catalog key (captured client identity + path + normalized
+	// response-affecting query) plus the snapshot hash. When the snapshot is absent,
 	// the report is still cached (it is a valid "not read" report), keyed
 	// with snapVersion "none".
 	//
@@ -1162,11 +1162,19 @@ func (h *Handler) GetMatchEvidence(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cache := h.catalogCache()
-	identity := h.getAudiobookDBNilSafe().KeyIdentity()
+	client := h.getAudiobookDBNilSafe()
+	identity := ""
+	if client != nil {
+		identity = client.KeyIdentity()
+	}
 	baseKey := canonicalCatalogKey(identity, r.URL)
 	key := baseKey + "|snap:" + snapVersion
-	if !r.URL.Query().Has("refresh") {
-		if body, contentType, ok := cache.lookup(key); ok {
+	refresh := r.URL.Query().Has("refresh")
+	var gen uint64
+	if !refresh {
+		body, contentType, ok, revision := cache.lookupAtRevision(key)
+		gen = revision
+		if ok {
 			w.Header().Set("Content-Type", contentType)
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(body)
@@ -1180,13 +1188,9 @@ func (h *Handler) GetMatchEvidence(w http.ResponseWriter, r *http.Request) {
 	// error into matchCatalog.LookupErr), so a status-only check would
 	// cache a DEGRADED report (every identifier lookup_failed) for the TTL.
 	//
-	// The generation fence guards the late-store race: an ordinary request
-	// captures the key's generation before it fetches; a concurrent refresh
-	// that completes bumps it, so the ordinary request's stale report is
-	// refused instead of overwriting the fresh one.
-	refresh := r.URL.Query().Has("refresh")
-	gen := cache.generation(key)
-	cat := h.fetchMatchCatalog(r.Context(), catalogBookID, releaseID)
+	// The atomic revision snapshot fences a miss against refresh publication
+	// and source invalidation; a stale report cannot replace either result.
+	cat := fetchMatchCatalog(r.Context(), client, catalogBookID, releaseID)
 	report := buildMatchEvidence(snap, cat, malformed, selection)
 	writeJSONCached(w, http.StatusOK, report, cache, key, cat.usable(), refresh, gen)
 }
@@ -1239,11 +1243,7 @@ func loadSourceMetadataSnapshotVersion(db *sql.DB, bookID int64) (*audio.SourceM
 	return &snap, hex.EncodeToString(hash[:]), false
 }
 
-func (h *Handler) fetchMatchCatalog(ctx context.Context, catalogBookID, releaseID string) *matchCatalog {
-	if h.svc.AudiobookDB == nil {
-		return &matchCatalog{LookupErr: "AudiobookDB is not configured."}
-	}
-	client := h.getAudiobookDB()
+func fetchMatchCatalog(ctx context.Context, client *audiobookdb.Client, catalogBookID, releaseID string) *matchCatalog {
 	if client == nil {
 		return &matchCatalog{LookupErr: "AudiobookDB is not configured."}
 	}
