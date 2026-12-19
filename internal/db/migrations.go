@@ -570,6 +570,27 @@ CREATE TABLE IF NOT EXISTS output_index_state (
 ALTER TABLE settings ADD COLUMN update_check_enabled BOOLEAN NOT NULL DEFAULT 1;
 `,
 	},
+	{
+		// v32 reconciles the independently shipped v31 migrations: this
+		// branch used v31 for the update-check preference, while develop
+		// used v31 for portable-metadata snapshot columns. Existing
+		// migration_log rows cannot distinguish those histories, so repeat
+		// both changes here. The migration runner skips existing columns,
+		// already-dropped columns, and the guarded backfill when its scalar
+		// source columns are absent. Thus either v31 history upgrades safely.
+		version: 32,
+		sql: `
+ALTER TABLE settings ADD COLUMN update_check_enabled BOOLEAN NOT NULL DEFAULT 1;
+ALTER TABLE book_snapshots ADD COLUMN language TEXT NOT NULL DEFAULT '';
+ALTER TABLE book_snapshots ADD COLUMN isbn TEXT NOT NULL DEFAULT '';
+ALTER TABLE book_snapshots ADD COLUMN release_date TEXT NOT NULL DEFAULT '';
+ALTER TABLE book_snapshots ADD COLUMN series TEXT NOT NULL DEFAULT '[]';
+-- MIGRATION-SKIP-UNLESS book_snapshots(series_name, series_position)
+UPDATE book_snapshots SET series = json_array(json_object('name', series_name, 'position', series_position)) WHERE series = '[]' AND series_name != '';
+ALTER TABLE book_snapshots DROP COLUMN series_name;
+ALTER TABLE book_snapshots DROP COLUMN series_position;
+`,
+	},
 }
 
 // RunMigrations applies all pending schema migrations in order.
@@ -690,6 +711,12 @@ var alterAddColumnRe = regexp.MustCompile(`(?is)^ALTER\s+TABLE\s+(\w+)\s+ADD\s+(
 // alterDropColumnRe recognizes a bare ALTER TABLE ... DROP COLUMN statement.
 var alterDropColumnRe = regexp.MustCompile(`(?is)^ALTER\s+TABLE\s+(\w+)\s+DROP\s+(?:COLUMN\s+)?(\w+)`)
 
+// migrationSkipGuardRe recognizes the self-annotating skip guard a guarded
+// data-migration statement carries: a leading line comment of the form
+// "-- MIGRATION-SKIP-UNLESS <table>(<col>, <col>, ...)". It captures the
+// target table and the comma-separated column list the statement requires.
+var migrationSkipGuardRe = regexp.MustCompile(`(?is)^--\s*MIGRATION-SKIP-UNLESS\s+(\w+)\s*\(([^)]*)\)`)
+
 // columnExistsInTable reports via pragma_table_info whether table carries
 // the named column; false on any query error.
 func columnExistsInTable(tx *sql.Tx, table, column string) bool {
@@ -708,7 +735,7 @@ func columnExistsInTable(tx *sql.Tx, table, column string) bool {
 //
 // Statements carrying "IF NOT EXISTS" are self-guarding and MUST run (they
 // are the idempotent form), so the only forms worth prechecking are the two
-// bare ALTER TABLE column statements:
+// bare ALTER TABLE column statements and the annotated guarded-UPDATE form:
 //   - "ADD COLUMN" (migrations v2-v5): skipped when the column already
 //     exists, making a re-invocation after a lost log row safe.
 //   - "DROP COLUMN" (migration v10's cleanup of the superseded v9 book
@@ -717,6 +744,15 @@ func columnExistsInTable(tx *sql.Tx, table, column string) bool {
 //     the already-dropped column. A fresh database (v9 never applied)
 //     simply has no such columns and the drops are skipped too; a database
 //     that already ran the old unreleased v9 gets them removed.
+//   - a guarded UPDATE (migration v32's series backfill), annotated with a
+//     leading "-- MIGRATION-SKIP-UNLESS <table>(<cols>)" line comment: the
+//     comment names the columns the statement requires on <table>. When any
+//     named column is already absent, the statement is a no-op on the
+//     current schema and is skipped, so re-applying v32 after a lost log
+//     row — with series_name/series_position already dropped — never fails
+//     on the missing columns. The guard is explicit (it never guesses which
+//     columns a bare UPDATE reads), so an unannotated UPDATE is never
+//     skipped.
 //
 // Any other bare, non-idempotent statement is executed and would fail
 // loudly if its object already exists — the intended behavior for a
@@ -731,6 +767,18 @@ func stmtIsSkippable(tx *sql.Tx, stmt string) bool {
 	}
 	if m := alterDropColumnRe.FindStringSubmatch(stmt); m != nil {
 		return !columnExistsInTable(tx, m[1], m[2])
+	}
+	if m := migrationSkipGuardRe.FindStringSubmatch(stmt); m != nil {
+		table, colList := m[1], m[2]
+		for _, col := range strings.Split(colList, ",") {
+			col = strings.TrimSpace(col)
+			if col == "" {
+				continue
+			}
+			if !columnExistsInTable(tx, table, col) {
+				return true
+			}
+		}
 	}
 	return false
 }

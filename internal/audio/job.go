@@ -7,7 +7,7 @@ import (
 )
 
 // This file is Bragi's typed mirror of the m4b-merge engine's structured
-// job protocol (schema_version 1, resolver_version "3") and its machine
+// job protocol (schema_version 2, resolver_version "4") and its machine
 // execution result. The engine is the authority for the wire contract; these
 // types must stay field-for-field compatible with the pinned engine image.
 // The job is always input_supplied: Bragi never performs a worker-time
@@ -15,21 +15,24 @@ import (
 // so input_provider is deliberately not expressible here.
 
 // JobSchemaVersion is the only protocol version Bragi supports.
-const JobSchemaVersion = 1
+const JobSchemaVersion = 2
 
 // AcceptedEngineSchemaVersion is the job schema_version the worker requires
 // a published result to report.
-const AcceptedEngineSchemaVersion = 1
+const AcceptedEngineSchemaVersion = 2
 
 // PinnedEngineResolverVersion is the resolver_version the boot capability
 // gate requires: the identity every queued snapshot was captured under. An
 // engine reporting anything else (including an empty/missing value, which
 // decodes as "") speaks different naming semantics and must not be started
-// with existing jobs in the queue. Resolver "3" (m4b-merge >= 2.3.1) added
-// the supplied {metadata_id} and dropped token-only empty segments on top
-// of the "2" vocabulary: jobs queued under "2" must be re-previewed and
-// requeued, never run silently under the widened token set.
-const PinnedEngineResolverVersion = "3"
+// with existing jobs in the queue. Resolver "4" (m4b-merge >= 2.5.0) moved
+// {series_name}/{series_position} from the scalar series fields to the first
+// entry of the series list; the token vocabulary is otherwise identical to
+// resolver "3" (m4b-merge >= 2.3.1), which added the supplied
+// {metadata_id} and dropped token-only empty segments on top of the "2"
+// vocabulary. Jobs queued under an older resolver must be re-previewed and
+// requeued, never run silently under different substitution semantics.
+const PinnedEngineResolverVersion = "4"
 
 // EngineIdentity is the schema/resolver pair that names the naming semantics
 // a job was captured under. It is snapshotted at queue time and re-checked
@@ -46,6 +49,16 @@ type JobChapter struct {
 	Title          string `json:"title"`
 	StartMillis    uint64 `json:"start_millis"`
 	DurationMillis uint64 `json:"duration_millis"`
+}
+
+// SuppliedSeriesEntry is one series on the job wire: the series name and its
+// optional position. The list order is the order the entries were supplied
+// in; the engine writes the first non-blank entry to the canonical
+// series/series-part atoms and the ©grp entry, and the full list stays on
+// the wire and in the model.
+type SuppliedSeriesEntry struct {
+	Name     string  `json:"name"`
+	Position *string `json:"position,omitempty"`
 }
 
 // SuppliedMetadata is the effective supported metadata for a job, in the
@@ -70,20 +83,32 @@ type JobChapter struct {
 // yields no path segment. In the engine's provider mode the looked-up id
 // stays authoritative; Bragi always runs supplied mode, so the supplied
 // value IS what the token resolves to.
+//
+// Language and ISBN (engine >= 2.5.0, schema 2) are first-class captured
+// fields with their own write/clear/preserve policies: blank (absent) means
+// the source carries no value, so a write policy for it is a diagnosed
+// failure and clear removes the atom.
 type SuppliedMetadata struct {
-	Title          string   `json:"title"`
-	Subtitle       *string  `json:"subtitle,omitempty"`
-	Authors        []string `json:"authors"`
-	Narrators      []string `json:"narrators,omitempty"`
-	SeriesName     *string  `json:"series_name,omitempty"`
-	SeriesPosition *string  `json:"series_position,omitempty"`
-	Description    *string  `json:"description,omitempty"`
-	Genres         []string `json:"genres,omitempty"`
-	Year           *int     `json:"year,omitempty"`
+	Title       string                `json:"title"`
+	Subtitle    *string               `json:"subtitle,omitempty"`
+	Authors     []string              `json:"authors"`
+	Narrators   []string              `json:"narrators,omitempty"`
+	Series      []SuppliedSeriesEntry `json:"series,omitempty"`
+	Description *string               `json:"description,omitempty"`
+	Genres      []string              `json:"genres,omitempty"`
+	Year        *int                  `json:"year,omitempty"`
 	// Publisher is the captured publisher (©pub): blank (absent) means the
 	// source carries no publisher, so a write policy for it is a diagnosed
 	// failure and clear removes the atom.
-	Publisher  *string `json:"publisher,omitempty"`
+	Publisher *string `json:"publisher,omitempty"`
+	// Language is the captured language (the freeform language atom): blank
+	// (absent) means the source carries no language.
+	Language *string `json:"language,omitempty"`
+	// ISBN is the captured ISBN (the freeform isbn atom): blank (absent)
+	// means the source carries no ISBN.
+	ISBN *string `json:"isbn,omitempty"`
+	// MetadataID, BookID, ASIN, and ReleaseID are naming data only: used
+	// as-is, never looked up, blank (absent) yields no path segment.
 	MetadataID *string `json:"metadata_id,omitempty"`
 	BookID     *string `json:"book_id,omitempty"`
 	ASIN       *string `json:"asin,omitempty"`
@@ -106,6 +131,10 @@ type WritePolicies struct {
 	Year        string `json:"year"`
 	// Publisher owns ©pub (engine >= 2.4.0).
 	Publisher string `json:"publisher"`
+	// Language owns the freeform language atom (engine >= 2.5.0).
+	Language string `json:"language"`
+	// ISBN owns the freeform isbn atom (engine >= 2.5.0).
+	ISBN string `json:"isbn"`
 }
 
 // AllSupportedWritePolicyFor derives the all-supported-available write
@@ -125,6 +154,8 @@ func AllSupportedWritePolicyFor(m SuppliedMetadata) WritePolicies {
 		Genres:      "preserve",
 		Year:        "preserve",
 		Publisher:   "preserve",
+		Language:    "preserve",
+		ISBN:        "preserve",
 	}
 	if strings.TrimSpace(m.Title) != "" {
 		p.Title = "write"
@@ -138,7 +169,7 @@ func AllSupportedWritePolicyFor(m SuppliedMetadata) WritePolicies {
 	if len(m.Narrators) > 0 {
 		p.Narrators = "write"
 	}
-	if m.SeriesName != nil && strings.TrimSpace(*m.SeriesName) != "" {
+	if hasSeriesValue(m.Series) {
 		p.Series = "write"
 	}
 	if m.Description != nil && strings.TrimSpace(*m.Description) != "" {
@@ -153,7 +184,25 @@ func AllSupportedWritePolicyFor(m SuppliedMetadata) WritePolicies {
 	if m.Publisher != nil && strings.TrimSpace(*m.Publisher) != "" {
 		p.Publisher = "write"
 	}
+	if m.Language != nil && strings.TrimSpace(*m.Language) != "" {
+		p.Language = "write"
+	}
+	if m.ISBN != nil && strings.TrimSpace(*m.ISBN) != "" {
+		p.ISBN = "write"
+	}
 	return p
+}
+
+// hasSeriesValue reports whether the series list carries a value the engine
+// can write: any entry with a non-blank name. A blank name is absent, so a
+// list of blank entries carries no series value.
+func hasSeriesValue(series []SuppliedSeriesEntry) bool {
+	for _, e := range series {
+		if strings.TrimSpace(e.Name) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // UpstreamOnlyPolicies derives the engine write policies for an
@@ -174,6 +223,8 @@ func UpstreamOnlyPolicies(m SuppliedMetadata) WritePolicies {
 		Genres:      "clear",
 		Year:        "clear",
 		Publisher:   "clear",
+		Language:    "clear",
+		ISBN:        "clear",
 	}
 	if strings.TrimSpace(m.Title) != "" {
 		p.Title = "write"
@@ -187,7 +238,7 @@ func UpstreamOnlyPolicies(m SuppliedMetadata) WritePolicies {
 	if len(m.Narrators) > 0 {
 		p.Narrators = "write"
 	}
-	if m.SeriesName != nil && strings.TrimSpace(*m.SeriesName) != "" {
+	if hasSeriesValue(m.Series) {
 		p.Series = "write"
 	}
 	if m.Description != nil && strings.TrimSpace(*m.Description) != "" {
@@ -201,6 +252,12 @@ func UpstreamOnlyPolicies(m SuppliedMetadata) WritePolicies {
 	}
 	if m.Publisher != nil && strings.TrimSpace(*m.Publisher) != "" {
 		p.Publisher = "write"
+	}
+	if m.Language != nil && strings.TrimSpace(*m.Language) != "" {
+		p.Language = "write"
+	}
+	if m.ISBN != nil && strings.TrimSpace(*m.ISBN) != "" {
+		p.ISBN = "write"
 	}
 	return p
 }
@@ -257,6 +314,8 @@ func JobFileJSON(jf JobFile) ([]byte, error) {
 		"genres":      jf.Policies.Genres,
 		"year":        jf.Policies.Year,
 		"publisher":   jf.Policies.Publisher,
+		"language":    jf.Policies.Language,
+		"isbn":        jf.Policies.ISBN,
 	}
 	// Marshal the non-policy fields into a map, then add the flat keys.
 	var base map[string]any
@@ -338,25 +397,35 @@ type jobPreviewResult struct {
 }
 
 // PreviewMetadata is the effective resolved metadata the preview reports. It
-// mirrors the engine's BookMetadata projection for the supported fields.
-// ASIN and ReleaseID are *string without omitempty: the engine's
+// mirrors the engine's BookMetadata projection for the supported fields
+// (engine >= 2.5.0: a series LIST, plus language and ISBN). ASIN,
+// ReleaseID, Language, and ISBN are *string without omitempty: the engine's
 // Option<String> fields serialize as null when absent, and a preview that
-// supplies an id must report it back verbatim (the Match and editor
+// supplies a value must report it back verbatim (the Match and editor
 // surfaces compare preview metadata against the queued job's snapshot).
 type PreviewMetadata struct {
-	MetadataID     string   `json:"metadata_id"`
-	BookID         string   `json:"book_id"`
-	ASIN           *string  `json:"asin"`
-	ReleaseID      *string  `json:"release_id"`
-	Title          string   `json:"title"`
-	Subtitle       *string  `json:"subtitle"`
-	Authors        []string `json:"authors"`
-	Narrators      []string `json:"narrators"`
-	SeriesName     *string  `json:"series_name"`
-	SeriesPosition *string  `json:"series_position"`
-	Description    string   `json:"description"`
-	Genres         []string `json:"genres"`
-	Year           *int     `json:"year"`
+	MetadataID  string               `json:"metadata_id"`
+	BookID      string               `json:"book_id"`
+	ASIN        *string              `json:"asin"`
+	ReleaseID   *string              `json:"release_id"`
+	Title       string               `json:"title"`
+	Subtitle    *string              `json:"subtitle"`
+	Authors     []string             `json:"authors"`
+	Narrators   []string             `json:"narrators"`
+	Series      []PreviewSeriesEntry `json:"series"`
+	Description string               `json:"description"`
+	Genres      []string             `json:"genres"`
+	Year        *int                 `json:"year"`
+	Publisher   *string              `json:"publisher"`
+	Language    *string              `json:"language"`
+	ISBN        *string              `json:"isbn"`
+}
+
+// PreviewSeriesEntry is one series entry in the preview's effective metadata,
+// mirroring the engine's SeriesEntry serialization ({name, position}).
+type PreviewSeriesEntry struct {
+	Name     string  `json:"name"`
+	Position *string `json:"position"`
 }
 
 // JobPreviewResponse is the JSON shape served to the Match and Settings

@@ -7,7 +7,7 @@ COPY web/ ./
 RUN bun run build
 
 # Stage 1: Build Go backend with embedded frontend
-FROM golang:1.27-alpine@sha256:cf2fc05a29c7c40e7e14c6528ed5ca016d2b82daa1104c8004d9679589c7ed4d AS builder
+FROM golang:1.27-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS builder
 RUN apk add --no-cache git
 WORKDIR /build
 COPY go.mod go.sum ./
@@ -26,13 +26,14 @@ RUN apt-get update && \
     mkdir -p /config /input /output
 WORKDIR /app
 COPY --from=builder /build/bragibooks /usr/local/bin/
-# The authoritative processing snapshot requires engine v2.3.1: schema 1
-# jobs, resolver 3, the canonical {book_id} and supplied {metadata_id} tokens
-# plus the {asin} and {release_id} naming tokens in supplied mode, and plural
-# people tokens (verified at startup via --capabilities, not the version
-# string alone).
+# The authoritative processing snapshot requires engine v2.5.0: schema 2
+# jobs, resolver 4, the portable metadata atoms (subtitle, series list,
+# ASIN, language, ISBN), the canonical {book_id} and supplied {metadata_id}
+# tokens plus the {asin} and {release_id} naming tokens in supplied mode,
+# and plural people tokens (verified at startup via --capabilities, not the
+# version string alone).
 # Pinned to the multi-arch INDEX digest, not an architecture manifest digest.
-COPY --from=ghcr.io/djdembeck/m4b-merge:v2.4.2@sha256:66178fefcb4540c9bd18f544481e0a21d0fa4154456c3ae0f617354173d0aad1 /usr/local/bin/m4b-merge /usr/local/bin/
+COPY --from=ghcr.io/djdembeck/m4b-merge:v2.5.0@sha256:d48be54e785779c2ccbb3f98bb50c44a158bd7199382b5a0a770ff3e80a2fd18 /usr/local/bin/m4b-merge /usr/local/bin/
 COPY docker/entrypoint.sh /usr/local/bin/bragibooks-entrypoint
 RUN chmod 0755 /usr/local/bin/bragibooks-entrypoint
 # The image runs as root by default (matching the legacy image); the
