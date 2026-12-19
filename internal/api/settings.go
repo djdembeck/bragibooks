@@ -265,6 +265,11 @@ func (h *Handler) persistAPIEndpointState(w http.ResponseWriter, enabled bool, k
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf("save external API state: %v", err))
 			return false
 		}
+		if ferr := h.freezePinnedUpdateCheck(&rbSnap); ferr != nil {
+			log.Printf("Warning: external API state file save failed and DB rollback also failed (update-check pin freeze: %v; file error: %v)", ferr, err)
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("save external API state: %v", err))
+			return false
+		}
 		if rbErr := h.saveSettingsToDB(&rbSnap); rbErr != nil {
 			// Both stores now disagree and the rollback lost: report both,
 			// keep the live process on the previous state (it and the DB
@@ -831,6 +836,8 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 				log.Printf("Warning: settings file save failed and DB rollback also failed (file-mode pin freeze: %v)", ferr)
 			} else if ferr := h.freezePinnedCoverResolution(&rbSnap); ferr != nil {
 				log.Printf("Warning: settings file save failed and DB rollback also failed (cover-resolution pin freeze: %v)", ferr)
+			} else if ferr := h.freezePinnedUpdateCheck(&rbSnap); ferr != nil {
+				log.Printf("Warning: settings file save failed and DB rollback also failed (update-check pin freeze: %v)", ferr)
 			} else if req.OutputIndexingEnabled == nil {
 				if ferr := h.freezePinnedOutputIndexing(&rbSnap); ferr != nil {
 					log.Printf("Warning: settings file save failed and DB rollback also failed (output-indexing pin freeze: %v)", ferr)
@@ -883,6 +890,9 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	config.ReassertOutputIndexingPin(&live)
 	config.ReassertUpdateCheckPin(&live)
 	h.svc.Config.Store(&live)
+	if h.svc.Updates != nil {
+		h.svc.Updates.SetEnabled(live.Server.UpdateCheckEnabled)
+	}
 	for _, k := range changedDottedKeys(changed) {
 		h.svc.Config.AddYAMLKeys(k)
 	}

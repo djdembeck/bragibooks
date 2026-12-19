@@ -678,3 +678,20 @@ func TestReassertUpdateCheckPin(t *testing.T) {
 		t.Fatal("no pin must leave the saved value alone")
 	}
 }
+
+func TestNewConfigManagerReassertsUpdateCheckPinAfterFallback(t *testing.T) {
+	t.Setenv("SERVER_UPDATE_CHECK_ENABLED", "no")
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "config"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config", "config.yaml"), []byte("server: [broken\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+
+	m := NewConfigManager()
+	if m.Config().Server.UpdateCheckEnabled {
+		t.Fatal("invalid config fallback ignored the non-empty update-check pin, want disabled")
+	}
+}

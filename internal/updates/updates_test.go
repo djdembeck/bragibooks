@@ -2,10 +2,11 @@ package updates
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -50,8 +51,14 @@ func TestNewerThan(t *testing.T) {
 		{"1.3.2", "develop", false},
 		{"1.3.2", "", false},
 		{"1.3.2", "1.4", false},
-		// Leading "v" is stripped on both sides.
-		{"v1.3.2", "v1.4.0", true},
+		// Build metadata does not affect release ordering.
+		{"v1.3.2+build.1", "v1.4.0+sha.abc", true},
+		{"1.4.0+build.1", "1.4.0+build.2", false},
+		// Core numbers must contain digits only; leading signs and
+		// non-canonical leading zeroes are not semantic versions.
+		{"1.+3.2", "1.4.0", false},
+		{"1.03.2", "1.4.0", false},
+		{"1.3.2", "1.4.0+", false},
 	}
 	for _, tc := range cases {
 		if got := newerThan(tc.current, tc.latest); got != tc.want {
@@ -85,6 +92,22 @@ func TestStatusDisabledReportsNoData(t *testing.T) {
 	}
 	if st.UpdateAvailable || st.Latest != "" {
 		t.Errorf("disabled check leaked release data: %+v", st)
+	}
+}
+
+func TestStatusComparability(t *testing.T) {
+	c := New("")
+	c.mu.Lock()
+	c.obs = &Observation{LatestTag: "1.4.0+build.5", CheckedAt: time.Now().UTC().Format(time.RFC3339)}
+	c.mu.Unlock()
+
+	comparable := c.Status("1.3.2+build.2", true, false)
+	if !comparable.Comparable || !comparable.UpdateAvailable {
+		t.Fatalf("comparable status = %+v, want comparable update available", comparable)
+	}
+	unknown := c.Status("dev", true, false)
+	if unknown.Comparable || unknown.UpdateAvailable {
+		t.Fatalf("uncomparable status = %+v, want no comparison", unknown)
 	}
 }
 
@@ -212,15 +235,20 @@ func TestCheckNowBypassesIntervalAndHonorsCooldown(t *testing.T) {
 	}
 }
 
-func TestConcurrentChecksIssueOneRequest(t *testing.T) {
-	var calls int32
-	var mu sync.Mutex
-	releaseCh := make(chan struct{})
+func TestAutomaticRefreshCadenceAvoidsNearDayOldCache(t *testing.T) {
+	if CheckInterval <= 0 || CacheInterval+CheckInterval >= 24*time.Hour {
+		t.Fatalf("cache interval plus scheduler cadence = %s, want less than 24h", CacheInterval+CheckInterval)
+	}
+}
+
+func TestConcurrentEnsureFreshRechecksCacheAfterLock(t *testing.T) {
+	var calls int
+	started := make(chan struct{})
+	release := make(chan struct{})
 	withFetch(t, func(*http.Client) (Release, error) {
-		mu.Lock()
 		calls++
-		mu.Unlock()
-		<-releaseCh // hold the fetch open so callers pile up behind it
+		close(started)
+		<-release
 		return Release{TagName: "1.4.0"}, nil
 	})
 	c := New("")
@@ -229,18 +257,41 @@ func TestConcurrentChecksIssueOneRequest(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			c.fetch()
+			c.EnsureFresh()
 		}()
 	}
-	// Give the goroutines time to arrive at the single-flight gate.
-	time.Sleep(50 * time.Millisecond)
+	<-started
+	close(release)
+	wg.Wait()
+	if calls != 1 {
+		t.Fatalf("concurrent automatic checks issued %d requests, want 1", calls)
+	}
+}
+
+func TestConcurrentChecksIssueOneRequest(t *testing.T) {
+	var calls int
+	releaseCh := make(chan struct{})
+	startedCh := make(chan struct{})
+	withFetch(t, func(*http.Client) (Release, error) {
+		calls++
+		close(startedCh)
+		<-releaseCh
+		return Release{TagName: "1.4.0"}, nil
+	})
+	c := New("")
+	var wg sync.WaitGroup
+	for range 5 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c.CheckNow("1.3.2")
+		}()
+	}
+	<-startedCh
 	close(releaseCh)
 	wg.Wait()
-	mu.Lock()
-	got := calls
-	mu.Unlock()
-	if got != 1 {
-		t.Fatalf("concurrent fetches issued %d requests, want 1", got)
+	if calls != 1 {
+		t.Fatalf("concurrent checks issued %d requests, want 1", calls)
 	}
 }
 
@@ -264,37 +315,62 @@ func TestLoadRejectsMalformedCache(t *testing.T) {
 	}
 }
 
-func TestFetchLatestLiveParses(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("User-Agent") == "" {
-			http.Error(w, "no user agent", http.StatusBadRequest)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"tag_name":"v1.4.0","published_at":"2026-12-01T00:00:00Z","html_url":"https://github.com/djdembeck/bragibooks/releases/tag/v1.4.0"}`))
-	}))
-	defer srv.Close()
+func TestLoadRejectsInvalidAndFutureCacheTimestamps(t *testing.T) {
+	cases := []struct {
+		name      string
+		checkedAt string
+	}{
+		{name: "malformed", checkedAt: "not-a-time"},
+		{name: "future", checkedAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "update-check.json")
+			data, err := json.Marshal(Observation{LatestTag: "1.4.0", CheckedAt: tc.checkedAt})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if c := New(path); c.obs != nil {
+				t.Fatalf("invalid cache timestamp loaded: %+v", c.obs)
+			}
+		})
+	}
+}
 
-	// Exercise the live parser against a local server by pointing the
-	// request at it: fetchLatestLive builds the request internally, so
-	// verify the parse contract through the same code path by swapping
-	// the URL via a client-level redirect is not possible (const);
-	// instead assert the decode contract directly.
-	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestFetchLatestLiveParses(t *testing.T) {
+	const payload = `{"tag_name":"v1.4.0","published_at":"2026-12-01T00:00:00Z","html_url":"https://github.com/djdembeck/bragibooks/releases/tag/v1.4.0"}`
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodGet || req.URL.String() != LatestReleaseURL {
+			t.Errorf("request = %s %s, want GET %s", req.Method, req.URL, LatestReleaseURL)
+		}
+		if req.Header.Get("User-Agent") != userAgent {
+			t.Errorf("User-Agent = %q, want %q", req.Header.Get("User-Agent"), userAgent)
+		}
+		if req.Header.Get("Accept") != "application/vnd.github+json" {
+			t.Errorf("Accept = %q, want GitHub JSON", req.Header.Get("Accept"))
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(payload)),
+			Request:    req,
+		}, nil
+	})}
+
+	rel, err := fetchLatestLive(client)
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.Header.Set("User-Agent", userAgent)
-	res, err := srv.Client().Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer res.Body.Close()
-	var rel Release
-	if err := json.NewDecoder(res.Body).Decode(&rel); err != nil {
-		t.Fatal(err)
-	}
-	if rel.TagName != "v1.4.0" || rel.PublishedAt == "" || rel.HTMLURL == "" {
-		t.Fatalf("decoded release = %+v", rel)
+	if rel.TagName != "v1.4.0" || rel.PublishedAt != "2026-12-01T00:00:00Z" || rel.HTMLURL == "" {
+		t.Fatalf("release = %+v", rel)
 	}
 }

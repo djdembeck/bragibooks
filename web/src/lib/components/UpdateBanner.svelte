@@ -11,9 +11,10 @@
 	// state with Retry, so a failure is never mistaken for "nothing to
 	// report" (and never claims the install is current).
 	//
-	// The check is fetched once per mount (the server caches the release
-	// observation for 12h, so a page load costs nothing). Dismissal is
-	// per-release: the marker is keyed on the latest tag, so a newer
+	// The status read runs on mount and every five minutes while this
+	// banner is present. The server returns its cached observation, so
+	// polling does not make a GitHub request.
+	// Dismissal is per release: the marker is keyed on the latest tag, so a newer
 	// release re-arms the banner. Storage can be unavailable (private
 	// mode, blocked storage): a throwing read must not sink the notice —
 	// the banner then stays for this page only.
@@ -21,8 +22,11 @@
 	let dismissedTag = $state<string | null>(null);
 	let fetchFailed = $state(false);
 	let retrying = $state(false);
+	let retryInFlight = false;
 
 	const DISMISS_KEY = 'bragibooks_update_dismissed';
+	const POLL_INTERVAL = 5 * 60 * 1000;
+	let statusRequestGen = 0;
 	const UPGRADE_GUIDE_URL = 'https://github.com/djdembeck/bragibooks/blob/develop/docs/upgrading.md';
 
 	const show = $derived.by(() => {
@@ -56,7 +60,7 @@
 	}
 
 	function dismiss() {
-		if (!status?.latest) return;
+		if (fetchFailed || !status?.update_available || !status.latest) return;
 		dismissedTag = status.latest;
 		persistDismissed(status.latest);
 		// Return focus to a persistent destination: the page's main region
@@ -70,16 +74,21 @@
 
 	async function retry() {
 		if (retrying) return;
+		const gen = ++statusRequestGen;
 		retrying = true;
+		retryInFlight = true;
 		fetchFailed = false;
 		try {
-			// Retry runs a FRESH check (the manual endpoint bypasses the
-			// cache interval); re-reading the cached status could never
-			// recover a genuinely failed GitHub check.
-			status = await post<UpdateStatus>('/updates/check', {});
+			// Retry runs a fresh check through the manual endpoint.
+			const next = await post<UpdateStatus>('/updates/check', {});
+			if (gen === statusRequestGen) {
+				status = next;
+				fetchFailed = false;
+			}
 		} catch {
-			fetchFailed = true;
+			if (gen === statusRequestGen) fetchFailed = true;
 		} finally {
+			retryInFlight = false;
 			retrying = false;
 		}
 	}
@@ -88,15 +97,25 @@
 		let cancelled = false;
 		dismissedTag = readDismissed();
 		fetchFailed = false;
-		void get<UpdateStatus>('/updates')
-			.then((st) => {
-				if (!cancelled) status = st;
-			})
-			.catch(() => {
-				if (!cancelled) fetchFailed = true;
-			});
+		const refresh = async () => {
+			if (cancelled || retryInFlight) return;
+			const gen = ++statusRequestGen;
+			try {
+				const next = await get<UpdateStatus>('/updates');
+				if (!cancelled && gen === statusRequestGen) {
+					status = next;
+					fetchFailed = false;
+				}
+			} catch {
+				if (!cancelled && gen === statusRequestGen) fetchFailed = true;
+			}
+		};
+		void refresh();
+		const timer = setInterval(() => void refresh(), POLL_INTERVAL);
 		return () => {
 			cancelled = true;
+			clearInterval(timer);
+			statusRequestGen++;
 		};
 	}
 
@@ -109,7 +128,7 @@
 			<span class="update-banner__icon" aria-hidden="true">
 				<ArrowUpCircle />
 			</span>
-			{#if status?.update_available && status.latest}
+			{#if !fetchFailed && status?.update_available && status.latest}
 				<p class="update-banner__text">
 					<strong>Update available:</strong> Bragi Books
 					<span class="update-banner__version">{status.latest}</span> —
@@ -144,15 +163,17 @@
 					</button>
 				</div>
 			{/if}
-			<button
-				type="button"
-				class="update-banner__dismiss"
-				onclick={dismiss}
-				aria-label="Dismiss the update notice until the next release"
-			>
-				<X aria-hidden="true" />
-				<span class="sr-only">Dismiss update notice</span>
-			</button>
+			{#if !fetchFailed && status?.update_available && status.latest}
+				<button
+					type="button"
+					class="update-banner__dismiss"
+					onclick={dismiss}
+					aria-label="Dismiss the update notice until the next release"
+				>
+					<X aria-hidden="true" />
+					<span class="sr-only">Dismiss update notice</span>
+				</button>
+			{/if}
 		</div>
 	</div>
 {/if}

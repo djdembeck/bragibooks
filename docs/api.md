@@ -35,6 +35,8 @@ The web frontend uses this HTTP API. Responses are JSON unless noted otherwise. 
 | `GET` | `/api/jobs?book_id=...` | List processing jobs, optionally filtered to one book |
 | `GET` | `/api/jobs/{id}` | Read job status |
 | `GET` | `/api/jobs/{id}/stream` | Stream live job output over SSE |
+| `GET` | `/api/updates` | Read update-check status and the latest observed release |
+| `POST` | `/api/updates/check` | Check GitHub Releases now when update checks are enabled. Manual checks honor a 60-second cooldown. |
 | `GET` | `/api/settings` | Read runtime settings |
 | `POST` | `/api/settings/audiobookdb/quota` | Check the active AudiobookDB key and read its daily quota without using daily cost units. Includes the key's permissions when AudiobookDB reports them. |
 | `PUT` | `/api/settings` | Update runtime settings |

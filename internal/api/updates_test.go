@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"net/http"
@@ -270,4 +271,91 @@ func TestUpdateCheckEnvPinOverridesSave(t *testing.T) {
 	if on, ok := body["update_check_enabled"].(bool); !ok || on {
 		t.Fatalf("update_check_enabled after pinned save = %v, want false (pin wins)", body["update_check_enabled"])
 	}
+}
+
+func TestUpdateCheckPinPreservedByDatabaseRollbacks(t *testing.T) {
+	t.Setenv("SERVER_UPDATE_CHECK_ENABLED", "true")
+	for _, path := range []string{"/api/settings", "/api/settings/api-endpoint/enable"} {
+		t.Run(path, func(t *testing.T) {
+			h := newUpdatesTestService(t, newSettingsTestDB(t))
+			if _, err := h.svc.DB.Exec("INSERT INTO settings (id, update_check_enabled) VALUES (1, 0)"); err != nil {
+				t.Fatal(err)
+			}
+			live := *h.svc.Config.Config()
+			live.Server.UpdateCheckEnabled = true
+			h.svc.Config.Store(&live)
+			// An existing directory cannot be read as the YAML config file,
+			// so SaveKeys fails after the forward database write.
+			h.svc.Config.SetConfigPath(t.TempDir())
+
+			method, body := http.MethodPut, `{"region":"ca"}`
+			if path != "/api/settings" {
+				method, body = http.MethodPost, `{}`
+			}
+			req := httptest.NewRequest(method, path, jsonReader(body))
+			rec := httptest.NewRecorder()
+			buildSettingsRouter(h).ServeHTTP(rec, req)
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("request status = %d, want 500 after config write failure: %s", rec.Code, rec.Body.String())
+			}
+			var stored int
+			if err := h.svc.DB.QueryRow("SELECT update_check_enabled FROM settings WHERE id = 1").Scan(&stored); err != nil {
+				t.Fatal(err)
+			}
+			if stored != 0 {
+				t.Fatalf("stored update_check_enabled after rollback = %d, want saved false preference", stored)
+			}
+		})
+	}
+}
+
+func TestEnablingUpdateChecksWakesLiveScheduler(t *testing.T) {
+	t.Setenv("SERVER_UPDATE_CHECK_ENABLED", "")
+	h := newUpdatesTestService(t, newSettingsTestDB(t))
+	if _, err := h.svc.DB.Exec("INSERT INTO settings (id, update_check_enabled) VALUES (1, 0)"); err != nil {
+		t.Fatal(err)
+	}
+	live := *h.svc.Config.Config()
+	live.Server.UpdateCheckEnabled = false
+	h.svc.Config.Store(&live)
+	h.svc.Updates.SetEnabled(false)
+
+	fetchStarted := make(chan struct{}, 1)
+	var enabledAtFetch bool
+	previous := updates.SetFetcher(func(*http.Client) (updates.Release, error) {
+		enabledAtFetch = h.svc.Config.Config().Server.UpdateCheckEnabled
+		fetchStarted <- struct{}{}
+		return updates.Release{TagName: "1.4.0"}, nil
+	})
+	t.Cleanup(func() { updates.SetFetcher(previous) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.svc.Updates.Run(ctx)
+	}()
+
+	req := httptest.NewRequest(http.MethodPut, "/api/settings", jsonReader(`{"update_check_enabled":true}`))
+	rec := httptest.NewRecorder()
+	buildSettingsRouter(h).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		cancel()
+		<-done
+		t.Fatalf("enable update checks: %d %s", rec.Code, rec.Body.String())
+	}
+	select {
+	case <-fetchStarted:
+		if !enabledAtFetch {
+			cancel()
+			<-done
+			t.Fatal("scheduler fetched while the saved preference was disabled")
+		}
+	case <-time.After(2 * time.Second):
+		cancel()
+		<-done
+		t.Fatal("enabling update checks did not wake the scheduler")
+	}
+	cancel()
+	<-done
 }

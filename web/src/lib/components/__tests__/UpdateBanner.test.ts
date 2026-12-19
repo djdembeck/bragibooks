@@ -21,6 +21,7 @@ function updateFixture(overrides: Partial<UpdateStatus> = {}): UpdateStatus {
 		enabled: true,
 		env_managed: false,
 		check_status: 'ok',
+		comparable: true,
 		update_available: true,
 		current: '1.3.2',
 		latest: '1.4.0',
@@ -126,6 +127,30 @@ describe('update banner', () => {
 		flushSync();
 		expect(postMock).toHaveBeenCalledWith('/updates/check', {});
 		expect(banner()).toBeNull();
+	});
+
+	it('refreshes update status while the banner remains mounted', async () => {
+		getMock
+			.mockResolvedValueOnce(updateFixture({ update_available: false }))
+			.mockResolvedValueOnce(updateFixture());
+		component = mount(UpdateBanner, { target });
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(banner()).toBeNull();
+
+		await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+		flushSync();
+		expect(getMock).toHaveBeenCalledTimes(2);
+		expect(banner()?.textContent).toContain('Update available');
+	});
+
+	it('does not offer dismissal for an unavailable check', async () => {
+		getMock.mockResolvedValue(updateFixture({ check_status: 'failed', update_available: false }));
+		component = mount(UpdateBanner, { target });
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(banner()?.textContent).toContain('Update check unavailable');
+		expect(banner()?.querySelector('.update-banner__dismiss')).toBeNull();
 	});
 
 	it('dismisses per release and re-arms on a newer tag', async () => {

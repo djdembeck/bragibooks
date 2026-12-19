@@ -152,6 +152,7 @@ func NewConfigManager() *ConfigManager {
 		if err := checkLoadError(); err != nil {
 			log.Printf("Warning: failed to load configuration (%v); falling back to built-in defaults, no YAML config keys trusted", err)
 			setDefaultsOnConfig(&cfg)
+			ReassertUpdateCheckPin(&cfg)
 		}
 		yamlKeys = make(map[string]bool)
 	} else {

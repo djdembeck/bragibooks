@@ -308,6 +308,8 @@ export interface UpdateStatus {
 	/** pending = no successful check yet; ok = a check succeeded;
 	 *  failed = the latest check failed. */
 	check_status: 'pending' | 'ok' | 'failed';
+	/** True when both version strings can be compared. */
+	comparable: boolean;
 	/** True only when the running build is older than the observed
 	 *  latest release (and the check succeeded). */
 	update_available: boolean;

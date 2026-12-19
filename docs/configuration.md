@@ -10,6 +10,7 @@ Bragibooks reads `config/config.yaml` and environment variables. Environment var
 | `SERVER_ALLOWED_HOSTS` | Additional exact Host names or addresses, comma-separated. Restart after changing. | empty (`localhost` and literal loopback/private addresses remain available) |
 | `BRAGIBOOKS_TRUSTED_PROXIES` | Comma-separated proxy IPs or CIDRs whose `X-Forwarded-For` is trusted. Only XFF is parsed. Environment only. Restart after changing. | empty (forwarding headers are not trusted) |
 | `SERVER_PORT` | HTTP port | `8000` |
+| `SERVER_UPDATE_CHECK_ENABLED` | Any non-empty value pins the update-check preference. `true`, `1`, `yes`, and `on` (case-insensitive) enable checks; any other non-empty value disables them. Settings shows the preference read-only while the pin is set. When unset or empty, the saved database setting or YAML value applies. | empty (checks enabled by default) |
 | `SERVER_API_ENDPOINT_ENABLED` | A non-empty value pins the External API enabled flag and prevents the saved database flag from loading. `true` enables it. `false` pins it off, including when Settings had enabled it. The loader accepts Go boolean spellings such as `1` and `0`; an invalid value makes configuration loading fall back to built-in defaults, which can affect unrelated settings. Settings shows the flag read-only and refuses enable or disable requests. You can still regenerate the key when the API is enabled. When unset or empty, the saved or YAML value controls the flag. | empty |
 | `DATABASE_PATH` | SQLite database path | `config/bragibooks.db` |
 | `M4B_MERGE_BINARY` | `m4b-merge` executable name or path | `m4b-merge` |
@@ -39,6 +40,7 @@ For a Docker setup, put `config.yaml` in the host directory mounted at `/config`
 ```yaml
 server:
   port: 8000
+  update_check_enabled: true
 
 directories:
   input_dir: /input
