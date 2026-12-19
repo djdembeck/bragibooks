@@ -949,13 +949,6 @@ func applyEnvPriority(cfg *Config) {
 	if isEnvTrue("SERVER_API_ENDPOINT_ENABLED") {
 		cfg.Server.APIEndpoint.Enabled = true
 	}
-	// SERVER_UPDATE_CHECK_ENABLED pins the update-check state
-	// deployment-side (any non-empty value is the pin; isEnvTrue decides
-	// the value, so an explicit "false" turns checks OFF). Re-asserted
-	// after the YAML override pass so the pin wins over a stored row.
-	if os.Getenv("SERVER_UPDATE_CHECK_ENABLED") != "" {
-		cfg.Server.UpdateCheckEnabled = isEnvTrue("SERVER_UPDATE_CHECK_ENABLED")
-	}
 	// On-only and exact: the documented contract is that ONLY the value
 	// "true" force-enables indexing (deployment pin). Any other value —
 	// including "false", "1", "yes", "on", "TRUE" — is NOT a pin:
