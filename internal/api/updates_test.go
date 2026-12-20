@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -43,6 +44,59 @@ func decodeUpdates(t *testing.T, rec *httptest.ResponseRecorder) updates.Status 
 		t.Fatalf("decode updates status: %v (%s)", err, rec.Body.String())
 	}
 	return st
+}
+
+// queuedFetchLocker lets the API test observe a request after it has passed
+// the handler's enabled check and yielded while acquiring the checker lock.
+type queuedFetchLocker struct {
+	mu      sync.Mutex
+	cond    *sync.Cond
+	locked  bool
+	waiters int
+	queued  chan struct{}
+}
+
+func newQueuedFetchLocker() *queuedFetchLocker {
+	l := &queuedFetchLocker{queued: make(chan struct{})}
+	l.cond = sync.NewCond(&l.mu)
+	return l
+}
+
+func (l *queuedFetchLocker) Lock() {
+	l.mu.Lock()
+	if l.locked {
+		l.waiters++
+		if l.waiters == 1 {
+			close(l.queued)
+		}
+		for l.locked {
+			l.cond.Wait()
+		}
+		l.waiters--
+	}
+	l.locked = true
+	l.mu.Unlock()
+}
+
+func (l *queuedFetchLocker) Unlock() {
+	l.mu.Lock()
+	l.locked = false
+	l.cond.Broadcast()
+	l.mu.Unlock()
+}
+
+func (l *queuedFetchLocker) waitForWaiter(t *testing.T) {
+	t.Helper()
+	select {
+	case <-l.queued:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no request queued for the checker fetch lock")
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.waiters == 0 {
+		t.Fatal("checker lock queue signal had no waiting request")
+	}
 }
 
 func TestGetUpdatesPendingWithoutCheck(t *testing.T) {
@@ -144,6 +198,72 @@ func TestCheckUpdatesNowReturnsState(t *testing.T) {
 	}
 	if st.Latest != "1.4.0" {
 		t.Fatalf("latest = %q, want 1.4.0", st.Latest)
+	}
+}
+
+func TestCheckUpdatesNowQueuedWhenPreferenceTurnsOff(t *testing.T) {
+	t.Setenv("SERVER_UPDATE_CHECK_ENABLED", "")
+	h := newUpdatesTestService(t, newSettingsTestDB(t))
+	lock := newQueuedFetchLocker()
+	h.svc.Updates = updates.NewWithFetchLocker("", lock)
+	router := updatesRouter(h)
+	fetchStarted := make(chan struct{})
+	releaseFetch := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFetch) }) }
+	t.Cleanup(release)
+	calls := 0
+	previous := updates.SetFetcher(func(*http.Client) (updates.Release, error) {
+		calls++
+		if calls == 1 {
+			close(fetchStarted)
+			<-releaseFetch
+		}
+		return updates.Release{TagName: "1.4.0"}, nil
+	})
+	t.Cleanup(func() { updates.SetFetcher(previous) })
+
+	firstRec := httptest.NewRecorder()
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		router.ServeHTTP(firstRec, httptest.NewRequest(http.MethodPost, "/api/updates/check", nil))
+	}()
+	<-fetchStarted
+
+	secondRec := httptest.NewRecorder()
+	secondDone := make(chan struct{})
+	go func() {
+		defer close(secondDone)
+		router.ServeHTTP(secondRec, httptest.NewRequest(http.MethodPost, "/api/updates/check", nil))
+	}()
+	// Reaching the checker lock proves the request passed the handler's
+	// initial enabled check and is queued behind the in-flight fetch.
+	lock.waitForWaiter(t)
+
+	settingsRec := httptest.NewRecorder()
+	buildSettingsRouter(h).ServeHTTP(settingsRec, httptest.NewRequest(
+		http.MethodPut, "/api/settings", jsonReader("{\"update_check_enabled\":false}"),
+	))
+	if settingsRec.Code != http.StatusOK {
+		release()
+		<-firstDone
+		<-secondDone
+		t.Fatalf("disable update checks: %d %s", settingsRec.Code, settingsRec.Body.String())
+	}
+	release()
+	<-firstDone
+	<-secondDone
+
+	if calls != 1 {
+		t.Fatalf("outbound fetches = %d, want only the request already in flight before disable", calls)
+	}
+	if secondRec.Code != http.StatusOK {
+		t.Fatalf("queued manual check: %d %s", secondRec.Code, secondRec.Body.String())
+	}
+	st := decodeUpdates(t, secondRec)
+	if st.Enabled || st.CheckStatus != updates.StatusPending || st.Latest != "" {
+		t.Fatalf("queued manual check after disable = %+v, want disabled/pending", st)
 	}
 }
 

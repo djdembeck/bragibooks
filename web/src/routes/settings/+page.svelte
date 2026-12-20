@@ -74,6 +74,7 @@
 	// change the backend would persist (finding 4848470624).
 	let outputIndexToggled = $state(false);
 	let updateCheckToggled = $state(false);
+	let updateCheckSaved = $state<boolean | null>(null);
 	// A save response may only reconcile the preference if the user has not edited it since submission.
 	let updateCheckEditGeneration = 0;
 	// Update-check state (GET /api/updates): the server's cached
@@ -84,6 +85,8 @@
 	let updateChecking = $state(false);
 	let updateStatusRequestGen = 0;
 	let manualUpdateCheckGen = 0;
+	let manualUpdateCheckSuccessGen = 0;
+	let initialUpdateStatusFallback: { requestGen: number; successGen: number; status: UpdateStatus } | null = null;
 	// Generation counter for output-index status requests (C25). Every
 	// consumer that applies a status response tags its dispatch with this
 	// counter and applies the response only while its tag is still the
@@ -209,6 +212,7 @@
 	async function load() {
 		await dl.run(async () => {
 			settings = await get<Settings>('/settings', {});
+			updateCheckSaved = settings.update_check_enabled === true;
 			indexingSaved = settings.indexing_enabled === true;
 			outputIndexSaved = settings.output_indexing_enabled === true;
 			// Seed the swap-detection baseline from the server's confirmed
@@ -218,7 +222,7 @@
 		// The update observation is read once per load; the server caches
 		// it for 12h, so this costs nothing. A failed read hides the
 		// status line — the toggle and Check now are unaffected.
-		void refreshUpdateStatus();
+		void refreshUpdateStatus(manualUpdateCheckGen, true);
 		// The background check runs once per page load so the operator never
 		// has to click for the key's quota and permissions. A key-changing
 		// save resets the results and the manual button re-checks; the
@@ -229,6 +233,43 @@
 
 	$effect(() => {
 		load();
+	});
+
+	// A just-enabled checker may still be doing its first asynchronous fetch
+	// after the save response. Read the cached status until that check leaves
+	// pending; this only polls the local API and never starts another check.
+	$effect(() => {
+		const status = updateStatus;
+		if (!status?.enabled || status.check_status !== 'pending' || updateChecking) return;
+		let cancelled = false;
+		const requestGen = updateStatusRequestGen;
+		const manualGen = manualUpdateCheckGen;
+		const poll = async () => {
+			while (!cancelled) {
+				await new Promise((resolve) => setTimeout(resolve, 1000));
+				if (cancelled) return;
+				if (requestGen !== updateStatusRequestGen || manualGen !== manualUpdateCheckGen || updateChecking) return;
+				try {
+					const current = await get<UpdateStatus>('/updates');
+					if (
+						cancelled ||
+						requestGen !== updateStatusRequestGen ||
+						manualGen !== manualUpdateCheckGen ||
+						updateChecking
+					) return;
+					if (!current.enabled || current.check_status !== 'pending') {
+						updateStatus = current;
+						return;
+					}
+				} catch {
+					// Keep polling while the initial server check is pending.
+				}
+			}
+		};
+		void poll();
+		return () => {
+			cancelled = true;
+		};
 	});
 
 	// Fetch the index status once settings settle; the poller below keeps it
@@ -376,7 +417,10 @@
 		}
 	}
 
-	async function refreshUpdateStatus(expectedManualCheckGen = manualUpdateCheckGen) {
+	async function refreshUpdateStatus(
+		expectedManualCheckGen = manualUpdateCheckGen,
+		allowManualFailureFallback = false
+	) {
 		// A save refresh belongs to the save that started it, not its later
 		// dispatch time: a Check now action made while the save was pending
 		// owns the newer observation even if the save response arrives later.
@@ -384,9 +428,21 @@
 		// fresher than this save's cached-status read.
 		if (expectedManualCheckGen !== manualUpdateCheckGen || updateChecking) return;
 		const gen = ++updateStatusRequestGen;
+		const successGen = manualUpdateCheckSuccessGen;
 		try {
 			const status = await get<UpdateStatus>('/updates');
-			if (gen === updateStatusRequestGen && expectedManualCheckGen === manualUpdateCheckGen && !destroyed) updateStatus = status;
+			if (gen !== updateStatusRequestGen || destroyed) return;
+			if (expectedManualCheckGen === manualUpdateCheckGen) {
+				updateStatus = status;
+				initialUpdateStatusFallback = null;
+			} else if (allowManualFailureFallback && successGen === manualUpdateCheckSuccessGen) {
+				if (updateChecking) {
+					initialUpdateStatusFallback = { requestGen: gen, successGen, status };
+				} else {
+					initialUpdateStatusFallback = null;
+					updateStatus = status;
+				}
+			}
 		} catch {
 			if (gen === updateStatusRequestGen && expectedManualCheckGen === manualUpdateCheckGen && !destroyed) updateStatus = null;
 		}
@@ -394,15 +450,31 @@
 
 	// Check now forces a fresh GitHub check and replaces the cached observation.
 	async function checkForUpdates() {
-		if (updateChecking) return;
-		const gen = ++updateStatusRequestGen;
+		if (updateCheckSaved !== true || updateChecking) return;
 		const checkGen = ++manualUpdateCheckGen;
 		updateChecking = true;
 		try {
 			const status = await post<UpdateStatus>('/updates/check', {});
-			if (gen === updateStatusRequestGen && checkGen === manualUpdateCheckGen) updateStatus = status;
+			if (checkGen === manualUpdateCheckGen) {
+				updateStatusRequestGen++;
+				manualUpdateCheckSuccessGen++;
+				initialUpdateStatusFallback = null;
+				updateStatus = status;
+			}
 		} catch {
-			// A failed manual check keeps the last known observation.
+			// A failed manual check keeps the last known observation. The
+			// initial cached-status read can still supply it if it finishes late.
+			const fallback = initialUpdateStatusFallback;
+			if (
+				fallback &&
+				checkGen === manualUpdateCheckGen &&
+				fallback.requestGen === updateStatusRequestGen &&
+				fallback.successGen === manualUpdateCheckSuccessGen &&
+				!destroyed
+			) {
+				initialUpdateStatusFallback = null;
+				updateStatus = fallback.status;
+			}
 		} finally {
 			updateChecking = false;
 		}
@@ -792,6 +864,7 @@
 			settings.output_indexing_enabled = outputIndexSaved;
 			outputIndexToggled = false;
 			updateCheckToggled = updateCheckEditedDuringSave;
+			updateCheckSaved = (updated ?? settings).update_check_enabled === true;
 			void refreshUpdateStatus(manualUpdateCheckGenerationAtSave);
 			if (outputIndexSaved) {
 				// Under the request-generation guard (C25): this read can
@@ -2130,7 +2203,7 @@
 						/>
 						<span>Check for updates</span>
 					</label>
-					{#if settings.update_check_enabled}
+					{#if updateCheckSaved === true}
 						<button
 							type="button"
 							class="update-check-action"

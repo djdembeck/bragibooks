@@ -52,7 +52,6 @@ func (h *Handler) CheckUpdatesNow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st := h.svc.Updates.CheckNow(currentVersion())
-	st.Enabled = enabled
-	st.EnvManaged = envManaged
+	st.EnvManaged = h.svc.Config.UpdateCheckEnvManaged()
 	writeJSON(w, http.StatusOK, st)
 }

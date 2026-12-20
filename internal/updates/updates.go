@@ -111,7 +111,7 @@ type Checker struct {
 
 	// fetchMu serializes fetches and makes freshness/cooldown checks atomic
 	// with respect to another caller beginning a request.
-	fetchMu sync.Mutex
+	fetchMu sync.Locker
 
 	client *http.Client
 	path   string // cache file path ("" = persistence disabled)
@@ -125,9 +125,16 @@ type Checker struct {
 // New constructs a Checker. path is the on-disk cache file; an empty
 // path disables persistence (tests).
 func New(path string) *Checker {
+	return NewWithFetchLocker(path, &sync.Mutex{})
+}
+
+// NewWithFetchLocker constructs a Checker with the supplied fetch locker.
+// New should be used unless a caller needs to coordinate lock acquisition.
+func NewWithFetchLocker(path string, fetchLocker sync.Locker) *Checker {
 	c := &Checker{
 		client:  &http.Client{Timeout: 30 * time.Second},
 		path:    path,
+		fetchMu: fetchLocker,
 		enabled: true,
 		wake:    make(chan struct{}, 1),
 	}
@@ -177,7 +184,7 @@ func (c *Checker) Status(current string, enabled, envManaged bool) Status {
 // old. Freshness is checked after acquiring the fetch lock so queued callers
 // do not repeat a request another caller just completed.
 func (c *Checker) EnsureFresh() {
-	c.check(false, false, true)
+	c.check(false, false)
 }
 
 // SetEnabled updates the live scheduler preference. Enabling wakes Run so it
@@ -228,20 +235,20 @@ func (c *Checker) Run(ctx context.Context) {
 // cooldown. Both checks happen under the fetch lock, so concurrent manual
 // calls cannot race past the cooldown.
 func (c *Checker) CheckNow(current string) Status {
-	c.check(true, true, false)
-	return c.Status(current, true, false)
+	c.check(true, true)
+	return c.Status(current, c.isEnabled(), false)
 }
 
 // check serializes automatic and manual fetches. force bypasses freshness,
-// cooldown applies only to manual checks, and automatic checks respect the
+// cooldown applies only to manual checks, and all checks respect the live
 // enabled preference. All decisions use state read after taking fetchMu.
-func (c *Checker) check(force, cooldown, automatic bool) {
+func (c *Checker) check(force, cooldown bool) {
 	c.fetchMu.Lock()
 	defer c.fetchMu.Unlock()
 
 	now := time.Now()
 	c.mu.Lock()
-	if automatic && !c.enabled {
+	if !c.enabled {
 		c.mu.Unlock()
 		return
 	}

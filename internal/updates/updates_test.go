@@ -12,6 +12,60 @@ import (
 	"time"
 )
 
+// queuedFetchLocker exposes when a caller is actually waiting to acquire the
+// fetch lock. Cond.Wait releases mu atomically, so observing waiters while
+// holding mu proves the queued Lock call has yielded behind the owner.
+type queuedFetchLocker struct {
+	mu      sync.Mutex
+	cond    *sync.Cond
+	locked  bool
+	waiters int
+	queued  chan struct{}
+}
+
+func newQueuedFetchLocker() *queuedFetchLocker {
+	l := &queuedFetchLocker{queued: make(chan struct{})}
+	l.cond = sync.NewCond(&l.mu)
+	return l
+}
+
+func (l *queuedFetchLocker) Lock() {
+	l.mu.Lock()
+	if l.locked {
+		l.waiters++
+		if l.waiters == 1 {
+			close(l.queued)
+		}
+		for l.locked {
+			l.cond.Wait()
+		}
+		l.waiters--
+	}
+	l.locked = true
+	l.mu.Unlock()
+}
+
+func (l *queuedFetchLocker) Unlock() {
+	l.mu.Lock()
+	l.locked = false
+	l.cond.Broadcast()
+	l.mu.Unlock()
+}
+
+func (l *queuedFetchLocker) waitForWaiter(t *testing.T) {
+	t.Helper()
+	select {
+	case <-l.queued:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no caller queued for the fetch lock")
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.waiters == 0 {
+		t.Fatal("fetch-lock queue signal had no waiting caller")
+	}
+}
+
 // withFetch swaps the package fetch seam for the duration of a test.
 func withFetch(t *testing.T, fn func(*http.Client) (Release, error)) {
 	t.Helper()
@@ -232,6 +286,41 @@ func TestCheckNowBypassesIntervalAndHonorsCooldown(t *testing.T) {
 	}
 	if st.Latest != "1.4.0" {
 		t.Fatalf("cooldowned CheckNow status = %+v", st)
+	}
+}
+
+func TestCheckNowQueuedBeforeDisableDoesNotFetch(t *testing.T) {
+	calls := 0
+	withFetch(t, func(*http.Client) (Release, error) {
+		calls++
+		return Release{TagName: "1.4.0"}, nil
+	})
+	lock := newQueuedFetchLocker()
+	c := NewWithFetchLocker("", lock)
+	lock.Lock()
+	locked := true
+	t.Cleanup(func() {
+		if locked {
+			lock.Unlock()
+		}
+	})
+	result := make(chan Status, 1)
+	go func() {
+		result <- c.CheckNow("1.3.2")
+	}()
+	lock.waitForWaiter(t)
+
+	// The manual call is confirmed waiting on the fetch lock before the live
+	// preference turns off. It must re-check that preference after acquiring.
+	c.SetEnabled(false)
+	lock.Unlock()
+	locked = false
+	st := <-result
+	if calls != 0 {
+		t.Fatalf("manual check made %d requests after disable, want 0", calls)
+	}
+	if st.Enabled || st.CheckStatus != StatusPending || st.Latest != "" {
+		t.Fatalf("disabled manual check status = %+v, want disabled/pending without release data", st)
 	}
 }
 
