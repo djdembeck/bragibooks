@@ -969,25 +969,13 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if h.svc.AsinRegionSvc != nil {
-		// Turning region normalization on enqueues one scan; a registry
-		// change schedules a forced-revalidation scan so the next pass
-		// re-probes even settled rows against the new registry. The
-		// registry change is tracked even while the feature is disabled, so
-		// a later enable revalidates instead of skipping the settled rows
-		// that were mapped against the old registry.
+		// A settings enable or live registry change must compare against the
+		// last fully applied registry. The durable identity also catches a URL
+		// saved while disabled across a service restart.
 		enabledOn := !prev.RegionNormalization.Enabled && live.RegionNormalization.Enabled
 		registryChanged := live.RegionNormalization.AudnexusBaseURL != prev.RegionNormalization.AudnexusBaseURL
-		if registryChanged {
-			h.svc.AsinRegionSvc.NoteRegistryChange()
-		}
-		if enabledOn {
-			if h.svc.AsinRegionSvc.RegistryChangedSinceLastScan() {
-				h.svc.AsinRegionSvc.RequestRevalidate()
-			} else {
-				h.svc.AsinRegionSvc.RequestScan()
-			}
-		} else if registryChanged && live.RegionNormalization.Enabled {
-			h.svc.AsinRegionSvc.RequestRevalidate()
+		if enabledOn || (registryChanged && live.RegionNormalization.Enabled) {
+			h.svc.AsinRegionSvc.RequestScanForCurrentRegistry()
 		}
 	}
 

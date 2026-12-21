@@ -276,7 +276,7 @@ func main() {
 	// Start the ASIN region worker and its boot scan.
 	go asinRegionSvc.Run(ctx)
 	if asinRegionSvc.Enabled() {
-		asinRegionSvc.RequestScan()
+		asinRegionSvc.RequestScanForCurrentRegistry()
 	}
 
 	handler := api.NewHandler(&api.Services{

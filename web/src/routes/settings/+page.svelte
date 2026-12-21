@@ -74,6 +74,10 @@
 	let asinRegionRefreshing = $state(false);
 	let asinRegionRefreshError = $state<string | null>(null);
 	let asinRegionSaved = $state<boolean | null>(null);
+	// Every ASIN status read and manual refresh shares one request generation,
+	// so an older save-triggered GET cannot overwrite a newer refresh result.
+	let asinRegionRequestGen = 0;
+	let asinRegionRefreshOwned = false;
 	// True when the operator toggled the output-indexing checkbox since the
 	// last save/load. The echoed effective value (G4) is a DISPLAY value
 	// only: save() strips it from the PUT body unless this is true, so an
@@ -375,24 +379,43 @@
 		}
 	}
 
+	// Read ASIN status through one generation guard. This covers mount/effect
+	// reads, poll ticks, save-triggered reads, and makes failures harmless to a
+	// manual refresh that owns the busy state.
+	async function requestAsinRegionStatus(apply: (status: AsinRegionStatus) => void) {
+		// A manual refresh owns the visible status and its busy state until
+		// its POST settles. Passive reads still run, but must neither advance
+		// that request's generation nor apply after the refresh takes ownership.
+		const refreshOwnsStatus = asinRegionRefreshOwned;
+		const gen = refreshOwnsStatus ? asinRegionRequestGen : ++asinRegionRequestGen;
+		try {
+			const status = await get<AsinRegionStatus>('/asin-region');
+			if (refreshOwnsStatus || gen !== asinRegionRequestGen) return;
+			apply(status);
+		} catch {
+			if (!refreshOwnsStatus && gen === asinRegionRequestGen && asinRegionRefreshOwned) {
+				asinRegionRefreshing = true;
+			}
+		}
+	}
+
 	// Fetch the ASIN region normalization status once the preference is
 	// saved; the poller below keeps it fresh only while a scan is in flight.
 	// A failed read just hides the status line.
 	$effect(() => {
 		if (!settings?.region_normalization_enabled || asinRegionSaved !== true) return;
 		let cancelled = false;
-		void get<AsinRegionStatus>('/asin-region')
-			.then((st) => {
-				if (!cancelled && !asinRegionRefreshing) asinRegionStatus = st;
-			})
-			.catch(() => {});
+		void requestAsinRegionStatus((status) => {
+			if (!cancelled && !asinRegionRefreshing) asinRegionStatus = status;
+		});
 		return () => {
 			cancelled = true;
 		};
 	});
 
 	// Poll the normalization status while a scan is in flight; stop at any
-	// terminal status.
+	// terminal status. Each poll participates in the same request ordering as
+	// the initial read and manual refresh.
 	$effect(() => {
 		const st = asinRegionStatus?.state;
 		if (!st || !['queued', 'running'].includes(st.status)) return;
@@ -402,19 +425,14 @@
 			while (!cancelled) {
 				await new Promise((r) => setTimeout(r, 1000));
 				if (cancelled) return;
-				try {
-					const cur = await get<AsinRegionStatus>('/asin-region');
-					if (cancelled) return;
-					if (cur.state.generation >= gen) {
-						asinRegionStatus = cur;
-						if (!['queued', 'running'].includes(cur.state.status)) {
-							asinRegionRefreshing = false;
-							return;
-						}
+				await requestAsinRegionStatus((cur) => {
+					if (cancelled || cur.state.generation < gen) return;
+					asinRegionStatus = cur;
+					if (!['queued', 'running'].includes(cur.state.status)) {
+						asinRegionRefreshing = false;
+						cancelled = true;
 					}
-				} catch {
-					// transient read failure: keep polling
-				}
+				});
 			}
 		};
 		void tick();
@@ -427,17 +445,23 @@
 		if (!settings?.region_normalization_enabled || asinRegionSaved !== true || asinRegionRefreshing) return;
 		asinRegionRefreshError = null;
 		asinRegionRefreshing = true;
+		const gen = ++asinRegionRequestGen;
+		asinRegionRefreshOwned = true;
 		try {
-			const res = await post<AsinRegionStatus>('/asin-region/refresh', {});
-			if (res?.state) {
-				asinRegionStatus = res;
-				asinRegionRefreshing = ['queued', 'running'].includes(res.state.status);
+			const status = await post<AsinRegionStatus>('/asin-region/refresh', {});
+			asinRegionRefreshOwned = false;
+			if (gen !== asinRegionRequestGen) return;
+			if (status) {
+				asinRegionStatus = status;
+				asinRegionRefreshing = ['queued', 'running'].includes(status.state.status);
 			} else {
 				asinRegionRefreshing = false;
 			}
-		} catch (e) {
+		} catch (error) {
+			asinRegionRefreshOwned = false;
+			if (gen !== asinRegionRequestGen) return;
 			asinRegionRefreshing = false;
-			asinRegionRefreshError = toCleanedError(e).message;
+			asinRegionRefreshError = toCleanedError(error).message;
 		}
 	}
 
@@ -837,14 +861,12 @@
 			asinRegionSaved = (updated ?? settings).region_normalization_enabled === true;
 			const savedAudnexusBaseUrl = updated?.audnexus_base_url ?? settings.audnexus_base_url;
 			if (asinRegionSaved && savedAudnexusBaseUrl !== previousAudnexusBaseUrl) {
-				void get<AsinRegionStatus>('/asin-region')
-					.then((st) => {
-						if (settings?.region_normalization_enabled && settings.audnexus_base_url === savedAudnexusBaseUrl) {
-							asinRegionStatus = st;
-							asinRegionRefreshing = ['queued', 'running'].includes(st.state.status);
-						}
-					})
-					.catch(() => {});
+				void requestAsinRegionStatus((status) => {
+					if (settings?.region_normalization_enabled && settings.audnexus_base_url === savedAudnexusBaseUrl) {
+						asinRegionStatus = status;
+						asinRegionRefreshing = ['queued', 'running'].includes(status.state.status);
+					}
+				});
 			}
 			// Advance the confirmed baseline to the value the server just
 			// stored, so the NEXT save detects a change against the truth.

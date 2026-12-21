@@ -1436,7 +1436,7 @@ describe('settings ASIN-region normalization', () => {
 
 	async function mountPage(
 		settings = enabledSettings('https://api.audnex.us'),
-		statusForRead: () => RegionStatusResponse = () => regionStatus('done', 1)
+		statusForRead: () => RegionStatusResponse | Promise<RegionStatusResponse> = () => regionStatus('done', 1)
 	) {
 		getMock.mockImplementation(async (path: string) => {
 			if (path === '/settings') return settings;
@@ -1540,6 +1540,104 @@ describe('settings ASIN-region normalization', () => {
 		expect(asinRegionReadCount()).toBeGreaterThan(readsBeforeSave);
 		expect(statusLabel().textContent).toContain('Normalizing ASINs — 3 of 8');
 		expect(normalizeButton().disabled).toBe(true);
+	});
+
+	it('ignores a save-triggered status response after a newer manual refresh', async () => {
+		const originalUrl = 'https://api.audnex.us';
+		const changedUrl = 'https://registry.example';
+		let statusReadCount = 0;
+		const saveReadDeferred = Promise.withResolvers<RegionStatusResponse>();
+		await mountPage(enabledSettings(originalUrl), () => {
+			statusReadCount++;
+			return statusReadCount === 1 ? regionStatus('done', 1) : saveReadDeferred.promise;
+		});
+		const input = target.querySelector<HTMLInputElement>('#audnexus_base_url');
+		if (!input) throw new Error('Audnexus base URL input not rendered');
+		input.value = changedUrl;
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		flushSync();
+		putMock.mockResolvedValue({
+			...enabledSettings(changedUrl),
+			indexing_enabled: false,
+			output_indexing_enabled: false
+		});
+		const save = [...target.querySelectorAll<HTMLButtonElement>('button')].find((button) =>
+			button.textContent?.includes('Save settings')
+		);
+		if (!save) throw new Error('Save settings button not rendered');
+		save.click();
+		await vi.waitUntil(() => statusReadCount > 1, { timeout: 2000, interval: 5 });
+
+		postMock.mockResolvedValue(regionStatus('running', 2, 5));
+		normalizeButton().click();
+		await vi.waitUntil(
+			() => postMock.mock.calls.some((call) => call[0] === '/asin-region/refresh'),
+			{ timeout: 2000, interval: 5 }
+		);
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(statusLabel().textContent).toContain('Normalizing ASINs — 2 of 5');
+
+		saveReadDeferred.resolve(regionStatus('done', 99));
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(statusLabel().textContent).toContain('Normalizing ASINs — 2 of 5');
+		expect(normalizeButton().disabled).toBe(true);
+	});
+
+	it('keeps a manual refresh authoritative when saving a changed URL before it settles', async () => {
+		const originalUrl = 'https://api.audnex.us';
+		const changedUrl = 'https://registry.example';
+		let statusReadCount = 0;
+		const refreshDeferred = Promise.withResolvers<RegionStatusResponse>();
+		const saveReadDeferred = Promise.withResolvers<RegionStatusResponse>();
+		await mountPage(enabledSettings(originalUrl), () => {
+			statusReadCount++;
+			return statusReadCount === 1 ? regionStatus('done', 1) : saveReadDeferred.promise;
+		});
+
+		postMock.mockReturnValue(refreshDeferred.promise);
+		normalizeButton().click();
+		await vi.waitUntil(
+			() => postMock.mock.calls.some((call) => call[0] === '/asin-region/refresh'),
+			{ timeout: 2000, interval: 5 }
+		);
+		expect(normalizeButton().disabled).toBe(true);
+
+		const input = target.querySelector<HTMLInputElement>('#audnexus_base_url');
+		if (!input) throw new Error('Audnexus base URL input not rendered');
+		input.value = changedUrl;
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		flushSync();
+		putMock.mockResolvedValue({
+			...enabledSettings(changedUrl),
+			indexing_enabled: false,
+			output_indexing_enabled: false
+		});
+		const save = [...target.querySelectorAll<HTMLButtonElement>('button')].find((button) =>
+			button.textContent?.includes('Save settings')
+		);
+		if (!save) throw new Error('Save settings button not rendered');
+		save.click();
+		await vi.waitUntil(() => target.querySelector('.settings-save__result--ok') !== null, {
+			timeout: 2000,
+			interval: 5
+		});
+		await vi.waitUntil(() => statusReadCount > 1, { timeout: 2000, interval: 5 });
+
+		// Resolve the passive GET first. It must not replace the manual
+		// refresh's displayed result or clear its busy state.
+		saveReadDeferred.resolve(regionStatus('done', 99));
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(statusLabel().textContent).toContain('1 ASINs normalized.');
+		expect(normalizeButton().disabled).toBe(true);
+
+		refreshDeferred.resolve(regionStatus('done', 7));
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(statusLabel().textContent).toContain('7 ASINs normalized.');
+		expect(normalizeButton().disabled).toBe(false);
 	});
 
 	it('does not re-fetch the status when the saved Audnexus URL is unchanged', async () => {

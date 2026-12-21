@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bragibooks/bragibooks/internal/audio"
+	"github.com/bragibooks/bragibooks/internal/audiobookdb"
 	"github.com/bragibooks/bragibooks/internal/audnexus"
 	"github.com/bragibooks/bragibooks/internal/config"
 	dbpkg "github.com/bragibooks/bragibooks/internal/db"
@@ -55,6 +56,66 @@ func newAsinRegionTestService(t *testing.T, baseURL string) (*AsinRegionService,
 	t.Helper()
 	svc, db, _ := newAsinRegionTestServiceWithTimeout(t, baseURL, 0)
 	return svc, db
+}
+
+func newRegistryLifecycleDB(t *testing.T) *sql.DB {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "registry-lifecycle.db")
+	db, err := dbpkg.Open(dbPath)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if err := dbpkg.RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations: %v", err)
+	}
+	return db
+}
+
+func newRegistrySettingsHandler(t *testing.T, db *sql.DB, enabled bool, registryURL string) (*Handler, *AsinRegionService, *config.ConfigManager) {
+	t.Helper()
+	cm := config.NewConfigManager()
+	cm.SetConfigPath(filepath.Join(t.TempDir(), "config.yaml"))
+	cfg := cm.Config()
+	cfg.RegionNormalization.Enabled = enabled
+	cfg.RegionNormalization.AudnexusBaseURL = registryURL
+	cm.Store(cfg)
+	processor := audio.NewProcessor(cfg.M4bMerge.Binary, cfg.Directories.OutputDir, cfg.Directories.CompletedDir, cfg.Processing.NumCPUs, cfg.Processing.PathFormat, "info", "")
+	audiobookDBValue := new(atomic.Value)
+	audiobookDBValue.Store(audiobookdb.NewClient(cfg.APIKey.APIKey, cfg.APIKey.BaseURL))
+	service := NewAsinRegionService(db, cm)
+	h := NewHandler(&Services{
+		DB:            db,
+		Config:        cm,
+		Processor:     processor,
+		AudiobookDB:   audiobookDBValue,
+		AsinRegionSvc: service,
+	})
+	return h, service, cm
+}
+
+func startAsinRegionWorker(svc *AsinRegionService) (context.CancelFunc, <-chan struct{}) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		svc.Run(ctx)
+		close(done)
+	}()
+	return cancel, done
+}
+
+func waitForAsinRegionGeneration(t *testing.T, svc *AsinRegionService, previous int64) AsinRegionState {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		st := svc.Status().State
+		if st.Generation > previous && st.Status != "queued" && st.Status != "running" {
+			return st
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("ASIN region generation did not finish after %d: %+v", previous, svc.Status().State)
+	return AsinRegionState{}
 }
 
 // seedSourceASIN seeds a book_source_metadata row carrying one present ASIN.
@@ -1049,5 +1110,135 @@ func TestAsinRegionScanDisabledMidScanStopsPass(t *testing.T) {
 	// disable), proving the pass ran and stopped at the right boundary.
 	if _, _, found := readASINRegion(t, db, "B0AAA00001"); !found {
 		t.Error("B0AAA00001 was not settled; want the pass to have completed the first ASIN")
+	}
+}
+
+func TestAsinRegionRevalidatesFinalRegistryAfterActivePass(t *testing.T) {
+	const asin = "B0US000002"
+	book := audnexus.Book{ASIN: asin, Title: "Active Registry Book", Region: "us"}
+	bEntered := make(chan struct{}, 1)
+	releaseB := make(chan struct{})
+	bServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/books/"+asin && r.URL.Query().Get("region") == "us" {
+			select {
+			case bEntered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseB:
+			case <-r.Context().Done():
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(book)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "REGION_UNAVAILABLE"}})
+	}))
+	defer bServer.Close()
+
+	aEntered := make(chan struct{}, 1)
+	releaseA := make(chan struct{})
+	var aRequests atomic.Int32
+	aServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/books/"+asin && r.URL.Query().Get("region") == "us" {
+			aRequests.Add(1)
+			select {
+			case aEntered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseA:
+			case <-r.Context().Done():
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(book)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "REGION_UNAVAILABLE"}})
+	}))
+	defer aServer.Close()
+
+	db := newRegistryLifecycleDB(t)
+	seedSourceASIN(t, db, 1, asin)
+	if _, err := db.Exec(
+		`INSERT INTO asin_region (asin, region, us_asin) VALUES (?, 'stale', 'B0USSTALE')`, asin,
+	); err != nil {
+		t.Fatalf("seed settled mapping: %v", err)
+	}
+	if _, err := db.Exec(`
+		INSERT INTO asin_region_state (id, status, generation, applied_registry_url)
+		VALUES (1, 'done', 4, ?)
+	`, aServer.URL); err != nil {
+		t.Fatalf("seed applied registry A: %v", err)
+	}
+
+	cm := config.NewConfigManager()
+	cm.SetConfigPath(filepath.Join(t.TempDir(), "config.yaml"))
+	cfg := *cm.Config()
+	cfg.RegionNormalization.Enabled = true
+	cfg.RegionNormalization.AudnexusBaseURL = bServer.URL
+	cm.Store(&cfg)
+	svc := NewAsinRegionService(db, cm)
+	ctx, cancel := context.WithCancel(context.Background())
+	workerDone := make(chan struct{})
+	go func() {
+		svc.Run(ctx)
+		close(workerDone)
+	}()
+	defer func() {
+		cancel()
+		<-workerDone
+	}()
+
+	initialGeneration := svc.Status().State.Generation
+	svc.RequestScanForCurrentRegistry()
+	select {
+	case <-bEntered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("registry B revalidation did not reach its blocked request")
+	}
+
+	cfg = *cm.Config()
+	cfg.RegionNormalization.AudnexusBaseURL = aServer.URL
+	cm.Store(&cfg)
+	svc.RequestScanForCurrentRegistry()
+	close(releaseB)
+	select {
+	case <-aEntered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("registry A was not forced after the active B pass")
+	}
+
+	var appliedURL string
+	if err := db.QueryRow(`SELECT applied_registry_url FROM asin_region_state WHERE id = 1`).Scan(&appliedURL); err != nil {
+		t.Fatalf("read applied marker while A is active: %v", err)
+	}
+	if appliedURL != bServer.URL {
+		t.Errorf("applied registry while A is active = %q, want completed B pass %q", appliedURL, bServer.URL)
+	}
+	close(releaseA)
+	st := waitForAsinRegionGeneration(t, svc, initialGeneration)
+	if st.Status != "done" {
+		t.Errorf("final status = %q, want done", st.Status)
+	}
+	if aRequests.Load() == 0 {
+		t.Error("registry A received no forced revalidation request")
+	}
+	appliedURL = ""
+	if err := db.QueryRow(`SELECT applied_registry_url FROM asin_region_state WHERE id = 1`).Scan(&appliedURL); err != nil {
+		t.Fatalf("read final applied marker: %v", err)
+	}
+	if appliedURL != aServer.URL {
+		t.Errorf("final applied registry = %q, want A %q", appliedURL, aServer.URL)
+	}
+	region, usAsin, found := readASINRegion(t, db, asin)
+	if !found || region != "us" || usAsin != "" {
+		t.Errorf("final mapping = (%q, %q), found=%v; want ('us', '')", region, usAsin, found)
 	}
 }

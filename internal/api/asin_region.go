@@ -40,8 +40,8 @@ const asinRegionCooldown = 17 * time.Second
 const asinRegionMaxRetries = 3
 
 // asinRegionMaxCooldown caps the registry-controlled Retry-After honored on a
-// 429. One adversarial (or buggy) registry must not park the single worker for
-// an unbounded stretch: a Retry-After above this bound is clamped to it.
+// 429. One adversarial (or buggy) registry must not park the worker for an
+// unbounded stretch: a Retry-After above this bound is clamped to it.
 const asinRegionMaxCooldown = 10 * time.Minute
 
 // AsinRegionState describes the last (or in-flight) normalization scan.
@@ -95,13 +95,15 @@ type AsinRegionService struct {
 	nextGen    int64
 	revalidate bool // the pending/active generation must re-probe settled rows
 
-	// registryChanged records that the audnexus base URL changed since the
-	// last scan completed. A change while the feature is disabled is not
-	// acted on immediately (no scan is scheduled); the flag lets a later
-	// enable schedule a forced-revalidation scan instead of skipping the
-	// settled rows mapped against the old registry. Cleared when a scan is
-	// accepted.
-	registryChanged bool
+	// runningRegistryURL is the exact registry snapshot used by the active
+	// generation. A save that changes away from it must queue a forced pass
+	// even when the final URL matches an older applied marker.
+	runningRegistryURL string
+
+	// appliedRegistryURL is the exact configured registry URL whose complete
+	// revalidation most recently succeeded. It is loaded from and committed to
+	// asin_region_state so restart recovery can detect pending work.
+	appliedRegistryURL string
 
 	last AsinRegionState // in-memory mirror of asin_region_state
 }
@@ -132,10 +134,12 @@ func (s *AsinRegionService) Enabled() bool {
 func (s *AsinRegionService) loadState() {
 	var st AsinRegionState
 	var gen int64
+	var appliedRegistryURL string
 	err := s.db.QueryRow(`
-		SELECT status, detail, generation, total, normalized, failed, last_run_at
+		SELECT status, detail, generation, total, normalized, failed, last_run_at,
+		       COALESCE(applied_registry_url, '')
 		FROM asin_region_state WHERE id = 1
-	`).Scan(&st.Status, &st.Detail, &gen, &st.Total, &st.Normalized, &st.Failed, &st.LastRunAt)
+	`).Scan(&st.Status, &st.Detail, &gen, &st.Total, &st.Normalized, &st.Failed, &st.LastRunAt, &appliedRegistryURL)
 	if errors.Is(err, sql.ErrNoRows) {
 		// No persisted state: keep the constructor's seeded "never" status.
 		// Falling through with the zero-value scan target would clobber it
@@ -148,6 +152,7 @@ func (s *AsinRegionService) loadState() {
 		return
 	}
 	st.Generation = gen
+	s.appliedRegistryURL = appliedRegistryURL
 	// Resume the generation counter from the persisted state so a restart
 	// does not reset generations to 1: a Match-page poller still watching a
 	// higher prior generation would otherwise ignore the new status and stay
@@ -196,22 +201,22 @@ func (s *AsinRegionService) RequestRevalidate() AsinRegionStatus {
 	return s.Status()
 }
 
-// NoteRegistryChange records that the audnexus base URL changed. A change
-// while the feature is disabled is not acted on immediately; the flag lets a
-// later enable schedule a forced-revalidation scan instead of skipping the
-// settled rows mapped against the old registry.
-func (s *AsinRegionService) NoteRegistryChange() {
+// RequestScanForCurrentRegistry enqueues an automatic scan when the current
+// registry has already been fully applied, or a forced revalidation when the
+// durable applied registry differs. Startup and settings-enable use this so a
+// disabled URL change survives process restart.
+func (s *AsinRegionService) RequestScanForCurrentRegistry() AsinRegionStatus {
+	if !s.Enabled() {
+		return s.Status()
+	}
+	registryURL := s.cfg.Config().RegionNormalization.AudnexusBaseURL
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.registryChanged = true
-}
-
-// RegistryChangedSinceLastScan reports whether the audnexus base URL changed
-// since the last scan was accepted.
-func (s *AsinRegionService) RegistryChangedSinceLastScan() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.registryChanged
+	revalidate := registryURL != s.appliedRegistryURL || (s.running && registryURL != s.runningRegistryURL)
+	s.mu.Unlock()
+	if revalidate {
+		return s.RequestRevalidate()
+	}
+	return s.RequestScan()
 }
 
 // queueScan marks the in-memory scan pending under s.mu and signals the
@@ -232,10 +237,6 @@ func (s *AsinRegionService) queueScan(revalidate bool) {
 	s.nextGen = s.generation
 	s.queued = true
 	s.revalidate = revalidate
-	// A scan accepted against the current registry clears the change flag:
-	// the next enable must not revalidate for a change this scan already
-	// covers.
-	s.registryChanged = false
 	s.last.Status = "queued"
 	s.last.Generation = s.nextGen
 	s.persistLocked()
@@ -262,6 +263,7 @@ func (s *AsinRegionService) Run(ctx context.Context) {
 			s.mu.Lock()
 			s.queued = false
 			s.running = false
+			s.runningRegistryURL = ""
 			s.markInterruptedLocked("shutdown")
 			s.mu.Unlock()
 			return
@@ -271,7 +273,9 @@ func (s *AsinRegionService) Run(ctx context.Context) {
 			gen := s.nextGen
 			revalidate := s.revalidate
 			s.revalidate = false
+			registryURL := s.cfg.Config().RegionNormalization.AudnexusBaseURL
 			s.running = true
+			s.runningRegistryURL = registryURL
 			s.last.Generation = gen
 			s.last.Status = "running"
 			s.last.Detail = ""
@@ -281,10 +285,11 @@ func (s *AsinRegionService) Run(ctx context.Context) {
 			s.persistLocked()
 			s.mu.Unlock()
 
-			s.scan(ctx, gen, revalidate)
+			s.scan(ctx, gen, revalidate, registryURL)
 
 			s.mu.Lock()
 			s.running = false
+			s.runningRegistryURL = ""
 			s.mu.Unlock()
 		}
 	}
@@ -307,10 +312,23 @@ func (s *AsinRegionService) markInterruptedLocked(detail string) {
 
 // setTerminal publishes a terminal state for the given generation.
 func (s *AsinRegionService) setTerminal(gen int64, status, detail string, total, normalized, failed int) {
+	s.setTerminalWithRegistry(gen, status, detail, total, normalized, failed, nil)
+}
+
+// setTerminalWithRegistry atomically records a successful full pass and the
+// exact registry snapshot it used. If the write fails, the previous durable
+// identity remains, so startup or the next enable retries revalidation.
+func (s *AsinRegionService) setTerminalWithRegistry(gen int64, status, detail string, total, normalized, failed int, registryURL *string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.last.Generation > gen {
-		return // a newer generation already published a terminal
+		// A queued follow-up owns the visible scan state, but this successful
+		// pass still changed the mappings and its registry identity must be
+		// durable before the follow-up starts.
+		if registryURL != nil {
+			s.persistTerminalWithRegistryLocked(*registryURL)
+		}
+		return
 	}
 	s.last.Generation = gen
 	s.last.Status = status
@@ -319,14 +337,51 @@ func (s *AsinRegionService) setTerminal(gen int64, status, detail string, total,
 	s.last.Normalized = normalized
 	s.last.Failed = failed
 	s.last.LastRunAt = time.Now().UTC().Format(time.RFC3339)
-	s.persistLocked()
+	if registryURL == nil {
+		s.persistLocked()
+		return
+	}
+	s.persistTerminalWithRegistryLocked(*registryURL)
+}
+
+// persistTerminalWithRegistryLocked commits the successful terminal state and
+// applied registry identity together. Must hold s.mu.
+func (s *AsinRegionService) persistTerminalWithRegistryLocked(registryURL string) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		log.Printf("asin-region: begin applied-registry commit: %v", err)
+		return
+	}
+	_, err = tx.Exec(`
+		INSERT INTO asin_region_state (id, status, detail, generation, total, normalized, failed, last_run_at, applied_registry_url)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			status = excluded.status,
+			detail = excluded.detail,
+			generation = excluded.generation,
+			total = excluded.total,
+			normalized = excluded.normalized,
+			failed = excluded.failed,
+			last_run_at = COALESCE(NULLIF(excluded.last_run_at, ''), asin_region_state.last_run_at),
+			applied_registry_url = excluded.applied_registry_url`,
+		s.last.Status, s.last.Detail, s.last.Generation, s.last.Total, s.last.Normalized, s.last.Failed, s.last.LastRunAt, registryURL)
+	if err != nil {
+		_ = tx.Rollback()
+		log.Printf("asin-region: persist applied registry: %v", err)
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		log.Printf("asin-region: commit applied registry: %v", err)
+		return
+	}
+	s.appliedRegistryURL = registryURL
 }
 
 // persistLocked writes the mirror to asin_region_state. Must hold s.mu.
 func (s *AsinRegionService) persistLocked() {
 	_, err := s.db.Exec(`
-		INSERT INTO asin_region_state (id, status, detail, generation, total, normalized, failed, last_run_at)
-		VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO asin_region_state (id, status, detail, generation, total, normalized, failed, last_run_at, applied_registry_url)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			status = excluded.status,
 			detail = excluded.detail,
@@ -335,7 +390,7 @@ func (s *AsinRegionService) persistLocked() {
 			normalized = excluded.normalized,
 			failed = excluded.failed,
 			last_run_at = COALESCE(NULLIF(excluded.last_run_at, ''), asin_region_state.last_run_at)`,
-		s.last.Status, s.last.Detail, s.last.Generation, s.last.Total, s.last.Normalized, s.last.Failed, s.last.LastRunAt)
+		s.last.Status, s.last.Detail, s.last.Generation, s.last.Total, s.last.Normalized, s.last.Failed, s.last.LastRunAt, s.appliedRegistryURL)
 	if err != nil {
 		log.Printf("asin-region: persist state: %v", err)
 	}
@@ -413,14 +468,12 @@ func (s *AsinRegionService) collectASINs(ctx context.Context) ([]string, error) 
 // ASIN against the registry, records its region and US counterpart, and
 // persists progress. revalidate controls whether settled rows are
 // re-probed (automatic passes skip them; manual refresh and registry
-// changes revalidate).
-func (s *AsinRegionService) scan(ctx context.Context, gen int64, revalidate bool) {
-	// Rebuild the client from the live config at scan start so a registry
-	// change takes effect on the NEXT scan. A test-installed requestClient
-	// (short per-request timeout) is used as-is.
+// changes revalidate). registryURL is the exact identity captured when the
+// worker accepted this generation.
+func (s *AsinRegionService) scan(ctx context.Context, gen int64, revalidate bool, registryURL string) {
 	client := s.requestClient
 	if client == nil {
-		client = audnexus.NewClient(s.cfg.Config().RegionNormalization.AudnexusBaseURL)
+		client = audnexus.NewClient(registryURL)
 	}
 
 	asins, err := s.collectASINs(ctx)
@@ -489,6 +542,12 @@ func (s *AsinRegionService) scan(ctx context.Context, gen int64, revalidate bool
 			return
 		}
 		ok := s.probeASIN(ctx, client, asin, pace)
+		if ctx.Err() != nil {
+			s.mu.Lock()
+			s.markInterruptedLocked("shutdown")
+			s.mu.Unlock()
+			return
+		}
 		if ok {
 			normalized++
 		} else {
@@ -501,6 +560,10 @@ func (s *AsinRegionService) scan(ctx context.Context, gen int64, revalidate bool
 		s.mu.Unlock()
 	}
 
+	if revalidate && failed == 0 {
+		s.setTerminalWithRegistry(gen, "done", "", len(pending), normalized, failed, &registryURL)
+		return
+	}
 	s.setTerminal(gen, "done", "", len(pending), normalized, failed)
 }
 
