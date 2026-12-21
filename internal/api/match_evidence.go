@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1130,14 +1132,67 @@ func (h *Handler) GetMatchEvidence(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	snap, malformed := loadSourceMetadataSnapshot(h.svc.DB, bookID)
+	// The evidence cache key is snapshot-versioned: the report is derived
+	// from the book's stored source snapshot (book_source_metadata), which
+	// can change WHILE an evidence request is in flight. A report built
+	// from snapshot S1 lands under a key no later request computes after
+	// S2, so the invalidation race cannot serve stale evidence. The key is
+	// the canonical catalog key (captured client identity + path + normalized
+	// response-affecting query) plus the snapshot hash. When the snapshot is absent,
+	// the report is still cached (it is a valid "not read" report), keyed
+	// with snapVersion "none".
+	//
+	// A snapshot READ error (not a missing row) must NOT share the "none"
+	// key: the report it produces says the snapshot could not be read, and
+	// storing it under the absent-snapshot key would serve that failed
+	// report to every later request until the TTL — even after the DB
+	// recovers — and would overwrite a legitimate "not read" entry. Read
+	// errors get their own version ("read-error"); the report itself still
+	// answers (degraded, never verified), and a later request after
+	// recovery computes the real snapshot version and misses it.
+	snap, snapVersion, malformed := loadSourceMetadataSnapshotVersion(h.svc.DB, bookID)
+	if snapVersion == "" && !malformed {
+		snapVersion = "none"
+	} else if snapVersion == "" {
+		snapVersion = "read-error"
+	}
 	selection := models.MatchEvidenceSelection{BookID: catalogBookID}
 	if releaseID != "" {
 		selection.ReleaseID = &releaseID
 	}
 
-	report := buildMatchEvidence(snap, h.fetchMatchCatalog(r.Context(), catalogBookID, releaseID), malformed, selection)
-	writeJSON(w, http.StatusOK, report)
+	cache := h.catalogCache()
+	client := h.getAudiobookDBNilSafe()
+	identity := ""
+	if client != nil {
+		identity = client.KeyIdentity()
+	}
+	baseKey := canonicalCatalogKey(identity, r.URL)
+	key := baseKey + "|snap:" + snapVersion
+	refresh := r.URL.Query().Has("refresh")
+	var gen uint64
+	if !refresh {
+		body, contentType, ok, revision := cache.lookupAtRevision(key)
+		gen = revision
+		if ok {
+			w.Header().Set("Content-Type", contentType)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+			return
+		}
+	}
+
+	// Keep the *matchCatalog value: the report's store is gated on
+	// cat.usable(). GetMatchEvidence ALWAYS answers 200 even when the
+	// upstream failed (fetchMatchCatalog swallows every GetBook/GetRelease
+	// error into matchCatalog.LookupErr), so a status-only check would
+	// cache a DEGRADED report (every identifier lookup_failed) for the TTL.
+	//
+	// The atomic revision snapshot fences a miss against refresh publication
+	// and source invalidation; a stale report cannot replace either result.
+	cat := fetchMatchCatalog(r.Context(), client, catalogBookID, releaseID)
+	report := buildMatchEvidence(snap, cat, malformed, selection)
+	writeJSONCached(w, http.StatusOK, report, cache, key, cat.usable(), refresh, gen)
 }
 
 // loadSourceMetadataSnapshot reads one book's stored snapshot. A missing
@@ -1160,11 +1215,35 @@ func loadSourceMetadataSnapshot(db *sql.DB, bookID int64) (*audio.SourceMetadata
 	return &snap, false
 }
 
-func (h *Handler) fetchMatchCatalog(ctx context.Context, catalogBookID, releaseID string) *matchCatalog {
-	if h.svc.AudiobookDB == nil {
-		return &matchCatalog{LookupErr: "AudiobookDB is not configured."}
+// loadSourceMetadataSnapshotVersion reads one book's stored snapshot and
+// returns the raw payload's SHA-256 hash alongside it. The hash versions
+// the evidence cache key: a reprobe writes a new snapshot WHILE an evidence
+// request built from the old one is fetching upstream, so a plain URL key
+// would let the in-flight report overwrite the cache after
+// clearEvidenceForBook ran. A report built from the old snapshot lands
+// under a key no later request computes after the rewrite, so the race
+// cannot serve stale evidence. A missing row is ("", false); an undecodable
+// payload is ("", true).
+func loadSourceMetadataSnapshotVersion(db *sql.DB, bookID int64) (*audio.SourceMetadata, string, bool) {
+	var payload []byte
+	err := db.QueryRow("SELECT payload FROM book_source_metadata WHERE book_id = ?", bookID).Scan(&payload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, "", false
 	}
-	client := h.getAudiobookDB()
+	if err != nil {
+		log.Printf("match evidence for book %d: read snapshot: %v", bookID, err)
+		return nil, "", true
+	}
+	hash := sha256.Sum256(payload)
+	var snap audio.SourceMetadata
+	if err := json.Unmarshal(payload, &snap); err != nil {
+		log.Printf("match evidence for book %d: decode snapshot: %v", bookID, err)
+		return nil, "", true
+	}
+	return &snap, hex.EncodeToString(hash[:]), false
+}
+
+func fetchMatchCatalog(ctx context.Context, client *audiobookdb.Client, catalogBookID, releaseID string) *matchCatalog {
 	if client == nil {
 		return &matchCatalog{LookupErr: "AudiobookDB is not configured."}
 	}

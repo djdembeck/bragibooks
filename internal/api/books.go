@@ -565,6 +565,9 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 			if _, derr := h.svc.DB.Exec("DELETE FROM book_source_metadata WHERE book_id = ?", bookID); derr != nil {
 				log.Printf("update book %d: src_path rewritten — invalidate source metadata: %v", bookID, derr)
 			}
+			// The snapshot row is gone: the evidence report derived from it
+			// must not keep serving from the response cache.
+			h.catalogCache().clearEvidenceForBook(bookID)
 			h.svc.registerProbeWaiter(bookID)
 			stalePath := resolveSymlinkedDir(*req.SrcPath)
 			probedPath := stalePath
@@ -1539,6 +1542,10 @@ func (h *Handler) persistSourceMetadata(bookID int64, snap *audio.SourceMetadata
 		); insertErr != nil {
 			log.Printf("persist source metadata for book %d: %v", bookID, insertErr)
 		}
+		// The snapshot changed: the evidence report derived from the OLD
+		// one must not keep serving from the response cache (memory
+		// hygiene on top of the snapshot-versioned key).
+		h.catalogCache().clearEvidenceForBook(bookID)
 		return
 	}
 	// The guarded statement re-checks the row's CURRENT src_path inside
@@ -1574,6 +1581,10 @@ func (h *Handler) persistSourceMetadata(bookID int64, snap *audio.SourceMetadata
 		log.Printf("persist source metadata for book %d: src_path moved before persist; snapshot kept for the old path only", bookID)
 		return
 	}
+	// The snapshot changed: the evidence report derived from the OLD one
+	// must not keep serving from the response cache (memory hygiene on top
+	// of the snapshot-versioned key).
+	h.catalogCache().clearEvidenceForBook(bookID)
 }
 
 // publishSnapshotUnderStoredPath re-publishes an extraction's snapshot
@@ -1852,6 +1863,12 @@ func (h *Handler) DeleteBook(w http.ResponseWriter, r *http.Request) {
 	if h.svc.CoversDir != "" {
 		h.removeBookOwnedCovers(bookID)
 	}
+
+	// The book's source snapshot row is removed by the v11 ON DELETE
+	// CASCADE: the evidence report derived from it must not keep serving
+	// from the response cache (memory hygiene; the path-anchored match
+	// cannot drop another book's entry).
+	h.catalogCache().clearEvidenceForBook(bookID)
 
 	w.WriteHeader(http.StatusNoContent)
 }

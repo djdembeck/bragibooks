@@ -48,7 +48,28 @@ func (h *Handler) SearchAudiobookdb(w http.ResponseWriter, r *http.Request) {
 	skip := parseIntQueryParam(r, "skip", 0)
 	take := parseIntQueryParam(r, "take", 20)
 
-	resp, err := h.getAudiobookDB().Search(r.Context(), query, types, skip, take)
+	// The catalog response cache: a request carrying refresh skips the
+	// cache lookup and re-fetches upstream; a successful 200 then upserts
+	// the fresh body under the canonical key.
+	cache := h.catalogCache()
+	client := h.getAudiobookDB()
+	identity := client.KeyIdentity()
+	key := canonicalCatalogKey(identity, r.URL)
+	// Refresh bypasses lookup; the captured revision fences stale cache fills.
+	refresh := r.URL.Query().Has("refresh")
+	var gen uint64
+	if !refresh {
+		body, contentType, ok, revision := cache.lookupAtRevision(key)
+		gen = revision
+		if ok {
+			w.Header().Set("Content-Type", contentType)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+			return
+		}
+	}
+
+	resp, err := client.Search(r.Context(), query, types, skip, take)
 	if err != nil {
 		if writeUpstreamRateLimit(w, "audiobookdb search", err) {
 			return
@@ -57,7 +78,7 @@ func (h *Handler) SearchAudiobookdb(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, resp)
+	writeJSONCached(w, http.StatusOK, resp, cache, key, true, refresh, gen)
 }
 
 // GetBookFromDB handles GET /api/search/books/:id.
@@ -74,7 +95,25 @@ func (h *Handler) GetBookFromDB(w http.ResponseWriter, r *http.Request) {
 		include = "external,genres,people,releases,series,tags,images"
 	}
 
-	book, err := h.getAudiobookDB().GetBook(r.Context(), id, include)
+	cache := h.catalogCache()
+	client := h.getAudiobookDB()
+	identity := client.KeyIdentity()
+	key := canonicalCatalogKey(identity, r.URL)
+	// Refresh bypasses lookup; the captured revision fences stale cache fills.
+	refresh := r.URL.Query().Has("refresh")
+	var gen uint64
+	if !refresh {
+		body, contentType, ok, revision := cache.lookupAtRevision(key)
+		gen = revision
+		if ok {
+			w.Header().Set("Content-Type", contentType)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+			return
+		}
+	}
+
+	book, err := client.GetBook(r.Context(), id, include)
 	if err != nil {
 		if writeUpstreamRateLimit(w, "get book", err) {
 			return
@@ -83,7 +122,7 @@ func (h *Handler) GetBookFromDB(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, book)
+	writeJSONCached(w, http.StatusOK, book, cache, key, true, refresh, gen)
 }
 
 // GetReleaseFromDB handles GET /api/search/releases/:id.
@@ -100,7 +139,25 @@ func (h *Handler) GetReleaseFromDB(w http.ResponseWriter, r *http.Request) {
 		include = "book,chapterDetail,external,images,language,people,publishers"
 	}
 
-	release, err := h.getAudiobookDB().GetRelease(r.Context(), id, include)
+	cache := h.catalogCache()
+	client := h.getAudiobookDB()
+	identity := client.KeyIdentity()
+	key := canonicalCatalogKey(identity, r.URL)
+	// Refresh bypasses lookup; the captured revision fences stale cache fills.
+	refresh := r.URL.Query().Has("refresh")
+	var gen uint64
+	if !refresh {
+		body, contentType, ok, revision := cache.lookupAtRevision(key)
+		gen = revision
+		if ok {
+			w.Header().Set("Content-Type", contentType)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+			return
+		}
+	}
+
+	release, err := client.GetRelease(r.Context(), id, include)
 	if err != nil {
 		if writeUpstreamRateLimit(w, "get release", err) {
 			return
@@ -109,7 +166,7 @@ func (h *Handler) GetReleaseFromDB(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, release)
+	writeJSONCached(w, http.StatusOK, release, cache, key, true, refresh, gen)
 }
 
 // GetBookByASIN handles GET /api/search/by-asin/:asin.
@@ -130,7 +187,24 @@ func (h *Handler) GetBookByASIN(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "asin must be 10 uppercase alphanumeric characters")
 		return
 	}
-	book, err := h.getAudiobookDB().GetBookByASIN(r.Context(), asin)
+	cache := h.catalogCache()
+	client := h.getAudiobookDB()
+	identity := client.KeyIdentity()
+	key := canonicalCatalogKey(identity, r.URL)
+	// Refresh bypasses lookup; the captured revision fences stale cache fills.
+	refresh := r.URL.Query().Has("refresh")
+	var gen uint64
+	if !refresh {
+		body, contentType, ok, revision := cache.lookupAtRevision(key)
+		gen = revision
+		if ok {
+			w.Header().Set("Content-Type", contentType)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+			return
+		}
+	}
+	book, err := client.GetBookByASIN(r.Context(), asin)
 	if err != nil {
 		switch {
 		case errors.Is(err, audiobookdb.ErrInvalidASIN):
@@ -145,5 +219,5 @@ func (h *Handler) GetBookByASIN(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	writeJSON(w, http.StatusOK, book)
+	writeJSONCached(w, http.StatusOK, book, cache, key, true, refresh, gen)
 }

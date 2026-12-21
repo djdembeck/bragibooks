@@ -48,6 +48,22 @@
 	import { trimSegment } from '#lib/scheme.js';
 	import { newPreviewBatchState, plan, settle, cancelDispatch } from '#lib/previewBatch.js';
 	import { createLookupQueue, defaultBackoffMs, type LookupAdmission, type LookupQueue } from '#lib/lookupQueue.js';
+	import {
+		beginMount,
+		endMount,
+		isMounted,
+		getSettledRow,
+		listCachedRowIds,
+		setSettledRow,
+		nextSeq,
+		getChoices,
+		setChoices,
+		invalidateLookup,
+		forgetRow,
+		syncCatalogSource,
+		getSourceGeneration,
+		captureGeneration
+	} from '#lib/matchSessionCache.js';
 
 	type ReviewMode = 'batch' | 'focused';
 
@@ -200,11 +216,19 @@
 		backoffMs: defaultBackoffMs,
 		sleep
 	});
+	// The component's lease in the match-session cache: every cache commit
+	// checks it, so a destroyed instance's late settle cannot write the
+	// cache (onDestroy ends the lease; the catalog abort then rejects the
+	// in-flight requests anyway, but the lease also covers the plain GETs
+	// loadPending issues without a signal).
+	const mountLease = beginMount();
 	let catalogCooldownUntil = 0;
 	let catalogCooldown: Promise<void> | undefined;
 	const catalogController = new AbortController();
 	const releaseWaiters: (() => void)[] = [];
 	let activeReleaseRequests = 0;
+	const evidenceWaiters: (() => void)[] = [];
+	let activeEvidenceRequests = 0;
 	// Rows the operator has reviewed or acted on (a manual pick, an
 	// inclusion edit, or a removal). A reviewed row keeps its original
 	// place in the render order; the other rows reorder around it so
@@ -331,11 +355,41 @@
 		exceptionsOnly ? candidates.filter(isAttentionRow) : candidates
 	);
 
+	/** Records one settled row's state in the session cache, so a
+	 *  navigation back hydrates it instantly. The guard: the instance must
+	 *  still be mounted (a destroyed instance's late settle never writes),
+	 *  the run's catalog-source generation must still be current (a
+	 *  Settings source change invalidates every entry and refuses late
+	 *  commits), the candidate must still be the row in `candidates`
+	 *  (a re-entry replaced the rows), and the row must not be loading
+	 *  (every commit runs AFTER the try/catch/finally clears the loading
+	 *  flags). `$state.snapshot` stores PLAIN data, so a mutation of a
+	 *  hydrated candidate cannot mutate the cache. */
+	function commitSettled(candidate: MatchCandidate, lease: symbol, gen: number) {
+		if (!isMounted(lease)) return;
+		if (gen !== getSourceGeneration()) return;
+		if (candidates.find((c) => c.bookId === candidate.bookId) !== candidate) return;
+		if (candidate.loading || candidate.releaseLoading) return;
+		setSettledRow(candidate.bookId, {
+			fingerprint: fingerprintOfCandidate(candidate),
+			seq: candidate.seq,
+			selectedBookId: candidate.selectedBookId,
+			selectedReleaseId: candidate.selectedReleaseId,
+			details: $state.snapshot(candidate.details),
+			manualPick: candidate.manualPick,
+			asinPick: candidate.asinPick,
+			attempts: $state.snapshot(candidate.attempts),
+			searchResults: $state.snapshot(candidate.searchResults),
+			error: candidate.error,
+			releaseError: candidate.releaseError
+		});
+	}
+
 	/** Admit one row's lookup through the queue. A row already in flight
 	 *  is never enqueued twice (the queue's track() rejects the second).
 	 *  A 429 outcome pauses admission and re-runs the row after the
 	 *  shared cooldown; past the attempt limit the row stays failed. */
-	function enqueueLookup(candidate: MatchCandidate): boolean {
+	function enqueueLookup(candidate: MatchCandidate, force = false): boolean {
 		const id = candidate.bookId;
 		const admission = lookupQueue.track(id);
 		if (admission !== null) {
@@ -345,7 +399,7 @@
 			// admission's slot.
 			candidate.loading = true;
 			candidate.retryPending = false;
-			void startLookup(candidate, admission);
+			void startLookup(candidate, admission, force);
 			return true;
 		}
 		// Queued: the row waits for a slot. It is NOT loading yet — the
@@ -372,7 +426,10 @@
 			// The slot freed: the lookup starts now, so the row is loading.
 			candidate.retryPending = false;
 			candidate.loading = true;
-			void startLookup(candidate, admission);
+			// The row's force flag rides with it: a forced row that waited
+			// for a slot keeps the flag, or the admitted lookup would be
+			// answered from the stale server cache.
+			void startLookup(candidate, admission, force);
 		});
 		return false;
 	}
@@ -382,8 +439,8 @@
 	 *  makes (its settle, its superseded settle, its 429 pause) releases
 	 *  ONLY the admission the token holds, so a superseded run can never
 	 *  release the newer admission a retry admitted under. */
-	async function startLookup(candidate: MatchCandidate, admission: LookupAdmission) {
-		const run = autoMatch(candidate, admission);
+	async function startLookup(candidate: MatchCandidate, admission: LookupAdmission, force = false) {
+		const run = autoMatch(candidate, admission, force);
 		const outcome = await run;
 		// The run's OWN generation, which autoMatch returns: the seq the run
 		// recorded any error under. A superseded run returns {rateLimited:
@@ -443,6 +500,12 @@
 			// up), and a later user action retires it.
 			clearRetryNoticeIf(candidate.bookId);
 			announceRetry(retryOutcomeText(candidate), candidate.bookId);
+			// The run settled (a record, a no-match, or a non-429 failure):
+			// the row's state is settled and cacheable. autoMatch's finally
+			// already cleared candidate.loading, so the guard passes. The
+			// run's generation fences the write: a Settings source change
+			// that landed mid-run refuses it.
+			commitSettled(candidate, mountLease, outcome.gen);
 			return;
 		}
 		const paused = lookupQueue.pauseFor(candidate.bookId, admission, outcome.retryAfterMs);
@@ -459,6 +522,11 @@
 			candidate.cooldown = null;
 			clearRetryNoticeIf(candidate.bookId);
 			announceRetry(retryOutcomeText(candidate), candidate.bookId);
+			// Terminal (rate-limited error, no cooldown): the row's state is
+			// settled and cacheable. Caching it stops a revisit from
+			// re-running up to five upstream attempts; the operator forces
+			// a re-lookup via Retry. The paused branch above never commits.
+			commitSettled(candidate, mountLease, outcome.gen);
 			return;
 		}
 		// An automatic retry is armed: record the cooldown so the row reads
@@ -500,7 +568,10 @@
 			// Keep the cooldown state and the error through the retry fetch
 			// (see above); the fetch's own outcome clears or re-arms them.
 			candidate.loading = true;
-			void startLookup(candidate, admission);
+			// The run's force flag rides with the retry: a forced row that
+			// 429s must keep force on its retry, or the retry is answered
+			// from the stale server entry.
+			void startLookup(candidate, admission, force);
 		});
 	}
 	// The cooldown sentence ("Rate limited — retrying automatically in Ns")
@@ -882,11 +953,53 @@
 	let settingsSeq = 0;
 	let settingsLoading = $state(false);
 	let upstreamDefault = $state(true);
+	function invalidateLiveCatalogProposals() {
+		bookRequests.clear();
+		releaseRequests.clear();
+		hydration = {};
+		editionDetails = {};
+		searchGeneration++;
+		searchResults = [];
+		searchError = null;
+		searched = false;
+		searching = false;
+		expandedSearchBookId = null;
+		for (const candidate of candidates) {
+			setChoices(candidate.bookId, {
+				included: candidate.included,
+				...(candidate.overrideDirty
+					? { upstreamOverride: candidate.upstreamOverride, overrideDirty: true }
+					: {})
+			});
+			candidate.seq = nextSeq();
+			candidate.selectedBookId = null;
+			candidate.selectedReleaseId = null;
+			candidate.details = { book: null, release: null, detailLoaded: false };
+			candidate.evidence = undefined;
+			candidate.searchResults = [];
+			candidate.attempts = null;
+			candidate.error = null;
+			candidate.errorSeq = 0;
+			candidate.releaseError = null;
+			candidate.releaseLoading = false;
+			candidate.loading = false;
+			candidate.retryPending = false;
+			candidate.cooldown = null;
+			candidate.manualPick = false;
+			candidate.asinPick = false;
+			candidate.pickNotice = null;
+		}
+	}
 	// Exported (part of the component's public API, exposed on the Svelte 5
 	// mount() proxy) so the "Retry settings" action and a concurrent reload
 	// share one sequenced path.
 	export async function loadSettings() {
 		const seq = ++settingsSeq;
+		// The mount lease this request belongs to: the module-scoped
+		// catalog-source state may only be mutated by a LIVE mount. A
+		// destroyed instance's delayed /settings response must not roll the
+		// fingerprint back or clear a newer mount's valid cache entries.
+		const lease = mountLease;
 		settingsLoading = true;
 		try {
 			const settings = await get<Settings>('/settings');
@@ -896,6 +1009,26 @@
 			outputScheme = settings.output_scheme || '';
 			settingsLoaded = true;
 			settingsError = null;
+			// A Settings save can swap the catalog source (the endpoint or
+			// the key). Cached rows fetched from the PREVIOUS source would
+			// show stale data after a return: sync the fingerprint, which
+			// clears every cached lookup (keeping the operator's choices)
+			// when it CHANGED. The first call just stores. A destroyed
+			// instance's late response must NOT touch the module-scoped
+			// source state: a newer mount may already hold the current
+			// fingerprint and valid entries.
+			if (isMounted(lease)) {
+				const sourceChanged = syncCatalogSource(
+					(settings.audiobookdb_base_url ?? '') + '|' + (settings.audiobookdb_api_key_id ?? '')
+				);
+				if (sourceChanged && candidates.length > 0) {
+					// Existing details and reports belong to the previous source.
+					// Clear them synchronously so Save is blocked before the new
+					// pending snapshot and catalog proposals are rebuilt.
+					invalidateLiveCatalogProposals();
+					if (initialLoadComplete) await loadPending();
+				}
+			}
 		} catch (e) {
 			// A refresh failure must INVALIDATE the active settings: leaving
 			// a previous outputScheme/outputDir in place would keep previews
@@ -917,6 +1050,7 @@
 	async function loadPending() {
 		initialLoadComplete = false;
 		resetRemovalState();
+		const lease = mountLease;
 		await dl.run(async () => {
 			// A reload rebuilds the candidates from scratch: a leftover
 			// save-retry closure would re-run a save against a fresh batch,
@@ -928,75 +1062,162 @@
 			pageRetryHidden = false;
 			previewErrors = {};
 			// A reload rebuilds the queue: the old rows' slots, cooldowns,
-			// and retry counts are dead state (the ids are new).
+			// and retry counts are dead state (the ids are new). The queue's
+			// reset does NOT touch the module's cross-navigation cooldown
+			// deadline: that survives the navigation (Step 4).
 			lookupQueue.reset();
 			try {
 				// Naming preview needs the root + scheme (a failure leaves
 				// the previews unresolved with a retry, not a reload).
 				await loadSettings();
+				if (!isMounted(lease)) return;
 				// Load every pending book: a single first-100 request left
 				// the rest of the queue unmatchable (early books block the
 				// rest), so page through the API until the total is reached.
 				const pageLimit = 100;
 				const books: BookWithPeople[] = [];
+				let listingUsedMultiplePages = false;
 				for (let page = 0; ; page++) {
+					if (page > 0) listingUsedMultiplePages = true;
 					const response = await get<BooksListResponse>(
 						`/books?status=pending&page=${page}&limit=${pageLimit}`
 					);
+					if (!isMounted(lease)) return;
 					books.push(...(response.books || []));
 					const total = Number.isFinite(response.total) ? response.total : books.length;
 					if (books.length >= total || (response.books || []).length === 0) break;
 				}
-				candidates = books.map((book) => ({
-					upstreamOverride: book.upstream_override ?? null,
-					overrideDirty: false,
-					bookId: book.id,
-					srcPath: book.src_path,
-					title: book.title,
-					coverUrl: book.cover_image_url || '',
-					evidence: book.match_evidence,
-					sourceAsin: book.source_asin ?? null,
-					sourceAuthors: book.source_authors ?? [],
-					sourceReleaseHints: book.source_release_hints,
-					catalogSearchQuery: book.catalog_search_query ?? '',
-					searchResults: [],
-					selectedBookId: null,
-					selectedReleaseId: null,
-					details: { book: null, release: null, detailLoaded: false },
-					// Rows start QUEUED, not loading: the lookup has not been
-					// admitted yet. enqueueLookup sets loading when the queue
-					// admits the row.
-					loading: false,
-					error: null,
-					errorSeq: 0,
-					releaseLoading: false,
-					releaseError: null,
-					// Rows start OUT of the save: inclusion is a deliberate
-					// act (checking the row, or picking a record manually),
-					// never an implicit default.
-					included: false,
-					inclusionRev: 0,
-					seq: 0,
-					manualPick: false,
-					asinPick: false,
-					attempts: null,
-					retryPending: false,
-					cooldown: null,
-					removing: false,
-					removingConfirming: false,
-					descriptionOpen: false,
-					descriptionOverflow: false,
-					pickNotice: null
-				}));
+				// Offset pagination can shift while rows are added or removed:
+				// an absent id in a multi-page snapshot is not proof that the
+				// row left pending. Only a single-page listing provides a
+				// complete enough identity set to prune cached rows safely.
+				if (!listingUsedMultiplePages) {
+					const pendingIds = new Set(books.map((b) => b.id));
+					for (const id of listCachedRowIds()) {
+						if (!pendingIds.has(id)) forgetRow(id);
+					}
+				}
+				candidates = books.map((book) => {
+					const fp = fingerprintOf(book);
+					const entry = getSettledRow(book.id);
+					// A lookup whose INPUTS changed (source ASIN, query,
+					// authors, hints, or path) while the book id stayed the
+					// same is stale: drop it (keep the row's choices) and
+					// run the normal lookup.
+					const valid = entry && entry.fingerprint === fp ? entry : undefined;
+					if (entry && !valid) invalidateLookup(book.id);
+					const base = {
+						upstreamOverride: book.upstream_override ?? null,
+						overrideDirty: false,
+						bookId: book.id,
+						srcPath: book.src_path,
+						title: book.title,
+						coverUrl: book.cover_image_url || '',
+						evidence: book.match_evidence,
+						sourceAsin: book.source_asin ?? null,
+						sourceAuthors: book.source_authors ?? [],
+						sourceReleaseHints: book.source_release_hints,
+						catalogSearchQuery: book.catalog_search_query ?? '',
+						searchResults: [] as AudiobookDBBook[],
+						selectedBookId: null as string | null,
+						selectedReleaseId: null as string | null,
+						details: { book: null, release: null, detailLoaded: false },
+						// Rows start QUEUED, not loading: the lookup has not been
+						// admitted yet. enqueueLookup sets loading when the queue
+						// admits the row.
+						loading: false,
+						error: null as CleanedAdbError | null,
+						errorSeq: 0,
+						releaseLoading: false,
+						releaseError: null as CleanedAdbError | null,
+						// Rows start OUT of the save: inclusion is a deliberate
+						// act (checking the row, or picking a record manually),
+						// never an implicit default.
+						included: false,
+						inclusionRev: 0,
+						seq: 0,
+						manualPick: false,
+						asinPick: false,
+						attempts: null as MatchAttempt[] | null,
+						retryPending: false,
+						cooldown: null,
+						removing: false,
+						removingConfirming: false,
+						descriptionOpen: false,
+						descriptionOverflow: false,
+						pickNotice: null as string | null
+					};
+					// The operator's choices apply to the base row WHETHER OR
+					// NOT the lookup entry is valid: an unsettled row (a forced
+					// lookup navigated away mid-flight, or an input/catalog-source
+					// invalidation) must keep the inclusion and override the
+					// operator already made, or a later save would omit them.
+					const choices = getChoices(book.id);
+					const withChoices = {
+						...base,
+						included: choices?.included ?? base.included,
+						upstreamOverride: choices?.overrideDirty
+							? (choices.upstreamOverride ?? null)
+							: (book.upstream_override ?? null),
+						overrideDirty: choices?.overrideDirty ?? false
+					};
+					if (!valid) return withChoices;
+					return {
+						...withChoices,
+						// The cached run generation carries over: a hydrated
+						// row's seq is the generation that committed it, so a
+						// later run on this row allocates a NEW generation
+						// (nextSeq) strictly above it and never repeats the
+						// seq a dead instance's in-flight response carries.
+						seq: valid.seq,
+						selectedBookId: valid.selectedBookId,
+						selectedReleaseId: valid.selectedReleaseId,
+						// detailLoaded carried EXACTLY (may be false).
+						details: valid.details,
+						manualPick: valid.manualPick,
+						asinPick: valid.asinPick,
+						attempts: valid.attempts,
+						searchResults: valid.searchResults,
+						error: valid.error,
+						releaseError: valid.releaseError
+					};
+				});
+				if (!isMounted(lease)) return;
 				if (activeId == null || !candidates.some((c) => c.bookId === activeId)) {
 					activeId = candidates[0]?.bookId ?? null;
 				}
 				// Every pending lookup goes through the queue: three run at
 				// once, the rest wait for a slot (an unbounded fan-out
 				// burst the upstream free tier into 429s on a 76-book
-				// import).
+				// import). Hydrated rows are skipped: the cache already holds
+				// their settled state. A row that hydrated with a terminal
+				// error is skipped too — it is a cached failure the operator
+				// must Retry, not re-look-up. A row with no selection and no
+				// error is a genuine fresh row and goes through the queue.
 				for (const candidate of candidates) {
-					enqueueLookup(candidate);
+					if (
+						!candidate.details.book &&
+						candidate.selectedBookId == null &&
+						!candidate.error &&
+						!candidate.releaseError &&
+						// A settled no-match row (a cached entry with its
+						// attempt trail) is not a genuine fresh row: the
+						// lookup already ran and concluded, so a revisit
+						// must not re-spend catalog quota on it. The
+						// operator forces a re-run via Retry.
+						candidate.attempts == null
+					) {
+						enqueueLookup(candidate);
+					} else if (candidate.selectedBookId) {
+						// A hydrated row keeps its selection but the session
+						// cache never stores the evidence report (the report
+						// carries no snapshot version, so a cached report
+						// could never be checked against the book's CURRENT
+						// snapshot). Re-fetch the selection-scoped report so
+						// a remount shows the evidence built against the
+						// current snapshot instead of a possibly-stale one.
+						void loadEvidence(candidate, false);
+					}
 				}
 			} catch (e) {
 				pageError = toCleanedError(e);
@@ -1005,6 +1226,34 @@
 			}
 		});
 		initialLoadComplete = true;
+	}
+
+	/** The lookup-input fingerprint of a pending book: the fields a lookup
+	 *  reads (source ASIN, composed query, authors, hints) plus the source
+	 *  path. A cached entry is stale when it differs, so the row re-looks-up
+	 *  instead of hydrating a result the inputs no longer support. */
+	function fingerprintOf(book: BookWithPeople): string {
+		return JSON.stringify({
+			asin: book.source_asin?.value ?? '',
+			query: book.catalog_search_query?.trim() || stripExtension(book.title),
+			ordinal: sourcePositionFromText(book.title),
+			authors: book.source_authors ?? [],
+			hints: book.source_release_hints ?? null,
+			path: book.src_path
+		});
+	}
+
+	/** The same fingerprint, rebuilt from a CANDIDATE's source fields (the
+	 *  commit path reads the candidate, the hydrate path the fresh book). */
+	function fingerprintOfCandidate(candidate: MatchCandidate): string {
+		return JSON.stringify({
+			asin: candidate.sourceAsin?.value ?? '',
+			query: candidate.catalogSearchQuery.trim() || stripExtension(candidate.title),
+			ordinal: sourcePositionFromText(candidate.title),
+			authors: candidate.sourceAuthors,
+			hints: candidate.sourceReleaseHints ?? null,
+			path: candidate.srcPath
+		});
 	}
 
 	/** The outcome of one autoMatch run. A 429 (rate limit) is reported so
@@ -1019,6 +1268,10 @@
 		 *  candidate.errorSeq so a superseded run's settle never clears an
 		 *  error a newer generation recorded. */
 		runSeq: number;
+		/** The catalog-source generation the run captured at its start.
+		 *  commitSettled refuses to write when the current generation has
+		 *  moved past it (a Settings source change landed mid-run). */
+		gen: number;
 	}
 
 	/** True when a newer generation (a manual pick or a retry) superseded
@@ -1039,8 +1292,14 @@
 		(candidate.attempts ??= []).push(attempt);
 	}
 
-	async function autoMatch(candidate: MatchCandidate, admission: LookupAdmission): Promise<AutoMatchOutcome> {
-		const seq = ++candidate.seq;
+	async function autoMatch(candidate: MatchCandidate, admission: LookupAdmission, force = false): Promise<AutoMatchOutcome> {
+		const seq = (candidate.seq = nextSeq());
+		// The run's catalog-source generation, captured ONCE at its start:
+		// every return carries it, and commitSettled refuses to write when
+		// the current generation has moved past it. A Settings source change
+		// that lands while this run is in flight invalidates every cached
+		// lookup and refuses this run's late commit.
+		const gen = captureGeneration();
 		// A new run rebuilds the trail: the previous run's stages are dead
 		// state once the operator retries or re-picks.
 		candidate.attempts = [];
@@ -1060,8 +1319,8 @@
 				: undefined;
 			if (asin) {
 				stageQuery = asin;
-				const hit = await searchByASIN(asin);
-				if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
+				const hit = await searchByASIN(asin, force);
+				if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq, gen };
 				recordAttempt(candidate, {
 					kind: 'asin',
 					query: asin,
@@ -1087,12 +1346,12 @@
 					let book = hit;
 					let detailLoaded = false;
 					try {
-						book = await getBookDetail(hit.id);
+						book = await getBookDetail(hit.id, force);
 						detailLoaded = true;
 					} catch {
 						book = hit;
 					}
-					if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
+					if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq, gen };
 					candidate.searchResults = [book];
 					// Read the edition the CATALOG resolved for this ASIN
 					// (matchedReleaseId), captured BEFORE the detail swap: the
@@ -1104,16 +1363,16 @@
 					// first release by default, which is how a two-release book
 					// saved the wrong edition's title and runtime.
 					const releaseId = selectReleaseId(book, hit.matchedReleaseId);
-					const release = releaseId ? await getReleaseDetail(releaseId) : null;
-					if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
+					const release = releaseId ? await getReleaseDetail(releaseId, force) : null;
+					if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq, gen };
 					candidate.details = { book, release, detailLoaded };
 					candidate.selectedReleaseId = release?.id ?? null;
 					candidate.manualPick = false;
 					candidate.asinPick = true;
 					recordAttempt(candidate, { kind: 'fetch', outcome: 'matched' });
-					void loadEvidence(candidate);
+					void loadEvidence(candidate, force);
 					lookupQueue.settle(admission);
-					return { rateLimited: false, runSeq: seq };
+					return { rateLimited: false, runSeq: seq, gen };
 				}
 			}
 			// Title search fallback. A leading volume ordinal ("01 Apex …")
@@ -1132,8 +1391,8 @@
 			const fullQuery = catalogSeedQuery(candidate);
 			stage = 'title-search';
 			stageQuery = fullQuery;
-			let hits = await searchBooks(fullQuery);
-			if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
+			let hits = await searchBooks(fullQuery, force);
+			if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq, gen };
 			recordAttempt(candidate, {
 				kind: 'title-search',
 				query: fullQuery,
@@ -1170,13 +1429,13 @@
 					// and never arm the retry.
 					let fallbackFailed = false;
 					try {
-						retryHits = await searchBooks(coreQuery);
+						retryHits = await searchBooks(coreQuery, force);
 					} catch (e) {
 						if (e instanceof ApiError && e.status === 429) throw e;
 						fallbackFailed = true;
 						retryHits = [];
 					}
-					if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
+					if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq, gen };
 					recordAttempt(candidate, {
 						kind: 'title-search',
 						query: coreQuery,
@@ -1208,10 +1467,10 @@
 				candidate.details = { book: null, release: null, detailLoaded: false };
 				stage = 'fetch';
 				stageQuery = undefined;
-				const book = await getBookDetail(best.id);
-				if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
-				const release = await autoMatchRelease(candidate, book, seq);
-				if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
+				const book = await getBookDetail(best.id, force);
+				if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq, gen };
+				const release = await autoMatchRelease(candidate, book, seq, force);
+				if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq, gen };
 				// The title path's book is ALWAYS the canonical detail (a
 				// fetch failure throws out of autoMatch, so it is not
 				// savable): detailLoaded is true.
@@ -1219,17 +1478,17 @@
 				candidate.selectedReleaseId = release?.id ?? null;
 				candidate.manualPick = false;
 				recordAttempt(candidate, { kind: 'fetch', outcome: 'matched' });
-				void loadEvidence(candidate);
+				void loadEvidence(candidate, force);
 			}
 			// A terminal result (matched, or no confident match): the slot
 			// is free and the next queued lookup may run.
 			lookupQueue.settle(admission);
-			return { rateLimited: false, runSeq: seq };
+			return { rateLimited: false, runSeq: seq, gen };
 		} catch (e) {
 			// A superseded run must not pause the queue for a 429 that
 			// belongs to an older generation. Release its own slot and let
 			// the current run own the row.
-			if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
+			if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq, gen };
 			const rateLimited = e instanceof ApiError && e.status === 429;
 			candidate.error = toCleanedError(e);
 			candidate.errorSeq = seq;
@@ -1244,7 +1503,7 @@
 			// increments it, so the row would retry forever instead of
 			// stopping at the attempt limit.
 			if (!rateLimited) lookupQueue.settle(admission);
-			return { rateLimited, retryAfterMs: rateLimited ? e.retryAfterMs ?? undefined : undefined, runSeq: seq };
+			return { rateLimited, retryAfterMs: rateLimited ? e.retryAfterMs ?? undefined : undefined, runSeq: seq, gen };
 		} finally {
 			if (seq === candidate.seq) candidate.loading = false;
 		}
@@ -1294,22 +1553,28 @@
 		};
 	}
 
-	async function autoMatchRelease(candidate: MatchCandidate, book: AudiobookDBBook, seq: number) {
+	async function autoMatchRelease(candidate: MatchCandidate, book: AudiobookDBBook, seq: number, force = false) {
 		const single = selectReleaseId(book, null);
-		if (single) return getReleaseDetail(single);
+		if (single) return getReleaseDetail(single, force);
 		if ((book.releases?.length ?? 0) < 2) return null;
 		const source = releaseScoreSource(candidate, book);
 		if (!source) return null;
 		let remaining = AUTO_RELEASE_REQUEST_BUDGET;
 		for (const option of book.releases) {
-			if (!releaseRequests.has(option.id) && --remaining < 0) return null;
+			// A forced run deleted its release memos above, so every forced
+			// release counts as uncached: the budget must still bound forced
+			// fetches. The decrement runs for EVERY option (a forced run
+			// counts each sibling it would fetch), so a forced run over a
+			// book with more releases than the budget stops like a normal
+			// run instead of spending one request per sibling.
+			if ((!force || !releaseRequests.has(option.id)) && --remaining < 0) return null;
 		}
 		// Only the title-gated book gets this budget. Stop on the first missing
 		// detail rather than guessing from the siblings that did load.
 		for (const option of book.releases) {
 			if (seq !== candidate.seq) return null;
 			try {
-				await getReleaseDetail(option.id);
+				await getReleaseDetail(option.id, force);
 			} catch (e) {
 				// A 429 is not an optional-detail failure: rethrow it so the
 				// queue's bounded retry path (startLookup → pauseFor) owns the
@@ -1614,6 +1879,20 @@
 		return releases.length === 1 ? releases[0].id : null;
 	}
 
+	/** Appends refresh=1 to a built catalog path (the server cache's
+	 *  refresh bypass: it skips the cache lookup, re-fetches upstream, and
+	 *  upserts the fresh body under the canonical key). `?` when the path
+	 *  carries no query string, `&` when it does. */
+	function withRefresh(path: string): string {
+		return path + (path.includes('?') ? '&' : '?') + 'refresh=1';
+	}
+
+	// The 429 cooldown deadline is PAGE-LOCAL: the queue's clock is
+	// performance.now()-based (its fake-timer tests drive it), and the
+	// deadline must die with the component so a remount starts a fresh
+	// cycle. A wall-clock deadline in the session cache would mix clock
+	// domains: getCatalog would sleep for the whole wall-clock window
+	// after any 429, stranding every later lookup.
 	function extendCatalogCooldown(ms: number) {
 		catalogCooldownUntil = Math.max(catalogCooldownUntil, performance.now() + ms);
 	}
@@ -1648,9 +1927,10 @@
 	 *  honest attempt); every other failure is re-thrown, because a 429,
 	 *  a 500, or a timeout says nothing about the title and must not turn
 	 *  into a title guess. */
-	async function searchByASIN(asin: string): Promise<AudiobookDBBook | null> {
+	async function searchByASIN(asin: string, force = false): Promise<AudiobookDBBook | null> {
 		try {
-			return await getCatalog<AudiobookDBBook>(`/search/by-asin/${encodeURIComponent(asin)}`);
+			const path = `/search/by-asin/${encodeURIComponent(asin)}`;
+			return await getCatalog<AudiobookDBBook>(force ? withRefresh(path) : path);
 		} catch (e) {
 			// The status decides the fallback: 404 means "not in the
 			// catalog", so the title search is the next honest attempt.
@@ -1661,11 +1941,10 @@
 		}
 	}
 
-	async function searchBooks(query: string): Promise<AudiobookDBBook[]> {
+	async function searchBooks(query: string, force = false): Promise<AudiobookDBBook[]> {
 		if (!query.trim()) return [];
-		const response = await getCatalog<SearchResponse>(
-			`/search?query=${encodeURIComponent(query.trim())}&types=books&take=10`
-		);
+		const path = `/search?query=${encodeURIComponent(query.trim())}&types=books&take=10`;
+		const response = await getCatalog<SearchResponse>(force ? withRefresh(path) : path);
 		return (response.results || [])
 			.filter((hit: SearchHit) => hit.type === 'books' || hit.type === 'book')
 			.map((hit: SearchHit) => hit.data as AudiobookDBBook);
@@ -1673,12 +1952,17 @@
 
 	// ── Detail loading + per-page caches ───────────────────────
 
-	function getBookDetail(bookId: string): Promise<AudiobookDBBook> {
+	function getBookDetail(bookId: string, force = false): Promise<AudiobookDBBook> {
+		// A forced re-fetch must not be answered from the memo: delete the
+		// entry so a fresh request with refresh=1 is issued. The error
+		// cleanup below is guarded by an identity compare, so an older
+		// in-flight failure cannot delete the newer forced request.
+		if (force) bookRequests.delete(bookId);
 		const cached = bookRequests.get(bookId);
 		if (cached) return cached;
-		const request = getCatalog<AudiobookDBBook>(
-			`/search/books/${bookId}?include=releases,people,series,images,external,genres`
-		);
+		let path = `/search/books/${bookId}?include=releases,people,series,images,external,genres`;
+		if (force) path = withRefresh(path);
+		const request = getCatalog<AudiobookDBBook>(path);
 		bookRequests.set(bookId, request);
 		void request.catch(() => {
 			if (bookRequests.get(bookId) === request) bookRequests.delete(bookId);
@@ -1686,16 +1970,16 @@
 		return request;
 	}
 
-	async function fetchRelease(releaseId: string): Promise<AudiobookDBRelease> {
+	async function fetchRelease(releaseId: string, force = false): Promise<AudiobookDBRelease> {
 		if (activeReleaseRequests < RELEASE_REQUEST_CONCURRENCY) {
 			activeReleaseRequests++;
 		} else {
 			await new Promise<void>((resume) => releaseWaiters.push(resume));
 		}
 		try {
-			return await getCatalog<AudiobookDBRelease>(
-				`/search/releases/${releaseId}?include=book,chapterDetail,external,images,language,people,publishers`
-			);
+			let path = `/search/releases/${releaseId}?include=book,chapterDetail,external,images,language,people,publishers`;
+			if (force) path = withRefresh(path);
+			return await getCatalog<AudiobookDBRelease>(path);
 		} finally {
 			// Hand the slot directly to the next request so it stays reserved
 			// while that request rechecks the shared cooldown.
@@ -1705,18 +1989,34 @@
 		}
 	}
 
-	function getReleaseDetail(releaseId: string): Promise<AudiobookDBRelease> {
+	function getReleaseDetail(releaseId: string, force = false): Promise<AudiobookDBRelease> {
+		// A forced re-fetch must not be answered from the memo: delete the
+		// entry (the error cleanup below is guarded by an identity compare,
+		// so an older in-flight failure cannot delete the newer forced
+		// request) and keep the editionDetails loading state, then re-fetch.
+		if (force) releaseRequests.delete(releaseId);
 		const cached = releaseRequests.get(releaseId);
 		if (cached) return cached;
 		editionDetails[releaseId] = { release: null, loading: true, error: null };
-		const request = fetchRelease(releaseId).then(
+		const request = fetchRelease(releaseId, force).then(
 			(release) => {
-				editionDetails[releaseId] = { release, loading: false, error: null };
+				// Only the CURRENT request for this id may write the memo
+				// and edition state: a forced re-fetch deletes the old
+				// entry, so a late success from the older request must not
+				// overwrite the newer one's state.
+				if (releaseRequests.get(releaseId) === request) {
+					editionDetails[releaseId] = { release, loading: false, error: null };
+				}
 				return release;
 			},
 			(e) => {
-				releaseRequests.delete(releaseId);
-				editionDetails[releaseId] = { release: null, loading: false, error: toCleanedError(e) };
+				// Mirror getBookDetail's identity guard: an older in-flight
+				// failure must not delete the newer forced request or
+				// overwrite its edition state.
+				if (releaseRequests.get(releaseId) === request) {
+					releaseRequests.delete(releaseId);
+					editionDetails[releaseId] = { release: null, loading: false, error: toCleanedError(e) };
+				}
 				throw e;
 			}
 		);
@@ -1802,12 +2102,13 @@
 		bookId: string,
 		manual: boolean,
 		include = manual,
-		releaseId?: string | null
+		releaseId?: string | null,
+		force = false
 	) {
 		// A save in flight preflights and builds payloads from the current
 		// selection; swapping the selection mid-save would let the preflight
 		// restore a stale book onto the new release. Block re-selection.
-		if (saving || removingMany) return;
+		if (saving || removingMany || !candidates.includes(candidate)) return;
 		// Inclusion edits made while this pick's fetches are pending win: the
 		// row's box and the batch bar stay live during loading, and this pick
 		// must not silently undo the operator's latest choice.
@@ -1818,7 +2119,14 @@
 		// REQUIRED: a by-ASIN fallback hit is loaded but UNVERIFIED (lacking
 		// `external`), so re-picking it must not take this fast path — that
 		// would keep the hit canonical-true and Verify could never repair it.
+		// A FORCED re-pick must NEVER take this fast path: the forced flag
+		// exists so the pick issues a real request with refresh=1 (the
+		// server cache re-fetches). Returning the already-loaded record
+		// would silently ignore force and keep a stale canonical detail
+		// (and its evidence) alive. The fast path stays for the UNFORCED
+		// re-selection of the loaded record.
 		const sameLoaded =
+			!force &&
 			candidate.details.book?.id === bookId &&
 			candidate.selectedBookId === bookId &&
 			candidate.details.detailLoaded &&
@@ -1835,7 +2143,12 @@
 				// put it back in the save set. Automatic re-selections never
 				// rewrite inclusion (an explicit exclusion stands). Nothing
 				// awaits here, so no inclusion edit can interleave.
-				if (include) candidate.included = true;
+				if (include) {
+					candidate.included = true;
+					// A pick-driven inclusion is an operator choice: record it
+					// so it survives navigation (merge keeps the override fields).
+					setChoices(candidate.bookId, { included: true });
+				}
 				// The cached book may be the by-ASIN fallback hit (lacking
 				// `external`), not a canonical detail: carry the candidate's
 				// own detailLoaded, never assume true.
@@ -1847,11 +2160,21 @@
 					detailLoaded: candidate.details.detailLoaded
 				};
 			}
+			// This path updates manualPick/inclusion and returns BEFORE the
+			// try/finally, so a commit placed only in the finally misses it.
+			// No loading flag is set on this path, so the guard passes.
+			commitSettled(candidate, mountLease, captureGeneration());
 			closePicker();
 			return;
 		}
 
-		const seq = ++candidate.seq;
+		const seq = (candidate.seq = nextSeq());
+		// The fetch's catalog-source generation, captured ONCE at fetch
+		// start (like autoMatch's outcome.gen): the commit fences on the
+		// generation the fetch was BUILT under. A Settings source change
+		// landing mid-fetch must refuse this commit, not be read as the
+		// current generation at settlement time.
+		const gen = captureGeneration();
 		// The manual pick supersedes the queued/cooldown run: clear the
 		// queue-owned state the row carried while it waited. retryPending
 		// would leave the progress count stuck ("1 lookup in progress" with
@@ -1872,6 +2195,11 @@
 		// manualPick true. cancel() also releases any slot the row holds and
 		// admits the next queued row, so nothing is stranded.
 		if (include) lookupQueue.cancel(candidate.bookId);
+		// A focused pick is a forced re-lookup: drop the row's cached entry
+		// NOW, synchronously, so an in-flight or later settle cannot
+		// re-insert the pre-pick entry. The operator's inclusion/override
+		// choices survive (invalidateLookup keeps them).
+		if (include) invalidateLookup(candidate.bookId);
 		// A retry of the same book keeps the chosen edition if the book's
 		// releases list still contains it. An ASIN-matched row whose detail
 		// fetch failed keeps its catalog-resolved edition: retry re-fetches
@@ -1894,6 +2222,7 @@
 			details: candidate.details,
 			manualPick: candidate.manualPick,
 			asinPick: candidate.asinPick,
+			evidence: candidate.evidence,
 			// The edition error is rolled back with the selection: a failed
 			// pick must not leave the row in a half-errored state.
 			releaseError: candidate.releaseError
@@ -1912,6 +2241,7 @@
 		batch.failCount.delete(candidate.bookId);
 		delete previewErrors[candidate.bookId];
 		candidate.details = { book: null, release: null, detailLoaded: false };
+		candidate.evidence = undefined;
 		candidate.manualPick = manual;
 		closePicker();
 		try {
@@ -1925,22 +2255,25 @@
 			// hit, and Verify is only meaningful if it re-fetches the
 			// canonical detail.
 			const hydrated = hydration[bookId];
-			const fromCache = hydrated?.book != null && hydrated.detailLoaded !== false;
+			// A forced re-fetch (a pick, a Verify) skips the hydration fast
+			// path: the pick must issue a real request with refresh=1, or a
+			// cached hit would answer it and the server would never re-fetch.
+			const fromCache = !force && hydrated?.book != null && hydrated.detailLoaded !== false;
 			let book: AudiobookDBBook;
 			let detailLoaded: boolean;
 			if (fromCache) {
 				book = hydrated!.book as AudiobookDBBook;
 				detailLoaded = hydrated!.detailLoaded;
 			} else {
-				book = await getBookDetail(bookId);
+				book = await getBookDetail(bookId, force);
 				detailLoaded = true;
 			}
-			if (seq !== candidate.seq) return;
+			if (seq !== candidate.seq || !candidates.includes(candidate)) return;
 			const nextReleaseId = releaseId && book.releases?.some((option) => option.id === releaseId)
 				? releaseId
 				: selectReleaseId(book, keepReleaseId);
-			const release = nextReleaseId ? await getReleaseDetail(nextReleaseId) : null;
-			if (seq !== candidate.seq) return;
+			const release = nextReleaseId ? await getReleaseDetail(nextReleaseId, force) : null;
+			if (seq !== candidate.seq || !candidates.includes(candidate)) return;
 			candidate.details = { book, release, detailLoaded };
 			candidate.selectedReleaseId = release?.id ?? null;
 			// A manual pick is the operator's confirmation of this record, so
@@ -1949,13 +2282,18 @@
 			// require a separate include toggle. Retry/Verify re-fetches pass
 			// `include: false`, and an inclusion edit made while these
 			// fetches were pending (a bumped revision) wins over the pick.
-			if (include && candidate.inclusionRev === inclusionRev) candidate.included = true;
+			if (include && candidate.inclusionRev === inclusionRev) {
+				candidate.included = true;
+				// A pick-driven inclusion is an operator choice: record it so
+				// it survives navigation (merge keeps the override fields).
+				setChoices(candidate.bookId, { included: true });
+			}
 			// Publish the record actually selected so picker metadata and the
 			// inspector cannot disagree after a recovered or alternate choice.
 			// Carry the SAME detailLoaded the candidate keeps (a cached
 			// by-ASIN hit stays unverified here).
 			hydration[bookId] = { book, release, loading: false, error: null, detailLoaded };
-			void loadEvidence(candidate);
+			void loadEvidence(candidate, force);
 		} catch {
 			// A re-selection (including a Verify) that cannot fetch the
 			// record keeps the row in its PREVIOUS state: an unverified
@@ -1965,7 +2303,8 @@
 			// (it had no previous record to keep). The FULL selection is
 			// restored — selectedBookId/selectedReleaseId as well as
 			// details — so a verified row is not dropped from the save set.
-			if (seq === candidate.seq) {
+			if (seq === candidate.seq && candidates.includes(candidate)) {
+				candidate.evidence = priorSelection.evidence;
 				if (priorSelection.details.book != null) {
 					candidate.selectedBookId = priorSelection.selectedBookId;
 					candidate.selectedReleaseId = priorSelection.selectedReleaseId;
@@ -1991,15 +2330,22 @@
 				}
 			}
 		} finally {
-			if (seq === candidate.seq) candidate.loading = false;
+			if (seq === candidate.seq && candidates.includes(candidate)) candidate.loading = false;
 			// Announce the settled outcome so the live region does not stay
 			// stuck on "Retrying…" after the re-fetch finished: a
 			// screen-reader user learns whether the retry recovered the row.
 			// The notice is NOT retired here: the outcome must reach the live
 			// region first, and a later user action retires it.
-			if (seq === candidate.seq) {
+			if (seq === candidate.seq && candidates.includes(candidate)) {
 				clearRetryNoticeIf(candidate.bookId);
 				announceRetry(retryOutcomeText(candidate), candidate.bookId);
+				// One commit covers BOTH the success path (details swapped)
+				// and the catch's rollback path: the finally runs for both,
+				// and the guard bails while loading is still set. Never place
+				// a commit in the try or catch (the guard would bail on
+				// loading). The gen is the one captured at fetch START: a
+				// source change that landed mid-fetch refuses the commit.
+				commitSettled(candidate, mountLease, gen);
 			}
 		}
 	}
@@ -2016,7 +2362,16 @@
 		) {
 			return;
 		}
-		const seq = ++candidate.seq;
+		// An edition change is a forced re-fetch: drop the row's cached
+		// entry NOW (the operator's choices survive). Placed AFTER both
+		// early returns: invalidating before them would drop a valid entry
+		// with no commit to restore it.
+		invalidateLookup(candidate.bookId);
+		const seq = (candidate.seq = nextSeq());
+		// The fetch's catalog-source generation, captured ONCE at fetch
+		// start: the commit fences on the generation the fetch was BUILT
+		// under, so a Settings source change mid-fetch refuses the commit.
+		const gen = captureGeneration();
 		candidate.selectedReleaseId = releaseId;
 		candidate.releaseError = null;
 		candidate.releaseLoading = true;
@@ -2026,7 +2381,7 @@
 		batch.failCount.delete(candidate.bookId);
 		delete previewErrors[candidate.bookId];
 		try {
-			const release = await getReleaseDetail(releaseId);
+			const release = await getReleaseDetail(releaseId, true);
 			if (seq !== candidate.seq) return;
 			// Re-picking an edition only swaps the release; the book (and
 			// its detailLoaded state) is unchanged.
@@ -2040,15 +2395,26 @@
 			if (book) {
 				hydration[book.id] = { book, release, loading: false, error: null, detailLoaded };
 			}
-			void loadEvidence(candidate);
+			void loadEvidence(candidate, true);
 		} catch (e) {
 			if (seq === candidate.seq) candidate.releaseError = toCleanedError(e);
 		} finally {
 			if (seq === candidate.seq) candidate.releaseLoading = false;
+			// One commit covers the success path (details swapped) and the
+			// failure path (releaseError set). The gen is the one captured
+			// at fetch START: a source change that landed mid-fetch refuses
+			// the commit.
+			if (seq === candidate.seq) commitSettled(candidate, mountLease, gen);
 		}
 	}
 
 	function retryCandidate(candidate: MatchCandidate) {
+		// A forced re-lookup: drop the row's cached entry NOW, synchronously,
+		// so an in-flight or later settle cannot re-insert a stale entry.
+		// The operator's inclusion/override choices survive. The selected-
+		// record branch's lookupQueue.cancel already clears the row's
+		// attempt count; the no-selection branch's requeue resets it too.
+		invalidateLookup(candidate.bookId);
 		if (candidate.selectedBookId) {
 			// A Retry/Verify re-fetches the attempted selection; it is not
 			// a new pick, so it must not re-include a row the operator unchecked
@@ -2085,7 +2451,10 @@
 			// run the work itself (a duplicate re-fetch would fire twice).
 			lookupQueue.onAdmit(bookId, (admission) => {
 				candidate.retryPending = false;
-				void selectResult(candidate, selectedBookId, manualPick, false).finally(() =>
+				// The re-fetch is forced: it passes force so the row's
+				// getBookDetail/getReleaseDetail bypass the page memos and
+				// send refresh=1, and the settle commits the refreshed state.
+				void selectResult(candidate, selectedBookId, manualPick, false, null, true).finally(() =>
 					lookupQueue.settle(admission)
 				);
 			});
@@ -2112,7 +2481,9 @@
 		lookupQueue.onAdmit(candidate.bookId, (admission) => {
 			candidate.retryPending = false;
 			candidate.loading = true;
-			void startLookup(candidate, admission);
+			// The retry is forced: the lookup carries force so every fetch
+			// sends refresh=1 and the server cache re-fetches upstream.
+			void startLookup(candidate, admission, true);
 		});
 		lookupQueue.requeue(candidate.bookId);
 		announceRetry(`Retrying ${candidate.title}.`, candidate.bookId);
@@ -2132,6 +2503,10 @@
 	function retryAllLookups() {
 		let queued = 0;
 		for (const candidate of retryableRows) {
+			// A bulk retry is forced on EVERY row: drop the row's cached
+			// entry synchronously (choices survive) so no settle can
+			// re-insert a stale entry mid-batch.
+			invalidateLookup(candidate.bookId);
 			if (candidate.selectedBookId) {
 				// A failed row that still holds a selection re-fetches it
 				// through the queue's admission path (the same path the
@@ -2156,8 +2531,10 @@
 			// and count it, so a settled no-match row does not keep reading
 			// "No catalog match" while its retry waits, and the announcement
 			// does not claim nothing was queued when every row was deferred
-			// behind a full queue.
-			enqueueLookup(candidate);
+			// behind a full queue. force rides with the row through every
+			// re-entry (the queued-admission callback passes it to
+			// startLookup).
+			enqueueLookup(candidate, true);
 			queued++;
 		}
 		announceRetry(
@@ -2221,7 +2598,9 @@
 	function pickSearchResult(book: AudiobookDBBook, releaseId: string | null) {
 		const candidate = active;
 		if (!candidate || saving || removingMany) return;
-		void selectResult(candidate, book.id, true, true, releaseId).then(async () => {
+		// A focused pick is a forced re-lookup: force so the fetches bypass
+		// the page memos and send refresh=1 (the server cache re-fetches).
+		void selectResult(candidate, book.id, true, true, releaseId, true).then(async () => {
 			await tick();
 			focusEditionPicker(candidate, book.id);
 		});
@@ -2269,8 +2648,10 @@
 			candidates = candidates.filter((c) => c.bookId !== id);
 			// A removed row holds no slot: forget it (in flight, waiting,
 			// or paused out its 429 cooldown) so its slot frees and a
-			// waiting row can be admitted.
+			// waiting row can be admitted. The session cache's entry for
+			// the row goes too: the row is gone (both maps).
 			lookupQueue.forget(id);
+			forgetRow(id);
 			// The row is gone from every set — a failure report about it is
 			// stale, and per-row deletes never run while a bulk delete is
 			// in flight, so clearing cannot lose a fresh report.
@@ -2429,6 +2810,14 @@
 				removed += 1;
 				const removedIndex = candidates.findIndex((c) => c.bookId === target.bookId);
 				candidates = candidates.filter((c) => c.bookId !== target.bookId);
+				// A removed row holds no slot and no cache entry: forget the
+				// queue slot (in flight, waiting, or paused out its 429
+				// cooldown) AND the session-cache entry (both maps), matching
+				// the per-row path. This also fixes the pre-existing queue-
+				// slot leak: the bulk loop filtered candidates but never
+				// called lookupQueue.forget.
+				lookupQueue.forget(target.bookId);
+				forgetRow(target.bookId);
 				if (activeId === target.bookId) {
 					activeId = candidates[Math.min(removedIndex, candidates.length - 1)]?.bookId ?? null;
 					closePicker();
@@ -2778,6 +3167,13 @@
 	const activePreviewControllers = new Set<AbortController>();
 	onDestroy(() => {
 		lookupQueue.reset();
+		// End the component's session-cache lease: a late settle from this
+		// instance may no longer commit. The catalog abort rejects every
+		// in-flight getCatalog request with an AbortError, which the run's
+		// catch would otherwise classify as a terminal row failure — the
+		// lease check at every commit point refuses that write, so the
+		// cache never stores a bogus terminal failure.
+		endMount(mountLease);
 		catalogController.abort();
 		for (const entry of previewTimers.values()) clearTimeout(entry.timer);
 		previewTimers.clear();
@@ -3201,6 +3597,9 @@
 			candidate.included = include && isReady(candidate);
 			// An explicit bar action supersedes a pick still in flight.
 			candidate.inclusionRev += 1;
+			// The inclusion edit is an operator choice: record it per row so
+			// it survives navigation (merge keeps the override fields).
+			setChoices(candidate.bookId, { included: candidate.included });
 		}
 		removalNotice = '';
 		// An inclusion edit supersedes a pending retry notice: the region
@@ -3214,6 +3613,9 @@
 		if (removingMany || saving) return;
 		candidate.included = included;
 		candidate.inclusionRev += 1;
+		// The inclusion edit is an operator choice: record it so it survives
+		// navigation (merge keeps the override fields).
+		setChoices(candidate.bookId, { included: candidate.included });
 		removalNotice = '';
 		// An inclusion edit supersedes a pending retry notice: the region
 		// falls back to the batch count, which now reflects the edit.
@@ -3312,23 +3714,57 @@
 		});
 	}
 
+	async function getEvidence<T>(
+		candidate: MatchCandidate,
+		seq: number,
+		bookId: string,
+		releaseId: string | null,
+		path: string
+	): Promise<T | null> {
+		if (activeEvidenceRequests >= RELEASE_REQUEST_CONCURRENCY) {
+			await new Promise<void>((resume) => evidenceWaiters.push(resume));
+		} else {
+			activeEvidenceRequests++;
+		}
+		try {
+			if (
+				catalogController.signal.aborted ||
+				!candidates.includes(candidate) ||
+				seq !== candidate.seq ||
+				candidate.selectedBookId !== bookId ||
+				candidate.selectedReleaseId !== releaseId
+			) return null;
+			return await getCatalog<T>(path);
+		} finally {
+			const next = evidenceWaiters.shift();
+			if (next) next();
+			else activeEvidenceRequests--;
+		}
+	}
+
 	/** Load the selection-scoped evidence report after the catalog record
-	 *  settles. The pending list only states the source read state; the
-	 *  identifiers and source-vs-catalog comparisons are derived against the
-	 *  selected record. A failed request leaves that source-only report in
-	 *  place, so the read banner never regresses to "not read". */
-	async function loadEvidence(candidate: MatchCandidate) {
+	 *  settles. Reports have no source-snapshot version, so an existing
+	 *  selection report cannot be trusted across a refreshed detail load or
+	 *  remount. Requests share the catalog cooldown and a bounded queue. */
+	async function loadEvidence(candidate: MatchCandidate, force = false) {
 		const bookId = candidate.selectedBookId;
 		if (!bookId || candidate.details.book?.id !== bookId) return;
 		const releaseId = candidate.selectedReleaseId;
 		const seq = candidate.seq;
 		const params = new URLSearchParams({ book_id: bookId });
 		if (releaseId) params.set('release_id', releaseId);
+		// A forced re-fetch (a pick, an edition change) re-fetches the
+		// evidence against the catalog too: refresh=1 bypasses the server
+		// cache's lookup and upserts the fresh report under the canonical
+		// key.
+		let path = `/books/${candidate.bookId}/match-evidence?${params.toString()}`;
+		if (force) path = withRefresh(path);
+		candidate.evidence = undefined;
 		try {
-			const report = await get<MatchEvidenceReport>(
-				`/books/${candidate.bookId}/match-evidence?${params.toString()}`
-			);
+			const report = await getEvidence<MatchEvidenceReport>(candidate, seq, bookId, releaseId, path);
 			if (
+				report === null ||
+				!candidates.includes(candidate) ||
 				seq !== candidate.seq ||
 				candidate.selectedBookId !== bookId ||
 				candidate.selectedReleaseId !== releaseId
@@ -3336,8 +3772,19 @@
 				return;
 			}
 			candidate.evidence = report;
+			// The session cache deliberately does NOT store the evidence
+			// report: the server versions its cache by the book's
+			// source-snapshot hash, but the report itself carries no
+			// snapshot version and the pending list exposes none, so a
+			// cached report could never be checked against the book's
+			// CURRENT snapshot. A reprobe that changed an embedded release
+			// id or title would keep the lookup fingerprint and hydrate a
+			// stale report (e.g. a stale exact-edition badge). The row's
+			// own evidence is the live report; on remount the row re-runs
+			// its lookup and re-fetches evidence against the current
+			// snapshot instead of serving a possibly-stale one.
 		} catch {
-			// Keep the source-only list report.
+			// Do not retain an older selection report after its details changed.
 		}
 	}
 
@@ -3675,7 +4122,9 @@
 
 	function pickResult(candidate: MatchCandidate, book: AudiobookDBBook, releaseId: string | null) {
 		const triggerId = `match-picker-trigger-${candidate.bookId}`;
-		void selectResult(candidate, book.id, true, true, releaseId).then(async () => {
+		// A focused pick is a forced re-lookup: force so the fetches bypass
+		// the page memos and send refresh=1 (the server cache re-fetches).
+		void selectResult(candidate, book.id, true, true, releaseId, true).then(async () => {
 			await tick();
 			if (focusEditionPicker(candidate, book.id)) return;
 			const trigger = document.getElementById(triggerId);
@@ -3842,6 +4291,10 @@
 			await Promise.all(
 				payloads.map(async (p) => {
 					await put<BookWithPeople>(`/books/${p.bookId}`, p.body);
+					// A partial batch may contain both successful and failed PUTs.
+					// Retire only the rows the server actually accepted; failed
+					// rows keep their operator choices for the next attempt.
+					forgetRow(p.bookId);
 				})
 			);
 			await goto('/process');
@@ -3865,7 +4318,8 @@
 				pageRetry = null;
 				pageRetryHidden = false;
 			}
-			throw e;
+			// pageError owns the user-visible failure and recovery action; the
+			// fire-and-forget Save handler has no caller that can consume a rejection.
 		} finally {
 			saving = false;
 		}
@@ -4837,6 +5291,10 @@
 										// the reset below.
 										c.upstreamOverride = checked;
 										c.overrideDirty = true;
+										// The override is an operator choice:
+										// record it (merge keeps inclusion) so it
+										// survives navigation.
+										setChoices(c.bookId, { included: c.included, upstreamOverride: c.upstreamOverride, overrideDirty: true });
 									}}
 								/>
 								<span>Match upstream metadata for this book</span>
@@ -4848,6 +5306,10 @@
 									onclick={() => {
 										c.upstreamOverride = null;
 										c.overrideDirty = true;
+										// The reset is an operator choice:
+										// record it (merge keeps inclusion) so
+										// it survives navigation.
+										setChoices(c.bookId, { included: c.included, upstreamOverride: c.upstreamOverride, overrideDirty: true });
 									}}
 								>
 									Use the global setting

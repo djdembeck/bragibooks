@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -843,4 +844,189 @@ func includeHasRelation(include, relation string) bool {
 		}
 	}
 	return false
+}
+
+// TestGetMatchEvidenceSnapshotReadErrorNotStoredUnderNone pins the
+// read-error fencing: a report built while the snapshot READ fails (a
+// transient DB error, not a missing row) must NOT be stored under the
+// absent-snapshot "none" key. Storing it there would serve the failed
+// report to every later request until the TTL — even after the DB
+// recovers — and would overwrite a legitimate "not read" entry. The
+// read-error report answers (degraded, never verified) but lands under
+// its own version, so a later request after recovery computes the real
+// snapshot version and misses it.
+func TestGetMatchEvidenceSnapshotReadErrorNotStoredUnderNone(t *testing.T) {
+	h := newTestHandler(t)
+	// Seed a book WITHOUT a snapshot row (the absent case) and a catalog
+	// stub so the report's catalog leg succeeds.
+	if _, err := h.svc.DB.Exec("INSERT INTO books (id, title, status) VALUES (1, 'Book', 'pending')"); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	installCatalogStub(t, h, evidenceTestCatalog())
+
+	call := func() models.MatchEvidence {
+		t.Helper()
+		req := newMatchEvidenceRequest(t, "1", "?book_id=book-a")
+		w := httptest.NewRecorder()
+		h.GetMatchEvidence(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d; want 200 — body: %s", w.Code, w.Body.String())
+		}
+		var report models.MatchEvidence
+		if err := json.NewDecoder(w.Body).Decode(&report); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		return report
+	}
+
+	// The absent-snapshot case: a valid "not read" report, cached under
+	// snap:none. A second call is a cache hit (no re-fetch).
+	first := call()
+	if first.SourceRead.Status != models.SourceReadNotRead {
+		t.Fatalf("absent sourceRead = %q; want not_read", first.SourceRead.Status)
+	}
+	second := call()
+	if second.SourceRead.Status != models.SourceReadNotRead {
+		t.Errorf("cached absent sourceRead = %q; want not_read", second.SourceRead.Status)
+	}
+
+	// Simulate a snapshot READ error: drop the table so the snapshot query
+	// fails (not ErrNoRows). The report must answer degraded (failed), and
+	// must NOT be stored under the absent-snapshot key.
+	if _, err := h.svc.DB.Exec("DROP TABLE book_source_metadata"); err != nil {
+		t.Fatalf("drop snapshot table: %v", err)
+	}
+	errored := call()
+	if errored.SourceRead.Status != models.SourceReadFailed {
+		t.Errorf("read-error sourceRead = %q; want failed", errored.SourceRead.Status)
+	}
+
+	// Recover: recreate the table with a real snapshot. A later request
+	// must compute the real snapshot version and MISS the read-error
+	// entry — it re-reads and reports "read", not the stale failed report.
+	if _, err := h.svc.DB.Exec(`CREATE TABLE book_source_metadata (
+		book_id INTEGER PRIMARY KEY,
+		payload TEXT NOT NULL
+	)`); err != nil {
+		t.Fatalf("recreate snapshot table: %v", err)
+	}
+	seeded := completeSourceSnap(map[string]audio.SourceField{
+		audio.FieldTitle: {Values: []string{"The Book"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
+	})
+	payload, err := json.Marshal(seeded)
+	if err != nil {
+		t.Fatalf("marshal snapshot: %v", err)
+	}
+	if _, err := h.svc.DB.Exec(
+		"INSERT INTO book_source_metadata (book_id, payload) VALUES (?, ?)", 1, payload,
+	); err != nil {
+		t.Fatalf("seed snapshot: %v", err)
+	}
+	recovered := call()
+	if recovered.SourceRead.Status != models.SourceReadRead {
+		t.Errorf("recovered sourceRead = %q; want read (the read-error report was served from the cache)", recovered.SourceRead.Status)
+	}
+}
+
+// TestEvidenceCacheLateOrdinaryStoreCannotOverwriteRefresh pins the
+// evidence path's late-store fence (the same contract the GetBookByASIN
+// path pins in TestCatalogCacheLateOrdinaryStoreCannotOverwriteRefresh):
+// an ordinary evidence request that misses the cache and fetches OLD
+// catalog data, while a concurrent refresh=1 request fetches FRESH data
+// and stores its report, must NOT overwrite the refreshed entry when the
+// ordinary request finishes last. GetMatchEvidence captures the cache
+// revision before its fetch; atomic refresh publication advances that
+// revision, so the ordinary request's stale report is refused and the
+// refreshed report remains available for the rest of the TTL.
+func TestEvidenceCacheLateOrdinaryStoreCannotOverwriteRefresh(t *testing.T) {
+	ordinaryStarted, refreshStarted := make(chan struct{}), make(chan struct{})
+	releaseOrdinary, releaseRefresh := make(chan struct{}), make(chan struct{})
+	unblockOrdinary := closeCatalogTestGate(releaseOrdinary)
+	unblockRefresh := closeCatalogTestGate(releaseRefresh)
+	var mode int32 // 0 = serve OLD, 1 = serve FRESH
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body string
+		if atomic.LoadInt32(&mode) == 0 {
+			body = `{"id":"book-a","title":"OLD"}`
+			close(ordinaryStarted)
+			<-releaseOrdinary
+		} else {
+			body = `{"id":"book-a","title":"FRESH"}`
+			close(refreshStarted)
+			<-releaseRefresh
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+
+	h := newTestHandler(t)
+	seedBookWithASINMetadata(t, h, 1, "pending", "", completeSourceSnap(map[string]audio.SourceField{
+		audio.FieldTitle: {Values: []string{"The Book"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
+	}))
+	client := new(atomic.Value)
+	client.Store(audiobookdb.NewClient("", srv.URL))
+	h.svc.AudiobookDB = client
+
+	ordinaryDone, refreshDone := make(chan catalogTestResponse, 1), make(chan catalogTestResponse, 1)
+	ordinaryFinished, refreshFinished := make(chan struct{}), make(chan struct{})
+	var refreshLaunched atomic.Bool
+	t.Cleanup(func() {
+		unblockOrdinary()
+		unblockRefresh()
+		waitCatalogTestWorker(t, ordinaryFinished, "ordinary evidence")
+		if refreshLaunched.Load() {
+			waitCatalogTestWorker(t, refreshFinished, "refresh evidence")
+		}
+	})
+	ordinaryRequest := newMatchEvidenceRequest(t, "1", "?book_id=book-a")
+	refreshRequest := newMatchEvidenceRequest(t, "1", "?book_id=book-a&refresh=1")
+	go func() {
+		defer close(ordinaryFinished)
+		w := httptest.NewRecorder()
+		h.GetMatchEvidence(w, ordinaryRequest)
+		ordinaryDone <- catalogTestResponse{status: w.Code, body: w.Body.String()}
+	}()
+	waitCatalogTestSignal(t, ordinaryStarted, "ordinary evidence upstream request")
+	refreshLaunched.Store(true)
+	go func() {
+		defer close(refreshFinished)
+		atomic.StoreInt32(&mode, 1)
+		w := httptest.NewRecorder()
+		h.GetMatchEvidence(w, refreshRequest)
+		refreshDone <- catalogTestResponse{status: w.Code, body: w.Body.String()}
+	}()
+	waitCatalogTestSignal(t, refreshStarted, "refresh evidence upstream request")
+
+	decode := func(result catalogTestResponse, label string) models.MatchEvidence {
+		t.Helper()
+		if result.status != http.StatusOK {
+			t.Fatalf("%s status = %d; want 200: %s", label, result.status, result.body)
+		}
+		var report models.MatchEvidence
+		if err := json.Unmarshal([]byte(result.body), &report); err != nil {
+			t.Fatalf("decode %s report: %v", label, err)
+		}
+		return report
+	}
+
+	unblockRefresh()
+	refreshed := decode(<-refreshDone, "refresh")
+	if refreshed.Comparisons["title"].Selected == nil || *refreshed.Comparisons["title"].Selected != "FRESH" {
+		t.Fatalf("refresh title selected = %v; want FRESH", refreshed.Comparisons["title"].Selected)
+	}
+	unblockOrdinary()
+	ordinary := decode(<-ordinaryDone, "ordinary")
+	if ordinary.Comparisons["title"].Selected == nil || *ordinary.Comparisons["title"].Selected != "OLD" {
+		t.Fatalf("ordinary title selected = %v; want OLD (the gate did not hold the ordinary fetch)", ordinary.Comparisons["title"].Selected)
+	}
+
+	thirdRequest := newMatchEvidenceRequest(t, "1", "?book_id=book-a")
+	w := httptest.NewRecorder()
+	h.GetMatchEvidence(w, thirdRequest)
+	third := decode(catalogTestResponse{status: w.Code, body: w.Body.String()}, "third")
+	if third.Comparisons["title"].Selected == nil || *third.Comparisons["title"].Selected != "FRESH" {
+		t.Errorf("third title selected = %v; want FRESH (the stale ordinary store overwrote the refresh)", third.Comparisons["title"].Selected)
+	}
 }
