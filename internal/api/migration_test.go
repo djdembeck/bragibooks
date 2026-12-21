@@ -120,6 +120,7 @@ func setupNewSchema(db *sql.DB) error {
 			legacy_token_migrated BOOLEAN NOT NULL DEFAULT 0,
 			indexing_enabled BOOLEAN NOT NULL DEFAULT 0,
 			output_indexing_enabled BOOLEAN NOT NULL DEFAULT 0,
+			update_check_enabled BOOLEAN NOT NULL DEFAULT 1,
 			metadata_fields TEXT NOT NULL DEFAULT '',
 			metadata_chapters TEXT NOT NULL DEFAULT 'write',
 			metadata_upstream_only TEXT NOT NULL DEFAULT '',
@@ -662,10 +663,9 @@ func TestMigrateSettingsPreservesLegacyTokenMarker(t *testing.T) {
 }
 
 // TestMigrateSettingsCarriesIndexingEnabled pins the whole-row
-// INSERT OR REPLACE against silently resetting the indexing opt-in: the
-// new DB row's indexing_enabled (read as existingIndexingEnabled) must
-// survive the merge, not be reset to the column DEFAULT 0, which would
-// disable the index on every legacy migration.
+// INSERT OR REPLACE against silently resetting saved preferences: the
+// new DB row's indexing flag and disabled update-check preference must
+// survive the merge rather than reset to column defaults.
 func TestMigrateSettingsCarriesIndexingEnabled(t *testing.T) {
 	legacy := newLegacyDB(t)
 	t.Cleanup(func() { legacy.Close() })
@@ -681,19 +681,22 @@ func TestMigrateSettingsCarriesIndexingEnabled(t *testing.T) {
 	}
 	// The existing new-DB row carries the opt-in flag the merge must
 	// preserve through the INSERT OR REPLACE.
-	if _, err := newDB.Exec(`INSERT INTO settings (id, indexing_enabled) VALUES (1, 1)`); err != nil {
+	if _, err := newDB.Exec(`INSERT INTO settings (id, indexing_enabled, update_check_enabled) VALUES (1, 1, 0)`); err != nil {
 		t.Fatal(err)
 	}
 
 	if err := migrateSettings(legacy, newDB, ""); err != nil {
 		t.Fatalf("migrateSettings: %v", err)
 	}
-	var enabled int
-	if err := newDB.QueryRow("SELECT indexing_enabled FROM settings WHERE id = 1").Scan(&enabled); err != nil {
+	var enabled, updateCheckEnabled int
+	if err := newDB.QueryRow("SELECT indexing_enabled, update_check_enabled FROM settings WHERE id = 1").Scan(&enabled, &updateCheckEnabled); err != nil {
 		t.Fatal(err)
 	}
 	if enabled != 1 {
 		t.Fatalf("indexing_enabled = %d after migration, want 1 (whole-row INSERT OR REPLACE reset the opt-in to DEFAULT 0)", enabled)
+	}
+	if updateCheckEnabled != 0 {
+		t.Fatalf("update_check_enabled = %d after migration, want stored false preference", updateCheckEnabled)
 	}
 }
 

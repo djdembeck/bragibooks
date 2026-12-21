@@ -5,10 +5,10 @@
 	import { PageHeader, Button, Alert, ErrorDetail, Skeleton, Spinner, DirPicker, Modal, PathFormatBuilder } from '#lib/components/index.js';
 	import { parseParts, validateScheme, trimSegment } from '#lib/scheme.js';
 	import { getEngineCapabilities, refreshEngineCapabilities } from '#lib/engineCapabilities.svelte.js';
-	import type { AudiobookDBAPIKeyStatus, AudiobookDBQuotaResult, Settings, OutputProfile, IndexStatus, IndexState, OutputIndexStatus } from '#lib/types.js';
+	import type { AudiobookDBAPIKeyStatus, AudiobookDBQuotaResult, Settings, OutputProfile, IndexStatus, IndexState, OutputIndexStatus, UpdateStatus } from '#lib/types.js';
 	import { delayedLoad, type DelayedLoadState } from '#lib/delayedLoad.svelte.js';
 	import { toCleanedError, type CleanedAdbError } from '#lib/adbError.js';
-	import { Save, FolderOpen, Check, Copy, Plus } from '@lucide/svelte';
+	import { Save, FolderOpen, Check, Copy, Plus, RefreshCw } from '@lucide/svelte';
 
 	type PathField = 'input_dir' | 'output_dir' | 'completed_dir';
 
@@ -73,6 +73,20 @@
 	// unrelated save cannot submit the pin's effective true as an explicit
 	// change the backend would persist (finding 4848470624).
 	let outputIndexToggled = $state(false);
+	let updateCheckToggled = $state(false);
+	let updateCheckSaved = $state<boolean | null>(null);
+	// A save response may only reconcile the preference if the user has not edited it since submission.
+	let updateCheckEditGeneration = 0;
+	// Update-check state (GET /api/updates): the server's cached
+	// observation, loaded with the page and refreshed after each save.
+	// `updateChecking` marks the manual Check now request. A failed or never-run check stays
+	// silent: the status line never claims "up to date" from a failure.
+	let updateStatus = $state<UpdateStatus | null>(null);
+	let updateChecking = $state(false);
+	let updateStatusRequestGen = 0;
+	let manualUpdateCheckGen = 0;
+	let manualUpdateCheckSuccessGen = 0;
+	let initialUpdateStatusFallback: { requestGen: number; successGen: number; status: UpdateStatus } | null = null;
 	// Generation counter for output-index status requests (C25). Every
 	// consumer that applies a status response tags its dispatch with this
 	// counter and applies the response only while its tag is still the
@@ -198,12 +212,17 @@
 	async function load() {
 		await dl.run(async () => {
 			settings = await get<Settings>('/settings', {});
+			updateCheckSaved = settings.update_check_enabled === true;
 			indexingSaved = settings.indexing_enabled === true;
 			outputIndexSaved = settings.output_indexing_enabled === true;
 			// Seed the swap-detection baseline from the server's confirmed
 			// value (see serverConfirmedBinary below).
 			serverConfirmedBinary = settings.m4b_merge_binary;
 		});
+		// The update observation is read once per load; the server caches
+		// it for 12h, so this costs nothing. A failed read hides the
+		// status line — the toggle and Check now are unaffected.
+		void refreshUpdateStatus(manualUpdateCheckGen, true);
 		// The background check runs once per page load so the operator never
 		// has to click for the key's quota and permissions. A key-changing
 		// save resets the results and the manual button re-checks; the
@@ -214,6 +233,43 @@
 
 	$effect(() => {
 		load();
+	});
+
+	// A just-enabled checker may still be doing its first asynchronous fetch
+	// after the save response. Read the cached status until that check leaves
+	// pending; this only polls the local API and never starts another check.
+	$effect(() => {
+		const status = updateStatus;
+		if (!status?.enabled || status.check_status !== 'pending' || updateChecking) return;
+		let cancelled = false;
+		const requestGen = updateStatusRequestGen;
+		const manualGen = manualUpdateCheckGen;
+		const poll = async () => {
+			while (!cancelled) {
+				await new Promise((resolve) => setTimeout(resolve, 1000));
+				if (cancelled) return;
+				if (requestGen !== updateStatusRequestGen || manualGen !== manualUpdateCheckGen || updateChecking) return;
+				try {
+					const current = await get<UpdateStatus>('/updates');
+					if (
+						cancelled ||
+						requestGen !== updateStatusRequestGen ||
+						manualGen !== manualUpdateCheckGen ||
+						updateChecking
+					) return;
+					if (!current.enabled || current.check_status !== 'pending') {
+						updateStatus = current;
+						return;
+					}
+				} catch {
+					// Keep polling while the initial server check is pending.
+				}
+			}
+		};
+		void poll();
+		return () => {
+			cancelled = true;
+		};
 	});
 
 	// Fetch the index status once settings settle; the poller below keeps it
@@ -358,6 +414,69 @@
 			}
 		} catch (e) {
 			indexRefreshError = toCleanedError(e).message;
+		}
+	}
+
+	async function refreshUpdateStatus(
+		expectedManualCheckGen = manualUpdateCheckGen,
+		allowManualFailureFallback = false
+	) {
+		// A save refresh belongs to the save that started it, not its later
+		// dispatch time: a Check now action made while the save was pending
+		// owns the newer observation even if the save response arrives later.
+		// Also leave an already-running manual POST in charge; its result is
+		// fresher than this save's cached-status read.
+		if (expectedManualCheckGen !== manualUpdateCheckGen || updateChecking) return;
+		const gen = ++updateStatusRequestGen;
+		const successGen = manualUpdateCheckSuccessGen;
+		try {
+			const status = await get<UpdateStatus>('/updates');
+			if (gen !== updateStatusRequestGen || destroyed) return;
+			if (expectedManualCheckGen === manualUpdateCheckGen) {
+				updateStatus = status;
+				initialUpdateStatusFallback = null;
+			} else if (allowManualFailureFallback && successGen === manualUpdateCheckSuccessGen) {
+				if (updateChecking) {
+					initialUpdateStatusFallback = { requestGen: gen, successGen, status };
+				} else {
+					initialUpdateStatusFallback = null;
+					updateStatus = status;
+				}
+			}
+		} catch {
+			if (gen === updateStatusRequestGen && expectedManualCheckGen === manualUpdateCheckGen && !destroyed) updateStatus = null;
+		}
+	}
+
+	// Check now forces a fresh GitHub check and replaces the cached observation.
+	async function checkForUpdates() {
+		if (updateCheckSaved !== true || updateChecking) return;
+		const checkGen = ++manualUpdateCheckGen;
+		updateChecking = true;
+		try {
+			const status = await post<UpdateStatus>('/updates/check', {});
+			if (checkGen === manualUpdateCheckGen) {
+				updateStatusRequestGen++;
+				manualUpdateCheckSuccessGen++;
+				initialUpdateStatusFallback = null;
+				updateStatus = status;
+			}
+		} catch {
+			// A failed manual check keeps the last known observation. The
+			// initial cached-status read can still supply it if it finishes late.
+			const fallback = initialUpdateStatusFallback;
+			if (
+				fallback &&
+				checkGen === manualUpdateCheckGen &&
+				fallback.requestGen === updateStatusRequestGen &&
+				fallback.successGen === manualUpdateCheckSuccessGen &&
+				!destroyed
+			) {
+				initialUpdateStatusFallback = null;
+				updateStatus = fallback.status;
+			}
+		} finally {
+			updateChecking = false;
 		}
 	}
 
@@ -688,10 +807,13 @@
 			// an unrelated save (e.g. a region-only change) under the pin would
 			// otherwise send output_indexing_enabled: true as an explicit change
 			// the backend persists (finding 4848470624).
-			const body: Settings = outputIndexToggled
-				? settings
-				: { ...settings, output_indexing_enabled: undefined };
+			const body: Settings = { ...settings };
+			if (!outputIndexToggled) body.output_indexing_enabled = undefined;
+			if (!updateCheckToggled) delete body.update_check_enabled;
+			const submittedUpdateCheckEditGeneration = updateCheckEditGeneration;
+			const manualUpdateCheckGenerationAtSave = manualUpdateCheckGen;
 			const updated = await put<Settings>('/settings', body);
+			const updateCheckEditedDuringSave = updateCheckEditGeneration !== submittedUpdateCheckEditGeneration;
 			if (updated) {
 				if (updated.audiobookdb_api_key_set !== settings.audiobookdb_api_key_set ||
 					updated.audiobookdb_api_key_env_managed !== settings.audiobookdb_api_key_env_managed ||
@@ -715,6 +837,10 @@
 				settings.audiobookdb_api_key_env_managed = updated.audiobookdb_api_key_env_managed;
 				settings.audiobookdb_api_key_status = updated.audiobookdb_api_key_status ?? null;
 				settings.audiobookdb_api_key_id = updated.audiobookdb_api_key_id;
+				if (!updateCheckEditedDuringSave) {
+					settings.update_check_enabled = updated.update_check_enabled ?? settings.update_check_enabled;
+				}
+				settings.update_check_env_managed = updated.update_check_env_managed ?? settings.update_check_env_managed;
 				// An engine-binary swap in this save re-derives the
 				// invalid-profile list server-side; copy it so the repair
 				// list tracks the live engine (the PUT response carries it
@@ -737,6 +863,9 @@
 			// explicit change the backend would persist.
 			settings.output_indexing_enabled = outputIndexSaved;
 			outputIndexToggled = false;
+			updateCheckToggled = updateCheckEditedDuringSave;
+			updateCheckSaved = (updated ?? settings).update_check_enabled === true;
+			void refreshUpdateStatus(manualUpdateCheckGenerationAtSave);
 			if (outputIndexSaved) {
 				// Under the request-generation guard (C25): this read can
 				// resolve after a newer Refresh started, and the guard
@@ -1999,7 +2128,48 @@
 						<dd class="settings-value font-mono">{settings.bragibooks_version || 'unknown'}</dd>
 					</dl>
 					<p class="settings-help">The version of the running Bragi Books build.</p>
+					{#if settings.update_check_enabled && updateStatus?.enabled}
+						{#if updateStatus.comparable && updateStatus.update_available && updateStatus.latest}
+							<div class="update-alert" role="status">
+								<div class="update-alert__body">
+									<p class="update-alert__title">Update available</p>
+									<p class="update-alert__text">
+										<a
+										class="update-alert__version"
+										href={updateStatus.release_url}
+										target="_blank"
+										rel="noopener noreferrer"
+									>
+										{updateStatus.latest}
+									</a>
+										is out — you're on {settings.bragibooks_version || 'unknown'}.
+									</p>
+								</div>
+							</div>
+						{:else if updateStatus.check_status === 'ok'}
+							{#if updateStatus.comparable}
+								<p class="settings-help">
+									Up to date — the latest release is
+									{#if updateStatus.latest}
+										<a
+										class="update-status-link font-mono"
+										href={updateStatus.release_url}
+										target="_blank"
+										rel="noopener noreferrer"
+									>
+										{updateStatus.latest}
+									</a>
+									{:else}
+										your version
+									{/if}.
+								</p>
+							{:else}
+								<p class="settings-help">This build's version cannot be compared with the latest release.</p>
+					{/if}
+					{/if}
+					{/if}
 				</div>
+
 				<div class="settings-field">
 					<dl class="version-pair">
 						<dt class="settings-label">m4b-merge</dt>
@@ -2011,6 +2181,51 @@
 							Processing.
 						{:else}
 							The version of the m4b-merge binary set in Processing; updates after you save.
+						{/if}
+					</p>
+				</div>
+				<div class="settings-field col-span-full">
+					<div class="settings-update-controls">
+					<label class="settings-checkbox-row" for="update_check_enabled">
+						<input
+							id="update_check_enabled"
+							type="checkbox"
+							checked={settings.update_check_enabled === true}
+							disabled={settings.update_check_env_managed === true}
+							aria-describedby="update_check_enabled_desc"
+							onchange={(e) => {
+								if (settings) {
+									settings.update_check_enabled = e.currentTarget.checked;
+									updateCheckToggled = true;
+									updateCheckEditGeneration++;
+								}
+							}}
+						/>
+						<span>Check for updates</span>
+					</label>
+					{#if updateCheckSaved === true}
+						<button
+							type="button"
+							class="update-check-action"
+							disabled={updateChecking}
+							onclick={checkForUpdates}
+						>
+							{#if updateChecking}
+								<Spinner size="0.875rem" />
+							{:else}
+								<RefreshCw class="h-3.5 w-3.5" aria-hidden="true" />
+							{/if}
+							Check now
+						</button>
+					{/if}
+					</div>
+					<p id="update_check_enabled_desc" class="settings-help">
+						{#if settings.update_check_env_managed === true}
+							Update checks are managed by the SERVER_UPDATE_CHECK_ENABLED environment variable
+							and cannot be changed here.
+						{:else}
+							Check GitHub Releases for a newer version at startup and about every 12 hours.
+							Turn off to make no outbound requests. Saved with the rest of the form.
 						{/if}
 					</p>
 				</div>
@@ -2651,6 +2866,135 @@
 
 	.version-pair dd {
 		margin: 0;
+	}
+
+	/* Update-status link: the dark-gold workspace action token (readable on
+	   the light panel, unlike the pale brand gold) with a persistent
+	   underline so the link is identifiable without relying on color. */
+	.update-status-link {
+		color: var(--workspace-action);
+		font-weight: 600;
+		text-decoration: underline;
+		text-underline-offset: 2px;
+	}
+
+	.update-status-link:hover {
+		opacity: 0.85;
+	}
+
+	.update-status-link:focus-visible {
+		outline: 2px solid var(--focus-ring);
+		outline-offset: 2px;
+		border-radius: 0.25rem;
+	}
+
+	/* Update alert — an amber notice surface, not help text: the version
+	   leads, the release is the link, and the action is a compact inline
+	   control that never wraps the row. */
+	.update-alert {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.75rem;
+		margin-top: 0.625rem;
+		padding: 0.625rem 0.875rem;
+		border: 1px solid var(--state-amber-border);
+		border-radius: var(--radius-sm);
+		background: var(--state-amber-bg);
+	}
+
+	.update-alert__body {
+		min-width: 0;
+	}
+
+	.update-alert__title {
+		margin: 0;
+		font-size: 0.9375rem;
+		font-weight: 700;
+		color: var(--state-amber);
+	}
+
+	.update-alert__text {
+		margin: 0.125rem 0 0;
+		font-size: 0.8125rem;
+		color: var(--text-secondary);
+	}
+
+	.update-alert__version {
+		font-family: var(--font-mono);
+		font-weight: 700;
+		color: var(--state-amber);
+		text-decoration: none;
+	}
+
+	.update-alert__version:hover {
+		text-decoration: underline;
+	}
+
+	.update-alert__version:focus-visible {
+		outline: 2px solid var(--state-amber);
+		outline-offset: 2px;
+		border-radius: 0.25rem;
+	}
+
+	.settings-update-controls {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.75rem;
+	}
+
+	.settings-update-controls .settings-checkbox-row {
+		margin-bottom: 0;
+	}
+
+	/* Compact action beside the update preference. */
+	.update-check-action {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.375rem;
+		flex-shrink: 0;
+		padding: 0.375rem 0.75rem;
+		min-height: 2rem;
+		font-size: 0.8125rem;
+		font-weight: 600;
+		color: var(--state-amber);
+		background: transparent;
+		border: 1px solid var(--state-amber-border);
+		border-radius: var(--radius-sm);
+		cursor: pointer;
+		white-space: nowrap;
+		transition: background-color var(--duration-fast) var(--ease-out);
+	}
+
+	.update-check-action:hover:not(:disabled) {
+		background: var(--surface-hover);
+	}
+
+	.update-check-action:disabled {
+		opacity: 0.5;
+		cursor: not-allowed;
+	}
+
+	.update-check-action:focus-visible {
+		outline: 2px solid var(--state-amber);
+		outline-offset: 2px;
+	}
+
+	@media (max-width: 640px) {
+		.update-alert {
+			flex-direction: column;
+			align-items: stretch;
+		}
+
+		.settings-update-controls {
+			flex-direction: column;
+			align-items: stretch;
+		}
+
+		.update-check-action {
+			justify-content: center;
+		}
 	}
 
 	#input_dir_desc {

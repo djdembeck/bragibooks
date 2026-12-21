@@ -1,6 +1,6 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AudiobookDBQuotaResult, IndexState, IndexStatus, InvalidOutputProfile, OutputIndexStatus, OutputProfile, Settings } from '#lib/types.js';
+import type { AudiobookDBQuotaResult, IndexState, IndexStatus, InvalidOutputProfile, OutputIndexStatus, OutputProfile, Settings, UpdateStatus } from '#lib/types.js';
 // vi.mock hoists above these, so the factory can name them directly.
 import RefreshButtonStub from './RefreshButtonStub.svelte';
 
@@ -1382,3 +1382,567 @@ describe('settings AudiobookDB API key status', () => {
 	});
 });
 
+// Update notifier: the Version section shows the observed release state
+// (available / up to date / silent), the Check for updates toggle, and the
+// manual Check now action. A pending, failed, or disabled check stays
+// silent — the page never claims "up to date" from a failure.
+describe('update notifier', () => {
+	let target: HTMLElement;
+	let component: Record<string, any>;
+
+	const updateFixture = (overrides: Partial<UpdateStatus> = {}): UpdateStatus => ({
+		enabled: true,
+		env_managed: false,
+		check_status: 'ok',
+		comparable: true,
+		update_available: true,
+		current: '1.3.2',
+		latest: '1.4.0',
+		published_at: '2026-12-01T00:00:00Z',
+		release_url: 'https://github.com/djdembeck/bragibooks/releases/tag/v1.4.0',
+		checked_at: '2026-12-10T00:00:00Z',
+		...overrides
+	});
+
+	beforeEach(() => {
+		vi.useFakeTimers();
+		getMock.mockReset();
+		postMock.mockReset();
+		putMock.mockReset();
+		delMock.mockReset();
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return settingsFixture();
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/index') return indexState('done', 1);
+			return {};
+		});
+		postMock.mockImplementation(async (path: string) => {
+			if (path === '/updates/check') return updateFixture({ update_available: false, check_status: 'ok' });
+			throw new Error(`Unexpected POST: ${path}`);
+		});
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		try {
+			unmount(component);
+		} catch {
+			// not mounted
+		}
+		target.remove();
+		vi.useRealTimers();
+	});
+
+	function versionSection() {
+		return target.querySelector<HTMLElement>('[aria-labelledby="settings-version"]');
+	}
+
+	async function mountPage() {
+		component = mount(SettingsPage, { target });
+		flushSync();
+		await vi.advanceTimersByTimeAsync(250);
+	}
+
+	it('shows the update-available line with a release link when an update exists', async () => {
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), update_check_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/index') return indexState('done', 1);
+			if (path === '/updates') return updateFixture();
+			return {};
+		});
+		await mountPage();
+		const section = versionSection();
+		expect(section?.textContent).toContain('Update available');
+		expect(section?.textContent).toContain('1.4.0');
+		const link = section?.querySelector<HTMLAnchorElement>('.update-alert__version');
+		expect(link?.getAttribute('href')).toBe(
+			'https://github.com/djdembeck/bragibooks/releases/tag/v1.4.0'
+		);
+		expect(link?.getAttribute('target')).toBe('_blank');
+	});
+
+	it('shows the up-to-date line only after a successful check', async () => {
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), update_check_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/index') return indexState('done', 1);
+			if (path === '/updates') return updateFixture({ update_available: false });
+			return {};
+		});
+		await mountPage();
+		const section = versionSection();
+		expect(section?.textContent).toContain('Up to date');
+		expect(section?.textContent).not.toContain('Update available');
+	});
+
+	it('stays silent when the check is pending or failed', async () => {
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return settingsFixture();
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/index') return indexState('done', 1);
+			if (path === '/updates') return updateFixture({ check_status: 'failed', update_available: false, latest: undefined });
+			return {};
+		});
+		await mountPage();
+		const section = versionSection();
+		expect(section?.textContent).not.toContain('Update available');
+		expect(section?.textContent).not.toContain('Up to date');
+	});
+
+	it('keeps Check now visible without claiming an incomparable build is current', async () => {
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), update_check_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/index') return indexState('done', 1);
+			if (path === '/updates')
+				return updateFixture({ check_status: 'ok', comparable: false, update_available: false });
+			return {};
+		});
+		await mountPage();
+		const section = versionSection();
+		expect(section?.textContent).toContain('cannot be compared');
+		expect(section?.textContent).not.toContain('Up to date');
+		expect([...section!.querySelectorAll('button')].some((b) => b.textContent?.includes('Check now'))).toBe(true);
+	});
+
+	it('does not expose Check now from an unsaved enable and enables it after save', async () => {
+		const saveResult = Promise.withResolvers<Settings>();
+		let updateEnabled = false;
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), update_check_enabled: false };
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/index') return indexState('done', 1);
+			if (path === '/updates')
+				return updateFixture({ enabled: updateEnabled, check_status: 'pending', update_available: false, latest: undefined });
+			return {};
+		});
+		putMock.mockReturnValue(saveResult.promise);
+		await mountPage();
+
+		const toggle = target.querySelector<HTMLInputElement>('#update_check_enabled')!;
+		expect(target.querySelector('.update-check-action')).toBeNull();
+		toggle.checked = true;
+		toggle.dispatchEvent(new Event('change', { bubbles: true }));
+		flushSync();
+		expect(target.querySelector('.update-check-action')).toBeNull();
+
+		const save = [...target.querySelectorAll<HTMLButtonElement>('button')].find((button) =>
+			button.textContent?.includes('Save settings')
+		)!;
+		save.click();
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(putMock).toHaveBeenCalledWith('/settings', expect.objectContaining({ update_check_enabled: true }));
+		expect(target.querySelector('.update-check-action')).toBeNull();
+
+		updateEnabled = true;
+		saveResult.resolve({ ...settingsFixture(), update_check_enabled: true });
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		const check = target.querySelector<HTMLButtonElement>('.update-check-action');
+		expect(check).not.toBeNull();
+		check!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(postMock).toHaveBeenCalledWith('/updates/check', {});
+	});
+
+	it('polls the cached status until the asynchronous first check finishes after save', async () => {
+		let updateReads = 0;
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), update_check_enabled: false };
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/index') return indexState('done', 1);
+			if (path === '/updates') {
+				updateReads++;
+				if (updateReads === 1) {
+					return updateFixture({ enabled: false, check_status: 'pending', update_available: false, latest: undefined });
+				}
+				if (updateReads === 2) {
+					return updateFixture({ enabled: true, check_status: 'pending', update_available: false, latest: undefined });
+				}
+				return updateFixture({ enabled: true });
+			}
+			return {};
+		});
+		putMock.mockResolvedValue({ ...settingsFixture(), update_check_enabled: true });
+		await mountPage();
+		const toggle = target.querySelector<HTMLInputElement>('#update_check_enabled')!;
+		toggle.checked = true;
+		toggle.dispatchEvent(new Event('change', { bubbles: true }));
+		const save = [...target.querySelectorAll<HTMLButtonElement>('button')].find((button) =>
+			button.textContent?.includes('Save settings')
+		)!;
+		save.click();
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(updateReads).toBe(2);
+		expect(versionSection()?.textContent).not.toContain('Update available');
+
+		await vi.advanceTimersByTimeAsync(1000);
+		flushSync();
+		expect(updateReads).toBe(3);
+		expect(versionSection()?.textContent).toContain('Update available');
+		expect(postMock).not.toHaveBeenCalled();
+		expect(putMock).toHaveBeenCalledTimes(1);
+	});
+
+	it('uses a valid initial status read that finishes after a failed manual check', async () => {
+		const initialStatus = Promise.withResolvers<UpdateStatus>();
+		const manualCheck = Promise.withResolvers<UpdateStatus>();
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), update_check_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/index') return indexState('done', 1);
+			if (path === '/updates') return initialStatus.promise;
+			return {};
+		});
+		postMock.mockImplementation((path: string) => {
+			if (path === '/updates/check') return manualCheck.promise;
+			throw new Error('Unexpected POST: ' + path);
+		});
+		await mountPage();
+		target.querySelector<HTMLButtonElement>('.update-check-action')!.click();
+		manualCheck.reject(new Error('manual check failed'));
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+
+		initialStatus.resolve(updateFixture({ update_available: true }));
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(versionSection()?.textContent).toContain('Update available');
+		expect(versionSection()?.textContent).toContain('1.4.0');
+	});
+
+	it('keeps a successful manual result over a late initial status read', async () => {
+		const initialStatus = Promise.withResolvers<UpdateStatus>();
+		const manualCheck = Promise.withResolvers<UpdateStatus>();
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), update_check_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/index') return indexState('done', 1);
+			if (path === '/updates') return initialStatus.promise;
+			return {};
+		});
+		postMock.mockImplementation((path: string) => {
+			if (path === '/updates/check') return manualCheck.promise;
+			throw new Error('Unexpected POST: ' + path);
+		});
+		await mountPage();
+		target.querySelector<HTMLButtonElement>('.update-check-action')!.click();
+		manualCheck.resolve(updateFixture({ update_available: false }));
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(versionSection()?.textContent).toContain('Up to date');
+
+		initialStatus.resolve(updateFixture({ update_available: true }));
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(versionSection()?.textContent).toContain('Up to date');
+		expect(versionSection()?.textContent).not.toContain('Update available');
+	});
+
+	it('uses an initial status read that finishes during a failed manual check', async () => {
+		const initialStatus = Promise.withResolvers<UpdateStatus>();
+		const manualCheck = Promise.withResolvers<UpdateStatus>();
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), update_check_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/index') return indexState('done', 1);
+			if (path === '/updates') return initialStatus.promise;
+			return {};
+		});
+		postMock.mockImplementation((path: string) => {
+			if (path === '/updates/check') return manualCheck.promise;
+			throw new Error('Unexpected POST: ' + path);
+		});
+		await mountPage();
+		target.querySelector<HTMLButtonElement>('.update-check-action')!.click();
+
+		initialStatus.resolve(updateFixture({ update_available: true }));
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(versionSection()?.textContent).not.toContain('Update available');
+
+		manualCheck.reject(new Error('manual check failed'));
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(versionSection()?.textContent).toContain('Update available');
+		expect(versionSection()?.textContent).toContain('1.4.0');
+	});
+
+	it('keeps a successful manual result over an initial status read that finishes during the check', async () => {
+		const initialStatus = Promise.withResolvers<UpdateStatus>();
+		const manualCheck = Promise.withResolvers<UpdateStatus>();
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), update_check_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/index') return indexState('done', 1);
+			if (path === '/updates') return initialStatus.promise;
+			return {};
+		});
+		postMock.mockImplementation((path: string) => {
+			if (path === '/updates/check') return manualCheck.promise;
+			throw new Error('Unexpected POST: ' + path);
+		});
+		await mountPage();
+		target.querySelector<HTMLButtonElement>('.update-check-action')!.click();
+
+		initialStatus.resolve(updateFixture({ update_available: true }));
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(versionSection()?.textContent).not.toContain('Update available');
+
+		manualCheck.resolve(updateFixture({ update_available: false }));
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(versionSection()?.textContent).toContain('Up to date');
+		expect(versionSection()?.textContent).not.toContain('Update available');
+		expect(target.querySelector('.update-check-action')).not.toBeNull();
+	});
+
+	it('shows Check now before the status request finishes', async () => {
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), update_check_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/index') return indexState('done', 1);
+			if (path === '/updates') return new Promise<UpdateStatus>(() => {});
+			return {};
+		});
+		await mountPage();
+		const check = target.querySelector<HTMLButtonElement>('.update-check-action');
+		expect(check?.textContent).toContain('Check now');
+		expect(check?.disabled).toBe(false);
+	});
+
+	it('offers the Check now action and posts to /updates/check', async () => {
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), update_check_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/index') return indexState('done', 1);
+			if (path === '/updates') return updateFixture();
+			return {};
+		});
+		await mountPage();
+		const section = versionSection();
+		const check = [...section!.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+			b.textContent?.includes('Check now')
+		);
+		expect(check).toBeDefined();
+		check!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(postMock).toHaveBeenCalledWith('/updates/check', {});
+		// The response replaced the observation: up to date now.
+		expect(versionSection()?.textContent).toContain('Up to date');
+	});
+
+	it('renders the version and update preferences as sibling settings fields', async () => {
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), update_check_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/index') return indexState('done', 1);
+			if (path === '/updates') return updateFixture();
+			return {};
+		});
+		await mountPage();
+		const grid = versionSection()?.querySelector('.settings-grid');
+		const fields = grid ? [...grid.children] : [];
+		expect(fields).toHaveLength(3);
+		expect(fields[0]?.textContent).toContain('Bragi Books');
+		expect(fields[1]?.textContent).toContain('m4b-merge');
+		expect(fields[2]?.querySelector('#update_check_enabled')).not.toBeNull();
+		expect(fields.every((field) => field.classList.contains('settings-field'))).toBe(true);
+	});
+
+	it('keeps a manual check result when a save started earlier settles later', async () => {
+		let updateReads = 0;
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), update_check_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/index') return indexState('done', 1);
+			if (path === '/updates') {
+				updateReads++;
+				return updateFixture();
+			}
+			return {};
+		});
+		const saveResult = Promise.withResolvers<Settings>();
+		putMock.mockReturnValue(saveResult.promise);
+		const checkResult = Promise.withResolvers<UpdateStatus>();
+		postMock.mockImplementation((path: string) => {
+			if (path === '/updates/check') return checkResult.promise;
+			throw new Error(`Unexpected POST: ${path}`);
+		});
+		await mountPage();
+
+		const save = [...target.querySelectorAll<HTMLButtonElement>('button')].find((button) =>
+			button.textContent?.includes('Save settings')
+		)!;
+		const check = target.querySelector<HTMLButtonElement>('.update-check-action')!;
+		save.click();
+		check.click();
+		checkResult.resolve(updateFixture({ update_available: false }));
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(versionSection()?.textContent).toContain('Up to date');
+
+		saveResult.resolve({ ...settingsFixture(), update_check_enabled: true });
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(updateReads).toBe(1);
+		expect(versionSection()?.textContent).toContain('Up to date');
+		expect(versionSection()?.textContent).not.toContain('Update available');
+	});
+
+	it('keeps a manual check result when the check started before a save settles', async () => {
+		let updateReads = 0;
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), update_check_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/index') return indexState('done', 1);
+			if (path === '/updates') {
+				updateReads++;
+				return updateFixture();
+			}
+			return {};
+		});
+		const saveResult = Promise.withResolvers<Settings>();
+		putMock.mockReturnValue(saveResult.promise);
+		const checkResult = Promise.withResolvers<UpdateStatus>();
+		postMock.mockImplementation((path: string) => {
+			if (path === '/updates/check') return checkResult.promise;
+			throw new Error(`Unexpected POST: ${path}`);
+		});
+		await mountPage();
+
+		const check = target.querySelector<HTMLButtonElement>('.update-check-action')!;
+		const save = [...target.querySelectorAll<HTMLButtonElement>('button')].find((button) =>
+			button.textContent?.includes('Save settings')
+		)!;
+		check.click();
+		save.click();
+		saveResult.resolve({ ...settingsFixture(), update_check_enabled: true });
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+
+		// The save response must not dispatch a GET that supersedes the pending
+		// manual check's POST result.
+		checkResult.resolve(updateFixture({ update_available: false }));
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(updateReads).toBe(1);
+		expect(versionSection()?.textContent).toContain('Up to date');
+		expect(versionSection()?.textContent).not.toContain('Update available');
+	});
+
+	it('keeps checkbox edits made while saving and submits them on the next save', async () => {
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), update_check_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/index') return indexState('done', 1);
+			if (path === '/updates') return updateFixture();
+			return {};
+		});
+		const saveResult = Promise.withResolvers<Settings>();
+		putMock.mockReturnValueOnce(saveResult.promise).mockResolvedValueOnce({
+			...settingsFixture(),
+			update_check_enabled: true
+		});
+		await mountPage();
+
+		const toggle = target.querySelector<HTMLInputElement>('#update_check_enabled')!;
+		const save = [...target.querySelectorAll<HTMLButtonElement>('button')].find((button) =>
+			button.textContent?.includes('Save settings')
+		)!;
+		toggle.checked = false;
+		toggle.dispatchEvent(new Event('change', { bubbles: true }));
+		save.click();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(putMock).toHaveBeenNthCalledWith(
+			1,
+			'/settings',
+			expect.objectContaining({ update_check_enabled: false })
+		);
+
+		toggle.checked = true;
+		toggle.dispatchEvent(new Event('change', { bubbles: true }));
+		saveResult.resolve({ ...settingsFixture(), update_check_enabled: false });
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(toggle.checked).toBe(true);
+
+		save.click();
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(putMock).toHaveBeenNthCalledWith(
+			2,
+			'/settings',
+			expect.objectContaining({ update_check_enabled: true })
+		);
+	});
+
+	it('shows the Check for updates toggle and saves it with the form', async () => {
+		let updateReads = 0;
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), update_check_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/index') return indexState('done', 1);
+			if (path === '/updates')
+				return updateFixture({ enabled: updateReads++ === 0, check_status: 'pending', update_available: false, latest: undefined });
+			return {};
+		});
+		putMock.mockResolvedValue({ ...settingsFixture(), update_check_enabled: false });
+		await mountPage();
+		const toggle = target.querySelector<HTMLInputElement>('#update_check_enabled');
+		expect(toggle).not.toBeNull();
+		expect(toggle!.checked).toBe(true);
+		toggle!.checked = false;
+		toggle!.dispatchEvent(new Event('change', { bubbles: true }));
+		const save = [...target.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+			b.textContent?.includes('Save settings')
+		);
+		save!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(putMock).toHaveBeenCalledWith('/settings', expect.objectContaining({ update_check_enabled: false }));
+		expect(getMock.mock.calls.filter(([path]) => path === '/updates')).toHaveLength(2);
+	});
+
+	it('omits an unchanged update preference from unrelated saves', async () => {
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), update_check_enabled: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/index') return indexState('done', 1);
+			return {};
+		});
+		putMock.mockResolvedValue({ ...settingsFixture(), update_check_enabled: true });
+		await mountPage();
+		const save = [...target.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+			b.textContent?.includes('Save settings')
+		);
+		save!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		const body = putMock.mock.calls[0][1] as Settings;
+		expect(Object.hasOwn(body, 'update_check_enabled')).toBe(false);
+	});
+
+	it('renders the toggle read-only under the environment pin', async () => {
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings')
+				return { ...settingsFixture(), update_check_enabled: false, update_check_env_managed: true };
+			if (path === '/output-profiles') return { profiles: [] };
+			if (path === '/index') return indexState('done', 1);
+			return {};
+		});
+		await mountPage();
+		const toggle = target.querySelector<HTMLInputElement>('#update_check_enabled');
+		expect(toggle!.disabled).toBe(true);
+		expect(target.querySelector('#update_check_enabled_desc')?.textContent).toContain(
+			'SERVER_UPDATE_CHECK_ENABLED'
+		);
+		expect(target.querySelector('.update-check-action')).toBeNull();
+	});
+});

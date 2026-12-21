@@ -1040,8 +1040,8 @@ func TestRunMigrationsV27V28Converge(t *testing.T) {
 	})
 }
 
-// TestRunMigrationsV30ToV31PinsThePortableSnapshotColumns pins the v31
-// portable-metadata cutover: a pre-v31 book_snapshots row (scalar
+// TestRunMigrationsV30ToV32PinsThePortableSnapshotColumns pins the v32
+// portable-metadata cutover: a pre-v30 book_snapshots row (scalar
 // series_name/series_position, no language/isbn/release_date/series columns)
 // upgrades with the new columns present and the scalar columns dropped. The
 // FIRST scalar series entry is backfilled into the list column before the
@@ -1050,8 +1050,8 @@ func TestRunMigrationsV27V28Converge(t *testing.T) {
 // dropping the {series_name}/{series_position} path segments and clearing the
 // series atoms under upstream-only. language/isbn/release_date stay ” (they
 // are re-captured on the next Match save, not backfilled).
-func TestRunMigrationsV30ToV31PinsThePortableSnapshotColumns(t *testing.T) {
-	// v30 shape: apply the production migrations up to (excluding) v31.
+func TestRunMigrationsV30ToV32PinsThePortableSnapshotColumns(t *testing.T) {
+	// v30 shape: apply the production migrations up to (excluding) v32.
 	old := migrations
 	migrations = migrations[:30]
 	defer func() { migrations = old }()
@@ -1085,20 +1085,20 @@ func TestRunMigrationsV30ToV31PinsThePortableSnapshotColumns(t *testing.T) {
 		t.Fatalf("seed snapshot 2: %v", err)
 	}
 
-	// Upgrade: restore the full list; only v31 is pending.
+	// Upgrade: restore the full list; only v32 is pending.
 	migrations = old
 	if err := RunMigrations(db); err != nil {
-		t.Fatalf("RunMigrations v30->v31: %v", err)
+		t.Fatalf("RunMigrations v30->v32: %v", err)
 	}
 
 	for _, col := range []string{"language", "isbn", "release_date", "series"} {
 		if !hasColumn(t, db, "book_snapshots", col) {
-			t.Errorf("book_snapshots.%s missing after v31", col)
+			t.Errorf("book_snapshots.%s missing after v32", col)
 		}
 	}
 	for _, col := range []string{"series_name", "series_position"} {
 		if hasColumn(t, db, "book_snapshots", col) {
-			t.Errorf("book_snapshots.%s must be dropped after v31", col)
+			t.Errorf("book_snapshots.%s must be dropped after v32", col)
 		}
 	}
 	// The scalar series is backfilled into the list column; the other
@@ -1126,16 +1126,16 @@ func TestRunMigrationsV30ToV31PinsThePortableSnapshotColumns(t *testing.T) {
 	}
 }
 
-// TestRunMigrationsV31ReapplyAfterDropsIsSafe pins the migration runner's
-// idempotency for the v31 series backfill: on a database where v31 has
+// TestRunMigrationsV32ReapplyAfterDropsIsSafe pins the migration runner's
+// idempotency for the v32 series backfill: on a database where v32 has
 // already run and the scalar series_name/series_position columns are already
-// dropped, re-applying v31 (simulating a lost migration_log row) must NOT
+// dropped, re-applying v32 (simulating a lost migration_log row) must NOT
 // fail on the missing columns — the guarded UPDATE is skipped and the
 // backfilled series list survives intact.
-func TestRunMigrationsV31ReapplyAfterDropsIsSafe(t *testing.T) {
-	// Apply the full production set once (v31 runs, scalars dropped, series
-	// backfilled), then seed a row and re-run with the v31 log row removed so
-	// v31 is re-attempted against the already-migrated schema.
+func TestRunMigrationsV32ReapplyAfterDropsIsSafe(t *testing.T) {
+	// Apply the full production set once (v32 runs, scalars dropped, series
+	// backfilled), then seed a row and re-run with the v32 log row removed so
+	// v32 is re-attempted against the already-migrated schema.
 	db := openTestDB(t)
 	if err := RunMigrations(db); err != nil {
 		t.Fatalf("RunMigrations (first pass): %v", err)
@@ -1147,9 +1147,9 @@ func TestRunMigrationsV31ReapplyAfterDropsIsSafe(t *testing.T) {
 		VALUES (1, 'Backfilled Book', '[]', '[]', '[{"name":"The Series","position":"2"}]')`); err != nil {
 		t.Fatalf("seed snapshot: %v", err)
 	}
-	// Drop the v31 log row so the next RunMigrations re-attempts v31.
-	if _, err := db.Exec(`DELETE FROM migration_log WHERE name = 'v31'`); err != nil {
-		t.Fatalf("drop v31 log row: %v", err)
+	// Drop the v32 log row so the next RunMigrations re-attempts v32.
+	if _, err := db.Exec(`DELETE FROM migration_log WHERE name = 'v32'`); err != nil {
+		t.Fatalf("drop v32 log row: %v", err)
 	}
 	// The scalar columns are already gone, so the guarded UPDATE must be
 	// skipped (not fail). Re-applying must succeed and leave the backfilled
@@ -1164,4 +1164,174 @@ func TestRunMigrationsV31ReapplyAfterDropsIsSafe(t *testing.T) {
 	if series != `[{"name":"The Series","position":"2"}]` {
 		t.Errorf("series after re-apply = %q, want the intact backfilled list", series)
 	}
+}
+
+// TestRunMigrationsV32HistoryVariantsConverge pins the two independent v31
+// histories: this branch's update-check preference and develop's portable
+// snapshot columns, now repeated by v32. Both must converge through the
+// current v32 migration.
+// RunMigrations reads the package-global migration list, so this test does
+// not run in parallel, uses private slices, and restores the original list.
+func TestRunMigrationsV32HistoryVariantsConverge(t *testing.T) {
+	originalMigrations := migrations
+	currentMigrations := append([]migration(nil), migrations...)
+	defer func() { migrations = originalMigrations }()
+
+	migrationsThrough := func(version int) []migration {
+		var history []migration
+		for _, m := range currentMigrations {
+			if m.version <= version {
+				history = append(history, m)
+			}
+		}
+		return history
+	}
+	v30History := migrationsThrough(30)
+	v31History := migrationsThrough(31)
+	if len(v30History) == 0 || v30History[len(v30History)-1].version != 30 {
+		t.Fatal("production migrations do not include v30")
+	}
+	if len(v31History) == 0 || v31History[len(v31History)-1].version != 31 {
+		t.Fatal("production migrations do not include v31")
+	}
+
+	assertRecorded := func(t *testing.T, db *sql.DB, name string) {
+		t.Helper()
+		var count int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM migration_log WHERE name = ?`, name).Scan(&count); err != nil {
+			t.Fatalf("check migration %s log row: %v", name, err)
+		}
+		if count != 1 {
+			t.Fatalf("migration %s log rows = %d, want 1", name, count)
+		}
+	}
+	assertConverged := func(t *testing.T, db *sql.DB, wantPreference int, wantLanguage, wantISBN, wantReleaseDate, wantSeries string) {
+		t.Helper()
+		if !hasColumn(t, db, "settings", "update_check_enabled") {
+			t.Fatal("settings.update_check_enabled missing after convergence")
+		}
+		for _, col := range []string{"language", "isbn", "release_date", "series"} {
+			if !hasColumn(t, db, "book_snapshots", col) {
+				t.Errorf("book_snapshots.%s missing after convergence", col)
+			}
+		}
+		for _, col := range []string{"series_name", "series_position"} {
+			if hasColumn(t, db, "book_snapshots", col) {
+				t.Errorf("book_snapshots.%s must be dropped after convergence", col)
+			}
+		}
+
+		var preference int
+		if err := db.QueryRow(`SELECT update_check_enabled FROM settings WHERE id = 1`).Scan(&preference); err != nil {
+			t.Fatalf("read update-check preference: %v", err)
+		}
+		if preference != wantPreference {
+			t.Errorf("update_check_enabled = %d, want %d", preference, wantPreference)
+		}
+		var language, isbn, releaseDate, series string
+		if err := db.QueryRow(`SELECT language, isbn, release_date, series FROM book_snapshots WHERE book_id = 1`).Scan(&language, &isbn, &releaseDate, &series); err != nil {
+			t.Fatalf("read portable snapshot fields: %v", err)
+		}
+		if language != wantLanguage || isbn != wantISBN || releaseDate != wantReleaseDate {
+			t.Errorf("portable snapshot values = %q/%q/%q, want %q/%q/%q", language, isbn, releaseDate, wantLanguage, wantISBN, wantReleaseDate)
+		}
+		if series != wantSeries {
+			t.Errorf("snapshot series = %q, want %q", series, wantSeries)
+		}
+		if got := appliedCount(t, db); got != len(currentMigrations) {
+			t.Errorf("applied migrations = %d, want all %d", got, len(currentMigrations))
+		}
+		assertRecorded(t, db, "v31")
+		assertRecorded(t, db, "v32")
+	}
+
+	t.Run("update preference v31", func(t *testing.T) {
+		defer func() { migrations = originalMigrations }()
+		migrations = append([]migration(nil), v31History...)
+		db := openTestDB(t)
+		if err := RunMigrations(db); err != nil {
+			t.Fatalf("RunMigrations to update-preference v31: %v", err)
+		}
+		if !hasColumn(t, db, "settings", "update_check_enabled") {
+			t.Fatal("v31 fixture is missing settings.update_check_enabled")
+		}
+		if hasColumn(t, db, "book_snapshots", "language") || !hasColumn(t, db, "book_snapshots", "series_name") {
+			t.Fatal("v31 fixture does not have the update-preference-only schema")
+		}
+		if _, err := db.Exec(`INSERT INTO settings (id, update_check_enabled) VALUES (1, 0)`); err != nil {
+			t.Fatalf("seed update-check preference: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO books (id, title, status) VALUES (1, 'Legacy Book', 'matched')`); err != nil {
+			t.Fatalf("seed book: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO book_snapshots (book_id, title, authors, narrators, series_name, series_position)
+			VALUES (1, 'Legacy Book', '[]', '[]', 'The Series', '2')`); err != nil {
+			t.Fatalf("seed legacy snapshot: %v", err)
+		}
+
+		migrations = append([]migration(nil), currentMigrations...)
+		if err := RunMigrations(db); err != nil {
+			t.Fatalf("RunMigrations from update-preference v31 history: %v", err)
+		}
+		assertConverged(t, db, 0, "", "", "", `[{"name":"The Series","position":"2"}]`)
+	})
+
+	t.Run("portable snapshot v31", func(t *testing.T) {
+		defer func() { migrations = originalMigrations }()
+		db := openTestDB(t)
+		migrations = append([]migration(nil), v30History...)
+		if err := RunMigrations(db); err != nil {
+			t.Fatalf("RunMigrations to v30: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO settings (id) VALUES (1)`); err != nil {
+			t.Fatalf("seed settings: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO books (id, title, status) VALUES (1, 'Legacy Book', 'matched')`); err != nil {
+			t.Fatalf("seed book: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO book_snapshots (book_id, title, authors, narrators, series_name, series_position)
+			VALUES (1, 'Legacy Book', '[]', '[]', 'The Series', '2')`); err != nil {
+			t.Fatalf("seed legacy snapshot: %v", err)
+		}
+
+		developV31SQL := `
+ALTER TABLE book_snapshots ADD COLUMN language TEXT NOT NULL DEFAULT '';
+ALTER TABLE book_snapshots ADD COLUMN isbn TEXT NOT NULL DEFAULT '';
+ALTER TABLE book_snapshots ADD COLUMN release_date TEXT NOT NULL DEFAULT '';
+ALTER TABLE book_snapshots ADD COLUMN series TEXT NOT NULL DEFAULT '[]';
+-- MIGRATION-SKIP-UNLESS book_snapshots(series_name, series_position)
+UPDATE book_snapshots SET series = json_array(json_object('name', series_name, 'position', series_position)) WHERE series = '[]' AND series_name != '';
+ALTER TABLE book_snapshots DROP COLUMN series_name;
+ALTER TABLE book_snapshots DROP COLUMN series_position;
+`
+		developHistory := append([]migration(nil), v30History...)
+		developHistory = append(developHistory, migration{version: 31, sql: developV31SQL})
+		migrations = developHistory
+		if err := RunMigrations(db); err != nil {
+			t.Fatalf("RunMigrations to develop v31: %v", err)
+		}
+		if hasColumn(t, db, "settings", "update_check_enabled") {
+			t.Fatal("develop v31 fixture unexpectedly has settings.update_check_enabled")
+		}
+		for _, col := range []string{"language", "isbn", "release_date", "series"} {
+			if !hasColumn(t, db, "book_snapshots", col) {
+				t.Fatalf("develop v31 fixture is missing book_snapshots.%s", col)
+			}
+		}
+		for _, col := range []string{"series_name", "series_position"} {
+			if hasColumn(t, db, "book_snapshots", col) {
+				t.Fatalf("develop v31 fixture still has book_snapshots.%s", col)
+			}
+		}
+		assertRecorded(t, db, "v31")
+		if got := appliedCount(t, db); got != len(developHistory) {
+			t.Fatalf("develop v31 applied migrations = %d, want %d", got, len(developHistory))
+		}
+
+		migrations = append([]migration(nil), currentMigrations...)
+		if err := RunMigrations(db); err != nil {
+			t.Fatalf("RunMigrations from develop v31 history: %v", err)
+		}
+		assertConverged(t, db, 1, "", "", "", `[{"name":"The Series","position":"2"}]`)
+	})
 }

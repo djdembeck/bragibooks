@@ -560,26 +560,27 @@ CREATE TABLE IF NOT EXISTS output_index_state (
 `,
 	},
 	{
-		// v31: the portable-metadata snapshot columns. The snapshot's series
-		// becomes a JSON array list column (the engine's series list, like
-		// authors/genres/chapters), and the capture gains language, isbn, and
-		// the full release date (display-only; it never crosses to the
-		// engine). The scalar series_name/series_position columns are dropped:
-		// the runner skips a drop when the column is already absent, and a
-		// fresh database (v15 never applied) simply has no such columns.
-		//
-		// BEFORE the drop, the first scalar series entry is backfilled into
-		// the list column (finding F1): a book queued after the upgrade
-		// WITHOUT a Match save runs as a fresh resolver-4 job whose series
-		// list is empty, so the {series_name}/{series_position} path segments
-		// would vanish and an upstream-only job would clear the series atoms.
-		// The backfill carries the operator's stored series across the
-		// cutover; rows with no scalar series_name stay '[]' (re-captured on
-		// the next Match save). The UPDATE is guarded (series = '[]' AND
-		// series_name != '') so it is idempotent, and the runner skips it when
-		// the scalar columns are already gone (a re-apply after a lost log row).
+		// v31: the built-in update-check preference. Default 1 (ON):
+		// existing rows keep checking, matching the documented
+		// default-on posture; an operator who wants zero outbound calls
+		// turns it off in Settings. The column is the runtime
+		// preference; SERVER_UPDATE_CHECK_ENABLED pins the deployment.
 		version: 31,
 		sql: `
+ALTER TABLE settings ADD COLUMN update_check_enabled BOOLEAN NOT NULL DEFAULT 1;
+`,
+	},
+	{
+		// v32 reconciles the independently shipped v31 migrations: this
+		// branch used v31 for the update-check preference, while develop
+		// used v31 for portable-metadata snapshot columns. Existing
+		// migration_log rows cannot distinguish those histories, so repeat
+		// both changes here. The migration runner skips existing columns,
+		// already-dropped columns, and the guarded backfill when its scalar
+		// source columns are absent. Thus either v31 history upgrades safely.
+		version: 32,
+		sql: `
+ALTER TABLE settings ADD COLUMN update_check_enabled BOOLEAN NOT NULL DEFAULT 1;
 ALTER TABLE book_snapshots ADD COLUMN language TEXT NOT NULL DEFAULT '';
 ALTER TABLE book_snapshots ADD COLUMN isbn TEXT NOT NULL DEFAULT '';
 ALTER TABLE book_snapshots ADD COLUMN release_date TEXT NOT NULL DEFAULT '';
@@ -743,11 +744,11 @@ func columnExistsInTable(tx *sql.Tx, table, column string) bool {
 //     the already-dropped column. A fresh database (v9 never applied)
 //     simply has no such columns and the drops are skipped too; a database
 //     that already ran the old unreleased v9 gets them removed.
-//   - a guarded UPDATE (migration v31's series backfill), annotated with a
+//   - a guarded UPDATE (migration v32's series backfill), annotated with a
 //     leading "-- MIGRATION-SKIP-UNLESS <table>(<cols>)" line comment: the
 //     comment names the columns the statement requires on <table>. When any
 //     named column is already absent, the statement is a no-op on the
-//     current schema and is skipped, so re-applying v31 after a lost log
+//     current schema and is skipped, so re-applying v32 after a lost log
 //     row — with series_name/series_position already dropped — never fails
 //     on the missing columns. The guard is explicit (it never guesses which
 //     columns a bare UPDATE reads), so an unannotated UPDATE is never

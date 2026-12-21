@@ -17,4 +17,5 @@ export { default as Spinner } from './Spinner.svelte';
 export { default as CoverArt } from './CoverArt.svelte';
 export { default as OutputProfileSelector } from './OutputProfileSelector.svelte';
 export { default as IndexStatusBanner } from './IndexStatusBanner.svelte';
+export { default as UpdateBanner } from './UpdateBanner.svelte';
 export { default as RemoveBooksDialog } from './RemoveBooksDialog.svelte';

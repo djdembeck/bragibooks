@@ -693,15 +693,15 @@ func TestLegacyTokenMigrationFreshSeedWriteFailure(t *testing.T) {
 // TestStartupSettingsRowRewritesPreserveIndexingEnabled pins the
 // whole-row carry-through in every legacy-token startup flow that
 // REWRITES the settings row (fresh seed, observation marker-consumption):
-// a saved indexing_enabled=1 must survive, not be reset to the column
-// DEFAULT 0 that a rewrite forgetting the column would write.
+// the saved input/output index flags and update-check preference must
+// survive the rewrite rather than reset to column defaults.
 func TestStartupSettingsRowRewritesPreserveIndexingEnabled(t *testing.T) {
 	const legacy = "legacytoken"
 
 	seed := func(t *testing.T, enabled int, digest string, marker int) *sql.DB {
 		t.Helper()
 		dbh, _ := newStartupTestEnv(t)
-		if _, err := dbh.Exec("UPDATE settings SET indexing_enabled = 1, output_indexing_enabled = 1 WHERE id = 1"); err != nil {
+		if _, err := dbh.Exec("UPDATE settings SET indexing_enabled = 1, output_indexing_enabled = 1, update_check_enabled = 0 WHERE id = 1"); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := dbh.Exec("UPDATE settings SET api_enabled = ?, api_key_digest = ?, legacy_token_migrated = ? WHERE id = 1",
@@ -713,8 +713,8 @@ func TestStartupSettingsRowRewritesPreserveIndexingEnabled(t *testing.T) {
 
 	assertEnabled := func(t *testing.T, dbh *sql.DB) {
 		t.Helper()
-		var enabled, outputEnabled int
-		if err := dbh.QueryRow("SELECT indexing_enabled, output_indexing_enabled FROM settings WHERE id = 1").Scan(&enabled, &outputEnabled); err != nil {
+		var enabled, outputEnabled, updateCheckEnabled int
+		if err := dbh.QueryRow("SELECT indexing_enabled, output_indexing_enabled, update_check_enabled FROM settings WHERE id = 1").Scan(&enabled, &outputEnabled, &updateCheckEnabled); err != nil {
 			t.Fatal(err)
 		}
 		if enabled != 1 {
@@ -722,6 +722,9 @@ func TestStartupSettingsRowRewritesPreserveIndexingEnabled(t *testing.T) {
 		}
 		if outputEnabled != 1 {
 			t.Fatalf("output_indexing_enabled = %d after startup rewrite, want 1 (whole-row rewrite reset the opt-in)", outputEnabled)
+		}
+		if updateCheckEnabled != 0 {
+			t.Fatalf("update_check_enabled = %d after startup rewrite, want the stored false preference", updateCheckEnabled)
 		}
 	}
 
