@@ -119,14 +119,11 @@
 	// generation's value. Plain (not $state).
 	let outputIndexRefreshDispatched = false;
 	// The applied generation captured at the LAST refresh dispatch (finding
-	// #E/#G). A gen-0 failure is only CURRENT when no newer scan generation
-	// was applied SINCE the request that carried it was dispatched: a save-
-	// triggered GET can reach the server before a refresh queues its scan
-	// and deliver AFTER the poller applied a newer complete generation, and
-	// applying that stale failed/gen-0 would clobber the newer scan and stop
-	// polling. This baseline lets every consumer compare the failure's own
-	// dispatch baseline against the applied generation instead of treating
-	// every gen-0 failure as current. Plain (not $state).
+	// #E/#G), used by the refresh POST's own response reconciliation. Status
+	// reads capture their OWN dispatch baseline: this POST baseline predates
+	// the poller applying that refresh's terminal generation, so comparing a
+	// gen-0 failure against it would mark a present root failure stale and
+	// discard it. Plain (not $state).
 	let outputIndexRefreshDispatchGeneration = 0;
 	// The server generation of the last TERMINAL (complete/failed/stale/
 	// disabled) status the page has OBSERVED through ANY consumer — the
@@ -148,6 +145,16 @@
 	// polling while the refresh's scan may still be running. Plain (not
 	// $state): reading it must not re-run $effects.
 	let outputIndexRefreshDispatchEpoch = 0;
+	// Applied-status revision (review findings on #657). Incremented every
+	// time a status response is APPLIED to the page. A server scan generation
+	// cannot order a gen-0 root failure (a root error bypasses it) or two
+	// updates at the same generation, so every request captures this revision
+	// at dispatch: if it changed before the response landed, the response may
+	// predate what the page now shows. One-shot reads then confirm with one
+	// bounded fresh GET instead of applying or silently dropping the
+	// ambiguous result. Plain (not $state): reading it must not re-run
+	// $effects.
+	let outputIndexAppliedRevision = 0;
 
 	const pickerTitles: Record<PathField, string> = {
 		input_dir: 'Choose input directory',
@@ -356,6 +363,15 @@
 		if (!settings?.output_indexing_enabled || outputIndexSaved !== true) return;
 		let cancelled = false;
 		const gen = ++outputIndexRequestGen;
+		// Capture the applied generation at THIS read's dispatch. A gen-0
+		// failure is CURRENT when no newer scan generation was applied since
+		// this request went out; the last refresh POST's baseline is older
+		// than the read's and would mark a present failure stale once the
+		// poller applied that refresh's terminal (finding #E/#G).
+		const dispatchGeneration = outputIndexAppliedGeneration;
+		// Capture the applied-status revision at THIS read's dispatch: an
+		// update applied before the response lands makes it ambiguous.
+		const dispatchRevision = outputIndexAppliedRevision;
 		void get<OutputIndexStatus>('/output-index')
 			.then((status) => {
 				if (cancelled || gen !== outputIndexRequestGen) return;
@@ -374,18 +390,27 @@
 				// a refresh. A `failed` status with generation 0 (a root error
 				// bypasses the stored generation) is EXEMPT from that guard only
 				// when it is CURRENT: no newer scan generation was applied SINCE
-				// this request was dispatched (outputIndexRefreshDispatchGeneration
-				// is the applied generation captured at the last refresh dispatch).
-				// A save-triggered GET can reach the server before a refresh queues
-				// its scan and deliver AFTER the poller applied a newer complete
-				// generation; that failure predates the newer scan and is stale —
-				// discarded. A CURRENT gen-0 failure (no newer scan applied since
-				// dispatch) is NOT stale and applies, so #29's present-state
-				// failure is preserved. The return fires only when the response is
-				// stale AND it is not an exempt current failure.
+				// THIS read was dispatched (its own baseline, not the last refresh
+				// POST's — the poller applies that refresh's newer terminal, which
+				// would otherwise mark a present failure stale). A read can reach
+				// the server before a refresh queues its scan and deliver AFTER
+				// the poller applied a newer complete generation; that failure
+				// predates the newer scan and is stale — discarded. A CURRENT
+				// gen-0 failure (no newer scan applied since dispatch) is NOT
+				// stale and applies, so #29's present-state failure is preserved.
+				// The return fires only when the response is stale AND it is not
+				// an exempt current failure.
 				const gen0Failure = status.status === 'failed' && status.generation === 0;
+				// A root failure carries no scan generation: when any status
+				// was applied while this read was in flight, request order
+				// cannot say whether the failure was sampled before it.
+				// Confirm before rejecting it as stale by generation.
+				if (gen0Failure && dispatchRevision !== outputIndexAppliedRevision) {
+					if (!cancelled) void requestOutputIndexStatus(false);
+					return;
+				}
 				const gen0FailureStale =
-					gen0Failure && outputIndexAppliedGeneration > outputIndexRefreshDispatchGeneration;
+					gen0Failure && outputIndexAppliedGeneration > dispatchGeneration;
 				// A CURRENT gen-0 failure is EXEMPT from the generation guard:
 				// it describes the present filesystem state, not a scan
 				// generation. Named positively so the guard below cannot be
@@ -398,6 +423,15 @@
 				) {
 					return;
 				}
+				// The page applied a status update while this read was in
+				// flight (a same-generation completion, or a failure): the
+				// response may predate it. Do not trust or silently drop it —
+				// confirm with one bounded fresh read. A read dispatched after
+				// the update captured this revision and applies normally.
+				if (dispatchRevision !== outputIndexAppliedRevision) {
+					if (!cancelled) void requestOutputIndexStatus(false);
+					return;
+				}
 				// Finding #23: when recording an observed terminal generation,
 				// ensure the state that suppresses the POST is consistent with
 				// what the UI actually shows. If the read is terminal and the
@@ -406,6 +440,9 @@
 				// either showing the applied terminal status with polling stopped,
 				// or showing the queued status with a poller running. Never "busy
 				// with no poller and no visible progress".
+				// Applying this response is a status update: any read already
+				// in flight must reconfirm against the new state.
+				outputIndexAppliedRevision++;
 				if (!outputIndexRefreshing) outputIndexStatus = status;
 				outputIndexAppliedGeneration = status.generation;
 				if (!['queued', 'running'].includes(status.status)) {
@@ -458,6 +495,10 @@
 				// dispatch), leaving Refresh disabled while the root stays
 				// unavailable. The poll's own dispatch baseline fixes this.
 				const pollDispatchGeneration = outputIndexAppliedGeneration;
+				// Capture the applied-status revision at THIS poll request's
+				// dispatch: a status applied while it is in flight makes the
+				// response ambiguous, so the next tick revalidates.
+				const pollRevision = outputIndexAppliedRevision;
 				try {
 					const current = await get<OutputIndexStatus>('/output-index');
 					if (cancelled) return;
@@ -492,7 +533,12 @@
 					// once the poller cleared it). Reject it: keep polling so
 					// the refresh's own result applies through a later poll.
 					const pollPreRefresh = dispatchEpoch !== outputIndexRefreshDispatchEpoch;
+					// A status update applied while this poll's request was in
+					// flight makes the response ambiguous; keep polling so the
+					// next tick revalidates it against the current state.
+					if (pollRevision !== outputIndexAppliedRevision) continue;
 					if (current.generation >= generation || (gen0Applies && !pollPreRefresh)) {
+						outputIndexAppliedRevision++;
 						outputIndexStatus = current;
 						outputIndexAppliedGeneration = current.generation;
 						if (!['queued', 'running'].includes(current.status)) {
@@ -537,11 +583,18 @@
 	// request owns, which would strand outputIndexRefreshing true and leave
 	// Refresh disabled (C25). A failed read while a refresh POST owns the
 	// state recovers the refresh flag (D17) instead of stranding it.
-	async function requestOutputIndexStatus() {
+	async function requestOutputIndexStatus(allowConfirm = true): Promise<OutputIndexStatus | null> {
 		const gen = ++outputIndexRequestGen;
+		// THIS read's dispatch baseline (see the effect read's comment). The
+		// last refresh POST's baseline predates the poller applying that
+		// refresh's terminal, so it would discard a current gen-0 failure.
+		const dispatchGeneration = outputIndexAppliedGeneration;
+		// Capture the applied-status revision at THIS read's dispatch (see
+		// the effect read's comment).
+		const dispatchRevision = outputIndexAppliedRevision;
 		try {
 			const status = await get<OutputIndexStatus>('/output-index');
-			if (gen !== outputIndexRequestGen) return;
+			if (gen !== outputIndexRequestGen) return null;
 			// Compare SERVER generations, not just request order (finding #10):
 			// a GET that reached the server BEFORE a POST queued its refresh
 			// describes the PREVIOUS scan (an OLDER generation) even though its
@@ -566,8 +619,15 @@
 			// NOT stale and applies. The return fires only when the response is
 			// stale AND it is not an exempt current failure.
 			const gen0Failure = status.status === 'failed' && status.generation === 0;
+			// A root failure carries no scan generation: when any status was
+			// applied while this read was in flight, request order cannot say
+			// whether the failure was sampled before it. Confirm before
+			// rejecting it as stale by generation.
+			if (gen0Failure && dispatchRevision !== outputIndexAppliedRevision) {
+				return allowConfirm ? requestOutputIndexStatus(false) : null;
+			}
 			const gen0FailureStale =
-				gen0Failure && outputIndexAppliedGeneration > outputIndexRefreshDispatchGeneration;
+				gen0Failure && outputIndexAppliedGeneration > dispatchGeneration;
 			// A CURRENT gen-0 failure is EXEMPT from the generation guard (it
 			// describes the present filesystem state, not a scan generation).
 			const gen0FailureIsExempt = gen0Failure && !gen0FailureStale;
@@ -576,11 +636,18 @@
 				status.generation < outputIndexAppliedGeneration &&
 				!gen0FailureIsExempt
 			) {
-				return;
+				return null;
+			}
+			// The page applied a status update while this read was in flight:
+			// the response may predate it. Confirm with one bounded fresh GET
+			// instead of trusting or silently dropping the ambiguous result.
+			if (dispatchRevision !== outputIndexAppliedRevision) {
+				return allowConfirm ? requestOutputIndexStatus(false) : null;
 			}
 			// A successful read applies the busy flag only for a terminal
 			// status (G2): an active (queued/running) response must not
 			// clear outputIndexRefreshing while a refresh owns it.
+			outputIndexAppliedRevision++;
 			outputIndexStatus = status;
 			outputIndexAppliedGeneration = status.generation;
 			if (!['queued', 'running'].includes(status.status)) {
@@ -599,6 +666,7 @@
 				outputIndexSupersedingReadApplied = true;
 				outputIndexSupersedingGeneration = status.generation;
 			}
+			return status;
 		} catch {
 			// A failed read leaves the last known state; when a refresh POST
 			// owns the refreshing state, recover it so the owner's response
@@ -606,6 +674,7 @@
 			if (gen === outputIndexRequestGen && outputIndexRefreshOwned) {
 				outputIndexRefreshing = true;
 			}
+			return null;
 		}
 	}
 
@@ -633,8 +702,22 @@
 		// (dispatched before this refresh) are rejected when they carry a
 		// pre-refresh gen-0 failure.
 		outputIndexRefreshDispatchEpoch++;
+		// Capture the dispatch epoch so a newer refresh that starts while
+		// this POST awaits its confirmation owns the state.
+		const postEpoch = outputIndexRefreshDispatchEpoch;
+		// Capture the applied-status revision at dispatch: a status update
+		// applied while this POST is in flight makes its snapshot ambiguous.
+		const postRevision = outputIndexAppliedRevision;
 		try {
 			const status = await post<OutputIndexStatus>('/output-index/refresh', {});
+			// A newer refresh may have been dispatched while this POST was in
+			// flight (an intervening terminal read re-enabled Refresh). It
+			// owns the busy flag and request generation now: this POST must
+			// not clear them, launch a confirmation under it, or publish its
+			// snapshot.
+			if (postEpoch !== outputIndexRefreshDispatchEpoch) {
+				return;
+			}
 			outputIndexRefreshOwned = false;
 			// G3/R-05: reconcile generations — an older POST response must
 			// not overwrite a newer status the page already APPLIED. A
@@ -652,6 +735,44 @@
 			// generation is still latest) never clobbers a newer applied
 			// status.
 			if (status) {
+				// A status update applied while this POST was in flight means
+				// its snapshot may predate a failure the page already shows.
+				// Confirm with one bounded fresh read instead of letting the
+				// older snapshot replace the visible state (Mira review).
+				if (postRevision !== outputIndexAppliedRevision) {
+					const confirmed = await requestOutputIndexStatus(false);
+					// A newer refresh dispatched while the confirmation was in
+					// flight owns the state; this POST must not publish its old
+					// snapshot through the fallback.
+					if (postEpoch !== outputIndexRefreshDispatchEpoch) {
+						return;
+					}
+					if (confirmed) {
+						if (['queued', 'running'].includes(confirmed.status)) {
+							outputIndexRefreshing = true;
+						}
+						return;
+					}
+					// The confirmation failed. Never let this unconfirmed
+					// snapshot replace a status applied after dispatch: keep a
+					// visible gen-0 root failure, and keep a completion that an
+					// unconfirmed failed/0 POST snapshot would regress.
+					const postRootFailure = status.status === 'failed' && status.generation === 0;
+					if (
+						postRootFailure ||
+						(outputIndexStatus?.status === 'failed' && outputIndexStatus.generation === 0)
+					) {
+						// Keep the retained status. This POST still owns the
+						// epoch (checked above); a retained terminal has no
+						// poller left to clear the busy flag, so clear it now.
+						// A retained queued/running status keeps the poller's
+						// busy state.
+						if (outputIndexStatus && !['queued', 'running'].includes(outputIndexStatus.status)) {
+							outputIndexRefreshing = false;
+						}
+						return;
+					}
+				}
 				// A superseding read that succeeded while this POST owned the
 				// state normally blocks this response (R-05). But a read that
 				// reached the server BEFORE this POST queued the refresh
@@ -700,18 +821,43 @@
 					!gen0FailureIsExempt &&
 					status.generation < outputIndexAppliedGeneration &&
 					outputIndexAppliedGeneration > 0;
-				if ((gen === outputIndexRequestGen || !outputIndexSupersedingReadApplied || supersedingStale) && !observedTerminalNewer && !appliedNewer) {
+				const applied =
+					(gen === outputIndexRequestGen || !outputIndexSupersedingReadApplied || supersedingStale) &&
+					!observedTerminalNewer &&
+					!appliedNewer;
+				if (applied) {
+					outputIndexAppliedRevision++;
 					outputIndexStatus = status;
 					outputIndexAppliedGeneration = status.generation;
 					if (!['queued', 'running'].includes(status.status)) {
 						outputIndexRefreshing = false;
 						outputIndexObservedTerminalGeneration = status.generation;
+					} else {
+						// An active snapshot is the scan this POST queued: keep
+						// Refresh disabled until a consumer observes its
+						// terminal, even when an intervening read cleared the
+						// busy flag.
+						outputIndexRefreshing = true;
 					}
+				}
+				// A POST that finishes WITHOUT publishing its snapshot (the
+				// generation check above rejected it) must not leave the busy
+				// flag set when nothing active is displayed — a retained
+				// terminal, or no status at all: the poller that owned it has
+				// already stopped, so nothing else clears it (review finding).
+				// An active retained status keeps the poller's busy state.
+				if (!applied && (!outputIndexStatus || !['queued', 'running'].includes(outputIndexStatus.status))) {
+					outputIndexRefreshing = false;
 				}
 			} else {
 				outputIndexRefreshing = false;
 			}
 		} catch (error) {
+			// A newer refresh owns the state; this POST's rejection must not
+			// clear its busy flag or display this refresh's error.
+			if (postEpoch !== outputIndexRefreshDispatchEpoch) {
+				return;
+			}
 			outputIndexRefreshOwned = false;
 			outputIndexRefreshError = toCleanedError(error).message;
 			outputIndexRefreshing = false;
