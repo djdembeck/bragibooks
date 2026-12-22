@@ -120,6 +120,8 @@ func setupNewSchema(db *sql.DB) error {
 			legacy_token_migrated BOOLEAN NOT NULL DEFAULT 0,
 			indexing_enabled BOOLEAN NOT NULL DEFAULT 0,
 			output_indexing_enabled BOOLEAN NOT NULL DEFAULT 0,
+			region_normalization_enabled BOOLEAN NOT NULL DEFAULT 0,
+			audnexus_base_url TEXT NOT NULL DEFAULT 'https://api.audnex.us',
 			metadata_fields TEXT NOT NULL DEFAULT '',
 			metadata_chapters TEXT NOT NULL DEFAULT 'write',
 			metadata_upstream_only TEXT NOT NULL DEFAULT '',

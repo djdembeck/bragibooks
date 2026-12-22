@@ -620,6 +620,48 @@ describe('match ASIN fast path', () => {
 		expect(callsWith('/search?')).toHaveLength(1);
 	});
 
+	it('issues the US variant first when a stored US counterpart exists', async () => {
+		wireApi(
+			{},
+			{},
+			{ source_asin: { status: 'present', value: 'B0JP000001', us_asin: 'B0US000001', region: 'jp' } }
+		);
+		await mountAndSettle();
+		// The US variant is looked up FIRST (the operator is US-only).
+		expect(callsWith('/search/by-asin/')).toEqual(['/search/by-asin/B0US000001']);
+	});
+
+	it('falls through to the source ASIN when the US variant 404s', async () => {
+		wireApi(
+			{},
+			{},
+			{ source_asin: { status: 'present', value: 'B0JP000001', us_asin: 'B0US000001', region: 'jp' } },
+			(asin: string) => {
+				if (asin === 'B0US000001') throw new ApiError(404, 'no catalog record');
+				return { ...BOOK };
+			}
+		);
+		await mountAndSettle();
+		// US variant first (404), then the source ASIN.
+		expect(callsWith('/search/by-asin/')).toEqual([
+			'/search/by-asin/B0US000001',
+			'/search/by-asin/B0JP000001'
+		]);
+	});
+
+	it('names the US-region ASIN on the badge when the selection came from a normalized lookup', async () => {
+		wireApi(
+			{},
+			{},
+			{ source_asin: { status: 'present', value: 'B0JP000001', us_asin: 'B0US000001', region: 'jp' } }
+		);
+		await mountAndSettle();
+		await enterFocused();
+		const badge = mountTarget?.querySelector('button.match__origin');
+		expect(badge?.textContent).toContain('Selected by US-region ASIN');
+		expect(badge?.textContent).not.toContain('Selected by source ASIN');
+	});
+
 	it('stops on a failed ASIN lookup instead of guessing the title', async () => {
 		// Only a 404 means "not in the catalog". A 502 (or any other failure)
 		// says nothing about the title, so the row errors and the title search
@@ -652,6 +694,45 @@ describe('match ASIN fast path', () => {
 		expect(component.getCandidates()[0].selectedBookId).toBeNull();
 		expect(mountTarget!.querySelector('.batch__error')).not.toBeNull();
 		expect(mountTarget!.querySelector('.batch__error p')?.textContent).toContain('API 502');
+	});
+
+	it.each([
+		{
+			label: 'normalized US-region ASIN',
+			sourceAsin: { status: 'present', value: 'B0JP000001', us_asin: 'B0US000001', region: 'jp' },
+			failedQuery: 'B0US000001',
+			normalized: true
+		},
+		{
+			label: 'source ASIN',
+			sourceAsin: { status: 'present', value: 'B0JP000001' },
+			failedQuery: 'B0JP000001',
+			normalized: false
+		}
+	])('records failed query provenance for the $label', async ({ sourceAsin, failedQuery, normalized }) => {
+		wireApi({}, {}, { source_asin: sourceAsin }, (asin: string) => {
+			expect(asin).toBe(failedQuery);
+			throw new ApiError(502, 'audiobookdb ASIN lookup: boom');
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		type AsinAttempt = { kind: 'asin'; query?: string; outcome: string; normalized?: boolean };
+		type AsinCandidate = { attempts: AsinAttempt[] | null };
+		await vi.waitUntil(
+			() =>
+				(component.getCandidates() as AsinCandidate[])[0]?.attempts?.some(
+					(attempt) => attempt.outcome === 'failed'
+				) ?? false,
+			{ timeout: 4000, interval: 5 }
+		);
+
+		const row = (component.getCandidates() as AsinCandidate[])[0];
+		expect(callsWith('/search/by-asin/')).toEqual([`/search/by-asin/${failedQuery}`]);
+		expect(callsWith('/search?')).toEqual([]);
+		expect(row.attempts).toEqual([
+			{ kind: 'asin', query: failedQuery, outcome: 'failed', normalized }
+		]);
 	});
 
 	it('selects the release the catalog matched (matchedReleaseId)', async () => {
@@ -5288,6 +5369,110 @@ describe('match lookup queue', () => {
 			() => component.getCandidates().filter((c: any) => c.loading).length === 3,
 			{ timeout: 4000, interval: 5 }
 		);
+	});
+
+	it('does not start a queued lookup after a manual pick supersedes its source refresh', async () => {
+		const searchGates = Array.from({ length: 3 }, () => Promise.withResolvers<void>());
+		const sourceRefreshGate = Promise.withResolvers<void>();
+		let searchStarted = 0;
+		const byAsinCalls: string[] = [];
+		const books = pendingBooks(6);
+		wireApi({}, {}, {});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/books?')) {
+				return { books, total: books.length, page: 0, limit: 100 };
+			}
+			if (path === '/books/4') {
+				await sourceRefreshGate.promise;
+				return {
+					source_asin: {
+						status: 'present',
+						value: 'B0JP000001',
+						us_asin: 'B0US000001',
+						region: 'jp'
+					}
+				};
+			}
+			if (path.startsWith('/search/by-asin/')) {
+				byAsinCalls.push(path);
+				return { ...BOOK, id: 'asin-book', title: 'Book 4', releases: [{ id: 'asin-release' }] };
+			}
+			if (path.startsWith('/search?')) {
+				const gateIndex = searchStarted++;
+				if (gateIndex < searchGates.length) await searchGates[gateIndex].promise;
+				const query = decodeURIComponent(path.slice('/search?query='.length).split('&')[0]);
+				const number = query.match(/\d+/)?.[0] ?? String(gateIndex + 1);
+				return {
+					results: [
+						{
+							type: 'books',
+							data: { id: `auto-${number}`, title: `Book ${number}`, releases: [{ id: `release-auto-${number}` }] }
+						}
+					]
+				};
+			}
+			if (path.startsWith('/search/books/')) {
+				const id = path.slice('/search/books/'.length).split('?')[0];
+				const number = id.match(/\d+/)?.[0] ?? '';
+				return {
+					id,
+					title: id === 'manual-pick' ? 'Manual Choice' : `Book ${number}`,
+					releases: [{ id: `release-${id}` }]
+				};
+			}
+			if (path.startsWith('/search/releases/')) {
+				const id = path.slice('/search/releases/'.length).split('?')[0];
+				return { id, title: 'Book', runtimeLengthMs: 3600000, runtimeLengthSec: 3600 };
+			}
+			return base(path);
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+
+		type Row = {
+			bookId: number;
+			loading: boolean;
+			retryPending: boolean;
+			selectedBookId: string | null;
+			details: { book: { id: string } | null };
+		};
+		const rows = () => component.getCandidates() as Row[];
+		await vi.waitUntil(
+			() => rows().length === 6 && searchStarted === 3 && rows()[3]?.retryPending === true,
+			{ timeout: 4000, interval: 5 }
+		);
+		const queuedRow = rows()[3];
+		expect(queuedRow.bookId).toBe(4);
+		expect(queuedRow.loading).toBe(false);
+
+		// Free one of the three search slots; row 4 is admitted and stalls on
+		// its source-evidence refresh GET before the by-ASIN lookup can begin.
+		searchGates[0].resolve();
+		await vi.waitUntil(
+			() => getMock.mock.calls.some((call) => call[0] === '/books/4'),
+			{ timeout: 4000, interval: 5 }
+		);
+
+		await component.selectResult(queuedRow, 'manual-pick', true);
+		expect(queuedRow.selectedBookId).toBe('manual-pick');
+		expect(queuedRow.details.book?.id).toBe('manual-pick');
+
+		// Resolve all gates, then wait until every admission has settled. If
+		// the stale callback starts autoMatch, its normalized by-ASIN request
+		// is observable before the queue can become idle.
+		sourceRefreshGate.resolve();
+		for (const gate of searchGates) gate.resolve();
+		const queue = component.getLookupQueue() as { inFlight: () => number; queued: () => number };
+		await vi.waitUntil(
+			() => queue.inFlight() === 0 && queue.queued() === 0 && rows().every((row) => !row.loading),
+			{ timeout: 6000, interval: 5 }
+		);
+
+		expect(byAsinCalls).toEqual([]);
+		expect(queuedRow.selectedBookId).toBe('manual-pick');
+		expect(queuedRow.details.book?.id).toBe('manual-pick');
 	});
 
 	it('progress counts move from pending to loading to ready', async () => {

@@ -5,7 +5,7 @@
 	import { PageHeader, Button, Alert, ErrorDetail, Skeleton, Spinner, DirPicker, Modal, PathFormatBuilder } from '#lib/components/index.js';
 	import { parseParts, validateScheme, trimSegment } from '#lib/scheme.js';
 	import { getEngineCapabilities, refreshEngineCapabilities } from '#lib/engineCapabilities.svelte.js';
-	import type { AudiobookDBAPIKeyStatus, AudiobookDBQuotaResult, Settings, OutputProfile, IndexStatus, IndexState, OutputIndexStatus } from '#lib/types.js';
+	import type { AudiobookDBAPIKeyStatus, AudiobookDBQuotaResult, Settings, OutputProfile, IndexStatus, IndexState, OutputIndexStatus, AsinRegionStatus } from '#lib/types.js';
 	import { delayedLoad, type DelayedLoadState } from '#lib/delayedLoad.svelte.js';
 	import { toCleanedError, type CleanedAdbError } from '#lib/adbError.js';
 	import { Save, FolderOpen, Check, Copy, Plus } from '@lucide/svelte';
@@ -67,6 +67,17 @@
 	let outputIndexRefreshing = $state(false);
 	let outputIndexRefreshError = $state<string | null>(null);
 	let outputIndexSaved = $state<boolean | null>(null);
+	// ASIN region normalization status (GET /api/asin-region). Mirrors the
+	// index status/refresh pattern: `asinRegionStatus` mirrors the last
+	// response; `asinRegionRefreshing` marks the manual refresh in flight.
+	let asinRegionStatus = $state<AsinRegionStatus | null>(null);
+	let asinRegionRefreshing = $state(false);
+	let asinRegionRefreshError = $state<string | null>(null);
+	let asinRegionSaved = $state<boolean | null>(null);
+	// Every ASIN status read and manual refresh shares one request generation,
+	// so an older save-triggered GET cannot overwrite a newer refresh result.
+	let asinRegionRequestGen = 0;
+	let asinRegionRefreshOwned = false;
 	// True when the operator toggled the output-indexing checkbox since the
 	// last save/load. The echoed effective value (G4) is a DISPLAY value
 	// only: save() strips it from the PUT body unless this is true, so an
@@ -124,6 +135,11 @@
 	// (settings.m4b_merge_binary) is mutated by the input before the save,
 	// so comparing the response against it can never detect a swap.
 	let serverConfirmedBinary = $state('');
+	// The last audnexus base URL the SERVER confirmed. Same draft-vs-confirmed
+	// rule as serverConfirmedBinary: the input is two-way bound, so the draft
+	// already holds the operator's new value before a save reads it; a
+	// draft-to-draft comparison can never detect a registry change.
+	let serverConfirmedAudnexusBaseUrl = $state('');
 
 	function resetQuotaCheck() {
 		quotaRequest?.abort();
@@ -200,9 +216,11 @@
 			settings = await get<Settings>('/settings', {});
 			indexingSaved = settings.indexing_enabled === true;
 			outputIndexSaved = settings.output_indexing_enabled === true;
+			asinRegionSaved = settings.region_normalization_enabled === true;
 			// Seed the swap-detection baseline from the server's confirmed
 			// value (see serverConfirmedBinary below).
 			serverConfirmedBinary = settings.m4b_merge_binary;
+			serverConfirmedAudnexusBaseUrl = settings.audnexus_base_url ?? '';
 		});
 		// The background check runs once per page load so the operator never
 		// has to click for the key's quota and permissions. A key-changing
@@ -359,6 +377,115 @@
 		} catch (e) {
 			indexRefreshError = toCleanedError(e).message;
 		}
+	}
+
+	// Read ASIN status through one generation guard. This covers mount/effect
+	// reads, poll ticks, save-triggered reads, and makes failures harmless to a
+	// manual refresh that owns the busy state.
+	async function requestAsinRegionStatus(apply: (status: AsinRegionStatus) => void) {
+		// A manual refresh owns the visible status and its busy state until
+		// its POST settles. Passive reads still run, but must neither advance
+		// that request's generation nor apply after the refresh takes ownership.
+		const refreshOwnsStatus = asinRegionRefreshOwned;
+		const gen = refreshOwnsStatus ? asinRegionRequestGen : ++asinRegionRequestGen;
+		try {
+			const status = await get<AsinRegionStatus>('/asin-region');
+			if (refreshOwnsStatus || gen !== asinRegionRequestGen) return;
+			apply(status);
+		} catch {
+			if (!refreshOwnsStatus && gen === asinRegionRequestGen && asinRegionRefreshOwned) {
+				asinRegionRefreshing = true;
+			}
+		}
+	}
+
+	// Fetch the ASIN region normalization status once the preference is
+	// saved; the poller below keeps it fresh only while a scan is in flight.
+	// A failed read just hides the status line.
+	$effect(() => {
+		if (!settings?.region_normalization_enabled || asinRegionSaved !== true) return;
+		let cancelled = false;
+		void requestAsinRegionStatus((status) => {
+			if (!cancelled && !asinRegionRefreshing) asinRegionStatus = status;
+		});
+		return () => {
+			cancelled = true;
+		};
+	});
+
+	// Poll the normalization status while a scan is in flight; stop at any
+	// terminal status. Each poll participates in the same request ordering as
+	// the initial read and manual refresh.
+	$effect(() => {
+		const st = asinRegionStatus?.state;
+		if (!st || !['queued', 'running'].includes(st.status)) return;
+		let cancelled = false;
+		const gen = st.generation;
+		const tick = async () => {
+			while (!cancelled) {
+				await new Promise((r) => setTimeout(r, 1000));
+				if (cancelled) return;
+				await requestAsinRegionStatus((cur) => {
+					if (cancelled || cur.state.generation < gen) return;
+					asinRegionStatus = cur;
+					if (!['queued', 'running'].includes(cur.state.status)) {
+						asinRegionRefreshing = false;
+						cancelled = true;
+					}
+				});
+			}
+		};
+		void tick();
+		return () => {
+			cancelled = true;
+		};
+	});
+
+	async function refreshAsinRegion() {
+		if (!settings?.region_normalization_enabled || asinRegionSaved !== true || asinRegionRefreshing) return;
+		asinRegionRefreshError = null;
+		asinRegionRefreshing = true;
+		const gen = ++asinRegionRequestGen;
+		asinRegionRefreshOwned = true;
+		try {
+			const status = await post<AsinRegionStatus>('/asin-region/refresh', {});
+			asinRegionRefreshOwned = false;
+			if (gen !== asinRegionRequestGen) return;
+			if (status) {
+				asinRegionStatus = status;
+				asinRegionRefreshing = ['queued', 'running'].includes(status.state.status);
+			} else {
+				asinRegionRefreshing = false;
+			}
+		} catch (error) {
+			asinRegionRefreshOwned = false;
+			if (gen !== asinRegionRequestGen) return;
+			asinRegionRefreshing = false;
+			asinRegionRefreshError = toCleanedError(error).message;
+		}
+	}
+
+	function asinRegionStatusLabel(): string {
+		const st = asinRegionStatus?.state;
+		if (!settings?.region_normalization_enabled || !st) return '';
+		if (st.status === 'queued' || st.status === 'running') {
+			const total = st.total ?? 0;
+			const normalized = st.normalized ?? 0;
+			if (total > 0) return `Normalizing ASINs — ${normalized} of ${total}`;
+			if (st.status === 'queued') return 'Normalization queued — starting…';
+			return 'Probing the registry…';
+		}
+		if (st.status === 'error' || st.status === 'interrupted') {
+			return st.detail ? `Last scan ${st.status}. ${st.detail} Normalize now to retry.` : `Last scan ${st.status}. Normalize now to retry.`;
+		}
+		if (st.status === 'done') {
+			const ago = st.last_run_at ? relativeAgo(st.last_run_at) : '';
+			const failed = st.failed > 0 ? `, ${st.failed} failed` : '';
+			return ago
+				? `${st.normalized} ASINs normalized${failed}. Last run ${ago}.`
+				: `${st.normalized} ASINs normalized${failed}.`;
+		}
+		return 'No normalization has run yet. Use Normalize now.';
 	}
 
 	// Fetch the output-index coverage state and apply it only while this
@@ -668,6 +795,11 @@
 		}
 
 		const wroteKey = !settings.audiobookdb_api_key_env_managed && settings.audiobookdb_api_key !== undefined;
+		// Compare against the SERVER-confirmed baseline, not the draft: the
+		// audnexus input is two-way bound, so the draft already holds the
+		// operator's new value before this save reads it (the same
+		// draft-vs-confirmed trap serverConfirmedBinary documents).
+		const previousAudnexusBaseUrl = serverConfirmedAudnexusBaseUrl;
 		// A key-changing save may fail after the server stores it (a lost
 		// response or a rollback failure), so clear the quota and permission
 		// results before the PUT: they belong to a key the server may no
@@ -726,6 +858,19 @@
 			// The server's response is the saved truth, not the draft.
 			indexingSaved = (updated ?? settings).indexing_enabled === true;
 			outputIndexSaved = (updated ?? settings).output_indexing_enabled === true;
+			asinRegionSaved = (updated ?? settings).region_normalization_enabled === true;
+			const savedAudnexusBaseUrl = updated?.audnexus_base_url ?? settings.audnexus_base_url;
+			if (asinRegionSaved && savedAudnexusBaseUrl !== previousAudnexusBaseUrl) {
+				void requestAsinRegionStatus((status) => {
+					if (settings?.region_normalization_enabled && settings.audnexus_base_url === savedAudnexusBaseUrl) {
+						asinRegionStatus = status;
+						asinRegionRefreshing = ['queued', 'running'].includes(status.state.status);
+					}
+				});
+			}
+			// Advance the confirmed baseline to the value the server just
+			// stored, so the NEXT save detects a change against the truth.
+			serverConfirmedAudnexusBaseUrl = savedAudnexusBaseUrl ?? '';
 			// G4: reconcile the checkbox with the confirmed effective value.
 			// A DIRECTORIES_OUTPUT_INDEXING_ENABLED=true pin makes the server
 			// return output_indexing_enabled: true even when the draft
@@ -1343,6 +1488,66 @@
 							{/if}
 						{/if}
 					{/if}
+				</div>
+				<!-- ASIN region normalization (advanced, collapsed by default) -->
+				<div class="settings-field col-span-full">
+					<details class="settings-advanced">
+						<summary class="settings-advanced__summary">ASIN region normalization</summary>
+						<div class="settings-advanced__body">
+							<label class="settings-checkbox-row" for="region_normalization_enabled">
+								<input
+									id="region_normalization_enabled"
+									type="checkbox"
+									checked={settings.region_normalization_enabled === true}
+									aria-describedby="region_normalization_enabled_desc"
+									onchange={(e) => settings && (settings.region_normalization_enabled = e.currentTarget.checked)}
+								/>
+								<span>Enable ASIN region normalization</span>
+							</label>
+							<p id="region_normalization_enabled_desc" class="settings-help">
+								Probes each library ASIN against the audnexus registry, records its real
+								region and its US counterpart, and stores both. The stored US variant feeds
+								Match by-ASIN lookup and the "Add to AudiobookDB" handoff. Saved with the
+								rest of the form.
+							</p>
+							<div class="settings-field">
+								<label for="audnexus_base_url" class="settings-label">Audnexus base URL</label>
+								<div class="settings-input-row">
+									<input
+										id="audnexus_base_url"
+										type="text"
+										placeholder="https://api.audnex.us"
+										bind:value={settings.audnexus_base_url}
+									/>
+								</div>
+								<p class="settings-help">
+									The registry endpoint the normalization service probes. Defaults to the
+									public audnexus instance; point it at any other registry URL.
+								</p>
+							</div>
+							{#if settings.region_normalization_enabled === true}
+								{#if asinRegionSaved === false}
+									<p class="settings-help">Enable takes effect after you save settings.</p>
+								{:else}
+									<div class="settings-index-status">
+										<span class="text-xs text-[var(--text-muted)]" role="status" aria-live="polite">{asinRegionStatusLabel()}</span>
+										<Button
+											variant="secondary"
+											class="shrink-0"
+											disabled={asinRegionRefreshing}
+											loading={asinRegionRefreshing}
+											onclick={refreshAsinRegion}
+										>
+											Normalize now
+										</Button>
+									</div>
+									{#if asinRegionRefreshError}
+										<p class="settings-field-error" role="alert">{asinRegionRefreshError}</p>
+									{/if}
+								{/if}
+							{/if}
+						</div>
+					</details>
 				</div>
 			</div>
 		</section>
@@ -2550,6 +2755,27 @@
 		justify-content: space-between;
 		gap: 0.75rem;
 		margin-top: 0.5rem;
+	}
+
+	.settings-advanced__summary {
+		cursor: pointer;
+		font-size: 0.875rem;
+		font-weight: 600;
+		color: var(--text-secondary);
+		list-style-position: outside;
+		padding: 0.25rem 0;
+	}
+
+	.settings-advanced__body {
+		margin-top: 0.75rem;
+		display: flex;
+		flex-direction: column;
+		gap: 0.75rem;
+	}
+
+	.settings-advanced__body .settings-field {
+		padding: 0;
+		background: none;
 	}
 
 	.settings-input-row {

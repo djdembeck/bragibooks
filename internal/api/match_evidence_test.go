@@ -204,7 +204,7 @@ func TestBuildMatchEvidenceVerifiesSelectionIdentifiers(t *testing.T) {
 		audio.FieldAudiobookdbReleaseID: {Values: []string{"release-a"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
 	})
 
-	report := buildMatchEvidence(snap, evidenceTestCatalog(), false, evidenceSelection("book-a", "release-a"))
+	report := buildMatchEvidence(snap, evidenceTestCatalog(), false, evidenceSelection("book-a", "release-a"), "")
 	if report.Origin != models.MatchOriginEditionID {
 		t.Errorf("origin = %q; want edition_id", report.Origin)
 	}
@@ -228,7 +228,7 @@ func TestBuildMatchEvidenceBookOnlyOrigin(t *testing.T) {
 	snap := completeSourceSnap(map[string]audio.SourceField{
 		audio.FieldASIN: {Values: []string{"B0ABCDEF01"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
 	})
-	report := buildMatchEvidence(snap, evidenceTestCatalog(), false, evidenceSelection("book-a", ""))
+	report := buildMatchEvidence(snap, evidenceTestCatalog(), false, evidenceSelection("book-a", ""), "")
 	if report.Origin != models.MatchOriginBookID {
 		t.Errorf("origin = %q; want book_id", report.Origin)
 	}
@@ -243,7 +243,7 @@ func TestBuildMatchEvidenceIdentifierConflicts(t *testing.T) {
 		audio.FieldAudiobookdbBookID:    {Values: []string{"book-b"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
 		audio.FieldAudiobookdbReleaseID: {Values: []string{"release-b"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
 	})
-	report := buildMatchEvidence(snap, evidenceTestCatalog(), false, evidenceSelection("book-a", "release-a"))
+	report := buildMatchEvidence(snap, evidenceTestCatalog(), false, evidenceSelection("book-a", "release-a"), "")
 	if report.Origin != models.MatchOriginTitle {
 		t.Errorf("origin = %q; want title (nothing verified)", report.Origin)
 	}
@@ -264,7 +264,7 @@ func TestBuildMatchEvidenceIncompletePassNeverVerifies(t *testing.T) {
 			audio.FieldAudiobookdbReleaseID: {Values: []string{"release-a"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
 		},
 	}
-	report := buildMatchEvidence(snap, evidenceTestCatalog(), false, evidenceSelection("book-a", "release-a"))
+	report := buildMatchEvidence(snap, evidenceTestCatalog(), false, evidenceSelection("book-a", "release-a"), "")
 	if report.Origin != models.MatchOriginTitle {
 		t.Errorf("origin = %q; want title", report.Origin)
 	}
@@ -286,7 +286,7 @@ func TestBuildMatchEvidenceCatalogLookupFailure(t *testing.T) {
 		},
 	})
 	report := buildMatchEvidence(snap, &matchCatalog{LookupErr: "AudiobookDB book lookup failed."},
-		false, evidenceSelection("book-a", "release-a"))
+		false, evidenceSelection("book-a", "release-a"), "")
 	if len(report.Identifiers) != 1 || report.Identifiers[0].State != models.IdentifierLookupFailed {
 		t.Fatalf("identifiers = %+v; want lookup_failed", report.Identifiers)
 	}
@@ -310,7 +310,7 @@ func TestBuildMatchEvidenceComparisons(t *testing.T) {
 	})
 	snap.DurationSeconds = 3570
 
-	report := buildMatchEvidence(snap, evidenceTestCatalog(), false, evidenceSelection("book-a", "release-a"))
+	report := buildMatchEvidence(snap, evidenceTestCatalog(), false, evidenceSelection("book-a", "release-a"), "")
 
 	if got := report.Comparisons["title"].State; got != models.ComparisonMatch {
 		t.Errorf("title = %q; want match", got)
@@ -357,7 +357,7 @@ func TestBuildMatchEvidenceCreditsSplit(t *testing.T) {
 	catalog.Book.People = append(catalog.Book.People,
 		audiobookdb.PersonRoleRelation{Role: audiobookdb.RoleRef{Name: "Author"}, Person: audiobookdb.PersonRef{ID: "p3", Name: "Second Author"}},
 	)
-	report := buildMatchEvidence(snap, catalog, false, evidenceSelection("book-a", ""))
+	report := buildMatchEvidence(snap, catalog, false, evidenceSelection("book-a", ""), "")
 	if got := report.Comparisons["author"].State; got != models.ComparisonMatch {
 		t.Errorf("author = %q (%s); want match", got, report.Comparisons["author"].Reason)
 	}
@@ -366,7 +366,7 @@ func TestBuildMatchEvidenceCreditsSplit(t *testing.T) {
 func TestBuildMatchEvidenceRuntimeDifferent(t *testing.T) {
 	snap := completeSourceSnap(nil)
 	snap.DurationSeconds = 2 * 60 * 60
-	report := buildMatchEvidence(snap, evidenceTestCatalog(), false, evidenceSelection("book-a", "release-a"))
+	report := buildMatchEvidence(snap, evidenceTestCatalog(), false, evidenceSelection("book-a", "release-a"), "")
 	runtime := report.Comparisons["runtime"]
 	if runtime.State != models.ComparisonDifferent {
 		t.Errorf("runtime = %q; want different", runtime.State)
@@ -415,7 +415,7 @@ func TestBuildMatchEvidenceLanguageEquivalence(t *testing.T) {
 			})
 			catalog := evidenceTestCatalog()
 			catalog.Release.Language = audiobookdb.NameRef{Name: tt.catalog}
-			report := buildMatchEvidence(snap, catalog, false, evidenceSelection("book-a", "release-a"))
+			report := buildMatchEvidence(snap, catalog, false, evidenceSelection("book-a", "release-a"), "")
 			comparison := report.Comparisons["language"]
 			if comparison.State != tt.state {
 				t.Errorf("language %q vs %q = %q; want %q (reason: %s)",
@@ -475,7 +475,7 @@ func TestBuildMatchEvidenceLanguageDisplayLabels(t *testing.T) {
 			})
 			catalog := evidenceTestCatalog()
 			catalog.Release.Language = audiobookdb.NameRef{Name: tt.catalog}
-			report := buildMatchEvidence(snap, catalog, false, evidenceSelection("book-a", "release-a"))
+			report := buildMatchEvidence(snap, catalog, false, evidenceSelection("book-a", "release-a"), "")
 			comparison := report.Comparisons["language"]
 			if comparison.State != tt.wantState {
 				t.Fatalf("state = %q; want %q", comparison.State, tt.wantState)
@@ -502,7 +502,7 @@ func TestBuildMatchEvidenceDatePrecisionMismatch(t *testing.T) {
 	snap := completeSourceSnap(map[string]audio.SourceField{
 		audio.FieldDate: {Values: []string{"2020"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
 	})
-	report := buildMatchEvidence(snap, evidenceTestCatalog(), false, evidenceSelection("book-a", "release-a"))
+	report := buildMatchEvidence(snap, evidenceTestCatalog(), false, evidenceSelection("book-a", "release-a"), "")
 	comparison := report.Comparisons["date"]
 	if comparison.State != models.ComparisonNotComparable {
 		t.Errorf("date = %q; want not_comparable", comparison.State)
@@ -552,7 +552,7 @@ func TestBuildMatchEvidenceDateDisplayIsDateOnly(t *testing.T) {
 			})
 			catalog := evidenceTestCatalog()
 			catalog.Release.ReleaseDate = new(tt.catalog)
-			report := buildMatchEvidence(snap, catalog, false, evidenceSelection("book-a", "release-a"))
+			report := buildMatchEvidence(snap, catalog, false, evidenceSelection("book-a", "release-a"), "")
 			comparison := report.Comparisons["date"]
 			if comparison.State != tt.state {
 				t.Fatalf("date = %q; want %q (reason: %s)", comparison.State, tt.state, comparison.Reason)
@@ -579,7 +579,7 @@ func TestBuildMatchEvidenceMissingSourceValue(t *testing.T) {
 	snap := completeSourceSnap(map[string]audio.SourceField{
 		audio.FieldTitle: {Status: audio.StatusMissing, Source: audio.SourceEmbedded},
 	})
-	report := buildMatchEvidence(snap, evidenceTestCatalog(), false, evidenceSelection("book-a", "release-a"))
+	report := buildMatchEvidence(snap, evidenceTestCatalog(), false, evidenceSelection("book-a", "release-a"), "")
 	comparison := report.Comparisons["title"]
 	if comparison.State != models.ComparisonUnavailable {
 		t.Errorf("title = %q; want unavailable", comparison.State)
@@ -596,7 +596,7 @@ func TestBuildMatchEvidenceMultipleSourceValues(t *testing.T) {
 	snap := completeSourceSnap(map[string]audio.SourceField{
 		audio.FieldTitle: {Values: []string{"The Book", "Another Book"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
 	})
-	report := buildMatchEvidence(snap, evidenceTestCatalog(), false, evidenceSelection("book-a", "release-a"))
+	report := buildMatchEvidence(snap, evidenceTestCatalog(), false, evidenceSelection("book-a", "release-a"), "")
 	comparison := report.Comparisons["title"]
 	if comparison.State != models.ComparisonNotComparable {
 		t.Errorf("title = %q; want not_comparable", comparison.State)
@@ -609,7 +609,7 @@ func TestBuildMatchEvidenceTruncatedValuesNeverVerify(t *testing.T) {
 		audio.FieldAudiobookdbBookID: {Values: []string{"book-a"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent, Truncated: true},
 		audio.FieldTitle:             {Values: []string{"The Book"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent, Truncated: true},
 	})
-	report := buildMatchEvidence(snap, evidenceTestCatalog(), false, evidenceSelection("book-a", "release-a"))
+	report := buildMatchEvidence(snap, evidenceTestCatalog(), false, evidenceSelection("book-a", "release-a"), "")
 	if report.Origin != models.MatchOriginTitle {
 		t.Errorf("origin = %q; want title", report.Origin)
 	}
@@ -629,7 +629,7 @@ func TestBuildMatchEvidenceSelectedEditionMustBelongToBook(t *testing.T) {
 	snap := completeSourceSnap(map[string]audio.SourceField{
 		audio.FieldAudiobookdbReleaseID: {Values: []string{"release-a"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
 	})
-	report := buildMatchEvidence(snap, catalog, false, evidenceSelection("book-a", "release-a"))
+	report := buildMatchEvidence(snap, catalog, false, evidenceSelection("book-a", "release-a"), "")
 	if report.Origin != models.MatchOriginTitle {
 		t.Errorf("origin = %q; want title", report.Origin)
 	}
@@ -650,7 +650,7 @@ func TestBuildMatchEvidenceUnexpandedReleasesKeepEditionUnresolved(t *testing.T)
 	snap := completeSourceSnap(map[string]audio.SourceField{
 		audio.FieldAudiobookdbReleaseID: {Values: []string{"release-a"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
 	})
-	report := buildMatchEvidence(snap, catalog, false, evidenceSelection("book-a", "release-a"))
+	report := buildMatchEvidence(snap, catalog, false, evidenceSelection("book-a", "release-a"), "")
 	if report.Origin != models.MatchOriginTitle {
 		t.Errorf("origin = %q; want title (edition must not be verified)", report.Origin)
 	}
@@ -843,4 +843,114 @@ func includeHasRelation(include, relation string) bool {
 		}
 	}
 	return false
+}
+
+// TestResolveASINReleaseScopedLink verifies the evidence endpoint reads the
+// SELECTED RELEASE's Audible relation (release-scoped category/itemId) as the
+// catalog ASIN when the book-level relation is absent.
+func TestResolveASINReleaseScopedLink(t *testing.T) {
+	snap := completeSourceSnap(map[string]audio.SourceField{
+		audio.FieldASIN: {Values: []string{"B0ABCDEF01"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
+	})
+	// The book carries NO external relation; the RELEASE carries the Audible
+	// link (release-scoped).
+	catalog := &matchCatalog{
+		Book: &audiobookdb.Book{ID: "book-a", Title: "The Book"},
+		Release: &audiobookdb.Release{
+			ID:       "release-a",
+			External: []audiobookdb.ExternalRelation{{ItemID: "B0ABCDEF01", Category: audiobookdb.ExternalCategory{Title: "Audible"}}},
+		},
+	}
+	ids := buildIdentifiers(snap, catalog, evidenceSelection("book-a", "release-a"), true, "")
+	if len(ids) != 1 {
+		t.Fatalf("identifiers = %+v; want one", ids)
+	}
+	if ids[0].State != models.IdentifierVerified {
+		t.Errorf("state = %q; want verified (release-scoped link matches)", ids[0].State)
+	}
+}
+
+// TestResolveASINNormalizedSuppressesOnlyExplainedMismatch verifies that when
+// the selected release's ASIN differs from the source ASIN but equals the
+// stored US variant, the mismatch is suppressed as a non-conflicting
+// normalized signal — and an INDEPENDENT conflict remains visible.
+func TestResolveASINNormalizedSuppressesOnlyExplainedMismatch(t *testing.T) {
+	// Source ASIN B0JP000001; its stored US counterpart is B0USCOUNTER.
+	// The selected release's Audible link is B0USCOUNTER (the US variant).
+	snap := completeSourceSnap(map[string]audio.SourceField{
+		audio.FieldASIN: {Values: []string{"B0JP000001"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
+	})
+	catalog := &matchCatalog{
+		Book: &audiobookdb.Book{ID: "book-a", Title: "The Book"},
+		Release: &audiobookdb.Release{
+			ID:       "release-a",
+			External: []audiobookdb.ExternalRelation{{ItemID: "B0USCOUNTER", Category: audiobookdb.ExternalCategory{Title: "Audible"}}},
+		},
+	}
+	ids := buildIdentifiers(snap, catalog, evidenceSelection("book-a", "release-a"), true, "B0USCOUNTER")
+	if len(ids) != 1 {
+		t.Fatalf("identifiers = %+v; want one", ids)
+	}
+	if ids[0].State != models.IdentifierVerified {
+		t.Errorf("state = %q; want verified (explained by the stored mapping)", ids[0].State)
+	}
+	if !ids[0].Normalized {
+		t.Errorf("normalized = %v; want true (the mismatch is explained by the mapping)", ids[0].Normalized)
+	}
+	if ids[0].State == models.IdentifierConflict {
+		t.Errorf("state = conflict; want the mismatch suppressed")
+	}
+}
+
+// TestResolveASINIndependentConflictRemainsVisible verifies an independent
+// conflict (the catalog ASIN differs from BOTH the source ASIN and the stored
+// US variant) stays visible.
+func TestResolveASINIndependentConflictRemainsVisible(t *testing.T) {
+	snap := completeSourceSnap(map[string]audio.SourceField{
+		audio.FieldASIN: {Values: []string{"B0JP000001"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
+	})
+	catalog := &matchCatalog{
+		Book: &audiobookdb.Book{ID: "book-a", Title: "The Book"},
+		Release: &audiobookdb.Release{
+			ID:       "release-a",
+			External: []audiobookdb.ExternalRelation{{ItemID: "B0OTHER0001", Category: audiobookdb.ExternalCategory{Title: "Audible"}}},
+		},
+	}
+	ids := buildIdentifiers(snap, catalog, evidenceSelection("book-a", "release-a"), true, "B0USCOUNTER")
+	if len(ids) != 1 {
+		t.Fatalf("identifiers = %+v; want one", ids)
+	}
+	if ids[0].State != models.IdentifierConflict {
+		t.Errorf("state = %q; want conflict (independent conflict remains visible)", ids[0].State)
+	}
+	if ids[0].Normalized {
+		t.Errorf("normalized = %v; want false (not explained by the mapping)", ids[0].Normalized)
+	}
+}
+
+// TestResolveASINProductionAudibleCategory verifies the production release-
+// scoped Audible relation shape is recognized: an itemId under a category
+// titled "Audible" with NO flat type (Finding 10).
+func TestResolveASINProductionAudibleCategory(t *testing.T) {
+	snap := completeSourceSnap(map[string]audio.SourceField{
+		audio.FieldASIN: {Values: []string{"B0ABCDEF01"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
+	})
+	// The production shape: no `type`, itemId under category.title "Audible".
+	catalog := &matchCatalog{
+		Book: &audiobookdb.Book{ID: "book-a", Title: "The Book"},
+		Release: &audiobookdb.Release{
+			ID: "release-a",
+			External: []audiobookdb.ExternalRelation{{
+				ItemID:   "B0ABCDEF01",
+				Category: audiobookdb.ExternalCategory{Title: "Audible"},
+			}},
+		},
+	}
+	ids := buildIdentifiers(snap, catalog, evidenceSelection("book-a", "release-a"), true, "")
+	if len(ids) != 1 {
+		t.Fatalf("identifiers = %+v; want one", ids)
+	}
+	if ids[0].State != models.IdentifierVerified {
+		t.Errorf("state = %q; want verified (production Audible category recognized)", ids[0].State)
+	}
 }

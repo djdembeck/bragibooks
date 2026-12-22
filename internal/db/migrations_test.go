@@ -37,7 +37,7 @@ var testMigrations = []migration{
 // them.
 func TestRunMigrationsRealShape(t *testing.T) {
 	if len(migrations) < 11 {
-		t.Fatalf("migrations = %d entries, want the 11 production migrations (run before the test var mutations)", len(migrations))
+		t.Fatalf("migrations = %d entries, want the production migrations (run before the test var mutations)", len(migrations))
 	}
 	db := openTestDB(t)
 	if err := RunMigrations(db); err != nil {
@@ -95,12 +95,139 @@ func TestRunMigrationsRealShape(t *testing.T) {
 	if !hasColumn(t, db, "book_snapshots", "asin") {
 		t.Error("book_snapshots.asin missing (v22)")
 	}
+	if !hasColumn(t, db, "asin_region_state", "applied_registry_url") {
+		t.Error("asin_region_state.applied_registry_url missing after v34")
+	}
 	// Re-applying is a no-op (columns are idempotently skipped).
 	if err := RunMigrations(db); err != nil {
 		t.Fatalf("RunMigrations re-apply: %v", err)
 	}
 	if n := appliedCount(t, db); n != len(migrations) {
 		t.Errorf("applied after re-apply = %d, want no new rows (%d)", n, len(migrations))
+	}
+}
+
+// TestRunMigrationsReplayRecreatesAsinRegionStateWithAppliedURL verifies
+// recovery when v34 is already logged but a partial schema is missing the
+// state table. Replaying v32 must recreate the table in its current shape so
+// the service's startup query can read applied_registry_url.
+func TestRunMigrationsReplayRecreatesAsinRegionStateWithAppliedURL(t *testing.T) {
+	original := migrations
+	migrations = append([]migration(nil), original...)
+	t.Cleanup(func() { migrations = original })
+
+	db := openTestDB(t)
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations: %v", err)
+	}
+	var v34Logged int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM migration_log WHERE name = 'v34'`).Scan(&v34Logged); err != nil {
+		t.Fatalf("check v34 migration log: %v", err)
+	}
+	if v34Logged != 1 {
+		t.Fatalf("v34 migration rows = %d, want 1", v34Logged)
+	}
+	if _, err := db.Exec(`DROP TABLE asin_region_state`); err != nil {
+		t.Fatalf("drop partial state table: %v", err)
+	}
+
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations after state-table loss: %v", err)
+	}
+	if !hasColumn(t, db, "asin_region_state", "applied_registry_url") {
+		t.Fatal("replayed asin_region_state is missing applied_registry_url")
+	}
+	if _, err := db.Exec(`
+		INSERT INTO asin_region_state (id, status, detail, generation, total, normalized, failed, last_run_at, applied_registry_url)
+		VALUES (1, 'never', '', 0, 0, 0, 0, '', '')
+	`); err != nil {
+		t.Fatalf("write recovered state: %v", err)
+	}
+	var status, detail, lastRun, appliedURL string
+	var generation, total, normalized, failed int
+	if err := db.QueryRow(`
+		SELECT status, detail, generation, total, normalized, failed, last_run_at,
+		       COALESCE(applied_registry_url, '')
+		FROM asin_region_state WHERE id = 1
+	`).Scan(&status, &detail, &generation, &total, &normalized, &failed, &lastRun, &appliedURL); err != nil {
+		t.Fatalf("read recovered service state: %v", err)
+	}
+	if status != "never" || appliedURL != "" {
+		t.Errorf("recovered state = (%q, %q), want ('never', empty applied URL)", status, appliedURL)
+	}
+}
+
+// TestRunMigrationsV33ToV34PreservesSettledMappings verifies the upgrade from
+// the shipped v33 ASIN-region schema: persisted mappings and settings survive,
+// while the new applied-registry identity starts empty so existing mappings
+// are revalidated against the configured URL.
+func TestRunMigrationsV33ToV34PreservesSettledMappings(t *testing.T) {
+	old := migrations
+	v34Index := -1
+	for i, m := range old {
+		if m.version == 34 {
+			v34Index = i
+			break
+		}
+	}
+	if v34Index < 0 {
+		t.Fatal("v34 migration not found")
+	}
+	migrations = append([]migration(nil), old[:v34Index]...)
+	defer func() { migrations = old }()
+
+	db := openTestDB(t)
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations to v33: %v", err)
+	}
+	if hasColumn(t, db, "asin_region_state", "applied_registry_url") {
+		t.Fatal("v33 fixture already has applied_registry_url")
+	}
+	const registryURL = "http://registry-b.example"
+	if _, err := db.Exec(`INSERT INTO settings (id, region_normalization_enabled, audnexus_base_url) VALUES (1, 0, ?)`, registryURL); err != nil {
+		t.Fatalf("seed disabled v33 settings: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO asin_region (asin, region, us_asin) VALUES ('B0JP000001', 'jp', 'B0USKNOWN')`); err != nil {
+		t.Fatalf("seed settled v33 mapping: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO asin_region_state (id, status, detail, generation, total, normalized, failed, last_run_at) VALUES (1, 'done', '', 7, 1, 1, 0, '2026-12-19T00:00:00Z')`); err != nil {
+		t.Fatalf("seed v33 scan state: %v", err)
+	}
+
+	migrations = old
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations v33->v34: %v", err)
+	}
+	if !hasColumn(t, db, "asin_region_state", "applied_registry_url") {
+		t.Fatal("asin_region_state.applied_registry_url missing after v34")
+	}
+	var gotRegion, gotUSAsin, appliedURL, gotRegistryURL string
+	var enabled int
+	if err := db.QueryRow(`SELECT region, us_asin FROM asin_region WHERE asin = 'B0JP000001'`).Scan(&gotRegion, &gotUSAsin); err != nil {
+		t.Fatalf("read upgraded mapping: %v", err)
+	}
+	if err := db.QueryRow(`SELECT applied_registry_url FROM asin_region_state WHERE id = 1`).Scan(&appliedURL); err != nil {
+		t.Fatalf("read applied registry: %v", err)
+	}
+	if err := db.QueryRow(`SELECT region_normalization_enabled, audnexus_base_url FROM settings WHERE id = 1`).Scan(&enabled, &gotRegistryURL); err != nil {
+		t.Fatalf("read upgraded settings: %v", err)
+	}
+	if gotRegion != "jp" || gotUSAsin != "B0USKNOWN" {
+		t.Errorf("settled mapping after v34 = (%q, %q), want preserved ('jp', 'B0USKNOWN')", gotRegion, gotUSAsin)
+	}
+	if appliedURL != "" {
+		t.Errorf("v34 applied_registry_url = %q, want empty to force revalidation", appliedURL)
+	}
+	if enabled != 0 || gotRegistryURL != registryURL {
+		t.Errorf("disabled v33 settings after upgrade = (%d, %q), want (0, %q)", enabled, gotRegistryURL, registryURL)
+	}
+	var status string
+	var generation, total, normalized, failed int
+	if err := db.QueryRow(`SELECT status, generation, total, normalized, failed FROM asin_region_state WHERE id = 1`).Scan(&status, &generation, &total, &normalized, &failed); err != nil {
+		t.Fatalf("read upgraded scan state: %v", err)
+	}
+	if status != "done" || generation != 7 || total != 1 || normalized != 1 || failed != 0 {
+		t.Errorf("v33 scan state after upgrade = (%q, %d, %d, %d, %d), want unchanged prior state", status, generation, total, normalized, failed)
 	}
 }
 
@@ -1163,5 +1290,159 @@ func TestRunMigrationsV31ReapplyAfterDropsIsSafe(t *testing.T) {
 	}
 	if series != `[{"name":"The Series","position":"2"}]` {
 		t.Errorf("series after re-apply = %q, want the intact backfilled list", series)
+	}
+}
+
+// TestRunMigrationsRepairsPreMergeVersionLogs verifies both historical v31/v32
+// migration histories converge to the current production schema.
+func TestRunMigrationsRepairsPreMergeVersionLogs(t *testing.T) {
+	productionMigrations := append([]migration(nil), migrations...)
+	for _, tc := range []struct {
+		name  string
+		setup func(*testing.T, *sql.DB)
+	}{
+		{
+			name: "develop portable metadata",
+			setup: func(t *testing.T, db *sql.DB) {
+				old := migrations
+				migrations = append([]migration(nil), old[:31]...)
+				migrations[30].version = 31
+				migrations[30].sql = `ALTER TABLE book_snapshots ADD COLUMN language TEXT NOT NULL DEFAULT '';
+ALTER TABLE book_snapshots ADD COLUMN isbn TEXT NOT NULL DEFAULT '';
+ALTER TABLE book_snapshots ADD COLUMN release_date TEXT NOT NULL DEFAULT '';
+ALTER TABLE book_snapshots ADD COLUMN series TEXT NOT NULL DEFAULT '[]';
+-- MIGRATION-SKIP-UNLESS book_snapshots(series_name, series_position)
+UPDATE book_snapshots SET series = json_array(json_object('name', series_name, 'position', series_position)) WHERE series = '[]' AND series_name != '';
+ALTER TABLE book_snapshots DROP COLUMN series_name;
+ALTER TABLE book_snapshots DROP COLUMN series_position;`
+				defer func() { migrations = old }()
+				if err := RunMigrations(db); err != nil {
+					t.Fatalf("apply develop migrations: %v", err)
+				}
+				migrations = old
+			},
+		},
+		{
+			name: "feature ASIN region",
+			setup: func(t *testing.T, db *sql.DB) {
+				old := migrations
+				migrations = append([]migration(nil), old[:32]...)
+				migrations[30].version = 31
+				migrations[30].sql = `ALTER TABLE settings ADD COLUMN region_normalization_enabled BOOLEAN NOT NULL DEFAULT 0;
+ALTER TABLE settings ADD COLUMN audnexus_base_url TEXT NOT NULL DEFAULT 'https://api.audnex.us';`
+				migrations[31].version = 32
+				migrations[31].sql = `CREATE TABLE IF NOT EXISTS asin_region (
+    asin TEXT PRIMARY KEY,
+    region TEXT NOT NULL DEFAULT '',
+    us_asin TEXT NOT NULL DEFAULT '',
+    normalized_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS asin_region_state (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    status TEXT NOT NULL DEFAULT 'never',
+    detail TEXT NOT NULL DEFAULT '',
+    generation INTEGER NOT NULL DEFAULT 0,
+    total INTEGER NOT NULL DEFAULT 0,
+    normalized INTEGER NOT NULL DEFAULT 0,
+    failed INTEGER NOT NULL DEFAULT 0,
+    last_run_at TEXT NOT NULL DEFAULT ''
+);`
+				defer func() { migrations = old }()
+				if err := RunMigrations(db); err != nil {
+					t.Fatalf("apply feature migrations: %v", err)
+				}
+				migrations = old
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openTestDB(t)
+			tc.setup(t, db)
+			if err := RunMigrations(db); err != nil {
+				t.Fatalf("upgrade pre-merge database: %v", err)
+			}
+			for _, col := range []string{"language", "isbn", "release_date", "series"} {
+				if !hasColumn(t, db, "book_snapshots", col) {
+					t.Errorf("book_snapshots.%s missing after upgrade", col)
+				}
+			}
+			for _, col := range []string{"region_normalization_enabled", "audnexus_base_url"} {
+				if !hasColumn(t, db, "settings", col) {
+					t.Errorf("settings.%s missing after upgrade", col)
+				}
+			}
+			for _, table := range []string{"asin_region", "asin_region_state"} {
+				var count int
+				if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&count); err != nil {
+					t.Fatal(err)
+				}
+				if count != 1 {
+					t.Errorf("table %s count = %d, want 1", table, count)
+				}
+			}
+		})
+	}
+	if len(migrations) != len(productionMigrations) {
+		t.Fatalf("production migration count after repair fixtures = %d, want %d", len(migrations), len(productionMigrations))
+	}
+	for i, want := range productionMigrations {
+		if got := migrations[i]; got != want {
+			t.Errorf("production migration %d changed after repair fixtures: got v%d, want v%d", i, got.version, want.version)
+		}
+	}
+}
+
+// TestRunMigrationsRegionNormalizationIdempotent verifies v32/v33 apply
+// idempotently and repair partial replays: v31 must add only a missing
+// settings column, while v32 must recreate a missing registry table even
+// when both settings columns already exist.
+func TestRunMigrationsRegionNormalizationIdempotent(t *testing.T) {
+	db, err := sql.Open("sqlite", "file::memory:")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("first RunMigrations: %v", err)
+	}
+	// v31's settings migration must repair a missing column independently
+	// from the sibling column that remains present.
+	if _, err := db.Exec("ALTER TABLE settings DROP COLUMN audnexus_base_url"); err != nil {
+		t.Fatalf("drop settings column for partial v31 replay: %v", err)
+	}
+	if err := replayRenumberedMigration(db, 31); err != nil {
+		t.Fatalf("replay partial v31: %v", err)
+	}
+
+	// Mixed v32 state: both settings columns exist, but one registry table is
+	// missing. Replay must create the table without re-adding either column.
+	if _, err := db.Exec("DROP TABLE asin_region_state"); err != nil {
+		t.Fatalf("drop registry state table for partial v32 replay: %v", err)
+	}
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("repair mixed partial schema: %v", err)
+	}
+	// The repaired schema is then a no-op on a further startup.
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("re-apply RunMigrations: %v", err)
+	}
+
+	for _, check := range []struct {
+		query string
+		want  int
+	}{
+		{"SELECT COUNT(*) FROM pragma_table_info('settings') WHERE name='region_normalization_enabled'", 1},
+		{"SELECT COUNT(*) FROM pragma_table_info('settings') WHERE name='audnexus_base_url'", 1},
+		{"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='asin_region'", 1},
+		{"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='asin_region_state'", 1},
+	} {
+		var n int
+		if err := db.QueryRow(check.query).Scan(&n); err != nil {
+			t.Fatalf("check %q: %v", check.query, err)
+		}
+		if n != check.want {
+			t.Errorf("%s = %d; want %d", check.query, n, check.want)
+		}
 	}
 }
