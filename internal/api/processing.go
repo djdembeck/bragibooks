@@ -2271,6 +2271,20 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 	// published file aside instead of leaving it as an unverified occupant.
 	if state != nil && state.jobCtx != nil && state.jobCtx.Err() != nil && exactBackup != nil {
 		stdout := result.Stderr
+		// Persist the verified evidence BEFORE the rollback relocates
+		// anything (D18): the rollback installs the recovery link and then
+		// vacates the published path, so a stop between those steps must
+		// leave the evidence on the running row for the restart recovery to
+		// resume the relocation. The write is best-effort here — the
+		// rollback still holds the in-memory evidence, and leaving the media
+		// in place is worse than a reported persistence failure.
+		if args.Upgrade != nil && args.Upgrade.PublishedOutput != "" {
+			if argsJSON, marshalErr := json.Marshal(args); marshalErr != nil {
+				stdout = strings.TrimRight(stdout, "\n") + "\n\nMedia recovery: serialize publication evidence: " + marshalErr.Error()
+			} else if err := persistPublicationEvidence(s.db, job.ID, argsJSON); err != nil {
+				stdout = strings.TrimRight(stdout, "\n") + "\n\nMedia recovery: " + err.Error()
+			}
+		}
 		if rollbackErr := rollbackUpgradeLifecycleWithEvidence(exactBackup, nil, upgradeDestination(args.Upgrade), publishedEvidence(args.Upgrade), jobSourceRoots(args), publishedIdentity(args.Upgrade)); rollbackErr != nil {
 			stdout = strings.TrimRight(stdout, "\n") + "\n\nMedia recovery: " + rollbackErr.Error()
 		}
