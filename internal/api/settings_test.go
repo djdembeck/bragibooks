@@ -1038,6 +1038,102 @@ func TestUpdateSettingsOutputValidation(t *testing.T) {
 	}
 }
 
+func TestUpdateSettingsOutputBitrateUsesVerifiedCapabilities(t *testing.T) {
+	t.Setenv("PROCESSING_OUTPUT_CODEC", "")
+	t.Setenv("PROCESSING_OUTPUT_BITRATE_KBPS", "")
+	h := newTestSettingsHandler(t)
+	h.svc.Processor.StoreCapabilities(usacTestCapabilities())
+
+	for _, tc := range []struct {
+		name   string
+		body   string
+		status int
+	}{
+		{name: "USAC below minimum", body: `{"output_codec":"usac","output_bitrate_kbps":38}`, status: http.StatusBadRequest},
+		{name: "USAC above maximum", body: `{"output_codec":"usac","output_bitrate_kbps":162}`, status: http.StatusBadRequest},
+		{name: "USAC lower boundary", body: `{"output_codec":"usac","output_bitrate_kbps":40}`, status: http.StatusOK},
+		{name: "USAC upper boundary", body: `{"output_codec":"usac","output_bitrate_kbps":160}`, status: http.StatusOK},
+		{name: "match rejects bitrate unsupported by USAC", body: `{"output_codec":"match","output_bitrate_kbps":200}`, status: http.StatusBadRequest},
+		{name: "auto uses AAC bounds", body: `{"output_codec":"auto","output_bitrate_kbps":200}`, status: http.StatusOK},
+		{name: "blank target", body: `{"output_bitrate_kbps":null}`, status: http.StatusOK},
+		{name: "zero target", body: `{"output_bitrate_kbps":0}`, status: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doPutSettings(t, h, tc.body)
+			if rec.Code != tc.status {
+				t.Fatalf("PUT %s = %d, want %d (body %s)", tc.body, rec.Code, tc.status, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestUpdateSettingsOutputBitrateLegacyCapabilitiesRemainCompatible(t *testing.T) {
+	t.Setenv("PROCESSING_OUTPUT_CODEC", "")
+	t.Setenv("PROCESSING_OUTPUT_BITRATE_KBPS", "")
+	h := newTestSettingsHandler(t)
+	h.svc.Processor.StoreCapabilities(&audio.Capabilities{SchemaVersion: 2, ResolverVersion: "4"})
+
+	for _, body := range []string{
+		`{"output_codec":"usac","output_bitrate_kbps":20}`,
+		`{"output_bitrate_kbps":400}`,
+		`{"output_bitrate_kbps":null}`,
+	} {
+		if rec := doPutSettings(t, h, body); rec.Code != http.StatusOK {
+			t.Errorf("PUT %s with legacy capabilities = %d, want 200 (body %s)", body, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestUpdateSettingsBinarySwapValidatesAgainstCandidateCapabilities(t *testing.T) {
+	t.Setenv("PROCESSING_OUTPUT_CODEC", "")
+	t.Setenv("PROCESSING_OUTPUT_BITRATE_KBPS", "")
+	previousTokens := audio.CapturedPathFormatTokens()
+	t.Cleanup(func() { audio.SetPathFormatTokens(previousTokens) })
+	h := newTestSettingsHandler(t)
+	h.svc.Processor.StoreCapabilities(usacTestCapabilities())
+
+	candidate := filepath.Join(t.TempDir(), "candidate-engine")
+	legacyCapabilities := `{"schema_version":2,"resolver_version":"4","default_path_format":"{title}","path_tokens":[{"name":"book_id","value":"b","example":"B"},{"name":"metadata_id","value":"m","example":"M"},{"name":"authors","value":"a","example":"A"},{"name":"narrators","value":"n","example":"N"},{"name":"author","value":"a","example":"A"},{"name":"asin","value":"s","example":"B08XYZ1234"},{"name":"release_id","value":"r","example":"rel123abc456"},{"name":"title","value":"t","example":"T"}],"field_policies":{"values":["write","preserve","clear"],"scalar_fields":["title","subtitle","authors","narrators","series","description","genres","year","publisher","language","isbn"]},"cover_policies":{"constraint":"str","variants":["write_url","preserve","clear"]},"chapter_policies":{"constraint":"str","variants":["write","preserve","clear"]},"extra_atom_policies":{"constraint":"str","variants":["preserve","clear"]}}`
+	var candidateCaps audio.Capabilities
+	if err := json.Unmarshal([]byte(legacyCapabilities), &candidateCaps); err != nil {
+		t.Fatal(err)
+	}
+	candidateCaps.OutputCodecs = usacTestCapabilities().OutputCodecs
+	for i := range candidateCaps.OutputCodecs.BitrateBounds {
+		bound := &candidateCaps.OutputCodecs.BitrateBounds[i]
+		if bound.Codec == "usac" {
+			bound.MinKbps, bound.MaxKbps = 64, 64
+		}
+	}
+	candidatePayload, err := json.Marshal(candidateCaps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "m4b-merge 2.5.0"; exit 0; fi
+if [ "$1" = "--capabilities" ]; then
+  echo '` + string(candidatePayload) + `'
+  exit 0
+fi
+exit 0
+`
+	if err := os.WriteFile(candidate, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// The live engine accepts 96 kbit/s, but the candidate advertises only
+	// 64 kbit/s for USAC and must reject the save before the swap.
+	body := fmt.Sprintf(`{"m4b_merge_binary":%q,"output_codec":"usac","output_bitrate_kbps":96}`, candidate)
+	if rec := doPutSettings(t, h, body); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "64-64") {
+		t.Fatalf("PUT candidate with narrower USAC bounds = %d, want 400 naming candidate bounds (body %s)", rec.Code, rec.Body.String())
+	}
+
+	body = fmt.Sprintf(`{"m4b_merge_binary":%q,"output_codec":"usac","output_bitrate_kbps":64}`, candidate)
+	if rec := doPutSettings(t, h, body); rec.Code != http.StatusOK {
+		t.Fatalf("PUT candidate at its advertised boundary = %d, want 200 (body %s)", rec.Code, rec.Body.String())
+	}
+}
+
 func TestUpdateSettingsDoesNotPersistOutputPins(t *testing.T) {
 	t.Setenv("PROCESSING_OUTPUT_CODEC", "usac")
 	t.Setenv("PROCESSING_OUTPUT_BITRATE_KBPS", "96")

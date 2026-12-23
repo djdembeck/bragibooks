@@ -358,7 +358,7 @@ describe('import enabled-index listing', () => {
 							path: '/in/loose.m4b',
 							size: 123,
 							mod_time: '2026-01-03T03:04:05Z',
-							evidence: { title: 'Loose' }
+							evidence: { title: 'Loose', format: { codec: 'USAC', container: 'm4b' } }
 						}
 					],
 					index: {
@@ -414,6 +414,8 @@ describe('import enabled-index listing', () => {
 		// and the title.
 		expect(target.textContent).toContain('B0AAAA0001');
 		expect(target.textContent).toContain('Book A');
+		expect(target.textContent).toContain('USAC');
+		expect(target.textContent).toContain('m4b');
 
 		// The indexed state's status line renders: the done terminal with
 		// a last_run_at reads "N indexed · <date>", so "indexed" is

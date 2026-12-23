@@ -17,13 +17,14 @@ func usacTestCapabilities() *audio.Capabilities {
 	bounds := make([]audio.AudioBitrateBound, 0, 8)
 	for _, spec := range []struct {
 		codec   string
+		minKbps int
 		maxKbps int
-	}{{"aac", 320}, {"usac", 160}} {
+	}{{"aac", 8, 320}, {"usac", 40, 160}} {
 		for _, channels := range []int{1, 2} {
 			for _, rate := range []int{44100, 48000} {
 				bounds = append(bounds, audio.AudioBitrateBound{
 					Codec: spec.codec, Channels: channels, SampleRate: rate,
-					MinKbps: 8, MaxKbps: spec.maxKbps,
+					MinKbps: spec.minKbps, MaxKbps: spec.maxKbps,
 				})
 			}
 		}

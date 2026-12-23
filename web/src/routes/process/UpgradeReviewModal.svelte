@@ -3,6 +3,8 @@
 	import Modal from '#lib/components/Modal.svelte';
 	import Button from '#lib/components/Button.svelte';
 	import DirPicker from '#lib/components/DirPicker.svelte';
+	import SourceFormatLabel from '#lib/components/SourceFormatLabel.svelte';
+	import type { SourceFormat } from '#lib/types.js';
 
 	export interface UpgradeMediaDetails {
 		title?: string;
@@ -13,6 +15,7 @@
 		duration_seconds?: number | null;
 		size_bytes?: number | null;
 		quality_partial?: boolean;
+		format?: SourceFormat | null;
 		processing_evidence?: { bragibooks?: boolean; audio_action?: 'stream_copy' | 'transcode' };
 	}
 
@@ -315,8 +318,8 @@
 	}
 
 	function comparisonMetrics(source: UpgradeMediaDetails, candidate: UpgradeCandidate) {
-		const existingCodec = candidate.codec?.trim();
-		const incomingCodec = source.codec?.trim();
+		const existingCodec = candidate.format?.codec?.trim() || candidate.codec?.trim();
+		const incomingCodec = source.format?.codec?.trim() || source.codec?.trim();
 		return {
 			codec: {
 				label: 'Codec',
@@ -550,6 +553,13 @@
 				</tr>
 			</tbody>
 			<tbody class="comparison-audio">
+				{#if candidate.format || book.source.format}
+					<tr>
+						<th scope="row">Source format</th>
+						<td><SourceFormatLabel format={candidate.format} /></td>
+						<td><SourceFormatLabel format={book.source.format} /></td>
+					</tr>
+				{/if}
 				{#if candidate.processing_evidence || book.source.processing_evidence}
 					<tr>
 						<th scope="row" aria-label="Processing history">History</th>
@@ -611,6 +621,12 @@
 			<dt class="text-[var(--text-muted)]">Narrator</dt>
 			<dd class="break-words leading-5">{displayNames(media.narrators)}</dd>
 		</div>
+		{#if media.format}
+			<div class="col-span-2 min-w-0">
+				<dt class="text-[var(--text-muted)]">Source format</dt>
+				<dd><SourceFormatLabel format={media.format} /></dd>
+			</div>
+		{/if}
 		<div class="col-span-2 min-w-0">
 			<dt class="text-[var(--text-muted)]">{pathLabel}</dt>
 			<dd><code class="file-name leading-5">{path}</code></dd>

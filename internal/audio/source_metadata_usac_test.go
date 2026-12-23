@@ -115,8 +115,8 @@ func TestOutputCodecCapabilitiesDecodeValidateAndBounds(t *testing.T) {
   "bitrate_bounds": [
     {"codec": "aac", "channels": 1, "sample_rate": 44100, "min_kbps": 8, "max_kbps": 320},
     {"codec": "aac", "channels": 2, "sample_rate": 44100, "min_kbps": 8, "max_kbps": 320},
-    {"codec": "usac", "channels": 1, "sample_rate": 48000, "min_kbps": 8, "max_kbps": 160},
-    {"codec": "usac", "channels": 2, "sample_rate": 48000, "min_kbps": 8, "max_kbps": 160}
+    {"codec": "usac", "channels": 1, "sample_rate": 48000, "min_kbps": 40, "max_kbps": 160},
+    {"codec": "usac", "channels": 2, "sample_rate": 48000, "min_kbps": 40, "max_kbps": 160}
   ]
 }`
 	var oc OutputCodecCapabilities
@@ -201,7 +201,7 @@ func TestValidateJobAudioCapabilitiesLegacyAndUnavailableEncoders(t *testing.T) 
 			},
 			BitrateBounds: []AudioBitrateBound{
 				{Codec: "aac", Channels: 2, SampleRate: 44100, MinKbps: 8, MaxKbps: 320},
-				{Codec: "usac", Channels: 2, SampleRate: 44100, MinKbps: 8, MaxKbps: 160},
+				{Codec: "usac", Channels: 2, SampleRate: 44100, MinKbps: 40, MaxKbps: 160},
 			},
 		},
 	}

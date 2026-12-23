@@ -186,6 +186,9 @@ func (h *Handler) ListBooks(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("enrich books: %v", err))
 		return
 	}
+	if status != "pending" {
+		h.attachSourceFormat(booksWithPeople)
+	}
 
 	// The source-ASIN projection is a pending-queue aid only; other
 	// statuses and all_ids mode omit it entirely.
@@ -800,14 +803,14 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	bookWithPeople := models.BookWithPeople{
+	books := []models.BookWithPeople{{
 		Book:      *book,
 		Authors:   filterPeople(people, "author"),
 		Narrators: filterPeople(people, "narrator"),
-	}
-	h.attachSourceFormat([]models.BookWithPeople{bookWithPeople})
+	}}
+	h.attachSourceFormat(books)
 
-	writeJSON(w, http.StatusOK, bookWithPeople)
+	writeJSON(w, http.StatusOK, books[0])
 }
 
 // invalidateBookSnapshotLocked deletes the book's snapshot row. The

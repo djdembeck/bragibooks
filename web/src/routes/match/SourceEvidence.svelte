@@ -3,6 +3,7 @@
 		comparisonLabels, evidenceFieldLabels, identifierLabels,
 		type EvidenceField, type MatchEvidenceReport
 	} from '#lib/matchEvidence.js';
+	import SourceFormatLabel from '#lib/components/SourceFormatLabel.svelte';
 
 	let { report, current }: {
 		report: MatchEvidenceReport | undefined;
@@ -12,10 +13,14 @@
 		not_read: 'Source metadata not read', read: 'Source metadata read',
 		partial: 'Source metadata partially read', failed: 'Source metadata read failed'
 	};
+	const sourceFormat = $derived(current?.sourceFormat ?? report?.sourceFormat);
 </script>
 
 <div class="source-evidence" data-source-evidence>
 	<p><strong>{readLabels[report?.sourceRead.status ?? 'not_read']}</strong></p>
+	{#if sourceFormat}
+		<p>Source format: <SourceFormatLabel format={sourceFormat} /></p>
+	{/if}
 	{#if !report || report.sourceRead.status === 'not_read'}
 		<p>Embedded metadata has not been read. The source name is used for title suggestions, not narrator or edition verification.</p>
 	{/if}

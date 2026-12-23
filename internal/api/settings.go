@@ -920,6 +920,45 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		changed["processing"] = mergeChangedMap(changed, "processing", "output_bitrate_kbps", bitrateValue)
 	}
 
+	// A changed output policy or engine binary must be checked against the
+	// capabilities of the engine that will run it. The candidate probe above
+	// is retained for a swap; otherwise the live processor has the verified
+	// current capabilities. Legacy engines without output_codecs keep their
+	// previous settings behavior and are not given invented bitrate bounds.
+	if req.OutputCodec != nil || req.OutputBitrateKbps.Set || newBinaryCapsChecked != nil {
+		caps := h.svc.Processor.Capabilities()
+		if newBinaryCapsChecked != nil {
+			caps = newBinaryCapsChecked
+		}
+		if caps != nil && caps.OutputCodecs != nil {
+			// Validate the effective live values, including deployment pins,
+			// while leaving the durable snapshot used below unchanged.
+			effective := snap
+			config.ReassertOutputCodecPin(&effective)
+			config.ReassertOutputBitratePin(&effective)
+			policy := config.NormalizeOutputCodec(effective.Processing.OutputCodec)
+			if err := caps.SupportsNewAudioJob(policy); err != nil {
+				writeError(w, http.StatusBadRequest, "output codec: "+err.Error())
+				return
+			}
+			if target := effective.Processing.OutputBitrateKbps; target != nil {
+				codecs := []string{"aac"}
+				switch policy {
+				case config.OutputCodecUsac:
+					codecs = []string{"usac"}
+				case config.OutputCodecMatch:
+					codecs = []string{"aac", "usac"}
+				}
+				for _, codec := range codecs {
+					if err := caps.OutputCodecs.ValidateBitrateAnyLayout(codec, *target); err != nil {
+						writeError(w, http.StatusBadRequest, "output bitrate for "+codec+": "+err.Error())
+						return
+					}
+				}
+			}
+		}
+	}
+
 	// 1. DB first.
 	if err := h.saveSettingsToDB(&snap); err != nil {
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("persist settings to DB: %v", err))
