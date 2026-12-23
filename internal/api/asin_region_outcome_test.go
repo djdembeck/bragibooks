@@ -213,6 +213,77 @@ func TestAsinRegionFailedOutcomeWriteHonorsContextCancellation(t *testing.T) {
 	}
 }
 
+// TestAsinRegionMappingWriteFailureLeavesRowUnsettled pins the write-error
+// distinction: when the normalized mapping write fails, the worker must not
+// record a durable failed outcome for that ASIN. The row stays unsettled so an
+// automatic scan retries it, and revalidation withholds the registry marker.
+func TestAsinRegionMappingWriteFailureLeavesRowUnsettled(t *testing.T) {
+	const asin = "B0US000012"
+	srv := stubRegistry(t, map[string]*audnexus.Book{
+		asin + ":us": {ASIN: asin, Title: "Book", Authors: []audnexus.Author{{Name: "Author"}}, Region: "us"},
+	}, map[string][]audnexus.SearchResult{})
+	defer srv.Close()
+
+	svc, db := newAsinRegionTestService(t, srv.URL)
+	seedSourceASIN(t, db, 1, asin)
+	if _, err := db.Exec(
+		`CREATE TRIGGER abort_normalized BEFORE INSERT ON asin_region WHEN NEW.outcome = 'normalized' BEGIN SELECT RAISE(ABORT, 'injected'); END`,
+	); err != nil {
+		t.Fatalf("create abort trigger: %v", err)
+	}
+
+	runRevalidateOnce(t, svc)
+
+	st := svc.Status().State
+	if st.Status != "done" {
+		t.Errorf("terminal status = %q; want done", st.Status)
+	}
+	if st.Normalized != 0 || st.Failed != 1 {
+		t.Errorf("counts = normalized %d / failed %d; want 0 / 1", st.Normalized, st.Failed)
+	}
+	if _, _, found := readASINRegion(t, db, asin); found {
+		t.Error("mapping write failure recorded a settled row; want the row unsettled for automatic retry")
+	}
+	var appliedURL string
+	if err := db.QueryRow(`SELECT applied_registry_url FROM asin_region_state WHERE id = 1`).Scan(&appliedURL); err != nil {
+		t.Fatalf("read applied registry: %v", err)
+	}
+	if appliedURL != "" {
+		t.Errorf("applied registry = %q after failed mapping write; want empty (marker withheld)", appliedURL)
+	}
+}
+
+// TestAsinRegionCompletedScanPrunesStaleFailedOutcomes pins the actionable
+// failure count: failed outcomes whose source ASIN is no longer in the library
+// cannot be retried by revalidation, so a completed scan clears them.
+func TestAsinRegionCompletedScanPrunesStaleFailedOutcomes(t *testing.T) {
+	const asin = "B0US000013"
+	srv := stubRegistry(t, map[string]*audnexus.Book{
+		asin + ":us": {ASIN: asin, Title: "Book", Authors: []audnexus.Author{{Name: "Author"}}, Region: "us"},
+	}, map[string][]audnexus.SearchResult{})
+	defer srv.Close()
+
+	svc, db := newAsinRegionTestService(t, srv.URL)
+	seedSourceASIN(t, db, 1, asin)
+	if _, err := db.Exec(
+		`INSERT INTO asin_region (asin, region, us_asin, outcome) VALUES ('B0GONE0001', '', '', 'failed')`,
+	); err != nil {
+		t.Fatalf("seed stale failed outcome: %v", err)
+	}
+	if got := svc.Status().State.OutstandingFailed; got != 1 {
+		t.Fatalf("outstanding failed before scan = %d; want 1", got)
+	}
+
+	runScanOnce(t, svc)
+
+	if _, _, found := readASINRegion(t, db, "B0GONE0001"); found {
+		t.Error("stale failed outcome was not pruned; want removed for an absent source ASIN")
+	}
+	if got := svc.Status().State.OutstandingFailed; got != 0 {
+		t.Errorf("outstanding failed after scan = %d; want 0", got)
+	}
+}
+
 func readASINRegionOutcome(t *testing.T, db *sql.DB, asin string) string {
 	t.Helper()
 	var outcome string

@@ -185,10 +185,10 @@ func (s *AsinRegionService) loadState() {
 // pass completes.
 func (s *AsinRegionService) RequestScan() AsinRegionStatus {
 	if !s.Enabled() {
-		return s.Status()
+		return s.statusSnapshot()
 	}
 	s.queueScan(false)
-	return s.Status()
+	return s.statusSnapshot()
 }
 
 // RequestRevalidate enqueues a forced-revalidation scan: it re-probes even
@@ -196,10 +196,10 @@ func (s *AsinRegionService) RequestScan() AsinRegionStatus {
 // registry change.
 func (s *AsinRegionService) RequestRevalidate() AsinRegionStatus {
 	if !s.Enabled() {
-		return s.Status()
+		return s.statusSnapshot()
 	}
 	s.queueScan(true)
-	return s.Status()
+	return s.statusSnapshot()
 }
 
 // RequestScanForCurrentRegistry enqueues an automatic scan when the current
@@ -208,7 +208,7 @@ func (s *AsinRegionService) RequestRevalidate() AsinRegionStatus {
 // disabled URL change survives process restart.
 func (s *AsinRegionService) RequestScanForCurrentRegistry() AsinRegionStatus {
 	if !s.Enabled() {
-		return s.Status()
+		return s.statusSnapshot()
 	}
 	registryURL := s.cfg.Config().RegionNormalization.AudnexusBaseURL
 	s.mu.Lock()
@@ -248,21 +248,27 @@ func (s *AsinRegionService) queueScan(revalidate bool) {
 	s.mu.Unlock()
 }
 
+// statusSnapshot returns the in-memory scan state without querying the
+// database. Enqueue-only callers use it so producer completion does not wait
+// on the optional outstanding-failure count.
+func (s *AsinRegionService) statusSnapshot() AsinRegionStatus {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return AsinRegionStatus{Enabled: s.Enabled(), State: s.last}
+}
+
 // Status returns the in-memory mirror plus the live count of durable failed
 // outcomes, so a later automatic pass that reports no new failures cannot
 // hide earlier failures that still need a manual revalidation.
 func (s *AsinRegionService) Status() AsinRegionStatus {
-	s.mu.Lock()
-	st := s.last
-	enabled := s.Enabled()
-	s.mu.Unlock()
+	st := s.statusSnapshot()
 	var outstanding int
 	if err := s.db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM asin_region WHERE outcome = 'failed'`).Scan(&outstanding); err != nil {
 		log.Printf("asin-region: count failed outcomes: %v", err)
 	} else {
-		st.OutstandingFailed = outstanding
+		st.State.OutstandingFailed = outstanding
 	}
-	return AsinRegionStatus{Enabled: enabled, State: st}
+	return st
 }
 
 // Run is the worker loop. Started as `go asinRegionSvc.Run(ctx)` from main.
@@ -576,6 +582,8 @@ func (s *AsinRegionService) scan(ctx context.Context, gen int64, revalidate bool
 		s.mu.Unlock()
 	}
 
+	s.pruneStaleFailedOutcomes(ctx, asins)
+
 	if revalidate && persistFailures == 0 {
 		// A completed revalidation commits its registry identity even when
 		// some ASINs failed, because those failed outcomes are durable. If a
@@ -585,6 +593,42 @@ func (s *AsinRegionService) scan(ctx context.Context, gen int64, revalidate bool
 		return
 	}
 	s.setTerminal(gen, "done", "", len(pending), normalized, failed)
+}
+
+// pruneStaleFailedOutcomes removes failed outcome rows whose ASIN is no longer
+// present in the current library snapshot. Revalidation cannot reach those
+// ASINs, so keeping them would tell the operator to retry work that cannot run.
+func (s *AsinRegionService) pruneStaleFailedOutcomes(ctx context.Context, asins []string) {
+	present := make(map[string]struct{}, len(asins))
+	for _, asin := range asins {
+		present[asin] = struct{}{}
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT asin FROM asin_region WHERE outcome = 'failed'`)
+	if err != nil {
+		log.Printf("asin-region: list failed outcomes: %v", err)
+		return
+	}
+	var stale []string
+	for rows.Next() {
+		var asin string
+		if err := rows.Scan(&asin); err != nil {
+			continue
+		}
+		if _, ok := present[asin]; !ok {
+			stale = append(stale, asin)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		log.Printf("asin-region: read failed outcomes: %v", err)
+		return
+	}
+	rows.Close()
+	for _, asin := range stale {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM asin_region WHERE asin = ? AND outcome = 'failed'`, asin); err != nil {
+			log.Printf("asin-region: prune stale failed outcome %s: %v", asin, err)
+		}
+	}
 }
 
 // counterpartOutcome is the result of US-counterpart discovery. It is a
@@ -677,7 +721,7 @@ func (s *AsinRegionService) probeASIN(ctx context.Context, client *audnexus.Clie
 		// PRODUCT_DELISTED): store region='', us_asin='' (resolves nowhere).
 		if err := s.upsertASINRegion(ctx, asin, "", ""); err != nil {
 			log.Printf("asin-region: %v", err)
-			return fail()
+			return probeResult{}
 		}
 		return probeResult{normalized: true, saved: true}
 	}
@@ -685,7 +729,7 @@ func (s *AsinRegionService) probeASIN(ctx context.Context, client *audnexus.Clie
 	if winningRegion == "us" {
 		if err := s.upsertASINRegion(ctx, asin, "us", ""); err != nil {
 			log.Printf("asin-region: %v", err)
-			return fail()
+			return probeResult{}
 		}
 		return probeResult{normalized: true, saved: true}
 	}
@@ -699,7 +743,7 @@ func (s *AsinRegionService) probeASIN(ctx context.Context, client *audnexus.Clie
 	}
 	if err := s.upsertASINRegion(ctx, asin, winningRegion, res.usAsin); err != nil {
 		log.Printf("asin-region: %v", err)
-		return fail()
+		return probeResult{}
 	}
 	return probeResult{normalized: true, saved: true}
 }
@@ -861,8 +905,8 @@ func normalizeASINText(s string) string {
 
 // upsertASINRegion stores one asin_region mapping with outcome normalized
 // and returns the write error. A failed write must NOT count as a normalized
-// ASIN: the caller records a failed outcome instead and reports the ASIN
-// failed.
+// ASIN: the caller reports the ASIN failed and leaves the row unsettled so a
+// later automatic scan retries it.
 func (s *AsinRegionService) upsertASINRegion(ctx context.Context, asin, region, usAsin string) error {
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO asin_region (asin, region, us_asin, normalized_at, outcome)
