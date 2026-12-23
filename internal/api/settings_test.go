@@ -1050,11 +1050,12 @@ func TestUpdateSettingsOutputBitrateUsesVerifiedCapabilities(t *testing.T) {
 		status int
 	}{
 		{name: "USAC below minimum", body: `{"output_codec":"usac","output_bitrate_kbps":38}`, status: http.StatusBadRequest},
-		{name: "USAC below minimum rounds upward", body: `{"output_codec":"usac","output_bitrate_kbps":39}`, status: http.StatusOK},
+		{name: "USAC below minimum rejected before rounding", body: `{"output_codec":"usac","output_bitrate_kbps":39}`, status: http.StatusBadRequest},
 		{name: "USAC above maximum after rounding", body: `{"output_codec":"usac","output_bitrate_kbps":161}`, status: http.StatusBadRequest},
 		{name: "USAC above maximum", body: `{"output_codec":"usac","output_bitrate_kbps":162}`, status: http.StatusBadRequest},
 		{name: "USAC lower boundary", body: `{"output_codec":"usac","output_bitrate_kbps":40}`, status: http.StatusOK},
 		{name: "USAC off-grid target rounds upward", body: `{"output_codec":"usac","output_bitrate_kbps":63}`, status: http.StatusOK},
+		{name: "USAC high off-grid target rounds upward", body: `{"output_codec":"usac","output_bitrate_kbps":159}`, status: http.StatusOK},
 		{name: "USAC upper boundary", body: `{"output_codec":"usac","output_bitrate_kbps":160}`, status: http.StatusOK},
 		{name: "match accepts AAC-only target", body: `{"output_codec":"match","output_bitrate_kbps":200}`, status: http.StatusOK},
 		{name: "match rejects target outside both codecs", body: `{"output_codec":"match","output_bitrate_kbps":321}`, status: http.StatusBadRequest},

@@ -197,6 +197,28 @@ func TestBuildMatchEvidenceSourceReadStatuses(t *testing.T) {
 	}
 }
 
+func TestBuildMatchEvidenceKeepsSchemaTwoTagEvidence(t *testing.T) {
+	snap := completeSourceSnap(map[string]audio.SourceField{
+		audio.FieldASIN:  {Values: []string{"B0ABCDEF01"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
+		audio.FieldTitle: {Values: []string{"The Book"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},
+	})
+	snap.Schema = 2
+
+	report := buildMatchEvidence(snap, evidenceTestCatalog(), false, evidenceSelection("book-a", ""), "")
+	if report.SourceRead.Status != models.SourceReadPartial {
+		t.Fatalf("schema-2 read status = %q, want partial audio evidence", report.SourceRead.Status)
+	}
+	if len(report.Identifiers) != 1 || report.Identifiers[0].State != models.IdentifierVerified {
+		t.Fatalf("schema-2 identifiers = %+v, want the stored ASIN verified", report.Identifiers)
+	}
+	if got := report.Comparisons["title"].State; got != models.ComparisonMatch {
+		t.Fatalf("schema-2 title comparison = %q, want match", got)
+	}
+	if report.SourceFormat != nil {
+		t.Fatalf("schema-2 source format = %+v, want codec evidence to require re-probe", report.SourceFormat)
+	}
+}
+
 func TestBuildMatchEvidenceVerifiesSelectionIdentifiers(t *testing.T) {
 	snap := completeSourceSnap(map[string]audio.SourceField{
 		audio.FieldASIN:                 {Values: []string{"b0abcdef01"}, Source: audio.SourceEmbedded, Status: audio.StatusPresent},

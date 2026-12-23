@@ -579,13 +579,28 @@ func TestQueueAudioPlanUnsupportedEngineRefusals(t *testing.T) {
 		caps := usacTestCapabilities()
 		caps.OutputCodecs.Encoders["usac"] = audio.EncoderCapability{Name: "libfdk_xhe_aac", Available: false, Diagnostics: "encoder missing"}
 		svc.proc.StoreCapabilities(caps)
-		seedQueueBookWithSource(t, h, 1)
+		aac := audio.SourceAudioStream{Codec: "aac", Profile: "LC", AudioBitrateBPS: 128000, Channels: 2, ChannelLayout: "stereo", SampleRate: 44100}
+		seedQueueBookWithSource(t, h, 1, streamFile("a.m4b", 10, aac))
 		configureQueueAudio(t, svc, "usac", nil)
 		if _, err := svc.QueueJob(t.Context(), 1, []string{"/in/a.m4b"}, queueDestination{}, ""); err == nil ||
 			!strings.Contains(err.Error(), "encoder missing") {
 			t.Fatalf("usac with unavailable encoder = %v", err)
 		}
 	})
+}
+
+func TestQueueAudioPlanStreamCopyDoesNotRequireTranscodeEncoder(t *testing.T) {
+	h, svc := newTestJobsHandler(t)
+	caps := usacTestCapabilities()
+	caps.OutputCodecs.Encoders["aac"] = audio.EncoderCapability{Name: "aac", Available: false, Diagnostics: "AAC encoder missing"}
+	svc.proc.StoreCapabilities(caps)
+	usac := audio.SourceAudioStream{Codec: "aac", Profile: "xHE-AAC", AudioBitrateBPS: 64000, Channels: 2, ChannelLayout: "stereo", SampleRate: 48000}
+	seedQueueBookWithSource(t, h, 1, streamFile("a.m4b", 10, usac))
+	configureQueueAudio(t, svc, "usac", nil)
+	_, args, _ := queueAudioJob(t, h, svc, []string{"/in/a.m4b"})
+	if args.AudioPlan == nil || !args.AudioPlan.StreamCopy || args.AudioPlan.TargetCodec != "usac" {
+		t.Fatalf("stream-copy plan = %+v, want verified USAC copy", args.AudioPlan)
+	}
 }
 
 func TestRawUSACQueueInputRejection(t *testing.T) {
@@ -615,6 +630,31 @@ func TestRawUSACQueueInputRejection(t *testing.T) {
 	if _, err := svc.QueueJob(t.Context(), 0, []string{raw}, queueDestination{}, ""); err == nil ||
 		!strings.Contains(err.Error(), "raw .usac/.xhe") {
 		t.Fatalf("queue raw .usac error = %v", err)
+	}
+}
+
+func TestAttachSourceFormatProjectsDuplicateBookIDs(t *testing.T) {
+	h := newTestHandler(t)
+	if _, err := h.svc.DB.Exec(`INSERT INTO books (id, title, status) VALUES (1, 'Book', 'pending')`); err != nil {
+		t.Fatal(err)
+	}
+	snap := &audio.SourceMetadata{
+		Schema: audio.SourceMetadataSchema, FilesTotal: 1, FilesProbed: 1,
+		Files: []audio.SourceFile{{File: "book.m4b", Codec: "aac", AudioBitrateBPS: 128000}},
+	}
+	payload, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.svc.DB.Exec(`INSERT INTO book_source_metadata (book_id, payload) VALUES (1, ?)`, payload); err != nil {
+		t.Fatal(err)
+	}
+	books := []models.BookWithPeople{{Book: models.Book{ID: 1}}, {Book: models.Book{ID: 1}}}
+	h.attachSourceFormat(books)
+	for i, book := range books {
+		if book.SourceFormat == nil || book.SourceFormat.Codec != "aac" {
+			t.Fatalf("book %d source format = %+v, want the stored AAC projection", i, book.SourceFormat)
+		}
 	}
 }
 

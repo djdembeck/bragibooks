@@ -529,9 +529,9 @@ func (o *OutputCodecCapabilities) ValidateUSACBitrateGrid(kbps int) error {
 	return nil
 }
 
-// RoundUSACBitrate applies the advertised USAC grid in the same upward
-// direction as queue-time resolution. It rejects values outside the codec's
-// advertised range after rounding.
+// RoundUSACBitrate validates the requested value against the advertised
+// USAC range, then applies the upward grid used by queue-time resolution.
+// Values outside the range are rejected instead of being clamped into it.
 func (o *OutputCodecCapabilities) RoundUSACBitrate(kbps int) (int, error) {
 	if o == nil || o.USAC == nil {
 		return 0, fmt.Errorf("engine does not advertise USAC bitrate capabilities")
@@ -548,7 +548,7 @@ func (o *OutputCodecCapabilities) RoundUSACBitrate(kbps int) (int, error) {
 	if remainder := rounded % step; remainder != 0 {
 		rounded += step - remainder
 	}
-	if kbps <= 0 || rounded < minKbps || rounded > maxKbps {
+	if kbps <= 0 || kbps < minKbps || kbps > maxKbps {
 		return 0, fmt.Errorf("USAC bitrate %d kbit/s is outside the engine's supported range %d-%d kbit/s", kbps, minKbps, maxKbps)
 	}
 	return rounded, nil
@@ -625,9 +625,10 @@ func (c *Capabilities) SupportsNewAudioJob(mode string) error {
 
 // ValidateJobAudioCapabilities re-asserts the audio-output contract against
 // the exact binary about to run. A legacy job (neither new field set) passes
-// unchanged so old engines and old queued jobs remain runnable. A job with
-// new audio fields is refused when the engine does not advertise support.
-func ValidateJobAudioCapabilities(jf JobFile, caps *Capabilities) error {
+// unchanged so old engines and old queued jobs remain runnable. outputCodec
+// carries the frozen queue-time target codec when one is available; an empty
+// value retains the legacy job-only fallback.
+func ValidateJobAudioCapabilities(jf JobFile, caps *Capabilities, outputCodec ...string) error {
 	if !jf.HasAudioOutputPolicy() {
 		return nil
 	}
@@ -639,17 +640,27 @@ func ValidateJobAudioCapabilities(jf JobFile, caps *Capabilities) error {
 		return err
 	}
 	o := caps.OutputCodecs
-	switch mode {
-	case "match", "usac":
-		if err := o.EncoderUsable("usac"); err != nil {
+	codec := ""
+	if len(outputCodec) > 0 {
+		codec = strings.TrimSpace(outputCodec[0])
+	}
+	if codec == "" && jf.OutputBitrateKbps != nil {
+		switch mode {
+		case "usac":
+			codec = "usac"
+		case "auto":
+			codec = "aac"
+		}
+	}
+	if codec != "" {
+		if err := o.EncoderUsable(codec); err != nil {
 			return err
 		}
-		if err := o.EncoderUsable("aac"); err != nil {
-			return err
-		}
-	case "auto":
-		if jf.OutputBitrateKbps != nil {
-			if err := o.EncoderUsable("aac"); err != nil {
+	} else if jf.OutputBitrateKbps != nil && mode == "match" {
+		// Older Match jobs did not freeze the resolved target codec. Keep
+		// checking both possible transcode encoders for that legacy shape.
+		for _, legacyCodec := range []string{"usac", "aac"} {
+			if err := o.EncoderUsable(legacyCodec); err != nil {
 				return err
 			}
 		}
@@ -660,7 +671,9 @@ func ValidateJobAudioCapabilities(jf JobFile, caps *Capabilities) error {
 			return fmt.Errorf("output_bitrate_kbps %d is not positive", kbps)
 		}
 		codecsToCheck := []string{"usac", "aac"}
-		if mode == "usac" {
+		if codec != "" {
+			codecsToCheck = []string{codec}
+		} else if mode == "usac" {
 			codecsToCheck = []string{"usac"}
 		} else if mode == "auto" {
 			codecsToCheck = []string{"aac"}

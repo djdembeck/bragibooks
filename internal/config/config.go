@@ -325,6 +325,18 @@ func loadWith(explicitPath string) (Config, string, error) {
 	// Unmarshal so the env layer never sees them; restore after. The YAML
 	// override pass (overrideKey) carries the file values through, so a YAML
 	// key still wins over the DB row.
+	// An invalid output-bitrate environment value would fail Viper's typed
+	// decode for the WHOLE file, collapsing unrelated YAML settings to
+	// defaults. Exclude it from that decode; applyEnvPriority handles valid
+	// values after the YAML override pass and ignores invalid ones.
+	var bitrateEnvRestore []func()
+	if env, ok := os.LookupEnv("PROCESSING_OUTPUT_BITRATE_KBPS"); ok {
+		if _, valid := parseOutputBitrateEnv(env); !valid {
+			_ = os.Unsetenv("PROCESSING_OUTPUT_BITRATE_KBPS")
+			bitrateEnvRestore = append(bitrateEnvRestore, func() { _ = os.Setenv("PROCESSING_OUTPUT_BITRATE_KBPS", env) })
+		}
+	}
+
 	var regionEnvRestore []func()
 	for _, envKey := range []string{"REGION_NORMALIZATION_ENABLED", "REGION_NORMALIZATION_AUDNEXUS_BASE_URL"} {
 		if env, ok := os.LookupEnv(envKey); ok {
@@ -337,6 +349,9 @@ func loadWith(explicitPath string) (Config, string, error) {
 	var cfg Config
 	unmarshalErr := v.Unmarshal(&cfg)
 	for _, restore := range indexingEnvRestore {
+		restore()
+	}
+	for _, restore := range bitrateEnvRestore {
 		restore()
 	}
 	for _, restore := range regionEnvRestore {
@@ -388,6 +403,12 @@ func loadWith(explicitPath string) (Config, string, error) {
 	// Env vars keep priority over the YAML file for every key the env
 	// mechanism knows (row 13): re-assert them after the override pass.
 	applyEnvPriority(&cfg)
+	// Zero is the API's no-explicit-target value, not a stored target that
+	// boot validation should reject. Normalize YAML and environment values
+	// at the same boundary before they reach the processor or job planner.
+	if cfg.Processing.OutputBitrateKbps != nil && *cfg.Processing.OutputBitrateKbps == 0 {
+		cfg.Processing.OutputBitrateKbps = nil
+	}
 	expandUserPaths(&cfg)
 	return cfg, configPath, nil
 }
@@ -557,12 +578,15 @@ func (cm *ConfigManager) OutputBitrateEnvManaged() bool {
 
 // parseOutputBitrateEnv parses a PROCESSING_OUTPUT_BITRATE_KBPS value. A
 // non-integer value is ignored (leaving the previous target unchanged) so a
-// typo does not fail the whole config decode; boot validation refuses any
-// stored non-positive target.
+// typo does not fail the whole config decode. Zero is a valid environment
+// value and returns a nil target, the API's no-explicit-target meaning.
 func parseOutputBitrateEnv(v string) (*int, bool) {
 	n, err := strconv.Atoi(strings.TrimSpace(v))
 	if err != nil {
 		return nil, false
+	}
+	if n == 0 {
+		return nil, true
 	}
 	return &n, true
 }

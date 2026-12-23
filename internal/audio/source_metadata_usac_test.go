@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -99,6 +100,58 @@ esac
 	}
 }
 
+func TestDeriveAudioBitrateFromPacketsRewindsPinnedDescriptor(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("descriptor inheritance uses Unix /dev/fd")
+	}
+	bin := filepath.Join(t.TempDir(), "ffprobe")
+	script := `#!/bin/sh
+case "$*" in
+  *-show_entries*packet=size*)
+    cat /dev/fd/3
+    ;;
+esac
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	input, err := os.CreateTemp(t.TempDir(), "packets-*.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	if _, err := input.WriteString("100\n200\n300\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := input.Seek(0, 2); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := deriveAudioBitrateFromPackets(context.Background(), bin, "unused.m4b", input, 0, 4); got != 1200 {
+		t.Fatalf("bitrate from reused descriptor = %d, want 1200", got)
+	}
+}
+
+func TestDeriveAudioBitrateFromPacketsRejectsScannerErrors(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "ffprobe")
+	script := `#!/bin/sh
+case "$*" in
+  *-show_entries*packet=size*)
+    printf '100\n200\n300\n'
+    # A token larger than the scanner's 64-byte buffer makes Scan stop
+    # with ErrTooLong even though ffprobe exits successfully.
+    printf '12345678901234567890123456789012345678901234567890123456789012345\n'
+    ;;
+esac
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := deriveAudioBitrateFromPackets(context.Background(), bin, "unused.m4b", nil, 0, 4); got != 0 {
+		t.Fatalf("bitrate after scanner error = %d, want 0", got)
+	}
+}
+
 func TestOutputCodecCapabilitiesDecodeValidateAndBounds(t *testing.T) {
 	const doc = `{
   "modes": ["auto", "match", "usac"],
@@ -155,14 +208,16 @@ func TestOutputCodecCapabilitiesDecodeValidateAndBounds(t *testing.T) {
 	for _, tc := range []struct {
 		input int
 		want  int
-	}{{39, 40}, {63, 64}} {
+	}{{40, 40}, {63, 64}, {159, 160}} {
 		rounded, err := oc.RoundUSACBitrate(tc.input)
 		if err != nil || rounded != tc.want {
 			t.Errorf("USAC %d kbit/s rounding = %d, %v; want %d, nil", tc.input, rounded, err, tc.want)
 		}
 	}
-	if _, err := oc.RoundUSACBitrate(161); err == nil {
-		t.Error("USAC 161 kbit/s rounding unexpectedly accepted beyond the 160 kbit/s maximum")
+	for _, value := range []int{39, 161} {
+		if _, err := oc.RoundUSACBitrate(value); err == nil {
+			t.Errorf("USAC %d kbit/s unexpectedly accepted outside the 40-160 kbit/s range", value)
+		}
 	}
 
 	bad := oc
@@ -225,6 +280,52 @@ func TestValidateJobAudioCapabilitiesLegacyAndUnavailableEncoders(t *testing.T) 
 	}
 	if err := ValidateJobAudioCapabilities(newJob, caps); err == nil || !strings.Contains(err.Error(), "encoder missing") {
 		t.Fatalf("unavailable USAC encoder gate = %v, want named diagnostic", err)
+	}
+}
+
+func TestValidateJobAudioCapabilitiesChecksResolvedOperation(t *testing.T) {
+	base := func() *Capabilities {
+		return &Capabilities{
+			SchemaVersion: 2, ResolverVersion: "4",
+			OutputCodecs: &OutputCodecCapabilities{
+				Modes: []string{"auto", "match", "usac"},
+				Encoders: map[string]EncoderCapability{
+					"aac":  {Name: "aac", Available: false, Diagnostics: "AAC encoder missing"},
+					"usac": {Name: "libfdk_xhe_aac", Available: true},
+				},
+				USAC: &USACCodecCapabilities{
+					RateControl: "cbr", SampleRates: []int{44100, 48000},
+					ChannelLayouts: []string{"mono", "stereo"}, BitrateStepKbps: 2,
+				},
+				BitrateBounds: []AudioBitrateBound{
+					{Codec: "aac", Channels: 2, SampleRate: 44100, MinKbps: 8, MaxKbps: 320},
+					{Codec: "usac", Channels: 2, SampleRate: 44100, MinKbps: 40, MaxKbps: 160},
+				},
+			},
+		}
+	}
+
+	for _, tc := range []struct {
+		name  string
+		job   JobFile
+		codec string
+		want  string
+	}{
+		{name: "verified USAC copy needs no AAC encoder", job: JobFile{SchemaVersion: 2, Inputs: []string{"/x/a.m4b"}, OutputCodec: "usac"}, want: ""},
+		{name: "USAC transcode needs USAC encoder", job: JobFile{SchemaVersion: 2, Inputs: []string{"/x/a.mp3"}, OutputCodec: "usac", OutputBitrateKbps: new(64)}, codec: "usac", want: ""},
+		{name: "match USAC transcode needs only USAC encoder", job: JobFile{SchemaVersion: 2, Inputs: []string{"/x/a.m4b"}, OutputCodec: "match", OutputBitrateKbps: new(64)}, codec: "usac", want: ""},
+		{name: "match AAC transcode needs AAC encoder", job: JobFile{SchemaVersion: 2, Inputs: []string{"/x/a.mp3"}, OutputCodec: "match", OutputBitrateKbps: new(96)}, codec: "aac", want: "AAC encoder missing"},
+		{name: "auto transcode needs AAC encoder", job: JobFile{SchemaVersion: 2, Inputs: []string{"/x/a.mp3"}, OutputCodec: "auto", OutputBitrateKbps: new(96)}, codec: "aac", want: "AAC encoder missing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateJobAudioCapabilities(tc.job, base(), tc.codec)
+			if tc.want == "" && err != nil {
+				t.Fatalf("resolved operation rejected unrelated encoder: %v", err)
+			}
+			if tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+				t.Fatalf("resolved operation error = %v, want %q", err, tc.want)
+			}
+		})
 	}
 }
 

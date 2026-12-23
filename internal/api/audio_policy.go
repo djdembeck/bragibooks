@@ -73,12 +73,6 @@ func (s *ProcessingService) resolveAudioPlan(ctx context.Context, bookID int64, 
 	if policy == config.OutputCodecAuto {
 		return s.resolveAutoWithTarget(ctx, bookID, srcPaths, requested, oc)
 	}
-	for _, codec := range []string{"usac", "aac"} {
-		if err := oc.EncoderUsable(codec); err != nil {
-			return "", nil, nil, fmt.Errorf("audio output policy %q: %w", policy, err)
-		}
-	}
-
 	evidence, err := s.resolveQueueAudioEvidence(ctx, bookID, srcPaths)
 	if err != nil {
 		return "", nil, nil, err
@@ -141,7 +135,11 @@ func (s *ProcessingService) resolveAudioPlan(ctx context.Context, bookID int64, 
 		return policy, nil, plan, nil
 	}
 
-	// Transcode path.
+	// Transcode path: check only the encoder required by the resolved
+	// operation. A verified stream copy above needs neither encoder.
+	if err := oc.EncoderUsable(targetCodec); err != nil {
+		return "", nil, nil, fmt.Errorf("audio output policy %q: %w", policy, err)
+	}
 	channels, sampleRate := 0, 0
 	if targetCodec == "usac" {
 		var lerr error
@@ -317,6 +315,15 @@ func allLegacyCopyInputs(srcPaths []string) bool {
 		}
 	}
 	return true
+}
+
+// audioOutputCodec returns the frozen target codec used by launch-time
+// encoder validation. It does not alter the schema-2 engine job document.
+func audioOutputCodec(args jobArgs) string {
+	if args.AudioPlan != nil && !args.AudioPlan.StreamCopy {
+		return args.AudioPlan.TargetCodec
+	}
+	return ""
 }
 
 func rateControlFor(codec, mode string) string {
@@ -629,8 +636,7 @@ func (s *ProcessingService) resolveQueueAudioEvidence(ctx context.Context, bookI
 		return nil, fmt.Errorf("no audio inputs")
 	}
 	if bookID > 0 {
-		if snap, malformed := loadSourceMetadataSnapshot(s.db, bookID); !malformed && snap != nil &&
-			snap.Schema == audio.SourceMetadataSchema && snap.Complete() {
+		if snap, malformed := loadSourceMetadataSnapshot(s.db, bookID); !malformed && sourceAudioMetadataCurrent(snap) {
 			if evidence, ok := evidenceFromSnapshot(snap, srcPaths); ok {
 				// A current-schema snapshot whose bitrate evidence is missing
 				// may still be derivable from audio packet sizes and duration;

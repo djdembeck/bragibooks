@@ -849,6 +849,9 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if audio.IsRawUSACFile(entry.SrcPath) {
+			if info, err := os.Stat(entry.SrcPath); err == nil && info.IsDir() {
+				continue
+			}
 			writeError(w, http.StatusBadRequest, unsupportedMergePathError(entry.SrcPath).Error())
 			return
 		}

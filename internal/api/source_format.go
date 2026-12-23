@@ -97,11 +97,11 @@ func (h *Handler) attachSourceFormat(books []models.BookWithPeople) {
 	}
 	placeholders := make([]string, len(books))
 	args := make([]any, len(books))
-	byID := make(map[int64]*models.BookWithPeople, len(books))
+	byID := make(map[int64][]*models.BookWithPeople, len(books))
 	for i := range books {
 		placeholders[i] = "?"
 		args[i] = books[i].ID
-		byID[books[i].ID] = &books[i]
+		byID[books[i].ID] = append(byID[books[i].ID], &books[i])
 	}
 	rows, err := h.svc.DB.Query(
 		fmt.Sprintf("SELECT book_id, payload FROM book_source_metadata WHERE book_id IN (%s)", strings.Join(placeholders, ",")),
@@ -119,15 +119,17 @@ func (h *Handler) attachSourceFormat(books []models.BookWithPeople) {
 			log.Printf("attach source format: scan row: %v", err)
 			continue
 		}
-		book, ok := byID[bookID]
-		if !ok {
+		matches := byID[bookID]
+		if len(matches) == 0 {
 			continue
 		}
 		var snap audio.SourceMetadata
 		if err := json.Unmarshal(payload, &snap); err != nil {
 			continue
 		}
-		book.SourceFormat = deriveSourceFormat(&snap)
+		for _, book := range matches {
+			book.SourceFormat = deriveSourceFormat(&snap)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		log.Printf("attach source format: read rows: %v", err)

@@ -839,6 +839,14 @@ func deriveAudioBitrateFromPackets(ctx context.Context, ffprobe, probePath strin
 	if duration <= 0 {
 		return 0
 	}
+	if extra != nil {
+		// The initial metadata probe consumed this descriptor. Seek it before
+		// handing the same open file description to the packet probe so darwin/BSD
+		// /dev/fd readers start at byte zero instead of EOF.
+		if _, err := extra.Seek(0, io.SeekStart); err != nil {
+			return 0
+		}
+	}
 	cmd := exec.CommandContext(ctx, ffprobe,
 		"-protocol_whitelist", "file,pipe,data",
 		"-v", "error", "-select_streams", fmt.Sprintf("a:%d", audioOrdinal),
@@ -881,10 +889,11 @@ func deriveAudioBitrateFromPackets(ctx context.Context, ffprobe, probePath strin
 			totalBytes += size
 		}
 	}
+	scanErr := scanner.Err()
 	_ = stdout.Close()
 	waitErr := cmd.Wait()
 	tree.finish()
-	if waitErr != nil || totalBytes <= 0 {
+	if scanErr != nil || waitErr != nil || totalBytes <= 0 {
 		return 0
 	}
 	return int64(float64(totalBytes) * 8.0 / duration)

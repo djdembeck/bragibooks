@@ -2205,6 +2205,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		Identity:      args.Snapshot.Engine,
 		SourceRoots:   sourceRoots,
 		OnOutput:      appendOutputFn(state),
+		OutputCodec:   audioOutputCodec(args),
 		Upgrade:       args.Upgrade != nil,
 		InputBindings: inputBindings,
 	})

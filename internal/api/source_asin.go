@@ -25,7 +25,20 @@ var sourceASINPattern = regexp.MustCompile(`^B[A-Z0-9]{9}$`)
 // which Complete() alone would accept. Rejecting every older schema makes
 // those rows derive "unknown" until the book is reprocessed.
 func sourceMetadataComplete(snap *audio.SourceMetadata) bool {
-	return snap.Schema == audio.SourceMetadataSchema && snap.Complete()
+	return snap != nil && snap.Schema == audio.SourceMetadataSchema && snap.Complete()
+}
+
+// sourceTagMetadataComplete reports whether a snapshot supports Match's tag
+// evidence. Schema 2 already contains every tag field; schema 3 adds only
+// per-stream audio evidence. Future schemas remain unknown until re-probed.
+func sourceTagMetadataComplete(snap *audio.SourceMetadata) bool {
+	return snap != nil && snap.Schema >= 2 && snap.Schema <= audio.SourceMetadataSchema && snap.Complete()
+}
+
+// sourceAudioMetadataCurrent reports whether a stored snapshot carries the
+// per-stream evidence required for codec and bitrate decisions.
+func sourceAudioMetadataCurrent(snap *audio.SourceMetadata) bool {
+	return snap != nil && snap.Schema == audio.SourceMetadataSchema && snap.Complete()
 }
 
 // deriveSourceASIN projects one parsed source metadata snapshot onto the
@@ -69,7 +82,7 @@ func deriveSourceASIN(snap *audio.SourceMetadata) *models.SourceASIN {
 // Nil means no complete author evidence (no row, incomplete pass, missing
 // field, or a truncated credit list); it never reads the books table.
 func deriveSourceAuthors(snap *audio.SourceMetadata) []string {
-	if snap == nil || !sourceMetadataComplete(snap) {
+	if snap == nil || !sourceTagMetadataComplete(snap) {
 		return nil
 	}
 	field, ok := snap.Fields[audio.FieldAuthor]
@@ -112,7 +125,7 @@ func firstPartValue(snap *audio.SourceMetadata, key string) (string, bool) {
 func deriveCatalogSearchQuery(snap *audio.SourceMetadata, fallbackTitle string) string {
 	var title, author, narrator string
 	var hasTitle, hasAuthor, hasNarrator bool
-	if snap != nil {
+	if sourceTagMetadataComplete(snap) {
 		title, hasTitle = firstPartValue(snap, audio.FieldTitle)
 		author, hasAuthor = firstPartValue(snap, audio.FieldAuthor)
 		narrator, hasNarrator = firstPartValue(snap, audio.FieldNarrator)
@@ -430,7 +443,7 @@ func deriveSourceReleaseHints(snap *audio.SourceMetadata, fallbackTitle string) 
 		return nil
 	}
 
-	complete := sourceMetadataComplete(snap)
+	complete := sourceTagMetadataComplete(snap)
 
 	// Narrators: split credits like deriveSourceAuthors.
 	var narrators []string

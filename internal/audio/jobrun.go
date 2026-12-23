@@ -160,6 +160,10 @@ type JobRunOptions struct {
 	Identity    EngineIdentity
 	SourceRoots []string
 	OnOutput    func(line string)
+	// OutputCodec is the frozen queue-time target codec. It lets launch
+	// validation check only the encoder required by the resolved operation;
+	// it is not an additional field in the engine's schema-2 job document.
+	OutputCodec string
 	// Upgrade marks an upgrade job publishing into its FROZEN output root:
 	// the run must not recreate that root when it is absent at execution
 	// start (D30). Ordinary jobs keep the existing create-on-demand
@@ -228,7 +232,7 @@ func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts J
 	// output_bitrate_kbps must reach an engine whose --capabilities
 	// advertises that mode and the required USAC/encoder support. A legacy
 	// job (neither field set) passes unchanged.
-	if err := ValidateJobAudioCapabilities(jf, launchCaps); err != nil {
+	if err := ValidateJobAudioCapabilities(jf, launchCaps, opts.OutputCodec); err != nil {
 		return nil, fmt.Errorf("pre-launch engine gate: %w", err)
 	}
 

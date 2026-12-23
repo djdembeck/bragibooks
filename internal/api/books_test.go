@@ -731,6 +731,32 @@ func TestCreateBooksRejectsEmptySrcPath(t *testing.T) {
 
 // TestCreateBooksDedupesWithinOneRequest pins the same guard inside a
 // single batch: a request that lists the same path twice yields one row.
+func TestCreateBooksRawUSACRejectionAllowsDirectories(t *testing.T) {
+	h := newTestHandlerWithJobs(t)
+
+	for _, suffix := range []string{".usac", ".xhe"} {
+		t.Run("directory "+suffix, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "folder"+suffix)
+			if err := os.Mkdir(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			book := postBook(t, h, dir)
+			if book.ID == 0 {
+				t.Fatal("USAC-suffixed directory was not accepted")
+			}
+		})
+		t.Run("raw file "+suffix, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "book"+suffix)
+			if err := os.WriteFile(path, []byte("audio"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := postBookErr(t, h, path); err == nil || !strings.Contains(err.Error(), "raw .usac/.xhe") {
+				t.Fatalf("raw USAC error = %v, want the existing unsupported-input diagnosis", err)
+			}
+		})
+	}
+}
+
 func TestCreateBooksDedupesWithinOneRequest(t *testing.T) {
 	h := newTestHandlerWithJobs(t)
 	srcPath := "/some/path/Author_Book_Title.m4b"

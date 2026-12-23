@@ -743,10 +743,20 @@
 	const outputDirDescId = $derived(fieldErrors.output_dir ? 'output_dir_desc_err' : 'output_dir_desc');
 	const numCpusDescId = $derived(fieldErrors.num_cpus ? 'num_cpus_desc_err' : 'num_cpus_desc');
 
-	function runValidation(): boolean {
+	function runValidation(form: HTMLFormElement | null = null): boolean {
 		if (!settings) return false;
 		fieldErrors = {};
 		let valid = true;
+		const bitrateInput = form?.querySelector<HTMLInputElement>('#output_bitrate_kbps');
+		if (bitrateInput?.validity.badInput) {
+			fieldErrors.output_bitrate_kbps = 'Enter a positive whole number of kbit/s, or leave blank for no explicit target';
+			valid = false;
+		}
+		const cpuInput = form?.querySelector<HTMLInputElement>('#num_cpus');
+		if (cpuInput?.validity.badInput) {
+			fieldErrors.num_cpus = 'Enter a CPU count (0 to use all cores)';
+			valid = false;
+		}
 
 		const inputDirErr = validateRequiredPath(settings.input_dir);
 		if (inputDirErr) { fieldErrors.input_dir = inputDirErr; valid = false; }
@@ -806,7 +816,8 @@
 		saveError = null;
 		validationBlocked = false;
 
-		if (!runValidation()) {
+		const form = e.currentTarget instanceof HTMLFormElement ? e.currentTarget : null;
+		if (!runValidation(form)) {
 			validationBlocked = true;
 			return;
 		}
@@ -1793,7 +1804,7 @@
 
 				<div class="settings-field">
 					<label for="output_codec" class="settings-label">Output codec</label>
-					<select id="output_codec" bind:value={settings.output_codec} disabled={outputCodecPinned}>
+					<select id="output_codec" bind:value={settings.output_codec} disabled={outputCodecPinned || saving}>
 						<option value="auto">Auto — keep legacy codec and bitrate choices (default)</option>
 						<option value="match">Match — keep AAC or USAC when possible</option>
 						<option value="usac">USAC — convert audio to USAC</option>
@@ -1822,7 +1833,7 @@
 						min="1"
 						step="1"
 						value={settings.output_bitrate_kbps ?? ''}
-						disabled={outputBitratePinned}
+						disabled={outputBitratePinned || saving}
 						aria-invalid={!!fieldErrors.output_bitrate_kbps}
 						aria-describedby={fieldErrors.output_bitrate_kbps ? 'output_bitrate_kbps_desc_err' : 'output_bitrate_kbps_desc'}
 						oninput={(e) => {

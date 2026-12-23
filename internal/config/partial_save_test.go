@@ -129,6 +129,39 @@ func TestOutputCodecAndBitrateConfigPrecedence(t *testing.T) {
 // writes ONLY the explicitly changed keys into the existing file, so
 // external keys and unchanged values survive (a full-struct save would
 // freeze every key's in-memory value over its env/file value).
+func TestOutputBitrateConfigZeroAndInvalidEnvironment(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  string
+		seed string
+	}{
+		{name: "YAML zero", seed: "processing:\n  output_bitrate_kbps: 0\n  num_cpus: 3\n"},
+		{name: "environment zero", env: "0", seed: "processing:\n  num_cpus: 3\n"},
+		{name: "invalid environment", env: "not-a-number", seed: "processing:\n  output_codec: usac\n  num_cpus: 3\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("PROCESSING_OUTPUT_BITRATE_KBPS", tc.env)
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(tc.seed), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, _, err := loadWith(path)
+			if err != nil {
+				t.Fatalf("loadWith: %v", err)
+			}
+			if cfg.Processing.OutputBitrateKbps != nil {
+				t.Fatalf("output bitrate = %v, want no explicit target", *cfg.Processing.OutputBitrateKbps)
+			}
+			if tc.env != "" && tc.name == "invalid environment" && (cfg.Processing.OutputCodec != "usac" || cfg.Processing.NumCPUs != 3) {
+				t.Fatalf("invalid environment collapsed YAML: codec=%q CPUs=%d", cfg.Processing.OutputCodec, cfg.Processing.NumCPUs)
+			}
+			if tc.env == "" && tc.name == "YAML zero" && cfg.Processing.NumCPUs != 3 {
+				t.Fatalf("CPUs = %d, want YAML value 3", cfg.Processing.NumCPUs)
+			}
+		})
+	}
+}
+
 func TestSaveKeysPartialPreservesExternalKeys(t *testing.T) {
 	seed := "server:\n  port: 9999\ndatabase:\n  path: /data/x.db\nkeeper_key: /data/keep\n"
 	m, path := newTestManager(t, seed)
