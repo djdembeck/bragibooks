@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bragibooks/bragibooks/internal/audnexus"
 )
@@ -62,6 +63,9 @@ func TestAsinRegionPassWithFailuresPersistsOutcomesAndRegistry(t *testing.T) {
 	if st.Normalized != 1 || st.Failed != 1 {
 		t.Fatalf("counts = normalized %d / failed %d; want 1 / 1", st.Normalized, st.Failed)
 	}
+	if st.OutstandingFailed != 1 {
+		t.Fatalf("outstanding failed = %d; want 1", st.OutstandingFailed)
+	}
 
 	region, usAsin, found := readASINRegion(t, db, okASIN)
 	if !found || region != "us" || usAsin != "" {
@@ -104,6 +108,9 @@ func TestAsinRegionPassWithFailuresPersistsOutcomesAndRegistry(t *testing.T) {
 	if st.Status != "done" {
 		t.Errorf("post-restart status = %q; want done", st.Status)
 	}
+	if st.Failed != 0 || st.OutstandingFailed != 1 {
+		t.Errorf("post-restart counts = failed %d / outstanding %d; want 0 / 1", st.Failed, st.OutstandingFailed)
+	}
 	if got := totalRequests.Load() - beforeRestart; got != 0 {
 		t.Errorf("post-restart automatic scan made %d registry requests; want 0 (settled normalized and failed rows)", got)
 	}
@@ -119,11 +126,90 @@ func TestAsinRegionPassWithFailuresPersistsOutcomesAndRegistry(t *testing.T) {
 	if st.Status != "done" {
 		t.Errorf("manual revalidation status = %q; want done", st.Status)
 	}
+	if st.Failed != 1 || st.OutstandingFailed != 1 {
+		t.Errorf("manual revalidation counts = failed %d / outstanding %d; want 1 / 1", st.Failed, st.OutstandingFailed)
+	}
 	if failedRequests.Load() == beforeRevalidate {
 		t.Error("manual revalidation did not retry the failed ASIN")
 	}
 	if outcome := readASINRegionOutcome(t, db, failASIN); outcome != "failed" {
 		t.Errorf("%s outcome after retry = %q; want failed", failASIN, outcome)
+	}
+}
+
+// TestAsinRegionRevalidationWithholdsRegistryOnOutcomeWriteFailure pins the
+// checkpoint gate: when a per-ASIN outcome write fails during revalidation,
+// the applied registry marker must stay unchanged so a restart retries the
+// unsettled row instead of skipping it.
+func TestAsinRegionRevalidationWithholdsRegistryOnOutcomeWriteFailure(t *testing.T) {
+	const asin = "B0US000009"
+	srv := stubRegistry(t, map[string]*audnexus.Book{
+		asin + ":us": {ASIN: asin, Title: "Book", Authors: []audnexus.Author{{Name: "Author"}}, Region: "us"},
+	}, map[string][]audnexus.SearchResult{})
+	defer srv.Close()
+
+	svc, db := newAsinRegionTestService(t, srv.URL)
+	seedSourceASIN(t, db, 1, asin)
+	if _, err := db.Exec(
+		`CREATE TRIGGER abort_asin_region BEFORE INSERT ON asin_region BEGIN SELECT RAISE(ABORT, 'injected'); END`,
+	); err != nil {
+		t.Fatalf("create abort trigger: %v", err)
+	}
+
+	runRevalidateOnce(t, svc)
+
+	st := svc.Status().State
+	if st.Status != "done" {
+		t.Errorf("terminal status = %q; want done", st.Status)
+	}
+	if st.Failed != 1 {
+		t.Errorf("failed = %d; want 1", st.Failed)
+	}
+	var appliedURL string
+	if err := db.QueryRow(`SELECT applied_registry_url FROM asin_region_state WHERE id = 1`).Scan(&appliedURL); err != nil {
+		t.Fatalf("read applied registry: %v", err)
+	}
+	if appliedURL != "" {
+		t.Errorf("applied registry = %q after failed outcome write; want empty (marker withheld)", appliedURL)
+	}
+	if _, _, found := readASINRegion(t, db, asin); found {
+		t.Error("asin_region row was written despite the aborted trigger")
+	}
+}
+
+// TestAsinRegionFailedOutcomeWriteHonorsContextCancellation cancels a
+// failed-outcome write while SQLite holds a write lock, proving a canceled
+// scan cannot persist outcome failed and suppress automatic retry.
+func TestAsinRegionFailedOutcomeWriteHonorsContextCancellation(t *testing.T) {
+	svc, db := newAsinRegionTestService(t, "http://registry.invalid")
+	lockConn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("reserve lock connection: %v", err)
+	}
+	defer lockConn.Close()
+	if _, err := lockConn.ExecContext(context.Background(), `BEGIN IMMEDIATE`); err != nil {
+		t.Fatalf("acquire write lock: %v", err)
+	}
+	defer lockConn.ExecContext(context.Background(), `ROLLBACK`)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- svc.markASINRegionFailed(ctx, "B0CANCEL01")
+	}()
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("markASINRegionFailed returned nil for a canceled pending write")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("markASINRegionFailed did not return promptly after cancellation")
+	}
+	if _, _, found := readASINRegion(t, db, "B0CANCEL01"); found {
+		t.Error("canceled scan persisted outcome failed; want the row unsettled")
 	}
 }
 
