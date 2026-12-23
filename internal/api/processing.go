@@ -61,6 +61,23 @@ type ProcessingService struct {
 	// upsert+prune and pin the enqueue serialization). Nil = the direct
 	// mutex lock below.
 	bookCoverLockFn func(bookID int64) (unlock func())
+	// ffprobe is the binary used to re-probe older stored source snapshots
+	// before codec/bitrate decisions. Set at startup from Services.FFprobe;
+	// empty means a non-auto queue policy requiring a re-probe is refused.
+	ffprobe string
+}
+
+// setFFprobe records the ffprobe binary for queue-time source re-probes.
+func (s *ProcessingService) setFFprobe(path string) {
+	s.mu.Lock()
+	s.ffprobe = strings.TrimSpace(path)
+	s.mu.Unlock()
+}
+
+func (s *ProcessingService) ffprobePath() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.ffprobe
 }
 
 // lockBookCover returns unlock, the per-book lock that pairs a capture's
@@ -569,6 +586,13 @@ type jobArgs struct {
 	// refuses with an explicit re-preview/requeue path rather than guessing.
 	Snapshot *snapshotJSON     `json:"snapshot,omitempty"`
 	Upgrade  *upgradeJobAction `json:"upgrade,omitempty"`
+	// OutputCodec / OutputBitrateKbps freeze the audio output policy at
+	// queue time. Empty/nil is the legacy blank-target auto job (byte-shape
+	// unchanged); match/usac always freeze their policy, and a verified
+	// stream-copy job freezes the policy but omits the bitrate.
+	OutputCodec       string           `json:"output_codec,omitempty"`
+	OutputBitrateKbps *int             `json:"output_bitrate_kbps,omitempty"`
+	AudioPlan         *frozenAudioPlan `json:"audio_plan,omitempty"`
 }
 
 func (a *jobArgs) outputDestination() (dir, scheme string) {
@@ -848,13 +872,15 @@ func slicesContains(list []string, v string) bool {
 // share it and a batch freezes every job from ONE settings instant.
 // bookQue is the caller's atomic settings read (queue-time selection and
 // destination globals).
-func (s *ProcessingService) buildQueueArgs(bookID int64, srcPaths []string, opts queueDestination, bookQue audio.QueueSnapshot) (*snapshotJSON, *jobArgs, sql.NullString, error) {
+func (s *ProcessingService) buildQueueArgs(ctx context.Context, bookID int64, srcPaths []string, opts queueDestination, bookQue audio.QueueSnapshot) (*snapshotJSON, *jobArgs, sql.NullString, error) {
 	// Queue-time validation: m4b-merge only accepts .mp3/.m4a/.m4b. The
 	// broader IsAudioFile set (covers, discovery, browsing) must not feed a
 	// job the engine would reject mid-run, so unsupported containers are
-	// refused here with a clear message (finding: F22).
-	if unsupported := firstUnsupportedMergePath(srcPaths); unsupported != "" {
-		return nil, nil, sql.NullString{}, fmt.Errorf("unsupported input format %q: m4b-merge accepts .mp3, .m4a, .m4b only", unsupported)
+	// refused here with a clear message (finding: F22). Raw .usac/.xhe
+	// inputs are outside native-input scope and get a dedicated diagnosis;
+	// USAC inside an MP4/M4B container is accepted.
+	if err := validateMergeInputPaths(srcPaths); err != nil {
+		return nil, nil, sql.NullString{}, err
 	}
 
 	// The authoritative snapshot is a HARD prerequisite: a job runs on the
@@ -930,6 +956,17 @@ func (s *ProcessingService) buildQueueArgs(bookID int64, srcPaths []string, opts
 	args.OutputDir = effRoot
 	args.OutputScheme = effFormat
 	args.CompletedDir = strings.TrimSpace(bookQue.CompletedDir)
+	// Freeze the audio output policy from the SAME settings instant as the
+	// destination and write selection. Legacy blank-target auto resolves to
+	// no new fields; match/usac freeze their resolved plan and verified
+	// stream-copy decision here so the worker never reads live settings.
+	outputCodec, effectiveBitrate, audioPlan, err := s.resolveAudioPlan(ctx, bookID, srcPaths, bookQue)
+	if err != nil {
+		return nil, nil, sql.NullString{}, err
+	}
+	args.OutputCodec = outputCodec
+	args.OutputBitrateKbps = effectiveBitrate
+	args.AudioPlan = audioPlan
 	return snap, args, bookPreStatus, nil
 }
 
@@ -955,7 +992,7 @@ func (s *ProcessingService) QueueJob(ctx context.Context, bookID int64, srcPaths
 	if bookID > 0 {
 		defer s.lockBookCover(bookID)()
 	}
-	snap, args, bookPreStatus, err := s.buildQueueArgs(bookID, srcPaths, opts, queueQue)
+	snap, args, bookPreStatus, err := s.buildQueueArgs(ctx, bookID, srcPaths, opts, queueQue)
 	if err != nil {
 		return "", err
 	}
@@ -1132,7 +1169,7 @@ func (s *ProcessingService) QueueBatch(ctx context.Context, batchID string, opts
 		if item.ArchivedInputs != nil {
 			itemOpts.ArchivedInputs = item.ArchivedInputs
 		}
-		snap, args, bookPreStatus, err := s.buildQueueArgs(item.BookID, item.SrcPaths, itemOpts, queueQue)
+		snap, args, bookPreStatus, err := s.buildQueueArgs(ctx, item.BookID, item.SrcPaths, itemOpts, queueQue)
 		if err != nil {
 			return nil, err
 		}
@@ -1370,15 +1407,28 @@ var mergeSupportedExts = map[string]bool{
 	".mp3": true, ".m4a": true, ".m4b": true,
 }
 
-// firstUnsupportedMergePath returns the first source path whose extension
-// m4b-merge cannot handle, or "" when every path is queueable.
-func firstUnsupportedMergePath(srcPaths []string) string {
+// validateMergeInputPaths rejects the first source path m4b-merge cannot
+// accept. Raw .usac/.xhe files are named explicitly as unsupported raw
+// inputs; USAC inside .m4a/.m4b is accepted.
+func validateMergeInputPaths(srcPaths []string) error {
 	for _, p := range srcPaths {
-		if !mergeSupportedExts[strings.ToLower(filepath.Ext(p))] {
-			return filepath.Base(p)
+		if err := unsupportedMergePathError(p); err != nil {
+			return err
 		}
 	}
-	return ""
+	return nil
+}
+
+func unsupportedMergePathError(path string) error {
+	base := filepath.Base(path)
+	ext := strings.ToLower(filepath.Ext(path))
+	if ext == ".usac" || ext == ".xhe" {
+		return fmt.Errorf("unsupported input format %q: raw .usac/.xhe files are not supported; use USAC inside an MP4/M4B container", base)
+	}
+	if !mergeSupportedExts[ext] {
+		return fmt.Errorf("unsupported input format %q: m4b-merge accepts .mp3, .m4a, .m4b only", base)
+	}
+	return nil
 }
 
 var errJobNotFound = errors.New("job not found")
@@ -2155,6 +2205,7 @@ func (s *ProcessingService) processJob(ctx context.Context, job *models.Processi
 		Identity:      args.Snapshot.Engine,
 		SourceRoots:   sourceRoots,
 		OnOutput:      appendOutputFn(state),
+		OutputCodec:   audioOutputCodec(args),
 		Upgrade:       args.Upgrade != nil,
 		InputBindings: inputBindings,
 	})
@@ -2652,11 +2703,20 @@ func sourceAudioPaths(srcDir string) ([]string, error) {
 		}
 		paths := make([]string, 0, len(entries))
 		for _, e := range entries {
-			if e.Type == "file" && audio.IsAudioFile(e.Name) {
+			if e.Type != "file" {
+				continue
+			}
+			if audio.IsRawUSACFile(e.Name) {
+				return nil, unsupportedMergePathError(e.Path)
+			}
+			if audio.IsAudioFile(e.Name) {
 				paths = append(paths, e.Path)
 			}
 		}
 		return paths, nil
+	}
+	if audio.IsRawUSACFile(srcDir) {
+		return nil, unsupportedMergePathError(srcDir)
 	}
 	if audio.IsAudioFile(srcDir) {
 		return []string{srcDir}, nil
@@ -2668,6 +2728,7 @@ func sourceAudioPaths(srcDir string) ([]string, error) {
 // Accepts {"book_ids": [1,2], "src_dirs": ["/input/dir1", "/input/dir2"]}.
 // Each pair creates a ProcessingJob. Returns {"jobs": [{"id": "uuid", "book_id": 1}, ...]}.
 func (h *Handler) StartProcessing(w http.ResponseWriter, r *http.Request) {
+	h.syncProcessingFFprobe()
 	var req StartProcessingRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
@@ -2772,8 +2833,8 @@ func (h *Handler) StartProcessing(w http.ResponseWriter, r *http.Request) {
 		// Same checks QueueJob runs, before any insert: an unsupported
 		// container and a missing snapshot are both per-book rejections
 		// that would otherwise leave the batch half-queued.
-		if unsupported := firstUnsupportedMergePath(inputPaths); unsupported != "" {
-			writeError(w, http.StatusBadRequest, fmt.Sprintf("unsupported input format %q: m4b-merge accepts .mp3, .m4a, .m4b only", unsupported))
+		if err := validateMergeInputPaths(inputPaths); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		if bookID > 0 {
@@ -3371,6 +3432,7 @@ type StartReprocessRequest struct {
 // StartReprocess handles POST /api/process/reprocess — queues one reprocess
 // job for a single book from located original input files.
 func (h *Handler) StartReprocess(w http.ResponseWriter, r *http.Request) {
+	h.syncProcessingFFprobe()
 	var req StartReprocessRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")

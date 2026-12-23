@@ -41,9 +41,10 @@ func matchEvidenceBase(sourceRead models.SourceRead) models.MatchEvidence {
 }
 
 // sourceReadForSnapshot maps extraction completeness onto the UI's read
-// states. Only a current-schema, clean pass over every discovered file may
-// claim "read"; older schemas cannot express the degraded/truncated
-// evidence their rows currently hold.
+// states. Schema 2 already carries every tag field used by Match; schema 3's
+// additional per-stream evidence is required only for codec and bitrate
+// decisions. Older schemas remain partial because they predate the snapshot
+// completeness flags.
 func sourceReadForSnapshot(snap *audio.SourceMetadata) models.SourceRead {
 	if snap == nil {
 		return models.SourceRead{Status: models.SourceReadNotRead}
@@ -51,10 +52,25 @@ func sourceReadForSnapshot(snap *audio.SourceMetadata) models.SourceRead {
 	if snap.Degraded {
 		return models.SourceRead{Status: models.SourceReadFailed, Detail: degradedDetail(snap)}
 	}
-	if snap.Schema != audio.SourceMetadataSchema {
+	if snap.Schema < 2 {
 		return models.SourceRead{
 			Status: models.SourceReadPartial,
 			Detail: fmt.Sprintf("Source metadata was captured with schema %d; reprocess to refresh it.", snap.Schema),
+		}
+	}
+	if snap.Schema < audio.SourceMetadataSchema {
+		if !snap.Complete() {
+			return models.SourceRead{Status: models.SourceReadPartial, Detail: incompleteDetail(snap)}
+		}
+		return models.SourceRead{
+			Status: models.SourceReadPartial,
+			Detail: fmt.Sprintf("Source metadata was captured with schema %d; reprocess to refresh codec and bitrate evidence.", snap.Schema),
+		}
+	}
+	if snap.Schema > audio.SourceMetadataSchema {
+		return models.SourceRead{
+			Status: models.SourceReadPartial,
+			Detail: fmt.Sprintf("Source metadata was captured with unsupported schema %d; reprocess to refresh it.", snap.Schema),
 		}
 	}
 	if !snap.Complete() {
@@ -160,8 +176,12 @@ func buildMatchEvidence(
 	}
 
 	report := matchEvidenceBase(sourceReadForSnapshot(snap))
+	report.SourceFormat = nil
+	if sourceAudioMetadataCurrent(snap) {
+		report.SourceFormat = deriveSourceFormat(snap)
+	}
 	report.Selection = selection
-	complete := report.SourceRead.Status == models.SourceReadRead
+	complete := sourceTagMetadataComplete(snap)
 	report.Identifiers = buildIdentifiers(snap, catalog, selection, complete, usVariant)
 	report.Origin = originFor(report.Identifiers)
 	if complete {
@@ -1170,7 +1190,9 @@ func (h *Handler) attachSourceProjections(books []models.BookWithPeople) {
 		book.SourceAuthors = deriveSourceAuthors(&snap)
 		book.CatalogSearchQuery = deriveCatalogSearchQuery(&snap, book.Title)
 		book.SourceReleaseHints = deriveSourceReleaseHints(&snap, book.Title)
+		book.SourceFormat = deriveSourceFormat(&snap)
 		report := matchEvidenceBase(sourceReadForSnapshot(&snap))
+		report.SourceFormat = deriveSourceFormat(&snap)
 		book.MatchEvidence = &report
 	}
 	if err := rows.Err(); err != nil {

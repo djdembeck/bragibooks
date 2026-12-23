@@ -92,6 +92,8 @@ function settingsFixture(): Settings {
 		indexing_enabled: true,
 		output_indexing_enabled: false,
 		file_mode: 'copy',
+		output_codec: 'auto',
+		output_bitrate_kbps: null,
 		audiobookdb_api_key_set: false,
 		audiobookdb_api_key_env_managed: false,
 		audiobookdb_api_key_status: null
@@ -802,6 +804,79 @@ describe('settings save result at the save bar', () => {
 
 		await vi.advanceTimersByTimeAsync(1600); // t=5100
 		expect(status().textContent).not.toContain('Settings saved.');
+	});
+});
+
+describe('settings output audio controls', () => {
+	let target: HTMLElement;
+	let component: Record<string, any>;
+
+	beforeEach(() => {
+		vi.useFakeTimers();
+		getMock.mockReset();
+		putMock.mockReset();
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), indexing_enabled: false };
+			if (path === '/output-profiles') return { profiles: [] };
+			return {};
+		});
+		target = document.createElement('div');
+		document.body.appendChild(target);
+	});
+
+	afterEach(() => {
+		unmount(component);
+		target.remove();
+		vi.useRealTimers();
+	});
+
+	async function mountPage() {
+		component = mount(SettingsPage, { target });
+		flushSync();
+		await vi.advanceTimersByTimeAsync(250);
+	}
+
+	function saveButton(): HTMLButtonElement {
+		const button = [...target.querySelectorAll<HTMLButtonElement>('button')].find((el) =>
+			el.textContent?.includes('Save settings')
+		);
+		if (!button) throw new Error('Save settings button not rendered');
+		return button;
+	}
+
+	it('blocks an incomplete numeric bitrate instead of clearing the target', async () => {
+		await mountPage();
+		const input = target.querySelector<HTMLInputElement>('#output_bitrate_kbps');
+		if (!input) throw new Error('output bitrate input not rendered');
+		Object.defineProperty(input, 'value', { configurable: true, value: '' });
+		Object.defineProperty(input, 'validity', { configurable: true, value: { badInput: true } });
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		flushSync();
+		saveButton().click();
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(putMock).not.toHaveBeenCalled();
+		expect(target.textContent).toContain('Settings not saved. Fix the highlighted fields above.');
+		expect(input.getAttribute('aria-invalid')).toBe('true');
+	});
+
+	it('disables output controls while a save is in flight', async () => {
+		const deferred = Promise.withResolvers<Settings>();
+		putMock.mockReturnValue(deferred.promise);
+		await mountPage();
+		saveButton().click();
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		const codec = target.querySelector<HTMLSelectElement>('#output_codec');
+		const bitrate = target.querySelector<HTMLInputElement>('#output_bitrate_kbps');
+		if (!codec || !bitrate) throw new Error('output audio controls not rendered');
+		expect(codec.disabled).toBe(true);
+		expect(bitrate.disabled).toBe(true);
+		deferred.resolve(settingsFixture());
+		await vi.advanceTimersByTimeAsync(0);
+		flushSync();
+		expect(codec.disabled).toBe(false);
+		expect(bitrate.disabled).toBe(false);
 	});
 });
 

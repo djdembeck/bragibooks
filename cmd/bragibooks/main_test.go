@@ -889,6 +889,80 @@ func TestLoadSettingsFromFileModeYAMLOverride(t *testing.T) {
 	}
 }
 
+// TestLoadSettingsFromOutputCodecAndBitrate pins the startup loader for the
+// native-USAC output settings: the stored row restores when no deployment
+// source stands above it, and a non-empty env pin suppresses the row.
+func TestLoadSettingsFromOutputCodecAndBitrate(t *testing.T) {
+	t.Run("db-restore", func(t *testing.T) {
+		t.Setenv("PROCESSING_OUTPUT_CODEC", "")
+		t.Setenv("PROCESSING_OUTPUT_BITRATE_KBPS", "")
+		dbh, cm := newStartupTestEnv(t)
+		if _, err := dbh.Exec("UPDATE settings SET output_codec = 'usac', output_bitrate_kbps = 96 WHERE id = 1"); err != nil {
+			t.Fatal(err)
+		}
+		loadSettingsFromDB(dbh, cm)
+		if got := cm.Config().Processing.OutputCodec; got != "usac" {
+			t.Fatalf("OutputCodec = %q, want the DB row's 'usac'", got)
+		}
+		if got := cm.Config().Processing.OutputBitrateKbps; got == nil || *got != 96 {
+			t.Fatalf("OutputBitrateKbps = %v, want the DB row's 96", got)
+		}
+	})
+
+	t.Run("env-pins-over-row", func(t *testing.T) {
+		t.Setenv("PROCESSING_OUTPUT_CODEC", "match")
+		t.Setenv("PROCESSING_OUTPUT_BITRATE_KBPS", "128")
+		dbh, cm := newStartupTestEnv(t)
+		if _, err := dbh.Exec("UPDATE settings SET output_codec = 'usac', output_bitrate_kbps = 96 WHERE id = 1"); err != nil {
+			t.Fatal(err)
+		}
+		loadSettingsFromDB(dbh, cm)
+		if got := cm.Config().Processing.OutputCodec; got != "match" {
+			t.Fatalf("OutputCodec = %q, want the env pin's 'match'", got)
+		}
+		if got := cm.Config().Processing.OutputBitrateKbps; got == nil || *got != 128 {
+			t.Fatalf("OutputBitrateKbps = %v, want the env pin's 128", got)
+		}
+	})
+
+	t.Run("null-bitrate-stays-unset", func(t *testing.T) {
+		t.Setenv("PROCESSING_OUTPUT_CODEC", "")
+		t.Setenv("PROCESSING_OUTPUT_BITRATE_KBPS", "")
+		dbh, cm := newStartupTestEnv(t)
+		if _, err := dbh.Exec("UPDATE settings SET output_codec = 'auto', output_bitrate_kbps = NULL WHERE id = 1"); err != nil {
+			t.Fatal(err)
+		}
+		loadSettingsFromDB(dbh, cm)
+		if got := cm.Config().Processing.OutputBitrateKbps; got != nil {
+			t.Fatalf("OutputBitrateKbps = %v, want nil for a NULL row", got)
+		}
+	})
+}
+
+func TestLoadSettingsFromOutputCodecYAMLOverride(t *testing.T) {
+	t.Setenv("PROCESSING_OUTPUT_CODEC", "")
+	t.Setenv("PROCESSING_OUTPUT_BITRATE_KBPS", "")
+	yamlPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(yamlPath, []byte("processing:\n  output_codec: match\n  output_bitrate_kbps: 64\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dbh, cm := newStartupTestEnv(t)
+	cm.SetConfigPath(yamlPath)
+	if _, err := cm.LoadFrom(yamlPath); err != nil {
+		t.Fatalf("load YAML: %v", err)
+	}
+	if _, err := dbh.Exec("UPDATE settings SET output_codec = 'usac', output_bitrate_kbps = 96 WHERE id = 1"); err != nil {
+		t.Fatal(err)
+	}
+	loadSettingsFromDB(dbh, cm)
+	if got := cm.Config().Processing.OutputCodec; got != "match" {
+		t.Fatalf("OutputCodec = %q, want the YAML key's 'match'", got)
+	}
+	if got := cm.Config().Processing.OutputBitrateKbps; got == nil || *got != 64 {
+		t.Fatalf("OutputBitrateKbps = %v, want the YAML key's 64", got)
+	}
+}
+
 func TestLoadAudiobookDBKeyPrecedenceAfterPinnedWrite(t *testing.T) {
 	for _, tc := range []struct {
 		name, yamlContent, dbKey, want string

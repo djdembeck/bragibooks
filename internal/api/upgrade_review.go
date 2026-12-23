@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/bragibooks/bragibooks/internal/audio"
+	"github.com/bragibooks/bragibooks/internal/models"
 )
 
 const upgradeReviewTTL = 15 * time.Minute
@@ -62,16 +63,17 @@ type UpgradeReviewCandidate struct {
 	// replace it: the confirmation loop skips revalidation for derived
 	// candidates and the job would fail at RevalidateCandidate. The modal
 	// hides Replace for ineligible occupants.
-	Replaceable        bool                `json:"replaceable"`
-	ProcessingEvidence *processingEvidence `json:"processing_evidence,omitempty"`
-	Title              string              `json:"title,omitempty"`
-	Authors            []string            `json:"authors,omitempty"`
-	Narrators          []string            `json:"narrators,omitempty"`
-	Codec              string              `json:"codec,omitempty"`
-	AudioBitrateBPS    int64               `json:"audio_bitrate_bps,omitempty"`
-	DurationSeconds    *float64            `json:"duration_seconds,omitempty"`
-	SizeBytes          int64               `json:"size_bytes"`
-	QualityPartial     bool                `json:"quality_partial"`
+	Replaceable        bool                 `json:"replaceable"`
+	ProcessingEvidence *processingEvidence  `json:"processing_evidence,omitempty"`
+	Title              string               `json:"title,omitempty"`
+	Authors            []string             `json:"authors,omitempty"`
+	Narrators          []string             `json:"narrators,omitempty"`
+	Codec              string               `json:"codec,omitempty"`
+	AudioBitrateBPS    int64                `json:"audio_bitrate_bps,omitempty"`
+	DurationSeconds    *float64             `json:"duration_seconds,omitempty"`
+	SizeBytes          int64                `json:"size_bytes"`
+	QualityPartial     bool                 `json:"quality_partial"`
+	Format             *models.SourceFormat `json:"format,omitempty"`
 }
 
 type processingEvidence struct {
@@ -80,15 +82,16 @@ type processingEvidence struct {
 }
 
 type UpgradeReviewSource struct {
-	ProcessingEvidence *processingEvidence `json:"processing_evidence,omitempty"`
-	Title              string              `json:"title,omitempty"`
-	Authors            []string            `json:"authors,omitempty"`
-	Narrators          []string            `json:"narrators,omitempty"`
-	Codec              string              `json:"codec,omitempty"`
-	AudioBitrateBPS    int64               `json:"audio_bitrate_bps,omitempty"`
-	DurationSeconds    *float64            `json:"duration_seconds,omitempty"`
-	SizeBytes          *int64              `json:"size_bytes,omitempty"`
-	QualityPartial     bool                `json:"quality_partial"`
+	ProcessingEvidence *processingEvidence  `json:"processing_evidence,omitempty"`
+	Title              string               `json:"title,omitempty"`
+	Authors            []string             `json:"authors,omitempty"`
+	Narrators          []string             `json:"narrators,omitempty"`
+	Codec              string               `json:"codec,omitempty"`
+	AudioBitrateBPS    int64                `json:"audio_bitrate_bps,omitempty"`
+	DurationSeconds    *float64             `json:"duration_seconds,omitempty"`
+	SizeBytes          *int64               `json:"size_bytes,omitempty"`
+	QualityPartial     bool                 `json:"quality_partial"`
+	Format             *models.SourceFormat `json:"format,omitempty"`
 }
 
 type candidateIdentity struct {
@@ -314,6 +317,7 @@ func (h *Handler) prepareUpgradeReview(ctx context.Context, scope upgradeReviewS
 	if index == nil || !index.Enabled() {
 		return nil, nil, nil
 	}
+	h.syncProcessingFFprobe()
 	h.svc.ProcessingSvc.setOutputIndexService(index)
 	state := &upgradeReviewState{
 		Request:          scope.Binding,
@@ -386,7 +390,7 @@ func (h *Handler) prepareUpgradeReview(ctx context.Context, scope upgradeReviewS
 		if item.ArchivedInputs != nil {
 			itemOpts.ArchivedInputs = item.ArchivedInputs
 		}
-		snap, args, _, err := h.svc.ProcessingSvc.buildQueueArgs(item.BookID, item.SrcPaths, itemOpts, queueQue)
+		snap, args, _, err := h.svc.ProcessingSvc.buildQueueArgs(ctx, item.BookID, item.SrcPaths, itemOpts, queueQue)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -991,6 +995,7 @@ func upgradeCandidateView(candidate OutputCandidate, exact bool) UpgradeReviewCa
 		ExactDestination: exact, Replaceable: replaceable, Codec: candidate.Codec, AudioBitrateBPS: candidate.AudioBitrateBPS,
 		DurationSeconds: candidate.DurationSeconds, SizeBytes: candidate.Size,
 		ProcessingEvidence: upgradeProcessingEvidence(candidate.Metadata),
+		Format:             candidate.Format,
 	}
 	if candidate.Metadata == nil {
 		view.QualityPartial = true
@@ -1020,6 +1025,7 @@ func (h *Handler) upgradeSourceDetails(bookID int64, fallback audio.SuppliedMeta
 	view.Narrators = append([]string(nil), completeFieldValues(metadata, audio.FieldNarrator)...)
 	view.ProcessingEvidence = upgradeProcessingEvidence(metadata)
 	view.QualityPartial = !sourceMetadataComplete(metadata)
+	view.Format = deriveSourceFormat(metadata)
 
 	codecs := make([]string, 0, len(metadata.Files))
 	seenCodecs := make(map[string]bool, len(metadata.Files))
@@ -1036,7 +1042,7 @@ func (h *Handler) upgradeSourceDetails(bookID int64, fallback audio.SuppliedMeta
 			view.QualityPartial = true
 			continue
 		}
-		if codec := strings.TrimSpace(file.Codec); codec != "" {
+		if codec := file.DisplayCodec(); codec != "" {
 			if !seenCodecs[codec] {
 				seenCodecs[codec] = true
 				codecs = append(codecs, codec)
@@ -1056,8 +1062,8 @@ func (h *Handler) upgradeSourceDetails(bookID int64, fallback audio.SuppliedMeta
 		} else {
 			view.QualityPartial = true
 		}
-		if file.AudioBitrateBPS > 0 && file.DurationSeconds > 0 {
-			weightedBitrate += float64(file.AudioBitrateBPS) * file.DurationSeconds
+		if file.PrimaryAudioBitrateBPS() > 0 && file.DurationSeconds > 0 {
+			weightedBitrate += float64(file.PrimaryAudioBitrateBPS()) * file.DurationSeconds
 			bitrateDuration += file.DurationSeconds
 		} else {
 			view.QualityPartial = true
@@ -1161,8 +1167,8 @@ func (h *Handler) confirmQueueInputs(r *http.Request, req StartProcessingRequest
 			// only the remaining books (D16).
 			return nil, http.StatusBadRequest, fmt.Sprintf("no audio files found in %s: the directory contains no .mp3, .m4a, or .m4b files", srcDir)
 		}
-		if unsupported := firstUnsupportedMergePath(inputPaths); unsupported != "" {
-			return nil, http.StatusBadRequest, fmt.Sprintf("unsupported input format %q: m4b-merge accepts .mp3, .m4a, .m4b only", unsupported)
+		if err := validateMergeInputPaths(inputPaths); err != nil {
+			return nil, http.StatusBadRequest, err.Error()
 		}
 		items = append(items, queueBatchItem{BookID: bookID, SrcPaths: inputPaths, Source: srcDir, ArchivedInputs: archived})
 	}
@@ -1213,8 +1219,8 @@ func reprocessUpgradeItems(state *upgradeReviewState) ([]queueBatchItem, int, st
 	if len(resolved) == 0 {
 		return nil, http.StatusBadRequest, "No original input files were recorded for this book — reprocess is not available."
 	}
-	if unsupported := firstUnsupportedMergePath(resolved); unsupported != "" {
-		return nil, http.StatusBadRequest, fmt.Sprintf("unsupported input format %q: m4b-merge accepts .mp3, .m4a, .m4b only", unsupported)
+	if err := validateMergeInputPaths(resolved); err != nil {
+		return nil, http.StatusBadRequest, err.Error()
 	}
 	return []queueBatchItem{{
 		BookID:   reprocess.BookID,
@@ -1224,6 +1230,7 @@ func reprocessUpgradeItems(state *upgradeReviewState) ([]queueBatchItem, int, st
 }
 
 func (h *Handler) confirmUpgradeReview(w http.ResponseWriter, r *http.Request, c upgradeConfirmRequest) {
+	h.syncProcessingFFprobe()
 	h.upgradeReviewsMu.Lock()
 	state := h.upgradeReviews[c.Token]
 	// Busy is checked BEFORE expiry (C4): a second confirmation with the

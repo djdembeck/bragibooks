@@ -51,11 +51,14 @@ const (
 // may introduce verification or comparison marks (see web/src/lib/
 // matchEvidence.ts).
 type MatchEvidence struct {
-	SourceRead  SourceRead                 `json:"sourceRead"`
-	Selection   MatchEvidenceSelection     `json:"selection"`
-	Origin      string                     `json:"origin"` // title | manual | book_id | edition_id
-	Identifiers []IdentifierEvidence       `json:"identifiers"`
-	Comparisons map[string]FieldComparison `json:"comparisons"`
+	SourceRead SourceRead `json:"sourceRead"`
+	// SourceFormat is the narrow read-only codec projection the Match page
+	// shows beside source metadata (USAC for xHE-AAC, container separate).
+	SourceFormat *SourceFormat              `json:"sourceFormat,omitempty"`
+	Selection    MatchEvidenceSelection     `json:"selection"`
+	Origin       string                     `json:"origin"` // title | manual | book_id | edition_id
+	Identifiers  []IdentifierEvidence       `json:"identifiers"`
+	Comparisons  map[string]FieldComparison `json:"comparisons"`
 	// NormalizedAsin is true when the selected catalog record's ASIN equals
 	// the stored US-region variant of the source ASIN. The mismatch between
 	// the raw source ASIN and the catalog ASIN is then explained by the

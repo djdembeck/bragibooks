@@ -55,6 +55,12 @@ func TestRunMigrationsRealShape(t *testing.T) {
 	if !hasColumn(t, db, "settings", "legacy_token_migrated") {
 		t.Error("settings.legacy_token_migrated missing after v6")
 	}
+	if !hasColumn(t, db, "settings", "output_codec") {
+		t.Error("settings.output_codec missing after v35")
+	}
+	if !hasColumn(t, db, "settings", "output_bitrate_kbps") {
+		t.Error("settings.output_bitrate_kbps missing after v35")
+	}
 	if hasColumn(t, db, "books", "output_dir_override") {
 		t.Error("books.output_dir_override must be dropped after v10")
 	}
@@ -1250,6 +1256,58 @@ func TestRunMigrationsV30ToV31PinsThePortableSnapshotColumns(t *testing.T) {
 	}
 	if series != "[]" {
 		t.Errorf("no-scalar-series snapshot series = %q, want '[]' (the backfill guard skips a blank series_name)", series)
+	}
+}
+
+// TestMigrationV35OutputDefaults checks the native-USAC settings columns:
+// existing rows gain the legacy "auto" policy and no explicit bitrate target,
+// existing values survive, and fresh rows carry the same defaults.
+func TestMigrationV35OutputDefaults(t *testing.T) {
+	// v34 shape: apply the production migrations up to (excluding) v35.
+	old := migrations
+	migrations = migrations[:34]
+	defer func() { migrations = old }()
+
+	db := openTestDB(t)
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations to v34: %v", err)
+	}
+	if hasColumn(t, db, "settings", "output_codec") || hasColumn(t, db, "settings", "output_bitrate_kbps") {
+		t.Fatal("v34 fixture already has the output settings columns")
+	}
+	if _, err := db.Exec(`INSERT INTO settings (id, region) VALUES (1, 'uk')`); err != nil {
+		t.Fatalf("seed settings row: %v", err)
+	}
+
+	migrations = old
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations v34->v35: %v", err)
+	}
+	var codec, region string
+	var bitrate sql.NullInt64
+	if err := db.QueryRow(`SELECT output_codec, output_bitrate_kbps, region FROM settings WHERE id = 1`).
+		Scan(&codec, &bitrate, &region); err != nil {
+		t.Fatalf("read settings output fields: %v", err)
+	}
+	if codec != "auto" || bitrate.Valid {
+		t.Errorf("upgraded output settings = (%q, %+v), want (auto, NULL)", codec, bitrate)
+	}
+	if region != "uk" {
+		t.Errorf("existing region = %q after upgrade, want uk preserved", region)
+	}
+
+	fresh := openTestDB(t)
+	if err := RunMigrations(fresh); err != nil {
+		t.Fatalf("RunMigrations fresh: %v", err)
+	}
+	if _, err := fresh.Exec(`INSERT INTO settings (id) VALUES (1)`); err != nil {
+		t.Fatalf("seed fresh settings row: %v", err)
+	}
+	if err := fresh.QueryRow(`SELECT output_codec, output_bitrate_kbps FROM settings WHERE id = 1`).Scan(&codec, &bitrate); err != nil {
+		t.Fatalf("read fresh output fields: %v", err)
+	}
+	if codec != "auto" || bitrate.Valid {
+		t.Errorf("fresh output settings = (%q, %+v), want (auto, NULL)", codec, bitrate)
 	}
 }
 

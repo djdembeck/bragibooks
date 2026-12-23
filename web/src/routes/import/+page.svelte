@@ -13,6 +13,7 @@
 	} from '#lib/types.js';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { PageHeader, Alert, ErrorDetail, Button, Skeleton, EmptyState } from '#lib/components/index.js';
+	import SourceFormatLabel from '#lib/components/SourceFormatLabel.svelte';
 	import { delayedLoad, type DelayedLoadState } from '#lib/delayedLoad.svelte.js';
 	import { toCleanedError, type CleanedAdbError } from '#lib/adbError.js';
 	import { isInQueue, IN_QUEUE_LABEL } from '#lib/importQueue.js';
@@ -1007,6 +1008,7 @@
 				<div class="flex-1">Source</div>
 				<div class="import-evidence-cell w-28">ASIN</div>
 				<div class="import-evidence-cell w-40">Title</div>
+				<div class="import-evidence-cell w-32">Format</div>
 				<div class="w-24 text-right">Date</div>
 				<div class="w-20 text-right">Size</div>
 			</div>
@@ -1050,6 +1052,7 @@
 							{/if}
 						</div>
 						<div class="import-evidence-cell w-40 truncate text-xs text-[var(--text-muted)]" title={titleCell(entry.evidence) !== '—' ? titleCell(entry.evidence) : undefined}>{titleCell(entry.evidence)}</div>
+						<div class="import-evidence-cell w-32 text-xs"><SourceFormatLabel format={entry.evidence?.format} /></div>
 						<div class="import-entry__date w-24 text-right text-xs text-[var(--text-muted)]" aria-hidden="true">{formatDate(entry.mod_time)}</div>
 						<div class="import-entry__size w-20 text-right text-xs text-[var(--text-muted)]">—</div>
 					</div>
@@ -1093,6 +1096,7 @@
 							{/if}
 						</div>
 						<div class="import-evidence-cell w-40 truncate text-xs text-[var(--text-muted)]" title={titleCell(entry.evidence) !== '—' ? titleCell(entry.evidence) : undefined}>{titleCell(entry.evidence)}</div>
+						<div class="import-evidence-cell w-32 text-xs"><SourceFormatLabel format={entry.evidence?.format} /></div>
 						<div class="import-entry__date w-24 text-right text-xs text-[var(--text-muted)]" aria-hidden="true">{formatDate(entry.mod_time)}</div>
 						<div class="import-entry__size w-20 text-right text-xs text-[var(--text-muted)]" aria-hidden="true">{formatSize(entry.size)}</div>
 					</div>

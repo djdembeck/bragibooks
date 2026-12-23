@@ -1,6 +1,7 @@
 package audio
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -18,11 +19,13 @@ import (
 
 // SourceMetadataSchema is the payload schema version carried in every
 // SourceMetadata document. Version 2 adds the per-field Truncated flag;
-// schema 1 cannot express it (and its older rows predate the snapshot
-// Degraded flag), so a reader must treat a version 1 payload as incomplete
-// evidence (see api.sourceMetadataComplete) rather than trusting its
-// derived defaults.
-const SourceMetadataSchema = 2
+// version 3 adds per-audio-stream evidence (codec, profile, bitrate, channel
+// layout, sample rate, and audio configuration) for every audio stream so
+// codec and bitrate decisions never infer USAC from an AAC codec_name or a
+// file suffix alone. Older payloads cannot express that evidence: a reader
+// must treat them as incomplete evidence for codec/bitrate decisions (see
+// api.sourceMetadataComplete) and re-probe the source first.
+const SourceMetadataSchema = 3
 
 // Field keys used in SourceMetadata.Fields.
 const (
@@ -68,6 +71,24 @@ type SourceField struct {
 	Truncated bool `json:"truncated,omitempty"`
 }
 
+// SourceAudioStream is one probed audio stream's measured configuration.
+// FFprobe reports USAC as codec_name "aac" with the "xHE-AAC" profile, so the
+// profile and normalized audio configuration are retained alongside the
+// codec name; no consumer may infer USAC from Codec alone.
+type SourceAudioStream struct {
+	Index              int    `json:"index,omitempty"`
+	Codec              string `json:"codec,omitempty"`
+	Profile            string `json:"profile,omitempty"`
+	AudioBitrateBPS    int64  `json:"audio_bitrate_bps,omitempty"`
+	Channels           int    `json:"channels,omitempty"`
+	ChannelLayout      string `json:"channel_layout,omitempty"`
+	SampleRate         int    `json:"sample_rate,omitempty"`
+	SampleFormat       string `json:"sample_format,omitempty"`
+	BitsPerSample      int    `json:"bits_per_sample,omitempty"`
+	CodecTag           string `json:"codec_tag,omitempty"`
+	AudioConfiguration string `json:"audio_configuration,omitempty"`
+}
+
 // SourceFile is one probed file's measured outcome.
 type SourceFile struct {
 	File            string  `json:"file"` // basename
@@ -76,8 +97,16 @@ type SourceFile struct {
 	Error           string  `json:"error,omitempty"`
 	// Optional measurements are additive: older snapshots without them
 	// remain valid and consumers can render the values as unavailable.
-	Codec           string `json:"codec,omitempty"`
-	AudioBitrateBPS int64  `json:"audio_bitrate_bps,omitempty"`
+	// The top-level summary mirrors the first audio stream; AudioStreams
+	// carries every audio stream in probe order.
+	Codec              string              `json:"codec,omitempty"`
+	Profile            string              `json:"profile,omitempty"`
+	AudioBitrateBPS    int64               `json:"audio_bitrate_bps,omitempty"`
+	Channels           int                 `json:"channels,omitempty"`
+	ChannelLayout      string              `json:"channel_layout,omitempty"`
+	SampleRate         int                 `json:"sample_rate,omitempty"`
+	AudioConfiguration string              `json:"audio_configuration,omitempty"`
+	AudioStreams       []SourceAudioStream `json:"audio_streams,omitempty"`
 }
 
 // SourceFileTags is one probed file's scope-aware normalized tag map
@@ -499,8 +528,7 @@ func probeFiles(ctx context.Context, ffprobe string, paths, probePaths []string,
 			continue
 		}
 		snap.Files[len(snap.Files)-1].DurationSeconds = duration
-		snap.Files[len(snap.Files)-1].Codec = quality.Codec
-		snap.Files[len(snap.Files)-1].AudioBitrateBPS = quality.AudioBitrateBPS
+		applyProbeQuality(&snap.Files[len(snap.Files)-1], quality)
 		snap.DurationSeconds += duration
 
 		// Retention cap: stop adding raw entries, keep merged values.
@@ -568,19 +596,27 @@ func addValue(merged map[string][]string, seen map[string]map[string]bool, trunc
 	merged[field] = append(merged[field], value)
 }
 
-// probeQuality contains optional measurements from the first audio stream.
-// A missing or invalid ffprobe field stays at its zero value and is not an
+// probeQuality contains optional measurements from every audio stream. A
+// missing or invalid ffprobe field stays at its zero value and is not an
 // extraction failure.
 type probeQuality struct {
-	Codec           string
-	AudioBitrateBPS int64
+	Streams []SourceAudioStream
 }
 
 type probeStream struct {
-	CodecType string            `json:"codec_type"`
-	CodecName string            `json:"codec_name"`
-	BitRate   string            `json:"bit_rate"`
-	Tags      map[string]string `json:"tags"`
+	Index          int               `json:"index"`
+	CodecType      string            `json:"codec_type"`
+	CodecName      string            `json:"codec_name"`
+	Profile        string            `json:"profile"`
+	BitRate        string            `json:"bit_rate"`
+	Channels       int               `json:"channels"`
+	ChannelLayout  string            `json:"channel_layout"`
+	SampleRate     string            `json:"sample_rate"`
+	SampleFormat   string            `json:"sample_fmt"`
+	BitsPerSample  int               `json:"bits_per_sample"`
+	CodecTagString string            `json:"codec_tag_string"`
+	Duration       string            `json:"duration"`
+	Tags           map[string]string `json:"tags"`
 }
 
 // probeOne runs a single bounded ffprobe and returns the scope-aware
@@ -684,9 +720,37 @@ func probeOne(ctx context.Context, ffprobe, path string, f *os.File) (map[string
 	}
 
 	tags := foldProbeTags(doc.Format.Tags, firstAudioStreamTags(doc.Streams))
-	quality := firstAudioStreamQuality(doc.Streams)
+	quality := audioStreamQuality(doc.Streams)
 
 	duration, _ := strconv.ParseFloat(doc.Format.Duration, 64)
+	audioDurations := make([]float64, 0, len(quality.Streams))
+	for _, s := range doc.Streams {
+		if s.CodecType != "audio" {
+			continue
+		}
+		streamDuration := duration
+		if d, err := strconv.ParseFloat(strings.TrimSpace(s.Duration), 64); err == nil && d > 0 {
+			streamDuration = d
+		}
+		audioDurations = append(audioDurations, streamDuration)
+	}
+	if duration <= 0 && len(audioDurations) > 0 {
+		duration = audioDurations[0]
+	}
+	for i := range quality.Streams {
+		if quality.Streams[i].AudioBitrateBPS > 0 {
+			continue
+		}
+		bitrateDuration := duration
+		if i < len(audioDurations) && audioDurations[i] > 0 {
+			bitrateDuration = audioDurations[i]
+		}
+		if bitrateDuration > 0 {
+			if bps := deriveAudioBitrateFromPackets(ctx, ffprobe, probePath, extra, i, bitrateDuration); bps > 0 {
+				quality.Streams[i].AudioBitrateBPS = bps
+			}
+		}
+	}
 	return tags, duration, quality, ""
 }
 
@@ -700,18 +764,139 @@ func firstAudioStreamTags(streams []probeStream) map[string]string {
 	return nil
 }
 
-func firstAudioStreamQuality(streams []probeStream) probeQuality {
+// audioStreamQuality maps every audio stream in probe order. A missing or
+// malformed optional field stays at its zero value; codec and profile are
+// retained verbatim (trimmed) so USAC detection can use the xHE-AAC profile.
+func audioStreamQuality(streams []probeStream) probeQuality {
+	var quality probeQuality
 	for _, s := range streams {
 		if s.CodecType != "audio" {
 			continue
 		}
-		quality := probeQuality{Codec: strings.TrimSpace(s.CodecName)}
-		if bitrate, err := strconv.ParseInt(s.BitRate, 10, 64); err == nil && bitrate > 0 {
-			quality.AudioBitrateBPS = bitrate
+		stream := SourceAudioStream{
+			Index:         s.Index,
+			Codec:         strings.TrimSpace(s.CodecName),
+			Profile:       strings.TrimSpace(s.Profile),
+			Channels:      s.Channels,
+			ChannelLayout: strings.TrimSpace(s.ChannelLayout),
+			SampleFormat:  strings.TrimSpace(s.SampleFormat),
+			BitsPerSample: s.BitsPerSample,
+			CodecTag:      strings.TrimSpace(s.CodecTagString),
 		}
-		return quality
+		if bitrate, err := strconv.ParseInt(strings.TrimSpace(s.BitRate), 10, 64); err == nil && bitrate > 0 {
+			stream.AudioBitrateBPS = bitrate
+		} else if bitrate, ok := probeTagBitrate(s.Tags); ok {
+			stream.AudioBitrateBPS = bitrate
+		}
+		if rate, err := strconv.Atoi(strings.TrimSpace(s.SampleRate)); err == nil && rate > 0 {
+			stream.SampleRate = rate
+		}
+		stream.AudioConfiguration = audioConfigurationLabel(stream.Codec, stream.Profile)
+		quality.Streams = append(quality.Streams, stream)
 	}
-	return probeQuality{}
+	return quality
+}
+
+// probeTagBitrate reads the conventional per-stream BPS tag (case-insensitive)
+// when ffprobe omits bit_rate. The tag is audio-only evidence; container
+// bit_rate includes cover art and overhead and is deliberately not used.
+func probeTagBitrate(tags map[string]string) (int64, bool) {
+	for k, v := range tags {
+		if !strings.EqualFold(strings.TrimSpace(k), "BPS") {
+			continue
+		}
+		bitrate, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err == nil && bitrate > 0 {
+			return bitrate, true
+		}
+	}
+	return 0, false
+}
+
+// applyProbeQuality updates a file's summary fields and per-stream evidence
+// from one probe result. The first audio stream stays the compatibility
+// summary carried by older consumers.
+func applyProbeQuality(file *SourceFile, quality probeQuality) {
+	if len(quality.Streams) == 0 {
+		return
+	}
+	file.AudioStreams = append([]SourceAudioStream(nil), quality.Streams...)
+	first := quality.Streams[0]
+	file.Codec = first.Codec
+	file.Profile = first.Profile
+	file.AudioBitrateBPS = first.AudioBitrateBPS
+	file.Channels = first.Channels
+	file.ChannelLayout = first.ChannelLayout
+	file.SampleRate = first.SampleRate
+	file.AudioConfiguration = first.AudioConfiguration
+}
+
+// deriveAudioBitrateFromPackets derives an audio-only bitrate from the audio
+// packet sizes and the stream duration. The ffprobe output is streamed and
+// summed without buffering, and the pass inherits the caller's deadline. Any
+// failure yields 0 (evidence remains unavailable).
+func deriveAudioBitrateFromPackets(ctx context.Context, ffprobe, probePath string, extra *os.File, audioOrdinal int, duration float64) int64 {
+	if duration <= 0 {
+		return 0
+	}
+	if extra != nil {
+		// The initial metadata probe consumed this descriptor. Seek it before
+		// handing the same open file description to the packet probe so darwin/BSD
+		// /dev/fd readers start at byte zero instead of EOF.
+		if _, err := extra.Seek(0, io.SeekStart); err != nil {
+			return 0
+		}
+	}
+	cmd := exec.CommandContext(ctx, ffprobe,
+		"-protocol_whitelist", "file,pipe,data",
+		"-v", "error", "-select_streams", fmt.Sprintf("a:%d", audioOrdinal),
+		"-show_entries", "packet=size", "-of", "csv=p=0", probePath)
+	if extra != nil {
+		cmd.ExtraFiles = []*os.File{extra}
+	}
+	tree, err := newProcessTree(cmd)
+	if err != nil {
+		return 0
+	}
+	cmd.Cancel = func() error { return tree.kill() }
+	cmd.WaitDelay = 5 * time.Second
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		tree.finish()
+		return 0
+	}
+	cmd.Stderr = io.Discard
+	if err := cmd.Start(); err != nil {
+		tree.finish()
+		return 0
+	}
+	if err := tree.start(cmd); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		tree.finish()
+		return 0
+	}
+	var totalBytes int64
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 64), 64)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		size, parseErr := strconv.ParseInt(line, 10, 64)
+		if parseErr == nil && size > 0 {
+			totalBytes += size
+		}
+	}
+	scanErr := scanner.Err()
+	_ = stdout.Close()
+	waitErr := cmd.Wait()
+	tree.finish()
+	if scanErr != nil || waitErr != nil || totalBytes <= 0 {
+		return 0
+	}
+	return int64(float64(totalBytes) * 8.0 / duration)
 }
 
 // foldProbeTags case-folds the format/stream tag overlay into a lowercase
@@ -895,6 +1080,132 @@ func finalize(snap *SourceMetadata) *SourceMetadata {
 	return snap
 }
 
+// IsUSACProfile reports whether an ffprobe profile names USAC (xHE-AAC/AOT
+// 42). A bare codec_name is never enough: FFprobe reports USAC as AAC.
+func IsUSACProfile(profile string) bool {
+	p := strings.ToLower(strings.TrimSpace(profile))
+	switch p {
+	case "usac", "xhe-aac", "xhe_aac", "xhe aac", "aot 42", "aot42", "aot-42":
+		return true
+	}
+	return strings.Contains(p, "xhe-aac")
+}
+
+// IsUSAC reports whether a probed codec/profile pair names USAC.
+func IsUSAC(codec, profile string) bool {
+	c := strings.ToLower(strings.TrimSpace(codec))
+	if c == "usac" {
+		return true
+	}
+	return c == "aac" && IsUSACProfile(profile)
+}
+
+// audioConfigurationLabel normalizes the probed codec/profile configuration.
+// USAC gets its own label so display never falls back to the raw "aac".
+func audioConfigurationLabel(codec, profile string) string {
+	c := strings.ToLower(strings.TrimSpace(codec))
+	if IsUSAC(c, profile) {
+		return "USAC"
+	}
+	p := strings.TrimSpace(profile)
+	if p == "" {
+		return c
+	}
+	if c == "" {
+		return p
+	}
+	return c + " " + p
+}
+
+// IsUSAC reports whether this stream's probed configuration is USAC.
+func (s SourceAudioStream) IsUSAC() bool { return IsUSAC(s.Codec, s.Profile) }
+
+// DisplayCodec returns the operator-facing codec label: USAC for an xHE-AAC
+// stream, otherwise the probed codec name unchanged.
+func (s SourceAudioStream) DisplayCodec() string {
+	if s.IsUSAC() {
+		return "USAC"
+	}
+	return strings.ToLower(strings.TrimSpace(s.Codec))
+}
+
+// AudioStreamRecords returns per-stream audio evidence, synthesizing one
+// record from the first-stream summary fields for a legacy snapshot that
+// predates schema 3's AudioStreams list. The synthesized record carries only
+// what the legacy snapshot actually retained; it cannot classify USAC.
+func (f SourceFile) AudioStreamRecords() []SourceAudioStream {
+	if len(f.AudioStreams) > 0 {
+		return append([]SourceAudioStream(nil), f.AudioStreams...)
+	}
+	if f.Codec == "" && f.AudioBitrateBPS == 0 && f.Profile == "" && f.Channels == 0 && f.SampleRate == 0 && f.ChannelLayout == "" {
+		return nil
+	}
+	return []SourceAudioStream{{
+		Codec:              f.Codec,
+		Profile:            f.Profile,
+		AudioBitrateBPS:    f.AudioBitrateBPS,
+		Channels:           f.Channels,
+		ChannelLayout:      f.ChannelLayout,
+		SampleRate:         f.SampleRate,
+		AudioConfiguration: f.AudioConfiguration,
+	}}
+}
+
+// DisplayCodec returns the operator-facing codec label for the file's first
+// audio stream (USAC for xHE-AAC), or "" when no codec was measured.
+func (f SourceFile) DisplayCodec() string {
+	streams := f.AudioStreamRecords()
+	if len(streams) == 0 {
+		return ""
+	}
+	return streams[0].DisplayCodec()
+}
+
+// PrimaryAudioBitrateBPS returns the first-stream audio bitrate, falling
+// back to the stream evidence when only AudioStreams carries it.
+func (f SourceFile) PrimaryAudioBitrateBPS() int64 {
+	if f.AudioBitrateBPS > 0 {
+		return f.AudioBitrateBPS
+	}
+	streams := f.AudioStreamRecords()
+	if len(streams) == 0 {
+		return 0
+	}
+	return streams[0].AudioBitrateBPS
+}
+
+// ExtractSourceFilesMetadata probes exactly the named audio files and
+// returns a current-schema SourceMetadata carrying per-stream evidence for
+// each. It is the queue path's re-probe for inputs whose stored snapshot
+// predates the current schema or lacks an input. Per-file probe failures are
+// recorded in Files; a nil error means the probe pass completed, not that
+// every file succeeded.
+func ExtractSourceFilesMetadata(ctx context.Context, ffprobe string, paths []string) (*SourceMetadata, error) {
+	if len(paths) == 0 {
+		return nil, fmt.Errorf("no audio files to probe")
+	}
+	if ffprobe == "" {
+		return nil, fmt.Errorf("ffprobe binary is not set")
+	}
+	passCtx, cancel := context.WithTimeout(ctx, sourceMetadataTimeout)
+	defer cancel()
+
+	kind := "file"
+	if len(paths) > 1 {
+		kind = "folder"
+	}
+	snap := &SourceMetadata{
+		Schema:     SourceMetadataSchema,
+		SourceKind: kind,
+		FilesTotal: len(paths),
+		Fields:     make(map[string]SourceField, len(tagPrecedence)),
+	}
+	probePaths := append([]string(nil), paths...)
+	merged, truncated, _ := probeFiles(passCtx, ffprobe, paths, probePaths, nil, snap)
+	mergeFields(snap, merged, truncated)
+	return finalize(snap), nil
+}
+
 // FileSnapshotFromFolder builds the per-file SourceMetadata for one audio
 // file from a COMPLETE folder snapshot, so the file is never probed a
 // second time when its parent folder was probed in the same pass. The
@@ -935,7 +1246,13 @@ func FileSnapshotFromFolder(folder *SourceMetadata, filePath string) *SourceMeta
 			snap.Files[0].DurationSeconds = f.DurationSeconds
 			snap.Files[0].SizeBytes = f.SizeBytes
 			snap.Files[0].Codec = f.Codec
+			snap.Files[0].Profile = f.Profile
 			snap.Files[0].AudioBitrateBPS = f.AudioBitrateBPS
+			snap.Files[0].Channels = f.Channels
+			snap.Files[0].ChannelLayout = f.ChannelLayout
+			snap.Files[0].SampleRate = f.SampleRate
+			snap.Files[0].AudioConfiguration = f.AudioConfiguration
+			snap.Files[0].AudioStreams = append([]SourceAudioStream(nil), f.AudioStreams...)
 			snap.DurationSeconds = f.DurationSeconds
 			break
 		}

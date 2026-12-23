@@ -64,10 +64,104 @@ func assertContains(t *testing.T, s, sub, label string) {
 	}
 }
 
+// TestOutputCodecAndBitrateConfigPrecedence covers the defaults, YAML load,
+// env pin precedence, partial-save preservation, and pin re-assertion for the
+// native-USAC output settings.
+func TestOutputCodecAndBitrateConfigPrecedence(t *testing.T) {
+	t.Setenv("PROCESSING_OUTPUT_CODEC", "")
+	t.Setenv("PROCESSING_OUTPUT_BITRATE_KBPS", "")
+	m, path := newTestManager(t, "")
+	if got := m.Config().Processing.OutputCodec; got != OutputCodecAuto {
+		t.Fatalf("default output codec = %q, want auto", got)
+	}
+	if got := m.Config().Processing.OutputBitrateKbps; got != nil {
+		t.Fatalf("default output bitrate = %v, want nil", got)
+	}
+
+	if err := os.WriteFile(path, []byte("processing:\n  output_codec: usac\n  output_bitrate_kbps: 96\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.LoadFrom(path); err != nil {
+		t.Fatalf("LoadFrom: %v", err)
+	}
+	if got := m.Config().Processing.OutputCodec; got != "usac" {
+		t.Fatalf("YAML output codec = %q, want usac", got)
+	}
+	if got := m.Config().Processing.OutputBitrateKbps; got == nil || *got != 96 {
+		t.Fatalf("YAML output bitrate = %v, want 96", got)
+	}
+
+	// An unrelated partial save keeps both keys in the file.
+	if err := m.SaveKeys(map[string]any{"processing": map[string]any{"num_cpus": 2}}); err != nil {
+		t.Fatalf("SaveKeys: %v", err)
+	}
+	content := readFile(t, path)
+	assertContains(t, content, "output_codec: usac", "output codec lost on partial save")
+	assertContains(t, content, "output_bitrate_kbps: 96", "output bitrate lost on partial save")
+
+	// Env wins over the YAML file.
+	t.Setenv("PROCESSING_OUTPUT_CODEC", "match")
+	t.Setenv("PROCESSING_OUTPUT_BITRATE_KBPS", "128")
+	if _, err := m.LoadFrom(path); err != nil {
+		t.Fatalf("LoadFrom with env: %v", err)
+	}
+	if got := m.Config().Processing.OutputCodec; got != "match" {
+		t.Fatalf("env output codec = %q, want match", got)
+	}
+	if got := m.Config().Processing.OutputBitrateKbps; got == nil || *got != 128 {
+		t.Fatalf("env output bitrate = %v, want 128", got)
+	}
+
+	cfg := *m.Config()
+	cfg.Processing.OutputCodec = "auto"
+	cfg.Processing.OutputBitrateKbps = nil
+	ReassertOutputCodecPin(&cfg)
+	ReassertOutputBitratePin(&cfg)
+	if cfg.Processing.OutputCodec != "match" {
+		t.Errorf("ReassertOutputCodecPin = %q, want match", cfg.Processing.OutputCodec)
+	}
+	if cfg.Processing.OutputBitrateKbps == nil || *cfg.Processing.OutputBitrateKbps != 128 {
+		t.Errorf("ReassertOutputBitratePin = %v, want 128", cfg.Processing.OutputBitrateKbps)
+	}
+}
+
 // TestSaveKeysPartialPreservesExternalKeys covers row 12: a settings save
 // writes ONLY the explicitly changed keys into the existing file, so
 // external keys and unchanged values survive (a full-struct save would
 // freeze every key's in-memory value over its env/file value).
+func TestOutputBitrateConfigZeroAndInvalidEnvironment(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  string
+		seed string
+	}{
+		{name: "YAML zero", seed: "processing:\n  output_bitrate_kbps: 0\n  num_cpus: 3\n"},
+		{name: "environment zero", env: "0", seed: "processing:\n  num_cpus: 3\n"},
+		{name: "invalid environment", env: "not-a-number", seed: "processing:\n  output_codec: usac\n  num_cpus: 3\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("PROCESSING_OUTPUT_BITRATE_KBPS", tc.env)
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(tc.seed), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, _, err := loadWith(path)
+			if err != nil {
+				t.Fatalf("loadWith: %v", err)
+			}
+			if cfg.Processing.OutputBitrateKbps != nil {
+				t.Fatalf("output bitrate = %v, want no explicit target", *cfg.Processing.OutputBitrateKbps)
+			}
+			if tc.env != "" && tc.name == "invalid environment" && (cfg.Processing.OutputCodec != "usac" || cfg.Processing.NumCPUs != 3) {
+				t.Fatalf("invalid environment collapsed YAML: codec=%q CPUs=%d", cfg.Processing.OutputCodec, cfg.Processing.NumCPUs)
+			}
+			if tc.env == "" && tc.name == "YAML zero" && cfg.Processing.NumCPUs != 3 {
+				t.Fatalf("CPUs = %d, want YAML value 3", cfg.Processing.NumCPUs)
+			}
+		})
+	}
+}
+
 func TestSaveKeysPartialPreservesExternalKeys(t *testing.T) {
 	seed := "server:\n  port: 9999\ndatabase:\n  path: /data/x.db\nkeeper_key: /data/keep\n"
 	m, path := newTestManager(t, seed)

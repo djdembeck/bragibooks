@@ -45,6 +45,17 @@ func IsAudioFile(name string) bool {
 	return false
 }
 
+// IsRawUSACFile reports whether name is a raw .usac/.xhe file. Raw USAC is
+// outside native-input scope (USAC inside MP4/M4B containers is supported);
+// callers use this to reject it with a clear unsupported-input error.
+func IsRawUSACFile(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".usac", ".xhe":
+		return true
+	}
+	return false
+}
+
 // ExtractCover writes the cover art that srcPath already carries to
 // destPath as a JPEG.
 //

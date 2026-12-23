@@ -90,6 +90,20 @@ export interface SourceReleaseHints {
 	volume?: number;
 }
 
+/** Narrow read-only source audio projection from the API. USAC is the
+ *  display codec; the MP4/M4B container remains a separate value. */
+export interface SourceFormat {
+	codec?: string;
+	profile?: string;
+	container?: string;
+	audio_bitrate_bps?: number;
+	channels?: number;
+	channel_layout?: string;
+	sample_rate?: number;
+	audio_configuration?: string;
+	stream_count?: number;
+}
+
 export interface BookWithPeople {
 	/** Optional Match presentation report. The pending list carries the
 	 *  source read state only; GET /api/books/:id/match-evidence fills the
@@ -102,6 +116,8 @@ export interface BookWithPeople {
 	 *  complete author evidence. Never the matched catalog authors. */
 	source_authors?: string[];
 	source_release_hints?: SourceReleaseHints;
+	/** Read-only source audio projection; absent when no metadata was stored. */
+	source_format?: SourceFormat | null;
 	/** Populated only by the pending-books list response: one composed
 	 *  catalog-search string built from the source's embedded title,
 	 *  author, and narrator (title first). Empty only when the book has
@@ -299,6 +315,15 @@ export interface Settings {
 	cover_resolution?: string;
 	/** True while PROCESSING_COVER_RESOLUTION sets the deployment resolution. */
 	cover_resolution_pinned?: boolean;
+	/** Output audio codec policy: auto (default) | match | usac. */
+	output_codec?: string;
+	/** Optional fixed total audio-stream bitrate in kbit/s; null/absent keeps
+	 *  the mode's preserved or legacy bitrate behavior. */
+	output_bitrate_kbps?: number | null;
+	/** True while PROCESSING_OUTPUT_CODEC sets the deployment codec. */
+	output_codec_pinned?: boolean;
+	/** True while PROCESSING_OUTPUT_BITRATE_KBPS sets the deployment bitrate. */
+	output_bitrate_kbps_pinned?: boolean;
 	/** Stored profiles the current engine rejects (empty when clean). The
 	 *  Settings page renders this as a fixable list. */
 	invalid_output_profiles?: InvalidOutputProfile[];
@@ -339,6 +364,7 @@ export interface DirectoriesResponse {
 export interface IndexEvidence {
 	asin?: SourceASINEvidence | null;
 	title?: string;
+	format?: SourceFormat | null;
 }
 
 /** A directory entry augmented with index evidence (index mode only). */
@@ -856,6 +882,7 @@ export function normalizeBook(raw: unknown): BookWithPeople {
 		title: String(r.title ?? ''),
 		asin: unwrap(r.asin),
 		source_asin: normalizeSourceASIN(r.source_asin),
+		source_format: (r.source_format ?? undefined) as SourceFormat | null | undefined,
 		audiobookdb_book_id: unwrap(r.audiobookdb_book_id),
 		audiobookdb_release_id: unwrap(r.audiobookdb_release_id),
 		description: str(r.description),

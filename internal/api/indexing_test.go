@@ -483,7 +483,7 @@ func mustWalk(t *testing.T, svc *IndexService, root string) []indexRow {
 // completeSnapPayload is a stored snapshot that sourceMetadataComplete
 // accepts, so classify treats the row as stable.
 func completeSnapPayload() string {
-	return `{"schema":2,"source_kind":"file","files_total":1,"files_probed":1,"degraded":false,"files":[{"file":"x.mp3","duration_seconds":1}],"fields":{"asin":{"values":["B000000000"],"source":"embedded","status":"present"}}}`
+	return `{"schema":3,"source_kind":"file","files_total":1,"files_probed":1,"degraded":false,"files":[{"file":"x.mp3","duration_seconds":1}],"fields":{"asin":{"values":["B000000000"],"source":"embedded","status":"present"}}}`
 }
 
 // storeIndexRow seeds a stored index row with the given signals.
@@ -696,7 +696,7 @@ func TestClassifyCountsOnlyNewPaths(t *testing.T) {
 // truncatedDirSnapPayload is a stored directory snapshot that hit the
 // discovery/probe caps: stable first-N evidence, not self-healing.
 func truncatedDirSnapPayload() string {
-	return `{"schema":2,"source_kind":"folder","files_total":100,"files_probed":100,"truncated":true,"degraded":false,"files":[],"fields":{}}`
+	return `{"schema":3,"source_kind":"folder","files_total":100,"files_probed":100,"truncated":true,"degraded":false,"files":[],"fields":{}}`
 }
 
 // storeDirRow seeds a stored directory index row with the given signals.
@@ -777,7 +777,7 @@ func TestClassifyStableTruncatedDirUnchanged(t *testing.T) {
 	// A degraded stored dir with the same signals must still re-extract:
 	// its surviving values are not evidence (self-healing rule).
 	if _, err := db.Exec(`UPDATE source_index SET payload = ? WHERE path = ?`,
-		`{"schema":2,"source_kind":"folder","files_total":0,"files_probed":0,"degraded":true,"files":[],"fields":{}}`,
+		`{"schema":3,"source_kind":"folder","files_total":0,"files_probed":0,"degraded":true,"files":[],"fields":{}}`,
 		folder); err != nil {
 		t.Fatal(err)
 	}
@@ -847,7 +847,7 @@ func TestClassifyTruncatedDirWithFileErrorsReextracts(t *testing.T) {
 	// Truncated WITH a per-file probe error: not clean-cap evidence — the
 	// dir must be re-extracted.
 	storeDirRow(t, db, folder, info.Size(), mt,
-		`{"schema":2,"source_kind":"folder","files_total":100,"files_probed":100,"truncated":true,"degraded":false,"files":[{"file":"c.mp3","error":"probe failed"}],"fields":{}}`)
+		`{"schema":3,"source_kind":"folder","files_total":100,"files_probed":100,"truncated":true,"degraded":false,"files":[{"file":"c.mp3","error":"probe failed"}],"fields":{}}`)
 	_, extract, _, _ := svc.classify(mustWalk(t, svc, root), root)
 	if !inExtract(extract, folder) {
 		t.Fatalf("truncated dir with a per-file file error NOT re-extracted: extract=%+v", extract)
@@ -923,7 +923,7 @@ func TestClassifyNonAudioFileSkipsExtraction(t *testing.T) {
 // the pre-fix binary: ffprobed, failed, degraded — re-extracted on every
 // refresh.
 func degradedFileSnapPayload() string {
-	return `{"schema":2,"source_kind":"unknown","files_total":0,"files_probed":0,"truncated":false,"degraded":true,"duration_seconds":0,"files":[],"fields":{}}`
+	return `{"schema":3,"source_kind":"unknown","files_total":0,"files_probed":0,"truncated":false,"degraded":true,"duration_seconds":0,"files":[],"fields":{}}`
 }
 
 // TestClassifyLegacyDegradedNonAudioSelfHeals pins the self-heal for

@@ -1,4 +1,5 @@
 import type { RuntimeEvidence } from './runtimeComparison';
+import type { SourceFormat } from './types.js';
 
 export type EvidenceField = 'title' | 'author' | 'narrator' | 'runtime' | 'date' | 'publisher' | 'language';
 
@@ -30,6 +31,8 @@ export interface IdentifierEvidence {
 /** Optional presentation input. No extraction or identifier resolution is performed here. */
 export interface MatchEvidenceReport {
 	sourceRead: { status: 'not_read' | 'read' | 'partial' | 'failed'; detail: string };
+	/** Source audio projection from the same metadata snapshot. */
+	sourceFormat?: SourceFormat | null;
 	selection: { bookId: string; releaseId: string | null };
 	origin: 'title' | 'manual' | 'book_id' | 'edition_id';
 	identifiers: IdentifierEvidence[];

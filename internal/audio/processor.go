@@ -30,7 +30,13 @@ type Processor struct {
 	PathFormat   string
 	LogLevel     string
 	FileMode     string
-	version      string
+	// OutputCodec / OutputBitrateKbps are the saved audio-output policy
+	// (auto/match/usac and optional explicit kbit/s target), snapshotted
+	// atomically by QueueSnapshot so every queued job freezes one settings
+	// instant.
+	OutputCodec       string
+	OutputBitrateKbps *int
+	version           string
 	// capabilities is the engine's --capabilities document, verified at
 	// startup and refreshed after any settings change that swaps the binary.
 	// Every token/policy decision the API makes (preview validation, the
@@ -141,6 +147,11 @@ type QueueSnapshot struct {
 	OutputDir    string
 	CompletedDir string
 	PathFormat   string
+	// OutputCodec and OutputBitrateKbps are the saved audio-output policy
+	// (normalized to auto when blank; bitrate nil = no explicit target) at
+	// the same settings instant.
+	OutputCodec       string
+	OutputBitrateKbps *int
 }
 
 // QueueSnapshot takes the single atomic read described above.
@@ -168,15 +179,22 @@ func (p *Processor) QueueSnapshot() QueueSnapshot {
 	if e == "" {
 		e = "preserve" // blank is the documented default
 	}
+	codec := config.NormalizeOutputCodec(p.OutputCodec)
+	var bitrate *int
+	if p.OutputBitrateKbps != nil && *p.OutputBitrateKbps > 0 {
+		bitrate = new(*p.OutputBitrateKbps)
+	}
 	return QueueSnapshot{
-		Fields:       f,
-		Chapters:     c,
-		UpstreamOnly: u,
-		ExtraAtoms:   e,
-		InputRoot:    p.InputDir,
-		OutputDir:    p.OutputDir,
-		CompletedDir: p.CompletedDir,
-		PathFormat:   p.PathFormat,
+		Fields:            f,
+		Chapters:          c,
+		UpstreamOnly:      u,
+		ExtraAtoms:        e,
+		InputRoot:         p.InputDir,
+		OutputDir:         p.OutputDir,
+		CompletedDir:      p.CompletedDir,
+		PathFormat:        p.PathFormat,
+		OutputCodec:       codec,
+		OutputBitrateKbps: bitrate,
 	}
 }
 
@@ -196,6 +214,11 @@ func (p *Processor) ApplyConfig(cfg *config.Config) {
 	p.LogLevel = cfg.Processing.LogLevel
 	p.FileMode = cfg.Processing.FileMode
 	p.coverResolution = cfg.Processing.CoverResolution
+	p.OutputCodec = cfg.Processing.OutputCodec
+	p.OutputBitrateKbps = nil
+	if cfg.Processing.OutputBitrateKbps != nil {
+		p.OutputBitrateKbps = new(*cfg.Processing.OutputBitrateKbps)
+	}
 }
 
 // NewProcessor creates a Processor with the given configuration.
@@ -242,6 +265,20 @@ func (p *Processor) ApplyWriteSelection(fields *[]string, chapters string, upstr
 	p.metadataExtraAtoms = extraAtoms
 }
 
+// ApplyAudioOutputSettings refreshes the saved codec policy and optional
+// explicit bitrate target from the loaded config. The startup path publishes
+// these before the first job is enqueued (NewHandler calls it from the live
+// config) so the queue snapshot sees the loaded settings immediately.
+func (p *Processor) ApplyAudioOutputSettings(codec string, bitrate *int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.OutputCodec = codec
+	p.OutputBitrateKbps = nil
+	if bitrate != nil {
+		p.OutputBitrateKbps = new(*bitrate)
+	}
+}
+
 // ApplyCoverResolution refreshes the saved catalog cover resolution from the
 // loaded config (the startup path calls it after the DB settings load, since
 // ApplyWriteSelection carries only the write-selection fields).
@@ -283,6 +320,11 @@ func (p *Processor) ApplyConfigAndSelection(cfg *config.Config) {
 	p.metadataExtraAtoms = cfg.Processing.MetadataExtraAtoms
 	p.FileMode = cfg.Processing.FileMode
 	p.coverResolution = cfg.Processing.CoverResolution
+	p.OutputCodec = cfg.Processing.OutputCodec
+	p.OutputBitrateKbps = nil
+	if cfg.Processing.OutputBitrateKbps != nil {
+		p.OutputBitrateKbps = new(*cfg.Processing.OutputBitrateKbps)
+	}
 }
 
 // ApplyConfigAndSelectionWithCapabilities is ApplyConfigAndSelection plus
@@ -311,6 +353,11 @@ func (p *Processor) ApplyConfigAndSelectionWithCapabilities(cfg *config.Config, 
 	p.metadataExtraAtoms = cfg.Processing.MetadataExtraAtoms
 	p.FileMode = cfg.Processing.FileMode
 	p.coverResolution = cfg.Processing.CoverResolution
+	p.OutputCodec = cfg.Processing.OutputCodec
+	p.OutputBitrateKbps = nil
+	if cfg.Processing.OutputBitrateKbps != nil {
+		p.OutputBitrateKbps = new(*cfg.Processing.OutputBitrateKbps)
+	}
 	if caps != nil {
 		p.capabilities = caps
 	}
@@ -453,6 +500,12 @@ func (p *Processor) CheckVersion() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if strings.HasPrefix(reported, "dev-") {
+		// CI preview images intentionally use development version metadata.
+		// CheckCapabilities and per-run probes assert the actual protocol
+		// contract before the engine is used.
+		return reported, nil
+	}
 	if err := checkSemver(reported, MinimumM4bMergeVersion); err != nil {
 		return "", fmt.Errorf("m4b-merge version %s is too old, need >= %s", reported, MinimumM4bMergeVersion)
 	}
@@ -506,6 +559,9 @@ func (p *Processor) CheckVersionFor(ctx context.Context, binary string) (string,
 	reported := p.probeVersionReport(ctx, binary)
 	if reported == "unknown" {
 		return "", fmt.Errorf("m4b-merge %s cannot report a version", binary)
+	}
+	if strings.HasPrefix(reported, "dev-") {
+		return reported, nil
 	}
 	if err := checkSemver(reported, MinimumM4bMergeVersion); err != nil {
 		return "", fmt.Errorf("m4b-merge version %s is too old, need >= %s", reported, MinimumM4bMergeVersion)

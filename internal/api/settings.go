@@ -92,12 +92,16 @@ func (h *Handler) GetSettings(w http.ResponseWriter, r *http.Request) {
 		// UI: an absent/nil value renders the checkbox CHECKED (the
 		// setting defaults on), so GET reports an EFFECTIVE boolean, not
 		// the raw column.
-		"metadata_upstream_only":  effectiveUpstreamOnly(cfg.Processing.MetadataUpstreamOnly),
-		"metadata_extra_atoms":    cfg.Processing.MetadataExtraAtoms,
-		"file_mode":               normalizedFileMode(cfg.Processing.FileMode),
-		"cover_resolution":        normalizedCoverResolution(cfg.Processing.CoverResolution),
-		"file_mode_pinned":        h.svc.Config.FileModeEnvManaged(),
-		"cover_resolution_pinned": h.svc.Config.CoverResolutionEnvManaged(),
+		"metadata_upstream_only":     effectiveUpstreamOnly(cfg.Processing.MetadataUpstreamOnly),
+		"metadata_extra_atoms":       cfg.Processing.MetadataExtraAtoms,
+		"file_mode":                  normalizedFileMode(cfg.Processing.FileMode),
+		"cover_resolution":           normalizedCoverResolution(cfg.Processing.CoverResolution),
+		"file_mode_pinned":           h.svc.Config.FileModeEnvManaged(),
+		"cover_resolution_pinned":    h.svc.Config.CoverResolutionEnvManaged(),
+		"output_codec":               normalizedOutputCodec(cfg.Processing.OutputCodec),
+		"output_bitrate_kbps":        cfg.Processing.OutputBitrateKbps,
+		"output_codec_pinned":        h.svc.Config.OutputCodecEnvManaged(),
+		"output_bitrate_kbps_pinned": h.svc.Config.OutputBitrateEnvManaged(),
 		"metadata_fields_pinned": func() bool {
 			f, _, _, _ := h.svc.Config.MetadataEnvManaged()
 			return f
@@ -209,6 +213,14 @@ func (h *Handler) persistAPIEndpointState(w http.ResponseWriter, enabled bool, k
 		writeError(w, http.StatusInternalServerError, ferr.Error())
 		return false
 	}
+	if ferr := h.freezePinnedOutputCodec(&snap); ferr != nil {
+		writeError(w, http.StatusInternalServerError, ferr.Error())
+		return false
+	}
+	if ferr := h.freezePinnedOutputBitrate(&snap); ferr != nil {
+		writeError(w, http.StatusInternalServerError, ferr.Error())
+		return false
+	}
 	// F1: the external-API state flow is a full-row write that never
 	// changes output_indexing_enabled, so the output-indexing pin freeze
 	// always applies here — the re-asserted live true must not ride into
@@ -252,6 +264,16 @@ func (h *Handler) persistAPIEndpointState(w http.ResponseWriter, enabled bool, k
 		}
 		if ferr := h.freezePinnedCoverResolution(&rbSnap); ferr != nil {
 			log.Printf("Warning: external API state file save failed and DB rollback also failed (cover-resolution pin freeze: %v; file error: %v)", ferr, err)
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("save external API state: %v", err))
+			return false
+		}
+		if ferr := h.freezePinnedOutputCodec(&rbSnap); ferr != nil {
+			log.Printf("Warning: external API state file save failed and DB rollback also failed (output-codec pin freeze: %v; file error: %v)", ferr, err)
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("save external API state: %v", err))
+			return false
+		}
+		if ferr := h.freezePinnedOutputBitrate(&rbSnap); ferr != nil {
+			log.Printf("Warning: external API state file save failed and DB rollback also failed (output-bitrate pin freeze: %v; file error: %v)", ferr, err)
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf("save external API state: %v", err))
 			return false
 		}
@@ -333,6 +355,29 @@ func (h *Handler) RegenerateAPIEndpoint(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]any{"enabled": true, "api_key": raw})
 }
 
+// nullableIntField distinguishes an ABSENT JSON field (Set false) from an
+// explicit null or integer (Set true). A settings save uses this to clear the
+// optional output bitrate without clearing it on unrelated partial updates.
+type nullableIntField struct {
+	Set   bool
+	Value *int
+}
+
+func (f *nullableIntField) UnmarshalJSON(data []byte) error {
+	f.Set = true
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "null" {
+		f.Value = nil
+		return nil
+	}
+	var v int
+	if err := json.Unmarshal([]byte(trimmed), &v); err != nil {
+		return err
+	}
+	f.Value = &v
+	return nil
+}
+
 // UpdateSettingsRequest is the JSON body accepted by PUT /api/settings.
 type UpdateSettingsRequest struct {
 	AudiobookdbAPIKey     *string `json:"audiobookdb_api_key"`
@@ -381,6 +426,13 @@ type UpdateSettingsRequest struct {
 	// (default), "detail", "large", "medium", or "small". An absent field
 	// leaves the saved value untouched (partial-update semantics).
 	CoverResolution *string `json:"cover_resolution"`
+	// OutputCodec is the output audio codec policy: "auto" (default),
+	// "match", or "usac". An absent field leaves the saved value untouched.
+	OutputCodec *string `json:"output_codec"`
+	// OutputBitrateKbps is the optional fixed total audio-stream bitrate in
+	// kbit/s. An absent field leaves the saved target untouched; an explicit
+	// null (or zero) clears it to no target.
+	OutputBitrateKbps nullableIntField `json:"output_bitrate_kbps"`
 }
 
 // UpdateSettings handles PUT /api/settings.
@@ -479,6 +531,14 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if fileModePinned {
 		req.FileMode = nil
 	}
+	outputCodecPinned := h.svc.Config.OutputCodecEnvManaged()
+	if outputCodecPinned {
+		req.OutputCodec = nil
+	}
+	outputBitratePinned := h.svc.Config.OutputBitrateEnvManaged()
+	if outputBitratePinned {
+		req.OutputBitrateKbps = nullableIntField{}
+	}
 	// A deployment pin (PROCESSING_METADATA_FIELDS /
 	// PROCESSING_METADATA_CHAPTERS) outranks the settings stores: it stays
 	// authoritative for jobs while present (applyEnvPriority re-asserts it),
@@ -550,6 +610,24 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if req.OutputCodec != nil {
+		codec := config.NormalizeOutputCodec(*req.OutputCodec)
+		if !config.IsValidOutputCodec(codec) {
+			writeError(w, http.StatusBadRequest, `output codec must be "auto", "match", or "usac"`)
+			return
+		}
+		*req.OutputCodec = codec
+	}
+	if req.OutputBitrateKbps.Set && req.OutputBitrateKbps.Value != nil {
+		n := *req.OutputBitrateKbps.Value
+		if n < 0 {
+			writeError(w, http.StatusBadRequest, "output bitrate must be a positive whole number of kbit/s, or blank for no explicit target")
+			return
+		}
+		if n == 0 {
+			req.OutputBitrateKbps.Value = nil
+		}
+	}
 
 	// Directories the server creates subdirectories in are probed before
 	// persisting, but only when this request CHANGES the value: the stored
@@ -601,6 +679,14 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ferr := h.freezePinnedCoverResolution(&snap); ferr != nil {
+		writeError(w, http.StatusInternalServerError, ferr.Error())
+		return
+	}
+	if ferr := h.freezePinnedOutputCodec(&snap); ferr != nil {
+		writeError(w, http.StatusInternalServerError, ferr.Error())
+		return
+	}
+	if ferr := h.freezePinnedOutputBitrate(&snap); ferr != nil {
 		writeError(w, http.StatusInternalServerError, ferr.Error())
 		return
 	}
@@ -821,6 +907,74 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		snap.Processing.CoverResolution = norm
 		changed["processing"] = mergeChangedMap(changed, "processing", "cover_resolution", norm)
 	}
+	if req.OutputCodec != nil {
+		snap.Processing.OutputCodec = config.NormalizeOutputCodec(*req.OutputCodec)
+		changed["processing"] = mergeChangedMap(changed, "processing", "output_codec", snap.Processing.OutputCodec)
+	}
+	if req.OutputBitrateKbps.Set {
+		snap.Processing.OutputBitrateKbps = req.OutputBitrateKbps.Value
+		var bitrateValue any
+		if snap.Processing.OutputBitrateKbps != nil {
+			bitrateValue = *snap.Processing.OutputBitrateKbps
+		}
+		changed["processing"] = mergeChangedMap(changed, "processing", "output_bitrate_kbps", bitrateValue)
+	}
+
+	// A changed output policy or engine binary must be checked against the
+	// capabilities of the engine that will run it. The candidate probe above
+	// is retained for a swap; otherwise the live processor has the verified
+	// current capabilities. Legacy engines without output_codecs keep their
+	// previous settings behavior and are not given invented bitrate bounds.
+	if req.OutputCodec != nil || req.OutputBitrateKbps.Set || newBinaryCapsChecked != nil {
+		caps := h.svc.Processor.Capabilities()
+		if newBinaryCapsChecked != nil {
+			caps = newBinaryCapsChecked
+		}
+		if caps != nil && caps.OutputCodecs != nil {
+			// Validate the effective live values, including deployment pins,
+			// while leaving the durable snapshot used below unchanged.
+			effective := snap
+			config.ReassertOutputCodecPin(&effective)
+			config.ReassertOutputBitratePin(&effective)
+			policy := config.NormalizeOutputCodec(effective.Processing.OutputCodec)
+			if err := caps.SupportsNewAudioJob(policy); err != nil {
+				writeError(w, http.StatusBadRequest, "output codec: "+err.Error())
+				return
+			}
+			if target := effective.Processing.OutputBitrateKbps; target != nil {
+				codecs := []string{"aac"}
+				switch policy {
+				case config.OutputCodecUsac:
+					codecs = []string{"usac"}
+				case config.OutputCodecMatch:
+					codecs = []string{"aac", "usac"}
+				}
+				var lastErr error
+				valid := false
+				for _, codec := range codecs {
+					bitrate := *target
+					if codec == "usac" {
+						if rounded, err := caps.OutputCodecs.RoundUSACBitrate(bitrate); err == nil {
+							bitrate = rounded
+						} else {
+							lastErr = err
+							continue
+						}
+					}
+					if err := caps.OutputCodecs.ValidateBitrateAnyLayout(codec, bitrate); err == nil {
+						valid = true
+						break
+					} else {
+						lastErr = err
+					}
+				}
+				if !valid && lastErr != nil {
+					writeError(w, http.StatusBadRequest, "output bitrate: "+lastErr.Error())
+					return
+				}
+			}
+		}
+	}
 
 	// 1. DB first.
 	if err := h.saveSettingsToDB(&snap); err != nil {
@@ -842,6 +996,10 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 				log.Printf("Warning: settings file save failed and DB rollback also failed (file-mode pin freeze: %v)", ferr)
 			} else if ferr := h.freezePinnedCoverResolution(&rbSnap); ferr != nil {
 				log.Printf("Warning: settings file save failed and DB rollback also failed (cover-resolution pin freeze: %v)", ferr)
+			} else if ferr := h.freezePinnedOutputCodec(&rbSnap); ferr != nil {
+				log.Printf("Warning: settings file save failed and DB rollback also failed (output-codec pin freeze: %v)", ferr)
+			} else if ferr := h.freezePinnedOutputBitrate(&rbSnap); ferr != nil {
+				log.Printf("Warning: settings file save failed and DB rollback also failed (output-bitrate pin freeze: %v)", ferr)
 			} else if req.OutputIndexingEnabled == nil {
 				if ferr := h.freezePinnedOutputIndexing(&rbSnap); ferr != nil {
 					log.Printf("Warning: settings file save failed and DB rollback also failed (output-indexing pin freeze: %v)", ferr)
@@ -891,6 +1049,8 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	config.ReassertMetadataPins(&live)
 	config.ReassertFileModePin(&live)
 	config.ReassertCoverResolutionPin(&live)
+	config.ReassertOutputCodecPin(&live)
+	config.ReassertOutputBitratePin(&live)
 	config.ReassertOutputIndexingPin(&live)
 	h.svc.Config.Store(&live)
 	for _, k := range changedDottedKeys(changed) {
@@ -1018,6 +1178,10 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		"metadata_extra_atoms":            live.Processing.MetadataExtraAtoms,
 		"file_mode":                       normalizedFileMode(live.Processing.FileMode),
 		"cover_resolution":                normalizedCoverResolution(live.Processing.CoverResolution),
+		"output_codec":                    normalizedOutputCodec(live.Processing.OutputCodec),
+		"output_bitrate_kbps":             live.Processing.OutputBitrateKbps,
+		"output_codec_pinned":             outputCodecPinned,
+		"output_bitrate_kbps_pinned":      outputBitratePinned,
 		// The pin indicator the Settings page reconciles after a save: a
 		// page left open across a restart with PROCESSING_COVER_RESOLUTION
 		// set would otherwise keep showing the value it submitted in an
@@ -1125,6 +1289,56 @@ func normalizedFileMode(mode string) string {
 		return "copy"
 	}
 	return mode
+}
+
+func normalizedOutputCodec(codec string) string {
+	return config.NormalizeOutputCodec(codec)
+}
+
+// freezePinnedOutputCodec restores the saved output codec when
+// PROCESSING_OUTPUT_CODEC pins it, mirroring freezePinnedFileMode: a
+// full-row write must not let a re-asserted env pin ride into the durable
+// row, so the stored preference is restored before the write.
+func (h *Handler) freezePinnedOutputCodec(snap *config.Config) error {
+	if !h.svc.Config.OutputCodecEnvManaged() {
+		return nil
+	}
+	var stored string
+	err := h.svc.DB.QueryRow(
+		`SELECT COALESCE(output_codec, 'auto') FROM settings WHERE id = 1`,
+	).Scan(&stored)
+	if err != nil && err != sql.ErrNoRows {
+		return fmt.Errorf("cannot save while PROCESSING_OUTPUT_CODEC is set: the saved output codec is unreadable: %w", err)
+	}
+	if err == sql.ErrNoRows {
+		stored = config.OutputCodecAuto
+	}
+	snap.Processing.OutputCodec = normalizedOutputCodec(stored)
+	return nil
+}
+
+// freezePinnedOutputBitrate restores the saved output bitrate when
+// PROCESSING_OUTPUT_BITRATE_KBPS pins it, mirroring freezePinnedFileMode:
+// a full-row write must not let a re-asserted env pin ride into the durable
+// row. A saved NULL restores as no explicit target.
+func (h *Handler) freezePinnedOutputBitrate(snap *config.Config) error {
+	if !h.svc.Config.OutputBitrateEnvManaged() {
+		return nil
+	}
+	var stored sql.NullInt64
+	err := h.svc.DB.QueryRow(
+		`SELECT output_bitrate_kbps FROM settings WHERE id = 1`,
+	).Scan(&stored)
+	if err != nil && err != sql.ErrNoRows {
+		return fmt.Errorf("cannot save while PROCESSING_OUTPUT_BITRATE_KBPS is set: the saved output bitrate is unreadable: %w", err)
+	}
+	if err == sql.ErrNoRows || !stored.Valid {
+		snap.Processing.OutputBitrateKbps = nil
+		return nil
+	}
+	v := int(stored.Int64)
+	snap.Processing.OutputBitrateKbps = &v
+	return nil
 }
 
 // freezePinnedCoverResolution restores the saved cover resolution when
@@ -1510,6 +1724,11 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 	if coverResolutionCol == "" {
 		coverResolutionCol = audio.CoverResolutionOriginal
 	}
+	outputCodecCol := normalizedOutputCodec(cfg.Processing.OutputCodec)
+	var outputBitrateCol any
+	if cfg.Processing.OutputBitrateKbps != nil {
+		outputBitrateCol = *cfg.Processing.OutputBitrateKbps
+	}
 	var legacyMigrated int
 	if err := h.svc.DB.QueryRow(
 		`SELECT COALESCE(legacy_token_migrated, 0) FROM settings WHERE id = 1`,
@@ -1528,8 +1747,8 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 		apiKey = storedAPIKey
 	}
 	_, err := h.svc.DB.Exec(`
-		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, output_indexing_enabled, region_normalization_enabled, audnexus_base_url, metadata_fields, metadata_chapters, metadata_upstream_only, metadata_extra_atoms, file_mode, cover_resolution, updated_at)
-		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, output_indexing_enabled, region_normalization_enabled, audnexus_base_url, metadata_fields, metadata_chapters, metadata_upstream_only, metadata_extra_atoms, file_mode, cover_resolution, output_codec, output_bitrate_kbps, updated_at)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
 	`,
 		apiKey,
 		cfg.APIKey.BaseURL,
@@ -1553,6 +1772,8 @@ func (h *Handler) saveSettingsToDB(cfg *config.Config) error {
 		metadataExtraAtomsCol,
 		fileModeCol,
 		coverResolutionCol,
+		outputCodecCol,
+		outputBitrateCol,
 	)
 	return err
 }

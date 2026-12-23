@@ -43,6 +43,7 @@
 		OutputProfileSelector,
 		PathFormatBuilder,
 	} from '#lib/components/index.js';
+	import SourceFormatLabel from '#lib/components/SourceFormatLabel.svelte';
 	import { parseParts, trimSegment, validateScheme } from '#lib/scheme.js';
 	import { ExternalLink, ArrowLeft, CheckCircle, ChevronDown, FolderOpen } from '@lucide/svelte';
 
@@ -825,6 +826,12 @@
 						<dd class="detail__meta-value font-mono tabular-nums">{formatRuntime(book.runtime_length_minutes)}</dd>
 					</div>
 				{/if}
+				{#if book.source_format}
+					<div class="detail__meta-row">
+						<dt class="detail__meta-label">Source format</dt>
+						<dd class="detail__meta-value"><SourceFormatLabel format={book.source_format} /></dd>
+					</div>
+				{/if}
 				{#if book.format_type}
 					<div class="detail__meta-row">
 						<dt class="detail__meta-label">Format</dt>
@@ -1335,6 +1342,16 @@
 						<code class="detail__path">{book.dest_path}</code>
 					{:else}
 						<code class="detail__path detail__path--empty">Not generated</code>
+					{/if}
+				</dd>
+			</div>
+			<div class="record-section__fact">
+				<dt class="record-section__label">Source format</dt>
+				<dd class="record-section__fact-value">
+					{#if book.source_format}
+						<SourceFormatLabel format={book.source_format} />
+					{:else}
+						<code class="detail__path detail__path--empty">Unknown</code>
 					{/if}
 				</dd>
 			</div>

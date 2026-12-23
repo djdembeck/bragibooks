@@ -4,6 +4,7 @@
 	import { page as pageStore } from '$app/state';
 	import type { BooksListResponse, BookWithPeople, JobsListResponse, OutputProfile, OutputProfilesResponse, ProcessingResponse } from '#lib/types.js';
 	import { PageHeader, StatusBadge, Skeleton, EmptyState, Alert, ErrorDetail, Button, CoverArt, OutputProfileSelector, RemoveBooksDialog, Modal } from '#lib/components/index.js';
+	import SourceFormatLabel from '#lib/components/SourceFormatLabel.svelte';
 	import UpgradeReviewModal from '../process/UpgradeReviewModal.svelte';
 	import type { ComponentProps } from 'svelte';
 	import { formatRuntime } from '#lib/types.js';
@@ -1308,6 +1309,9 @@
 									<span class="text-[var(--text-secondary)]"> · {formatRuntime(book.runtime_length_minutes)}</span>
 								{/if}
 							</p>
+							{#if book.source_format}
+								<p class="mt-0.5"><SourceFormatLabel format={book.source_format} /></p>
+							{/if}
 							{#if book.status_message}
 								<p class="mt-0.5 truncate text-xs text-[var(--text-muted)]">{book.status_message}</p>
 							{/if}

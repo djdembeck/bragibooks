@@ -72,10 +72,31 @@ type BookWithPeople struct {
 	// is used by the client scorer to pick the closest catalog release. It
 	// never writes to the books table.
 	SourceReleaseHints *SourceReleaseHints `json:"source_release_hints,omitempty"`
+	// SourceFormat is a narrow read-only projection of the source audio
+	// format (codec label, bitrate, layout, sample rate, container). It is
+	// derived from the stored source metadata and never writes to the books
+	// table; format_type remains the container format column.
+	SourceFormat *SourceFormat `json:"source_format,omitempty"`
 	// MatchEvidence is the optional Match presentation report. The pending
 	// list carries a source-only report (read status, no selection); the
 	// per-selection report is served by GET /api/books/{id}/match-evidence.
 	MatchEvidence *MatchEvidence `json:"match_evidence,omitempty"`
+}
+
+// SourceFormat is a narrow read-only codec projection: display-ready codec
+// (USAC for an xHE-AAC/AOT 42 stream), the underlying container separately,
+// and the measured audio properties that surfaces show beside it. It never
+// exposes raw tags or the full source snapshot.
+type SourceFormat struct {
+	Codec              string `json:"codec,omitempty"`
+	Profile            string `json:"profile,omitempty"`
+	Container          string `json:"container,omitempty"`
+	AudioBitrateBPS    int64  `json:"audio_bitrate_bps,omitempty"`
+	Channels           int    `json:"channels,omitempty"`
+	ChannelLayout      string `json:"channel_layout,omitempty"`
+	SampleRate         int    `json:"sample_rate,omitempty"`
+	AudioConfiguration string `json:"audio_configuration,omitempty"`
+	StreamCount        int    `json:"stream_count,omitempty"`
 }
 
 // SourceASIN status values.

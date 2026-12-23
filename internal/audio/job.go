@@ -287,6 +287,15 @@ type JobFile struct {
 	EngineStamp     bool            `json:"engine_stamp,omitempty"`
 	CustomStamps    []CustomStamp   `json:"custom_stamps,omitempty"`
 	ProcessingStamp string          `json:"processing_stamp,omitempty"`
+	// OutputCodec and OutputBitrateKbps are the optional USAC-era audio
+	// output contract (engine schema 2/resolver 4, capability-gated). They
+	// are omitted for legacy jobs so an older engine still accepts the job
+	// unchanged: OutputCodec is "auto" (or omitted), "match", or "usac";
+	// OutputBitrateKbps is the resolved effective total audio-stream bitrate
+	// in kbit/s for a transcode, omitted for verified stream-copy jobs and
+	// blank-target auto jobs.
+	OutputCodec       string `json:"output_codec,omitempty"`
+	OutputBitrateKbps *int   `json:"output_bitrate_kbps,omitempty"`
 }
 
 // CustomStamp is a caller-owned UTF-8 provenance stamp. The engine reserves
@@ -332,10 +341,13 @@ func JobFileJSON(jf JobFile) ([]byte, error) {
 		EngineStamp     bool             `json:"engine_stamp,omitempty"`
 		CustomStamps    []CustomStamp    `json:"custom_stamps,omitempty"`
 		ProcessingStamp string           `json:"processing_stamp,omitempty"`
+		OutputCodec     string           `json:"output_codec,omitempty"`
+		OutputBitrate   *int             `json:"output_bitrate_kbps,omitempty"`
 	}{
 		jf.SchemaVersion, jf.Inputs, jf.InputSupplied, jf.OutputRoot,
 		jf.PathFormat, jf.ExtraAtoms, jf.CompletedDir, jf.Cover, jf.Chapters,
 		jf.EngineStamp, jf.CustomStamps, jf.ProcessingStamp,
+		jf.OutputCodec, jf.OutputBitrateKbps,
 	})
 	if err != nil {
 		return nil, err
@@ -347,6 +359,25 @@ func JobFileJSON(jf JobFile) ([]byte, error) {
 		base[k] = v
 	}
 	return json.Marshal(base)
+}
+
+// HasAudioOutputPolicy reports whether the job carries the new audio output
+// contract fields. A legacy job has neither field and keeps auto behavior.
+func (jf JobFile) HasAudioOutputPolicy() bool {
+	return strings.TrimSpace(jf.OutputCodec) != "" || jf.OutputBitrateKbps != nil
+}
+
+// NativeCopySingleInput reports whether this job may replace its single
+// source file with the published output bytes by file-mode replacement (and
+// honor source-byte-preserving policies): exactly one .m4a/.m4b input and no
+// re-encode bitrate. A new-mode transcode always carries an explicit
+// OutputBitrateKbps, so a USAC/AAC input is not treated as an ordinary AAC
+// copy merely because its suffix is .m4a/.m4b.
+func (jf JobFile) NativeCopySingleInput() bool {
+	if jf.OutputBitrateKbps != nil {
+		return false
+	}
+	return NativeCopySingleInput(jf.Inputs)
 }
 
 // machineResult is the engine's single machine-execution document: one

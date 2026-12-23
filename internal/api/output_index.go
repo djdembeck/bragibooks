@@ -23,6 +23,7 @@ import (
 
 	"github.com/bragibooks/bragibooks/internal/audio"
 	"github.com/bragibooks/bragibooks/internal/config"
+	"github.com/bragibooks/bragibooks/internal/models"
 )
 
 const (
@@ -91,6 +92,7 @@ type OutputCandidate struct {
 	AudioBitrateBPS int64                     `json:"audio_bitrate_bps,omitempty"`
 	DurationSeconds *float64                  `json:"duration_seconds,omitempty"`
 	Evidence        []OutputCandidateEvidence `json:"evidence"`
+	Format          *models.SourceFormat      `json:"format,omitempty"`
 }
 
 // OutputIndexRootStatus reports coverage for one configured output root.
@@ -1687,13 +1689,14 @@ func outputCandidateFromRow(row outputIndexRow, metadata *audio.SourceMetadata) 
 	}
 	if metadata != nil && len(metadata.Files) > 0 && metadata.Files[0].Error == "" {
 		file := metadata.Files[0]
-		candidate.Codec = file.Codec
-		candidate.AudioBitrateBPS = file.AudioBitrateBPS
+		candidate.Codec = file.DisplayCodec()
+		candidate.AudioBitrateBPS = file.PrimaryAudioBitrateBPS()
 		if file.DurationSeconds > 0 {
 			duration := file.DurationSeconds
 			candidate.DurationSeconds = &duration
 		}
 	}
+	candidate.Format = deriveSourceFormat(metadata)
 	return candidate
 }
 

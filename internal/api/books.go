@@ -186,6 +186,9 @@ func (h *Handler) ListBooks(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("enrich books: %v", err))
 		return
 	}
+	if status != "pending" {
+		h.attachSourceFormat(booksWithPeople)
+	}
 
 	// The source-ASIN projection is a pending-queue aid only; other
 	// statuses and all_ids mode omit it entirely.
@@ -800,13 +803,14 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	bookWithPeople := models.BookWithPeople{
+	books := []models.BookWithPeople{{
 		Book:      *book,
 		Authors:   filterPeople(people, "author"),
 		Narrators: filterPeople(people, "narrator"),
-	}
+	}}
+	h.attachSourceFormat(books)
 
-	writeJSON(w, http.StatusOK, bookWithPeople)
+	writeJSON(w, http.StatusOK, books[0])
 }
 
 // invalidateBookSnapshotLocked deletes the book's snapshot row. The
@@ -842,6 +846,13 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 	for _, entry := range req.Books {
 		if strings.TrimSpace(entry.SrcPath) == "" {
 			writeError(w, http.StatusBadRequest, "src_path is required")
+			return
+		}
+		if audio.IsRawUSACFile(entry.SrcPath) {
+			if info, err := os.Stat(entry.SrcPath); err == nil && info.IsDir() {
+				continue
+			}
+			writeError(w, http.StatusBadRequest, unsupportedMergePathError(entry.SrcPath).Error())
 			return
 		}
 	}
@@ -1157,6 +1168,7 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("enrich books: %v", err))
 		return
 	}
+	h.attachSourceFormat(enriched)
 
 	writeJSON(w, http.StatusCreated, CreateBooksResponse{Books: enriched})
 }

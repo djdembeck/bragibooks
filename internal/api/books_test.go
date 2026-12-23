@@ -731,6 +731,32 @@ func TestCreateBooksRejectsEmptySrcPath(t *testing.T) {
 
 // TestCreateBooksDedupesWithinOneRequest pins the same guard inside a
 // single batch: a request that lists the same path twice yields one row.
+func TestCreateBooksRawUSACRejectionAllowsDirectories(t *testing.T) {
+	h := newTestHandlerWithJobs(t)
+
+	for _, suffix := range []string{".usac", ".xhe"} {
+		t.Run("directory "+suffix, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "folder"+suffix)
+			if err := os.Mkdir(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			book := postBook(t, h, dir)
+			if book.ID == 0 {
+				t.Fatal("USAC-suffixed directory was not accepted")
+			}
+		})
+		t.Run("raw file "+suffix, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "book"+suffix)
+			if err := os.WriteFile(path, []byte("audio"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := postBookErr(t, h, path); err == nil || !strings.Contains(err.Error(), "raw .usac/.xhe") {
+				t.Fatalf("raw USAC error = %v, want the existing unsupported-input diagnosis", err)
+			}
+		})
+	}
+}
+
 func TestCreateBooksDedupesWithinOneRequest(t *testing.T) {
 	h := newTestHandlerWithJobs(t)
 	srcPath := "/some/path/Author_Book_Title.m4b"
@@ -4167,7 +4193,7 @@ func TestStoredIndexMetadataFreshness(t *testing.T) {
 	}
 	info, _ := os.Stat(src)
 	modtime := info.ModTime().UTC().Format("2006-01-02T15:04:05.000000000Z")
-	complete := `{"schema":2,"source_kind":"file","files_total":1,"files_probed":1,"degraded":false,"duration_seconds":5,"files":[{"file":"a.mp3","duration_seconds":5}],"fields":{}}`
+	complete := `{"schema":3,"source_kind":"file","files_total":1,"files_probed":1,"degraded":false,"duration_seconds":5,"files":[{"file":"a.mp3","duration_seconds":5}],"fields":{}}`
 
 	t.Run("fresh source reuses snapshot", func(t *testing.T) {
 		if _, err := h.svc.DB.Exec(
@@ -4243,7 +4269,7 @@ func TestStoredIndexMetadataFreshness(t *testing.T) {
 	}
 	// A complete folder snapshot referencing the child — the payload
 	// sourceMetadataComplete accepts for this fixture.
-	completeFolder := `{"schema":2,"source_kind":"folder","files_total":1,"files_probed":1,"degraded":false,"duration_seconds":5,"files":[{"file":"child.mp3","duration_seconds":5}],"fields":{"asin":{"values":["B0FOLDER01"],"source":"embedded","status":"present"}}}`
+	completeFolder := `{"schema":3,"source_kind":"folder","files_total":1,"files_probed":1,"degraded":false,"duration_seconds":5,"files":[{"file":"child.mp3","duration_seconds":5}],"fields":{"asin":{"values":["B0FOLDER01"],"source":"embedded","status":"present"}}}`
 	if _, err := h.svc.DB.Exec(
 		`INSERT INTO source_index (path, name, type, size, modtime, payload, indexed_at, seen_at)
 		 VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))`,
@@ -4306,7 +4332,7 @@ func TestStoredIndexMetadataFreshness(t *testing.T) {
 	}
 	dirInfo, _ := os.Stat(omittedDir)
 	keptInfo, _ := os.Stat(keptChild)
-	omittedFolder := `{"schema":2,"source_kind":"folder","files_total":2,"files_probed":2,"degraded":false,"duration_seconds":10,"files":[{"file":"kept.mp3","duration_seconds":5},{"file":"omitted.mp3","duration_seconds":5}],"fields":{"asin":{"values":["B0FOLDER02"],"source":"embedded","status":"present"}}}`
+	omittedFolder := `{"schema":3,"source_kind":"folder","files_total":2,"files_probed":2,"degraded":false,"duration_seconds":10,"files":[{"file":"kept.mp3","duration_seconds":5},{"file":"omitted.mp3","duration_seconds":5}],"fields":{"asin":{"values":["B0FOLDER02"],"source":"embedded","status":"present"}}}`
 	if _, err := h.svc.DB.Exec(
 		`INSERT INTO source_index (path, name, type, size, modtime, payload, indexed_at, seen_at)
 		 VALUES (?, 'omitted', 'dir', ?, ?, ?, datetime('now'), datetime('now'))`,
@@ -4351,7 +4377,7 @@ func TestStoredIndexMetadataFreshness(t *testing.T) {
 	}
 	dupInfo, _ := os.Stat(dupDir)
 	nestedInfo, _ := os.Stat(dupNestedFile)
-	dupFolder := `{"schema":2,"source_kind":"folder","files_total":1,"files_probed":1,"degraded":false,"duration_seconds":5,"files":[{"file":"dup.mp3","duration_seconds":5}],"fields":{"asin":{"values":["B0FOLDER03"],"source":"embedded","status":"present"}}}`
+	dupFolder := `{"schema":3,"source_kind":"folder","files_total":1,"files_probed":1,"degraded":false,"duration_seconds":5,"files":[{"file":"dup.mp3","duration_seconds":5}],"fields":{"asin":{"values":["B0FOLDER03"],"source":"embedded","status":"present"}}}`
 	if _, err := h.svc.DB.Exec(
 		`INSERT INTO source_index (path, name, type, size, modtime, payload, indexed_at, seen_at)
 		 VALUES (?, 'dup', 'dir', ?, ?, ?, datetime('now'), datetime('now'))`,
@@ -4392,7 +4418,7 @@ func TestCreateBooksIntakeIndexGate(t *testing.T) {
 	// observable; the live probe (stubbed ffprobe) carries a different one.
 	const storedASIN = "B0STORED00"
 	const probedASIN = "B0PROBED00"
-	complete := `{"schema":2,"source_kind":"file","files_total":1,"files_probed":1,"degraded":false,"duration_seconds":5,"files":[{"file":"1.mp3","duration_seconds":5}],"fields":{"asin":{"values":["` + storedASIN + `"],"source":"embedded","status":"present"}}}`
+	complete := `{"schema":3,"source_kind":"file","files_total":1,"files_probed":1,"degraded":false,"duration_seconds":5,"files":[{"file":"1.mp3","duration_seconds":5}],"fields":{"asin":{"values":["` + storedASIN + `"],"source":"embedded","status":"present"}}}`
 
 	setup := func(t *testing.T, enabled bool) (*Handler, string, string) {
 		t.Helper()

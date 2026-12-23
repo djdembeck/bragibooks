@@ -637,6 +637,18 @@ CREATE TABLE IF NOT EXISTS asin_region_state (
 ALTER TABLE asin_region_state ADD COLUMN applied_registry_url TEXT NOT NULL DEFAULT '';
 `,
 	},
+	{
+		// v35: native USAC output selection. output_codec selects the output
+		// codec policy (auto default, match, usac). output_bitrate_kbps is an
+		// optional fixed total audio-stream bitrate in kbit/s; NULL keeps the
+		// mode's preserved or legacy bitrate behavior. Existing rows keep the
+		// legacy "auto" policy and no explicit target.
+		version: 35,
+		sql: `
+ALTER TABLE settings ADD COLUMN output_codec TEXT NOT NULL DEFAULT 'auto';
+ALTER TABLE settings ADD COLUMN output_bitrate_kbps INTEGER;
+`,
+	},
 }
 
 // RunMigrations applies all pending schema migrations in order.

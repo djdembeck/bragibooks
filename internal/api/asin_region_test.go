@@ -122,7 +122,8 @@ func waitForAsinRegionGeneration(t *testing.T, svc *AsinRegionService, previous 
 func seedSourceASIN(t *testing.T, db *sql.DB, bookID int64, asin string) {
 	t.Helper()
 	payload := fmt.Sprintf(
-		`{"schema":2,"source_kind":"file","files_total":1,"files_probed":1,"degraded":false,"files":[{"file":"x.mp3","duration_seconds":1}],"fields":{"asin":{"values":[%q],"source":"embedded","status":"present"}}}`,
+		`{"schema":%d,"source_kind":"file","files_total":1,"files_probed":1,"degraded":false,"files":[{"file":"x.mp3","duration_seconds":1}],"fields":{"asin":{"values":[%q],"source":"embedded","status":"present"}}}`,
+		audio.SourceMetadataSchema,
 		asin,
 	)
 	if _, err := db.Exec(
@@ -633,7 +634,7 @@ func TestAsinRegionScanNonASINTokenFiltered(t *testing.T) {
 	// deriveSourceASIN path normalizes to canonical B[A-Z0-9]{9}; a raw
 	// non-ASIN token would not be present. Seed a present value that the
 	// probe pattern rejects (11 chars) to exercise the filter.
-	payload := `{"schema":2,"source_kind":"file","files_total":1,"files_probed":1,"degraded":false,"files":[{"file":"x.mp3","duration_seconds":1}],"fields":{"asin":{"values":["TOOLONGASIN1"],"source":"embedded","status":"present"}}}`
+	payload := fmt.Sprintf(`{"schema":%d,"source_kind":"file","files_total":1,"files_probed":1,"degraded":false,"files":[{"file":"x.mp3","duration_seconds":1}],"fields":{"asin":{"values":["TOOLONGASIN1"],"source":"embedded","status":"present"}}}`, audio.SourceMetadataSchema)
 	if _, err := db.Exec(`INSERT INTO books (id, title, status) VALUES (1, 'X', 'pending')`); err != nil {
 		t.Fatal(err)
 	}
