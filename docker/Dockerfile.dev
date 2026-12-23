@@ -1,4 +1,4 @@
-ARG M4B_MERGE_IMAGE=ghcr.io/djdembeck/m4b-merge:usac
+ARG M4B_MERGE_IMAGE=ghcr.io/djdembeck/m4b-merge@sha256:f4ba7119709780db302e4947d3c94e6d48237a94b0ca630380dd1aa768cd4a3f
 FROM ${M4B_MERGE_IMAGE} AS engine
 
 FROM golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa

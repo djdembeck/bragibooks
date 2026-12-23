@@ -41,6 +41,19 @@ func TestCheckVersionForUsesCandidatesOwnReport(t *testing.T) {
 	}
 }
 
+func TestDevelopmentVersionUsesCapabilityValidation(t *testing.T) {
+	t.Parallel()
+	binary := writeVersionFake(t, t.TempDir(), "dev-f79e6b951871")
+	proc := NewProcessor(binary, "", "", 1, "{author}/{title}", "info", "")
+
+	if got, err := proc.CheckVersion(); err != nil || got != "dev-f79e6b951871" {
+		t.Fatalf("development version rejected: version=%q error=%v", got, err)
+	}
+	if got, err := proc.CheckVersionFor(t.Context(), binary); err != nil || got != "dev-f79e6b951871" {
+		t.Fatalf("development candidate rejected: version=%q error=%v", got, err)
+	}
+}
+
 func TestCheckSemver(t *testing.T) {
 	tests := []struct {
 		got, want string

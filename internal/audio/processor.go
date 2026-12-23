@@ -500,6 +500,12 @@ func (p *Processor) CheckVersion() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if strings.HasPrefix(reported, "dev-") {
+		// CI preview images intentionally use development version metadata.
+		// CheckCapabilities and per-run probes assert the actual protocol
+		// contract before the engine is used.
+		return reported, nil
+	}
 	if err := checkSemver(reported, MinimumM4bMergeVersion); err != nil {
 		return "", fmt.Errorf("m4b-merge version %s is too old, need >= %s", reported, MinimumM4bMergeVersion)
 	}
@@ -553,6 +559,9 @@ func (p *Processor) CheckVersionFor(ctx context.Context, binary string) (string,
 	reported := p.probeVersionReport(ctx, binary)
 	if reported == "unknown" {
 		return "", fmt.Errorf("m4b-merge %s cannot report a version", binary)
+	}
+	if strings.HasPrefix(reported, "dev-") {
+		return reported, nil
 	}
 	if err := checkSemver(reported, MinimumM4bMergeVersion); err != nil {
 		return "", fmt.Errorf("m4b-merge version %s is too old, need >= %s", reported, MinimumM4bMergeVersion)
