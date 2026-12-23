@@ -24,6 +24,10 @@ export interface AsinCheckRow {
 	id: string;
 	/** Uppercase Audible ASIN for status 'present'; null for every other status. */
 	asin: string | null;
+	/** The stored US-region counterpart of `asin`, when known. The runner
+	 *  queries it before `asin` and falls back to `asin` on a catalog miss
+	 *  (404), mirroring Match's ASIN fast path. */
+	usAsin?: string | null;
 	/** The entry name shown in the dialog lists. */
 	name: string;
 	/** The entry's source path, carried so the import action can POST it. */
@@ -133,6 +137,17 @@ function errorMessage(e: unknown): string {
 	return 'Lookup failed.';
 }
 
+/** The ASINs to query for one row, most preferred first: the stored US-region
+ *  counterpart when known and different, then the source ASIN. Skipped rows
+ *  (`asin` null) have no lookup order. */
+function lookupOrder(row: AsinCheckRow): string[] {
+	if (row.asin === null) return [];
+	const order: string[] = [];
+	if (row.usAsin && row.usAsin !== row.asin) order.push(row.usAsin);
+	order.push(row.asin);
+	return order;
+}
+
 /**
  * Creates the check runner. `concurrency` is fixed at construction; the
  * page passes 3 (matching Match's `LOOKUP_CONCURRENCY`). `sleep` runs the
@@ -213,16 +228,22 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 	/** Run the lookup for one admitted row and commit its outcome. */
 	async function runLookup(id: string): Promise<void> {
 		const row = states.get(id);
-		if (!row || row.asin === null) return;
+		if (!row) return;
+		const candidates = lookupOrder(row);
+		if (candidates.length === 0) return;
 		// Capture the current run token: a lookup from a previous run must
 		// not commit state once a new run has begun.
 		const myRunId = runId;
 		// The row is admitted: it is in flight.
 		row.state = 'checking';
 		notify();
-		let outcome: { exists: boolean; title?: string };
+		let outcome: { exists: boolean; title?: string } = { exists: false };
 		try {
-			outcome = await lookup(row.asin);
+			for (const candidate of candidates) {
+				outcome = await lookup(candidate);
+				if (cancelled || myRunId !== runId) return;
+				if (outcome.exists) break;
+			}
 		} catch (e) {
 			// A cancelled run or a superseded run must not commit any error
 			// or retry state: the fetch rejection from an aborted run is not
@@ -353,7 +374,7 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 					error: undefined
 				};
 				states.set(copy.id, copy);
-				if (copy.asin !== null) waiting.push(copy.id);
+				if (lookupOrder(copy).length > 0) waiting.push(copy.id);
 			}
 			notify();
 			drain();

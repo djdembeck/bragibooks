@@ -28,10 +28,11 @@ describe('asinCheck', () => {
 		});
 	}
 
-	function makeRow(id: string, asin: string | null): AsinCheckRow {
+	function makeRow(id: string, asin: string | null, usAsin: string | null = null): AsinCheckRow {
 		return {
 			id,
 			asin,
+			usAsin,
 			name: `entry-${id}`,
 			srcPath: `/in/${id}`,
 			srcPaths: [`/in/${id}`],
@@ -73,6 +74,61 @@ describe('asinCheck', () => {
 		const result = runner.result();
 		expect(result.summary.missing).toBe(1);
 		expect(result.rows[0].state).toBe('missing');
+	});
+
+	it('queries the stored US ASIN first and does not query the source ASIN when it resolves', async () => {
+		const lookup = vi.fn().mockImplementation(async (asin: string) =>
+			asin === 'B0US000001' ? { exists: true, title: 'US Book' } : { exists: false }
+		);
+		const runner = makeRunner(lookup);
+
+		runner.start([makeRow('1', 'B0JP000001', 'B0US000001')]);
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(lookup.mock.calls.map((c) => c[0])).toEqual(['B0US000001']);
+		expect(runner.result().rows[0].state).toBe('exists');
+		expect(runner.result().rows[0].catalogTitle).toBe('US Book');
+	});
+
+	it('falls back to the source ASIN when the US ASIN is not in the catalog', async () => {
+		const lookup = vi.fn().mockImplementation(async (asin: string) =>
+			asin === 'B0JP000001' ? { exists: true, title: 'Source Book' } : { exists: false }
+		);
+		const runner = makeRunner(lookup);
+
+		runner.start([makeRow('1', 'B0JP000001', 'B0US000001')]);
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(lookup.mock.calls.map((c) => c[0])).toEqual(['B0US000001', 'B0JP000001']);
+		expect(runner.result().rows[0].state).toBe('exists');
+		expect(runner.result().rows[0].catalogTitle).toBe('Source Book');
+	});
+
+	it('does not repeat the lookup when the stored US ASIN equals the source ASIN', async () => {
+		const lookup = vi.fn().mockResolvedValue({ exists: true, title: 'US Book' });
+		const runner = makeRunner(lookup);
+
+		runner.start([makeRow('1', 'B0US000001', 'B0US000001')]);
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(lookup.mock.calls.map((c) => c[0])).toEqual(['B0US000001']);
+		expect(runner.result().rows[0].state).toBe('exists');
+	});
+
+	it('fails the row on a non-404 US ASIN error without falling back to the source ASIN', async () => {
+		const lookup = vi.fn().mockRejectedValue(new Error('timeout'));
+		const runner = makeRunner(lookup);
+
+		runner.start([makeRow('1', 'B0JP000001', 'B0US000001')]);
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(lookup.mock.calls.map((c) => c[0])).toEqual(['B0US000001']);
+		expect(runner.result().rows[0].state).toBe('failed');
+		expect(runner.result().rows[0].error).toBe('timeout');
 	});
 
 	it('a reject marks the row failed with the error message', async () => {
