@@ -492,7 +492,9 @@ func (s *AsinRegionService) scan(ctx context.Context, gen int64, revalidate bool
 			continue // filter non-ASIN tokens
 		}
 		if !revalidate {
-			// Automatic pass: skip settled rows.
+			// Automatic pass: skip rows with a durable outcome (normalized
+			// or failed). Only unprocessed ASINs are probed; manual refresh
+			// and registry changes retry failed rows via revalidation.
 			var exists int
 			if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM asin_region WHERE asin = ?`, asin).Scan(&exists); err == nil && exists > 0 {
 				continue
@@ -560,7 +562,10 @@ func (s *AsinRegionService) scan(ctx context.Context, gen int64, revalidate bool
 		s.mu.Unlock()
 	}
 
-	if revalidate && failed == 0 {
+	if revalidate {
+		// A completed revalidation commits its registry identity even when
+		// some ASINs failed: failed outcomes are durable, so a restart must
+		// not replay all settled rows.
 		s.setTerminalWithRegistry(gen, "done", "", len(pending), normalized, failed, &registryURL)
 		return
 	}
@@ -596,9 +601,22 @@ type counterpartResult struct {
 
 // probeASIN probes one ASIN against the registry and stores the result.
 // Returns true when the ASIN was settled (normalized), false when it failed
-// (incomplete evidence, row preserved). pace is called before EVERY registry
-// request so the shared budget is honored per request, not per ASIN.
+// (incomplete evidence, row preserved with outcome failed). pace is called
+// before EVERY registry request so the shared budget is honored per request,
+// not per ASIN.
 func (s *AsinRegionService) probeASIN(ctx context.Context, client *audnexus.Client, asin string, pace func()) bool {
+	fail := func() bool {
+		// A cancelled scan is an interruption, not a failed outcome: leave
+		// the row unsettled so the next pass retries it.
+		if ctx.Err() != nil {
+			return false
+		}
+		if err := s.markASINRegionFailed(asin); err != nil {
+			log.Printf("asin-region: %v", err)
+		}
+		return false
+	}
+
 	// Probe regions in order. First 200 wins; record that region.
 	var winningRegion string
 	var winningBook *audnexus.Book
@@ -617,14 +635,14 @@ func (s *AsinRegionService) probeASIN(ctx context.Context, client *audnexus.Clie
 			// Non-definitive failure (timeout/malformed/5xx/exhausted-429):
 			// the ASIN is failed; do NOT write a negative result. A US probe
 			// that fails does NOT settle the ASIN.
-			return false
+			return fail()
 		}
 		// Availability signal: require the response's region field to be
 		// present and equal to the region probed.
 		if book.Region == "" || book.Region != region {
 			// Inconclusive: 200 with missing/mismatched region. Treat as
-			// failed, preserve existing row.
-			return false
+			// failed, preserve existing mapping.
+			return fail()
 		}
 		winningRegion = region
 		winningBook = book
@@ -636,7 +654,7 @@ func (s *AsinRegionService) probeASIN(ctx context.Context, client *audnexus.Clie
 		// PRODUCT_DELISTED): store region='', us_asin='' (resolves nowhere).
 		if err := s.upsertASINRegion(asin, "", ""); err != nil {
 			log.Printf("asin-region: %v", err)
-			return false
+			return fail()
 		}
 		return true
 	}
@@ -644,7 +662,7 @@ func (s *AsinRegionService) probeASIN(ctx context.Context, client *audnexus.Clie
 	if winningRegion == "us" {
 		if err := s.upsertASINRegion(asin, "us", ""); err != nil {
 			log.Printf("asin-region: %v", err)
-			return false
+			return fail()
 		}
 		return true
 	}
@@ -654,11 +672,11 @@ func (s *AsinRegionService) probeASIN(ctx context.Context, client *audnexus.Clie
 	// the previous mapping and mark the ASIN failed for retry.
 	res := s.findUSCounterpart(ctx, client, winningBook, pace)
 	if res.outcome == counterpartFailed {
-		return false
+		return fail()
 	}
 	if err := s.upsertASINRegion(asin, winningRegion, res.usAsin); err != nil {
 		log.Printf("asin-region: %v", err)
-		return false
+		return fail()
 	}
 	return true
 }
@@ -818,20 +836,39 @@ func normalizeASINText(s string) string {
 	return strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(s))), " ")
 }
 
-// upsertASINRegion stores one asin_region mapping and returns the write
-// error. A failed write must NOT count as a normalized ASIN: the caller
-// reports the ASIN failed so the row stays eligible for a later scan.
+// upsertASINRegion stores one asin_region mapping with outcome normalized
+// and returns the write error. A failed write must NOT count as a normalized
+// ASIN: the caller records a failed outcome instead and reports the ASIN
+// failed.
 func (s *AsinRegionService) upsertASINRegion(asin, region, usAsin string) error {
 	_, err := s.db.Exec(`
-		INSERT INTO asin_region (asin, region, us_asin, normalized_at)
-		VALUES (?, ?, ?, datetime('now'))
+		INSERT INTO asin_region (asin, region, us_asin, normalized_at, outcome)
+		VALUES (?, ?, ?, datetime('now'), 'normalized')
 		ON CONFLICT(asin) DO UPDATE SET
 			region = excluded.region,
 			us_asin = excluded.us_asin,
-			normalized_at = excluded.normalized_at`,
+			normalized_at = excluded.normalized_at,
+			outcome = excluded.outcome`,
 		asin, region, usAsin)
 	if err != nil {
 		return fmt.Errorf("upsert %s: %w", asin, err)
+	}
+	return nil
+}
+
+// markASINRegionFailed records a durable failed outcome for one ASIN. An
+// existing mapping is preserved (only the outcome changes), so a known-good
+// region/us_asin survives an inconclusive revalidation; a new row carries
+// empty values so the ASIN is distinguishable from an unprocessed one and
+// automatic scans skip it until a manual revalidation retries it.
+func (s *AsinRegionService) markASINRegionFailed(asin string) error {
+	_, err := s.db.Exec(`
+		INSERT INTO asin_region (asin, region, us_asin, normalized_at, outcome)
+		VALUES (?, '', '', datetime('now'), 'failed')
+		ON CONFLICT(asin) DO UPDATE SET outcome = 'failed'`,
+		asin)
+	if err != nil {
+		return fmt.Errorf("mark %s failed: %w", asin, err)
 	}
 	return nil
 }
