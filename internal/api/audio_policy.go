@@ -284,11 +284,15 @@ func (s *ProcessingService) resolveAutoWithTarget(ctx context.Context, bookID in
 		return "", nil, nil, fmt.Errorf("audio output policy \"auto\": %w", err)
 	}
 	effective := *requested
-	channels, sampleRate := 0, 0
-	if evidence, err := s.resolveQueueAudioEvidence(ctx, bookID, srcPaths); err == nil && len(evidence) > 0 {
-		channels, sampleRate = aacOutputParams(evidence)
-		plan.Streams = freezeAudioStreams(evidence)
+	evidence, err := s.resolveQueueAudioEvidence(ctx, bookID, srcPaths)
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("probe source audio for Auto output layout: %w", err)
 	}
+	if len(evidence) == 0 {
+		return "", nil, nil, fmt.Errorf("audio output policy %q requires source audio evidence", config.OutputCodecAuto)
+	}
+	channels, sampleRate := aacOutputParams(evidence)
+	plan.Streams = freezeAudioStreams(evidence)
 	if err := validateTargetBitrate(oc, "aac", channels, sampleRate, effective); err != nil {
 		return "", nil, nil, fmt.Errorf("output bitrate: %w", err)
 	}

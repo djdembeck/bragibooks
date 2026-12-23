@@ -952,7 +952,16 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 				var lastErr error
 				valid := false
 				for _, codec := range codecs {
-					if err := caps.OutputCodecs.ValidateBitrateAnyLayout(codec, *target); err == nil {
+					bitrate := *target
+					if codec == "usac" {
+						if rounded, err := caps.OutputCodecs.RoundUSACBitrate(bitrate); err == nil {
+							bitrate = rounded
+						} else {
+							lastErr = err
+							continue
+						}
+					}
+					if err := caps.OutputCodecs.ValidateBitrateAnyLayout(codec, bitrate); err == nil {
 						valid = true
 						break
 					} else {

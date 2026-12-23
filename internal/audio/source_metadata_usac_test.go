@@ -152,6 +152,18 @@ func TestOutputCodecCapabilitiesDecodeValidateAndBounds(t *testing.T) {
 	if err := oc.ValidateBitrateAnyLayout("usac", 128); err != nil {
 		t.Errorf("union USAC 128 kbit/s rejected: %v", err)
 	}
+	for _, tc := range []struct {
+		input int
+		want  int
+	}{{39, 40}, {63, 64}} {
+		rounded, err := oc.RoundUSACBitrate(tc.input)
+		if err != nil || rounded != tc.want {
+			t.Errorf("USAC %d kbit/s rounding = %d, %v; want %d, nil", tc.input, rounded, err, tc.want)
+		}
+	}
+	if _, err := oc.RoundUSACBitrate(161); err == nil {
+		t.Error("USAC 161 kbit/s rounding unexpectedly accepted beyond the 160 kbit/s maximum")
+	}
 
 	bad := oc
 	bad.USAC = nil

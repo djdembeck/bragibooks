@@ -189,7 +189,8 @@ func TestQueueAudioPlanAutoExplicitTargetKeepsCopyAndAppliesToTranscode(t *testi
 	t.Run("transcode sends target", func(t *testing.T) {
 		h, svc := newTestJobsHandler(t)
 		svc.proc.StoreCapabilities(usacTestCapabilities())
-		seedQueueBookWithSource(t, h, 1)
+		mp3 := audio.SourceAudioStream{Codec: "mp3", AudioBitrateBPS: 96000, Channels: 2, ChannelLayout: "stereo", SampleRate: 44100}
+		seedQueueBookWithSource(t, h, 1, streamFile("a.mp3", 10, mp3))
 		target := 96
 		configureQueueAudio(t, svc, "auto", &target)
 		_, args, jf := queueAudioJob(t, h, svc, []string{"/in/a.mp3"})
@@ -198,7 +199,19 @@ func TestQueueAudioPlanAutoExplicitTargetKeepsCopyAndAppliesToTranscode(t *testi
 			t.Fatalf("auto explicit-target transcode args = %+v", args)
 		}
 		if jf.OutputCodec != "auto" || jf.OutputBitrateKbps == nil || *jf.OutputBitrateKbps != 96 {
-			t.Fatalf("auto transcode JobFile = codec %q bitrate %v", jf.OutputCodec, jf.OutputBitrateKbps)
+			t.Fatalf("auto transcode JobFile = codec %q bitrate %v; want auto and 96", jf.OutputCodec, jf.OutputBitrateKbps)
+		}
+	})
+	t.Run("probe failure is diagnosed", func(t *testing.T) {
+		h, svc := newTestJobsHandler(t)
+		svc.proc.StoreCapabilities(usacTestCapabilities())
+		seedQueueBookWithSource(t, h, 1)
+		target := 96
+		configureQueueAudio(t, svc, "auto", &target)
+		if _, err := svc.QueueJob(t.Context(), 1, []string{"/in/a.mp3"}, queueDestination{}, ""); err == nil ||
+			!strings.Contains(err.Error(), "probe source audio for Auto output layout") ||
+			!strings.Contains(err.Error(), "ffprobe is unavailable") {
+			t.Fatalf("Auto probe failure = %v, want named ffprobe diagnosis", err)
 		}
 	})
 }

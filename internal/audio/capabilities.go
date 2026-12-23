@@ -529,6 +529,31 @@ func (o *OutputCodecCapabilities) ValidateUSACBitrateGrid(kbps int) error {
 	return nil
 }
 
+// RoundUSACBitrate applies the advertised USAC grid in the same upward
+// direction as queue-time resolution. It rejects values outside the codec's
+// advertised range after rounding.
+func (o *OutputCodecCapabilities) RoundUSACBitrate(kbps int) (int, error) {
+	if o == nil || o.USAC == nil {
+		return 0, fmt.Errorf("engine does not advertise USAC bitrate capabilities")
+	}
+	step := o.USAC.BitrateStepKbps
+	if step <= 0 {
+		return 0, fmt.Errorf("engine does not advertise a USAC bitrate grid")
+	}
+	minKbps, maxKbps, ok := o.BitrateRange("usac")
+	if !ok {
+		return 0, fmt.Errorf("engine does not advertise a usac bitrate range")
+	}
+	rounded := kbps
+	if remainder := rounded % step; remainder != 0 {
+		rounded += step - remainder
+	}
+	if kbps <= 0 || rounded < minKbps || rounded > maxKbps {
+		return 0, fmt.Errorf("USAC bitrate %d kbit/s is outside the engine's supported range %d-%d kbit/s", kbps, minKbps, maxKbps)
+	}
+	return rounded, nil
+}
+
 // ValidateBitrate validates kbps against the advertised range for codec,
 // channels, and sampleRate. A zero channels/sampleRate validates against the
 // codec-wide range (used for auto transcodes whose output layout is decided
