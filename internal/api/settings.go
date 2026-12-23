@@ -949,11 +949,19 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 				case config.OutputCodecMatch:
 					codecs = []string{"aac", "usac"}
 				}
+				var lastErr error
+				valid := false
 				for _, codec := range codecs {
-					if err := caps.OutputCodecs.ValidateBitrateAnyLayout(codec, *target); err != nil {
-						writeError(w, http.StatusBadRequest, "output bitrate for "+codec+": "+err.Error())
-						return
+					if err := caps.OutputCodecs.ValidateBitrateAnyLayout(codec, *target); err == nil {
+						valid = true
+						break
+					} else {
+						lastErr = err
 					}
+				}
+				if !valid && lastErr != nil {
+					writeError(w, http.StatusBadRequest, "output bitrate: "+lastErr.Error())
+					return
 				}
 			}
 		}
