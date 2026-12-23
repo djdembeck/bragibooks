@@ -171,10 +171,15 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 	const waiting: string[] = [];
 	/** Rows in flight (checking). */
 	const inFlight = new Set<string>();
-	/** Rows paused by a 429, waiting for the shared cooldown. */
+	/** Rows paused by a 429 or waiting out the shared cooldown between
+	 *  fallback candidates. */
 	const paused: string[] = [];
 	/** The 429 attempt count per row. */
 	const attempts = new Map<string, number>();
+	/** The next candidate index per row. Persists across a rate-limit pause
+	 *  so a retry resumes after an already-observed US miss instead of
+	 *  repeating that lookup. */
+	const candidateIndexes = new Map<string, number>();
 	/** The shared cooldown deadline, or null while admission is open. */
 	let cooldownUntil: number | null = null;
 	/** The delay the last 429 produced, for the UI. */
@@ -239,10 +244,23 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 		notify();
 		let outcome: { exists: boolean; title?: string } = { exists: false };
 		try {
-			for (const candidate of candidates) {
-				outcome = await lookup(candidate);
+			for (let index = candidateIndexes.get(id) ?? 0; index < candidates.length; index++) {
+				if (cooldownUntil !== null && now() < cooldownUntil) {
+					// Another row opened the shared cooldown while this row was
+					// between candidates: release the slot and wait instead of
+					// sending the fallback request during the pause.
+					candidateIndexes.set(id, index);
+					if (!paused.includes(id)) paused.push(id);
+					inFlight.delete(id);
+					row.state = 'pending';
+					notify();
+					drain();
+					return;
+				}
+				outcome = await lookup(candidates[index]);
 				if (cancelled || myRunId !== runId) return;
 				if (outcome.exists) break;
+				candidateIndexes.set(id, index + 1);
 			}
 		} catch (e) {
 			// A cancelled run or a superseded run must not commit any error
@@ -270,6 +288,7 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 						});
 					}
 					attempts.delete(id);
+					candidateIndexes.delete(id);
 					inFlight.delete(id);
 					row.state = 'failed';
 					row.error = 'Rate limited by the catalog; retry later.';
@@ -302,6 +321,7 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 			// Any other failure settles the row as failed.
 			row.state = 'failed';
 			row.error = errorMessage(e);
+			candidateIndexes.delete(id);
 			inFlight.delete(id);
 			notify();
 			drain();
@@ -316,6 +336,7 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 			row.state = 'missing';
 		}
 		attempts.delete(id);
+		candidateIndexes.delete(id);
 		inFlight.delete(id);
 		notify();
 		drain();
@@ -363,6 +384,7 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 			inFlight.clear();
 			paused.length = 0;
 			attempts.clear();
+			candidateIndexes.clear();
 			cooldownUntil = null;
 			lastDelay = null;
 			for (const row of rowsToCheck) {
@@ -386,6 +408,7 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 			waiting.length = 0;
 			paused.length = 0;
 			inFlight.clear();
+			candidateIndexes.clear();
 			cooldownUntil = null;
 			notify();
 			return this.result();
@@ -416,6 +439,7 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 			inFlight.clear();
 			paused.length = 0;
 			attempts.clear();
+			candidateIndexes.clear();
 			cooldownUntil = null;
 			lastDelay = null;
 		}

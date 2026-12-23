@@ -1592,6 +1592,9 @@ describe('import ASIN pre-import catalog check', () => {
 		checkAsinsButton()!.click();
 		await vi.advanceTimersByTimeAsync(0);
 
+		expect(dialogText()).toContain('up to 2 API calls');
+		expect(dialogText()).toMatch(/1 first-pass lookup plus up to\s+1 fallback lookup/);
+
 		const checkBtn = [...target.querySelectorAll('button')].find(
 			(b) => b.textContent?.trim() === 'Check 1'
 		);
