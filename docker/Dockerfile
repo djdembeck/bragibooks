@@ -1,5 +1,5 @@
 # Pin the engine image once, before any stage uses it as a named source.
-ARG M4B_MERGE_IMAGE=ghcr.io/djdembeck/m4b-merge@sha256:17ff490093d376537259df22a15fa6fac42f408b6ee9d711721124d8760b2571
+ARG M4B_MERGE_IMAGE=ghcr.io/djdembeck/m4b-merge@sha256:5e5c6e37647d228ed677e1a46abf3a44a5ce674bbb7f2f43de9410e78a8bb4a3
 
 # Stage 0: Build SvelteKit frontend
 FROM oven/bun:1@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8 AS frontend
