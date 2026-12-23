@@ -336,6 +336,21 @@ func TestQueueAudioPlanEveryCodecModeAndMixedInputs(t *testing.T) {
 	}
 }
 
+func TestQueueAudioPlanRejectsMultipleAudioStreams(t *testing.T) {
+	h, svc := newTestJobsHandler(t)
+	svc.proc.StoreCapabilities(usacTestCapabilities())
+	first := audio.SourceAudioStream{Codec: "aac", Profile: "LC", AudioBitrateBPS: 128000, Channels: 2, ChannelLayout: "stereo", SampleRate: 44100}
+	second := audio.SourceAudioStream{Codec: "aac", Profile: "LC", AudioBitrateBPS: 64000, Channels: 1, ChannelLayout: "mono", SampleRate: 44100}
+	seedQueueBookWithSource(t, h, 1, streamFile("a.m4b", 10, first, second))
+	configureQueueAudio(t, svc, "match", nil)
+
+	if _, err := svc.QueueJob(t.Context(), 1, []string{"/in/a.m4b"}, queueDestination{}, ""); err == nil ||
+		!strings.Contains(err.Error(), "2 audio streams") ||
+		!strings.Contains(err.Error(), "requires exactly one audio stream per input") {
+		t.Fatalf("multi-stream input error = %v, want the engine's one-stream contract", err)
+	}
+}
+
 func TestQueueAudioPlanMissingBitrateEvidenceAndContractError(t *testing.T) {
 	t.Run("match transcode without bitrate refuses", func(t *testing.T) {
 		h, svc := newTestJobsHandler(t)

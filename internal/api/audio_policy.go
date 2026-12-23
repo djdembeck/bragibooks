@@ -84,6 +84,9 @@ func (s *ProcessingService) resolveAudioPlan(ctx context.Context, bookID int64, 
 		if len(ev.Streams) == 0 {
 			return "", nil, nil, fmt.Errorf("source %s has no audio stream evidence; cannot determine output codec", filepath.Base(ev.Path))
 		}
+		if len(ev.Streams) != 1 {
+			return "", nil, nil, fmt.Errorf("source %s has %d audio streams; the engine requires exactly one audio stream per input", filepath.Base(ev.Path), len(ev.Streams))
+		}
 	}
 
 	targetCodec := "aac"
