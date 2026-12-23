@@ -1,6 +1,9 @@
+ARG M4B_MERGE_IMAGE=ghcr.io/djdembeck/m4b-merge:usac
+FROM ${M4B_MERGE_IMAGE} AS engine
+
 FROM golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa
 
-RUN apk add --no-cache git ffmpeg
+RUN apk add --no-cache git
 RUN go install github.com/air-verse/air@v1.67.4
 
 WORKDIR /app
@@ -10,11 +13,14 @@ RUN go mod download
 
 COPY . .
 
-# The processing snapshot requires engine v2.5.0 or newer (schema 2,
-# resolver 4, supplied-mode {book_id}/{metadata_id}/{asin}/{release_id},
-# plural people tokens, portable metadata atoms). Pin the immutable
-# multi-arch index digest.
-COPY --from=ghcr.io/djdembeck/m4b-merge:v2.5.0@sha256:d48be54e785779c2ccbb3f98bb50c44a158bd7199382b5a0a770ff3e80a2fd18 /usr/local/bin/m4b-merge /usr/local/bin/m4b-merge
+# Keep development on the same engine and media-tool contract as production.
+COPY --from=engine /usr/local/bin/m4b-merge /usr/local/bin/m4b-merge
+COPY --from=engine /usr/local/bin/ffmpeg /usr/local/bin/ffmpeg
+COPY --from=engine /usr/local/bin/ffprobe /usr/local/bin/ffprobe
+COPY --from=engine /usr/local/share/bragibooks/LICENSE /usr/local/share/bragibooks/LICENSE
+COPY --from=engine /usr/local/share/bragibooks/licenses/ /usr/local/share/bragibooks/licenses/
+RUN /usr/local/bin/ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libfdk_xhe_aac && \
+    /usr/local/bin/m4b-merge --capabilities >/dev/null
 
 EXPOSE 8000
 

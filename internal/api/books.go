@@ -317,6 +317,7 @@ func (h *Handler) GetBook(w http.ResponseWriter, r *http.Request) {
 		Authors:   filterPeople(people, "author"),
 		Narrators: filterPeople(people, "narrator"),
 	}
+	h.attachSourceFormat([]models.BookWithPeople{bookWithPeople})
 
 	writeJSON(w, http.StatusOK, bookWithPeople)
 }
@@ -679,6 +680,7 @@ func (h *Handler) UpdateBook(w http.ResponseWriter, r *http.Request) {
 		Authors:   filterPeople(people, "author"),
 		Narrators: filterPeople(people, "narrator"),
 	}
+	h.attachSourceFormat([]models.BookWithPeople{bookWithPeople})
 
 	writeJSON(w, http.StatusOK, bookWithPeople)
 }
@@ -716,6 +718,10 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 	for _, entry := range req.Books {
 		if strings.TrimSpace(entry.SrcPath) == "" {
 			writeError(w, http.StatusBadRequest, "src_path is required")
+			return
+		}
+		if audio.IsRawUSACFile(entry.SrcPath) {
+			writeError(w, http.StatusBadRequest, unsupportedMergePathError(entry.SrcPath).Error())
 			return
 		}
 	}
@@ -977,6 +983,7 @@ func (h *Handler) CreateBooks(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("enrich books: %v", err))
 		return
 	}
+	h.attachSourceFormat(enriched)
 
 	writeJSON(w, http.StatusCreated, CreateBooksResponse{Books: enriched})
 }

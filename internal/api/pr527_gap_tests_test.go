@@ -518,7 +518,7 @@ func TestStoredIndexMetadataInPlaceRewriteSameSignals(t *testing.T) {
 	}
 	info, _ := os.Stat(f)
 	modtime := info.ModTime().UTC().Format("2006-01-02T15:04:05.000000000Z")
-	dirComplete := `{"schema":2,"source_kind":"folder","files_total":0,"files_probed":0,"degraded":false,"files":[],"fields":{}}`
+	dirComplete := `{"schema":3,"source_kind":"folder","files_total":0,"files_probed":0,"degraded":false,"files":[],"fields":{}}`
 	if _, err := h.svc.DB.Exec(
 		`INSERT INTO source_index (path, name, type, size, modtime, payload, indexed_at, seen_at)
 		 VALUES (?, 'a.mp3', 'dir', ?, ?, ?, datetime('now'), datetime('now'))`,
@@ -530,7 +530,7 @@ func TestStoredIndexMetadataInPlaceRewriteSameSignals(t *testing.T) {
 	}
 	// And the mirror case: a stored FILE row over a live directory.
 	if _, err := h.svc.DB.Exec(`UPDATE source_index SET type = 'file', payload = ? WHERE path = ?`,
-		`{"schema":2,"source_kind":"file","files_total":1,"files_probed":1,"degraded":false,"duration_seconds":5,"files":[{"file":"a.mp3","duration_seconds":5}],"fields":{}}`,
+		`{"schema":3,"source_kind":"file","files_total":1,"files_probed":1,"degraded":false,"duration_seconds":5,"files":[{"file":"a.mp3","duration_seconds":5}],"fields":{}}`,
 		canonicalRoot(f)); err != nil {
 		t.Fatal(err)
 	}
@@ -566,7 +566,7 @@ func TestStoredIndexMetadataInPlaceRewriteSameSignals(t *testing.T) {
 	}
 	sinfo, _ := os.Stat(src)
 	smod := sinfo.ModTime().UTC().Format("2006-01-02T15:04:05.000000000Z")
-	complete := `{"schema":2,"source_kind":"file","files_total":1,"files_probed":1,"degraded":false,"duration_seconds":5,"files":[{"file":"1.mp3","duration_seconds":5}],"fields":{"asin":{"values":["B0STORED00"],"source":"embedded","status":"present"}}}`
+	complete := `{"schema":3,"source_kind":"file","files_total":1,"files_probed":1,"degraded":false,"duration_seconds":5,"files":[{"file":"1.mp3","duration_seconds":5}],"fields":{"asin":{"values":["B0STORED00"],"source":"embedded","status":"present"}}}`
 	if _, err := h.svc.DB.Exec(
 		`INSERT INTO source_index (path, name, type, size, modtime, payload, indexed_at, seen_at)
 		 VALUES (?, '1.mp3', 'file', ?, ?, ?, datetime('now'), datetime('now'))`,

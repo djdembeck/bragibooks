@@ -510,6 +510,14 @@
 		return null;
 	}
 
+	function validateOutputBitrate(value: number | null | undefined): string | null {
+		if (value == null) return null;
+		if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value) || value <= 0) {
+			return 'Enter a positive whole number of kbit/s, or leave blank for no explicit target';
+		}
+		return null;
+	}
+
 	// Client mirror of the server's NormalizeSelectableFields / chapter
 	// validation: the checkboxes cannot produce an unknown field, but a
 	// capabilities document that arrived after load (or a stale draft) must
@@ -579,6 +587,8 @@
 	const fileModePinned = $derived(!!settings?.file_mode_pinned);
 	const chapterPolicy = $derived(settings?.metadata_chapters || 'write');
 	const coverResolutionPinned = $derived(!!settings?.cover_resolution_pinned);
+	const outputCodecPinned = $derived(!!settings?.output_codec_pinned);
+	const outputBitratePinned = $derived(!!settings?.output_bitrate_kbps_pinned);
 	function fieldChecked(field: string): boolean {
 		return selectionDefault || selectedFields.includes(field);
 	}
@@ -619,6 +629,13 @@
 
 		const cpusErr = validateNonNegativeInt(settings.num_cpus);
 		if (cpusErr) { fieldErrors.num_cpus = cpusErr; valid = false; }
+
+		if (settings.output_codec && !['auto', 'match', 'usac'].includes(settings.output_codec)) {
+			fieldErrors.output_codec = `Unsupported output codec “${settings.output_codec}”.`;
+			valid = false;
+		}
+		const bitrateErr = validateOutputBitrate(settings.output_bitrate_kbps);
+		if (bitrateErr) { fieldErrors.output_bitrate_kbps = bitrateErr; valid = false; }
 
 			// A binary swap in this save changes the engine's token vocabulary:
 		// the client's live registry is the CURRENT engine's, so a token
@@ -711,6 +728,10 @@
 				// like the file-mode pair above.
 				settings.cover_resolution = updated.cover_resolution ?? settings.cover_resolution;
 				settings.cover_resolution_pinned = updated.cover_resolution_pinned ?? settings.cover_resolution_pinned;
+				settings.output_codec = updated.output_codec ?? settings.output_codec ?? 'auto';
+				settings.output_codec_pinned = updated.output_codec_pinned ?? settings.output_codec_pinned;
+				settings.output_bitrate_kbps = updated.output_bitrate_kbps ?? null;
+				settings.output_bitrate_kbps_pinned = updated.output_bitrate_kbps_pinned ?? settings.output_bitrate_kbps_pinned;
 				settings.audiobookdb_api_key_set = updated.audiobookdb_api_key_set;
 				settings.audiobookdb_api_key_env_managed = updated.audiobookdb_api_key_env_managed;
 				settings.audiobookdb_api_key_status = updated.audiobookdb_api_key_status ?? null;
@@ -1562,6 +1583,62 @@
 						<p class="settings-help">
 							The output file mode is set by the deployment (PROCESSING_FILE_MODE) and cannot be changed here.
 						</p>
+					{/if}
+				</div>
+
+				<div class="settings-field">
+					<label for="output_codec" class="settings-label">Output codec</label>
+					<select id="output_codec" bind:value={settings.output_codec} disabled={outputCodecPinned}>
+						<option value="auto">Auto — keep legacy codec and bitrate choices (default)</option>
+						<option value="match">Match — keep AAC or USAC when possible</option>
+						<option value="usac">USAC — convert audio to USAC</option>
+					</select>
+					<p class="settings-help">
+						Output codec applies to new jobs and does not change the output file mode.
+						Auto keeps the legacy copy and transcode behavior. Match keeps AAC or USAC
+						and transcodes as needed. USAC converts the audio to USAC while keeping the
+						M4B/MP4 container.
+					</p>
+					{#if outputCodecPinned}
+						<p class="settings-help">
+							The output codec is set by the deployment (PROCESSING_OUTPUT_CODEC) and cannot be changed here.
+						</p>
+					{/if}
+					{#if fieldErrors.output_codec}
+						<p class="settings-field-error" role="alert">{fieldErrors.output_codec}</p>
+					{/if}
+				</div>
+
+				<div class="settings-field">
+					<label for="output_bitrate_kbps" class="settings-label">Output bitrate (kbit/s)</label>
+					<input
+						id="output_bitrate_kbps"
+						type="number"
+						min="1"
+						step="1"
+						value={settings.output_bitrate_kbps ?? ''}
+						disabled={outputBitratePinned}
+						aria-invalid={!!fieldErrors.output_bitrate_kbps}
+						aria-describedby={fieldErrors.output_bitrate_kbps ? 'output_bitrate_kbps_desc_err' : 'output_bitrate_kbps_desc'}
+						oninput={(e) => {
+							if (!settings) return;
+							const raw = e.currentTarget.value.trim();
+							settings.output_bitrate_kbps = raw === '' ? null : Number(raw);
+						}}
+					/>
+					<p id="output_bitrate_kbps_desc" class="settings-help">
+						Optional total audio-stream bitrate. Leave blank to preserve the input
+						bitrate in match and usac, or to keep legacy bitrate detection in auto.
+						An explicit value applies when re-encoding and forces re-encoding in match
+						or usac when needed. 128 kbit/s is guidance for spoken word, not a cap.
+					</p>
+					{#if outputBitratePinned}
+						<p class="settings-help">
+							The output bitrate is set by the deployment (PROCESSING_OUTPUT_BITRATE_KBPS) and cannot be changed here.
+						</p>
+					{/if}
+					{#if fieldErrors.output_bitrate_kbps}
+						<p id="output_bitrate_kbps_desc_err" class="settings-field-error" role="alert">{fieldErrors.output_bitrate_kbps}</p>
 					{/if}
 				</div>
 			</div>

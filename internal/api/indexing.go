@@ -73,8 +73,9 @@ type IndexStatus struct {
 // full snapshot, so intake can reuse it and a future predicted-match block
 // has a home in the same contract).
 type IndexEvidence struct {
-	ASIN  *models.SourceASIN `json:"asin,omitempty"`  // deriveSourceASIN(snap); nil ONLY for a nil/undecodable snapshot
-	Title string             `json:"title,omitempty"` // deriveTitle(path)
+	ASIN   *models.SourceASIN   `json:"asin,omitempty"`   // deriveSourceASIN(snap); nil ONLY for a nil/undecodable snapshot
+	Title  string               `json:"title,omitempty"`  // deriveTitle(path)
+	Format *models.SourceFormat `json:"format,omitempty"` // narrow read-only codec projection
 }
 
 // IndexService is a single-goroutine, mutex-serialized scanner of the
@@ -1830,8 +1831,9 @@ func deriveIndexEvidence(payload, path string) *IndexEvidence {
 		return nil
 	}
 	return &IndexEvidence{
-		ASIN:  deriveSourceASIN(&snap),
-		Title: deriveTitle(path),
+		ASIN:   deriveSourceASIN(&snap),
+		Title:  deriveTitle(path),
+		Format: deriveSourceFormat(&snap),
 	}
 }
 

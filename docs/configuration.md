@@ -26,6 +26,8 @@ Bragibooks reads `config/config.yaml` and environment variables. Environment var
 | `PROCESSING_REGION` | Accepted for compatibility with older setups, with no effect | `us` |
 | `PROCESSING_LOG_LEVEL` | Processing log level | `info` |
 | `PROCESSING_FILE_MODE` | How the finished `.m4b` relates to the source: `copy`, `move`, `hardlink`, or `symlink`. Non-copy modes apply only to single native `.m4a` or `.m4b` runs. Other runs fall back to `copy` with a job-log warning. While set, the pin wins at startup over the saved or YAML preference. | `copy` |
+| `PROCESSING_OUTPUT_CODEC` | Audio output policy: `auto`, `match`, or `usac`. `auto` keeps legacy behavior. `match` preserves compatible input codecs and uses AAC for mixed or non-MP4 inputs. `usac` converts inputs to USAC in an M4B/MP4 container. While set, the pin wins over the saved or YAML preference. | `auto` |
+| `PROCESSING_OUTPUT_BITRATE_KBPS` | Optional total audio-stream bitrate in kbit/s. Blank preserves the input bitrate in `match` and `usac` mode; `auto` keeps legacy bitrate detection. A positive value overrides the target when transcoding. The setting does not force transcoding of an otherwise copyable input. | empty |
 | `PROCESSING_COVER_RESOLUTION` | Resolution of the catalog cover embedded in the output: `original`, `detail` (1200px), `large` (768px), `medium` (384px), or `small` (192px). Bragibooks fetches the cover from AudiobookDB when a book is matched. Re-match to apply a new choice. If a matched catalog record has no original cover, Bragibooks uses the 1200px detail derivative and logs the fallback. A cover-only backfill of an unmatched persisted cover can use the detail derivative without that log message. While set, the pin wins over the saved or YAML preference. | `original` |
 
 In the Docker image, `DATABASE_PATH` defaults to `/config/bragibooks.db` instead. For the External API and its legacy token migration, see [Security](security.md). For `SERVER_ALLOWED_HOSTS` and `BRAGIBOOKS_TRUSTED_PROXIES`, see [Reverse proxy](reverse-proxy.md).
@@ -53,10 +55,12 @@ processing:
   # metadata_fields: [title, authors, cover]  # omit for all supported fields
   # metadata_chapters: write                  # or: preserve
   # file_mode: copy                           # or: move, hardlink, symlink
+  # output_codec: auto                        # or: match, usac
+  # output_bitrate_kbps: 128                  # optional fixed target
   # cover_resolution: original                # or: detail, large, medium, small
 ```
 
-Most environment variables use the uppercase form of the YAML path. For example, `server.port` becomes `SERVER_PORT` and `directories.input_dir` becomes `DIRECTORIES_INPUT_DIR`. The AudiobookDB key uses `api_key.api_key` in YAML. The remaining supported YAML keys include `database.path`, `m4b_merge.binary`, `api_key.base_url`, `processing.log_level`, `processing.path_format`, and `processing.region`. The region also accepts the legacy `REGION` alias.
+Most environment variables use the uppercase form of the YAML path. For example, `server.port` becomes `SERVER_PORT` and `directories.input_dir` becomes `DIRECTORIES_INPUT_DIR`. The AudiobookDB key uses `api_key.api_key` in YAML. The remaining supported YAML keys include `database.path`, `m4b_merge.binary`, `api_key.base_url`, `processing.log_level`, `processing.path_format`, `processing.output_codec`, `processing.output_bitrate_kbps`, and `processing.region`. The region also accepts the legacy `REGION` alias. `output_codec` accepts `auto`, `match`, or `usac`; `output_bitrate_kbps` accepts a positive whole number or null.
 
 The loader normally looks for `config/config.yaml`. It also searches the working directory, `/app/data`, and `/config`. If no YAML file exists, Bragibooks uses environment variables, defaults, and saved database-backed settings.
 

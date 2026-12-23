@@ -1,3 +1,6 @@
+# Pin the engine image once, before any stage uses it as a named source.
+ARG M4B_MERGE_IMAGE=ghcr.io/djdembeck/m4b-merge:usac
+
 # Stage 0: Build SvelteKit frontend
 FROM oven/bun:1@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8 AS frontend
 WORKDIR /app/web
@@ -18,22 +21,26 @@ ARG VERSION=dev
 RUN VERSION="${VERSION#v}" && CGO_ENABLED=0 go build -tags webui -ldflags="-s -w -X github.com/bragibooks/bragibooks/internal/version.Version=${VERSION}" -o bragibooks ./cmd/bragibooks
 
 
+FROM ${M4B_MERGE_IMAGE} AS engine
+
 # Stage 2: Runtime
 FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ffmpeg ca-certificates && \
+    apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/* && \
-    mkdir -p /config /input /output
+    mkdir -p /config /input /output /usr/local/share/bragibooks/licenses
 WORKDIR /app
 COPY --from=builder /build/bragibooks /usr/local/bin/
-# The authoritative processing snapshot requires engine v2.5.0: schema 2
-# jobs, resolver 4, the portable metadata atoms (subtitle, series list,
-# ASIN, language, ISBN), the canonical {book_id} and supplied {metadata_id}
-# tokens plus the {asin} and {release_id} naming tokens in supplied mode,
-# and plural people tokens (verified at startup via --capabilities, not the
-# version string alone).
-# Pinned to the multi-arch INDEX digest, not an architecture manifest digest.
-COPY --from=ghcr.io/djdembeck/m4b-merge:v2.5.0@sha256:d48be54e785779c2ccbb3f98bb50c44a158bd7199382b5a0a770ff3e80a2fd18 /usr/local/bin/m4b-merge /usr/local/bin/
+# The engine image owns the schema/resolver contract and the pinned static
+# FFmpeg/FFprobe binaries. The release process publishes this immutable tag
+# before building the application image.
+COPY --from=engine /usr/local/bin/m4b-merge /usr/local/bin/m4b-merge
+COPY --from=engine /usr/local/bin/ffmpeg /usr/local/bin/ffmpeg
+COPY --from=engine /usr/local/bin/ffprobe /usr/local/bin/ffprobe
+COPY --from=engine /usr/local/share/bragibooks/LICENSE /usr/local/share/bragibooks/LICENSE
+COPY --from=engine /usr/local/share/bragibooks/licenses/ /usr/local/share/bragibooks/licenses/
+RUN /usr/local/bin/ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libfdk_xhe_aac && \
+    /usr/local/bin/m4b-merge --capabilities >/dev/null
 COPY docker/entrypoint.sh /usr/local/bin/bragibooks-entrypoint
 RUN chmod 0755 /usr/local/bin/bragibooks-entrypoint
 # The image runs as root by default (matching the legacy image); the

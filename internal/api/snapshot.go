@@ -931,6 +931,9 @@ func buildEngineJob(ctx context.Context, args jobArgs, jobID string, snap BookSn
 		OutputRoot:    outputRoot,
 		PathFormat:    audio.NormalizeEnginePathFormat(pathFormat),
 	}
+	if err := applyJobAudioPolicy(&jf, args); err != nil {
+		return audio.JobFile{}, "", err
+	}
 	// The frozen selection owns the per-field policy: nil (no explicit
 	// selection saved) derives the all-supported-available default. A
 	// selection with nil Fields (a non-default chapter policy saved
@@ -1043,10 +1046,10 @@ func buildEngineJob(ctx context.Context, args jobArgs, jobID string, snap BookSn
 		// honest form of "don't touch covers" when there is nothing to
 		// carry — and say so in the log rather than hand the engine a
 		// job it refuses.
-		if audio.NativeCopySingleInput(args.SrcPaths) {
+		if args.sourceCopySingleInput() {
 			jf.Cover = json.RawMessage(`"preserve"`)
 		} else {
-			log.Printf("book %d: cover policy \"preserve\" needs a single .m4a/.m4b input; this run has %d input(s) and merges/transcodes — sending \"clear\" (no cover in the output)", snap.BookID, len(args.SrcPaths))
+			log.Printf("book %d: cover policy \"preserve\" needs a single natively-copied input; this run has %d input(s) and merges/transcodes — sending \"clear\" (no cover in the output)", snap.BookID, len(args.SrcPaths))
 			jf.Cover = json.RawMessage(`"clear"`)
 		}
 	case "write_url":
@@ -1149,10 +1152,10 @@ func buildEngineJob(ctx context.Context, args jobArgs, jobID string, snap BookSn
 		// clear (no chapters, no sidecar — never the snapshot's chapter
 		// list), the same shape as the editor's chapter clear pin, and say
 		// so in the log.
-		if audio.NativeCopySingleInput(args.SrcPaths) {
+		if args.sourceCopySingleInput() {
 			jf.Chapters = json.RawMessage(`"preserve"`)
 		} else {
-			log.Printf("book %d: chapter policy \"preserve\" needs a single .m4a/.m4b input; this run has %d input(s) and merges/transcodes — sending \"clear\" (no chapters, no sidecar)", snap.BookID, len(args.SrcPaths))
+			log.Printf("book %d: chapter policy \"preserve\" needs a single natively-copied input; this run has %d input(s) and merges/transcodes — sending \"clear\" (no chapters, no sidecar)", snap.BookID, len(args.SrcPaths))
 			jf.Chapters = json.RawMessage(`{"write":{"chapters":[]}}`)
 		}
 	case chapterPolicy == audio.WritePolicyValueClear:

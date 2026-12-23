@@ -159,6 +159,7 @@ func buildMatchEvidence(
 	}
 
 	report := matchEvidenceBase(sourceReadForSnapshot(snap))
+	report.SourceFormat = deriveSourceFormat(snap)
 	report.Selection = selection
 	complete := report.SourceRead.Status == models.SourceReadRead
 	report.Identifiers = buildIdentifiers(snap, catalog, selection, complete)
@@ -1092,7 +1093,9 @@ func (h *Handler) attachSourceProjections(books []models.BookWithPeople) {
 		book.SourceAuthors = deriveSourceAuthors(&snap)
 		book.CatalogSearchQuery = deriveCatalogSearchQuery(&snap, book.Title)
 		book.SourceReleaseHints = deriveSourceReleaseHints(&snap, book.Title)
+		book.SourceFormat = deriveSourceFormat(&snap)
 		report := matchEvidenceBase(sourceReadForSnapshot(&snap))
+		report.SourceFormat = deriveSourceFormat(&snap)
 		book.MatchEvidence = &report
 	}
 	if err := rows.Err(); err != nil {

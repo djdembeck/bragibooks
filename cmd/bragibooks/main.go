@@ -175,6 +175,12 @@ func main() {
 	if cr := cfg.Processing.CoverResolution; cr != "" && !audio.IsValidCoverResolution(cr) {
 		log.Fatalf("stored cover resolution %q is not %s — fix cover_resolution in settings", cr, strings.Join(audio.CoverResolutions, "/"))
 	}
+	if oc := cfg.Processing.OutputCodec; oc != "" && !config.IsValidOutputCodec(oc) {
+		log.Fatalf("stored output codec %q is not auto/match/usac — fix output_codec in settings", oc)
+	}
+	if ob := cfg.Processing.OutputBitrateKbps; ob != nil && *ob <= 0 {
+		log.Fatalf("stored output bitrate %d is not positive — fix output_bitrate_kbps in settings", *ob)
+	}
 	// The queue-time snapshot reads the selection from the processor, so
 	// the DB/YAML/env-loaded value must be published before the first job
 	// is enqueued (ApplyConfig alone only refreshes on a settings save).
@@ -447,13 +453,16 @@ func migrateLegacyAdminToken(database *sql.DB) (bool, string, error) {
 	var indexingEnabled, outputIndexingEnabled int
 	var metadataFields, metadataChapters, fileMode string
 	var metadataUpstreamOnly, metadataExtraAtoms, coverResolution string
+	var outputCodec string
+	var outputBitrate sql.NullInt64
 	err := database.QueryRow(`
 		SELECT m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, audiobookdb_api_key, audiobookdb_base_url,
 		       api_enabled, api_key_digest, COALESCE(legacy_token_migrated, 0), COALESCE(indexing_enabled, 0), COALESCE(output_indexing_enabled, 0),
 		       COALESCE(metadata_fields, ''), COALESCE(metadata_chapters, 'write'), COALESCE(file_mode, 'copy'),
-		       COALESCE(metadata_upstream_only, ''), COALESCE(metadata_extra_atoms, 'preserve'), COALESCE(cover_resolution, 'original')
+		       COALESCE(metadata_upstream_only, ''), COALESCE(metadata_extra_atoms, 'preserve'), COALESCE(cover_resolution, 'original'),
+		       COALESCE(output_codec, 'auto'), output_bitrate_kbps
 		FROM settings WHERE id = 1
-	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &apiEnabled, &digest, &markerVal, &indexingEnabled, &outputIndexingEnabled, &metadataFields, &metadataChapters, &fileMode, &metadataUpstreamOnly, &metadataExtraAtoms, &coverResolution)
+	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &apiEnabled, &digest, &markerVal, &indexingEnabled, &outputIndexingEnabled, &metadataFields, &metadataChapters, &fileMode, &metadataUpstreamOnly, &metadataExtraAtoms, &coverResolution, &outputCodec, &outputBitrate)
 	if err == sql.ErrNoRows {
 		// A new database with no settings row yet: nothing to migrate.
 		return false, "", nil
@@ -486,8 +495,8 @@ func migrateLegacyAdminToken(database *sql.DB) (bool, string, error) {
 	sum := sha256.Sum256([]byte(legacyToken))
 	migratedDigest := hex.EncodeToString(sum[:])
 	if _, err := database.Exec(`
-		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, output_indexing_enabled, metadata_fields, metadata_chapters, file_mode, metadata_upstream_only, metadata_extra_atoms, cover_resolution, updated_at)
-		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, output_indexing_enabled, metadata_fields, metadata_chapters, file_mode, metadata_upstream_only, metadata_extra_atoms, cover_resolution, output_codec, output_bitrate_kbps, updated_at)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
 	`,
 		apiKey,
 		baseURL,
@@ -507,6 +516,8 @@ func migrateLegacyAdminToken(database *sql.DB) (bool, string, error) {
 		metadataUpstreamOnly,
 		metadataExtraAtoms,
 		coverResolution,
+		outputCodec,
+		outputBitrate,
 	); err != nil {
 		// Fail closed: the seed write is what makes the cutover a fact
 		// (row + marker persisted). Retrying on the next boot would
@@ -538,21 +549,24 @@ func consumeLegacyTokenMarkerOnObservation(database *sql.DB, reason string) erro
 	var marker, indexingEnabled, outputIndexingEnabled int
 	var metadataFields, metadataChapters, fileMode string
 	var metadataUpstreamOnly, metadataExtraAtoms, coverResolution string
+	var outputCodec string
+	var outputBitrate sql.NullInt64
 	if err := database.QueryRow(`
 		SELECT m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, audiobookdb_api_key, audiobookdb_base_url,
 		       api_enabled, api_key_digest, COALESCE(legacy_token_migrated, 0), COALESCE(indexing_enabled, 0), COALESCE(output_indexing_enabled, 0), created_at,
 		       COALESCE(metadata_fields, ''), COALESCE(metadata_chapters, 'write'), COALESCE(file_mode, 'copy'),
-		       COALESCE(metadata_upstream_only, ''), COALESCE(metadata_extra_atoms, 'preserve'), COALESCE(cover_resolution, 'original')
+		       COALESCE(metadata_upstream_only, ''), COALESCE(metadata_extra_atoms, 'preserve'), COALESCE(cover_resolution, 'original'),
+		       COALESCE(output_codec, 'auto'), output_bitrate_kbps
 		FROM settings WHERE id = 1
-	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &apiEnabled, &digest, &marker, &indexingEnabled, &outputIndexingEnabled, &created, &metadataFields, &metadataChapters, &fileMode, &metadataUpstreamOnly, &metadataExtraAtoms, &coverResolution); err != nil {
+	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &apiEnabled, &digest, &marker, &indexingEnabled, &outputIndexingEnabled, &created, &metadataFields, &metadataChapters, &fileMode, &metadataUpstreamOnly, &metadataExtraAtoms, &coverResolution, &outputCodec, &outputBitrate); err != nil {
 		return err
 	}
 	if marker != 0 {
 		return nil // already consumed: no write, no timestamp churn
 	}
 	_, err := database.Exec(`
-		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, output_indexing_enabled, created_at, updated_at, metadata_fields, metadata_chapters, file_mode, metadata_upstream_only, metadata_extra_atoms, cover_resolution)
-		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?)
+		INSERT OR REPLACE INTO settings (id, audiobookdb_api_key, audiobookdb_base_url, m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, api_enabled, api_key_digest, legacy_token_migrated, indexing_enabled, output_indexing_enabled, created_at, updated_at, metadata_fields, metadata_chapters, file_mode, metadata_upstream_only, metadata_extra_atoms, cover_resolution, output_codec, output_bitrate_kbps)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		apiKey,
 		baseURL,
@@ -574,6 +588,8 @@ func consumeLegacyTokenMarkerOnObservation(database *sql.DB, reason string) erro
 		metadataUpstreamOnly,
 		metadataExtraAtoms,
 		coverResolution,
+		outputCodec,
+		outputBitrate,
 	)
 	if err != nil {
 		return err
@@ -725,13 +741,16 @@ func loadSettingsFromDB(database *sql.DB, cfgMgr *config.ConfigManager) {
 	var endpointEnabled int
 	var indexingEnabled, outputIndexingEnabled int
 	var metadataFields, metadataChapters, fileMode, metadataUpstreamOnly, metadataExtraAtoms, coverResolution string
+	var outputCodec string
+	var outputBitrate sql.NullInt64
 
 	err := database.QueryRow(`
 		SELECT m4b_merge_binary, input_dir, output_dir, completed_dir, num_cpus, output_scheme, region, audiobookdb_api_key, audiobookdb_base_url, api_enabled, api_key_digest, indexing_enabled, COALESCE(output_indexing_enabled, 0),
 		       COALESCE(metadata_fields, ''), COALESCE(metadata_chapters, 'write'), COALESCE(file_mode, 'copy'),
-		       COALESCE(metadata_upstream_only, ''), COALESCE(metadata_extra_atoms, ''), COALESCE(cover_resolution, 'original')
+		       COALESCE(metadata_upstream_only, ''), COALESCE(metadata_extra_atoms, ''), COALESCE(cover_resolution, 'original'),
+		       COALESCE(output_codec, 'auto'), output_bitrate_kbps
 		FROM settings WHERE id = 1
-	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &endpointEnabled, &endpointKeyDigest, &indexingEnabled, &outputIndexingEnabled, &metadataFields, &metadataChapters, &fileMode, &metadataUpstreamOnly, &metadataExtraAtoms, &coverResolution)
+	`).Scan(&m4bBinary, &inputDir, &outputDir, &completedDir, &numCPUs, &outputScheme, &region, &apiKey, &baseURL, &endpointEnabled, &endpointKeyDigest, &indexingEnabled, &outputIndexingEnabled, &metadataFields, &metadataChapters, &fileMode, &metadataUpstreamOnly, &metadataExtraAtoms, &coverResolution, &outputCodec, &outputBitrate)
 	if err != nil {
 		log.Printf("Warning: could not load settings from DB: %v", err)
 		return
@@ -855,6 +874,13 @@ func loadSettingsFromDB(database *sql.DB, cfgMgr *config.ConfigManager) {
 		} else {
 			log.Printf("Warning: settings.cover_resolution holds %q; keeping the default (original)", coverResolution)
 		}
+	}
+	if !yamlKeys["processing.output_codec"] && os.Getenv("PROCESSING_OUTPUT_CODEC") == "" && outputCodec != "" {
+		cfg.Processing.OutputCodec = outputCodec
+	}
+	if !yamlKeys["processing.output_bitrate_kbps"] && os.Getenv("PROCESSING_OUTPUT_BITRATE_KBPS") == "" && outputBitrate.Valid {
+		v := int(outputBitrate.Int64)
+		cfg.Processing.OutputBitrateKbps = &v
 	}
 }
 

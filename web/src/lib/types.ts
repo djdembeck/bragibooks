@@ -286,6 +286,15 @@ export interface Settings {
 	cover_resolution?: string;
 	/** True while PROCESSING_COVER_RESOLUTION sets the deployment resolution. */
 	cover_resolution_pinned?: boolean;
+	/** Output audio codec policy: auto (default) | match | usac. */
+	output_codec?: string;
+	/** Optional fixed total audio-stream bitrate in kbit/s; null/absent keeps
+	 *  the mode's preserved or legacy bitrate behavior. */
+	output_bitrate_kbps?: number | null;
+	/** True while PROCESSING_OUTPUT_CODEC sets the deployment codec. */
+	output_codec_pinned?: boolean;
+	/** True while PROCESSING_OUTPUT_BITRATE_KBPS sets the deployment bitrate. */
+	output_bitrate_kbps_pinned?: boolean;
 	/** Stored profiles the current engine rejects (empty when clean). The
 	 *  Settings page renders this as a fixable list. */
 	invalid_output_profiles?: InvalidOutputProfile[];

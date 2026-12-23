@@ -126,6 +126,8 @@ func setupNewSchema(db *sql.DB) error {
 			metadata_extra_atoms TEXT NOT NULL DEFAULT '',
 			file_mode TEXT NOT NULL DEFAULT 'copy',
 			cover_resolution TEXT NOT NULL DEFAULT 'original',
+			output_codec TEXT NOT NULL DEFAULT 'auto',
+			output_bitrate_kbps INTEGER,
 			created_at TEXT DEFAULT (datetime('now')),
 			updated_at TEXT DEFAULT (datetime('now'))
 		)
@@ -737,6 +739,39 @@ func TestMigrateSettingsCarriesCoverResolution(t *testing.T) {
 	// The legacy directory values were copied into the migrated row.
 	if inputDir != "/legacy/in" || outputDir != "/legacy/out" || completedDir != "/legacy/done" {
 		t.Errorf("directories after migration = (%q, %q, %q); want (/legacy/in, /legacy/out, /legacy/done) (the legacy directories were not copied)", inputDir, outputDir, completedDir)
+	}
+}
+
+// TestMigrateSettingsCarriesOutputSettings pins the whole-row INSERT OR
+// REPLACE against resetting output_codec and output_bitrate_kbps: both
+// non-default values must survive the merge.
+func TestMigrateSettingsCarriesOutputSettings(t *testing.T) {
+	legacy := newLegacyDB(t)
+	t.Cleanup(func() { legacy.Close() })
+	newDB := newEmptyDB(t)
+	t.Cleanup(func() { newDB.Close() })
+	if err := setupNewSchema(newDB); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacy.Exec(`INSERT INTO importer_setting (id, input_directory, output_directory,
+		completed_directory, num_cpus, output_scheme)
+		VALUES (1, '/legacy/in', '/legacy/out', '/legacy/done', 2, '{author}/{title}')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newDB.Exec(`INSERT INTO settings (id, output_codec, output_bitrate_kbps) VALUES (1, 'usac', 96)`); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := migrateSettings(legacy, newDB, ""); err != nil {
+		t.Fatalf("migrateSettings: %v", err)
+	}
+	var codec string
+	var bitrate sql.NullInt64
+	if err := newDB.QueryRow("SELECT output_codec, output_bitrate_kbps FROM settings WHERE id = 1").Scan(&codec, &bitrate); err != nil {
+		t.Fatal(err)
+	}
+	if codec != "usac" || !bitrate.Valid || bitrate.Int64 != 96 {
+		t.Fatalf("output settings after migration = (%q, %+v), want (usac, 96) (whole-row INSERT OR REPLACE reset them)", codec, bitrate)
 	}
 }
 

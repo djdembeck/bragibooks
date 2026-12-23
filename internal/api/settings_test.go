@@ -62,6 +62,8 @@ func newSettingsTestDB(t *testing.T) *sql.DB {
 			metadata_extra_atoms TEXT NOT NULL DEFAULT '',
 			file_mode TEXT NOT NULL DEFAULT 'copy',
 			cover_resolution TEXT NOT NULL DEFAULT 'original',
+			output_codec TEXT NOT NULL DEFAULT 'auto',
+			output_bitrate_kbps INTEGER,
 			created_at TEXT DEFAULT (datetime('now')),
 			updated_at TEXT DEFAULT (datetime('now'))
 		)`); err != nil {
@@ -922,6 +924,173 @@ func TestUpdateSettingsDoesNotPersistCoverResolutionEnvironmentOverride(t *testi
 		t.Fatalf("read saved config: %v", err)
 	} else if strings.Contains(string(data), "cover_resolution") {
 		t.Errorf("saved YAML contains an environment-managed cover_resolution: %s", data)
+	}
+}
+
+func TestUpdateSettingsOutputCodecAndBitrateRoundTrip(t *testing.T) {
+	t.Setenv("PROCESSING_OUTPUT_CODEC", "")
+	t.Setenv("PROCESSING_OUTPUT_BITRATE_KBPS", "")
+	h := newTestSettingsHandler(t)
+
+	status, got := settingsRoundTrip(t, h, http.MethodGet, "/api/settings")
+	if status != http.StatusOK {
+		t.Fatalf("GET settings = %d", status)
+	}
+	if got["output_codec"] != "auto" {
+		t.Errorf("default output_codec = %v, want auto", got["output_codec"])
+	}
+	if got["output_bitrate_kbps"] != nil {
+		t.Errorf("default output_bitrate_kbps = %v, want nil", got["output_bitrate_kbps"])
+	}
+	if got["output_codec_pinned"] != false || got["output_bitrate_kbps_pinned"] != false {
+		t.Errorf("default output pins = (%v, %v), want false/false", got["output_codec_pinned"], got["output_bitrate_kbps_pinned"])
+	}
+
+	rec := doPutSettings(t, h, `{"output_codec":"usac","output_bitrate_kbps":64}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT output settings: status = %d, want 200 (body %s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"output_codec":"usac"`) || !strings.Contains(rec.Body.String(), `"output_bitrate_kbps":64`) {
+		t.Fatalf("PUT response %q lacks the saved output settings", rec.Body.String())
+	}
+	var storedCodec string
+	var storedBitrate sql.NullInt64
+	if err := h.svc.DB.QueryRow("SELECT output_codec, output_bitrate_kbps FROM settings WHERE id = 1").Scan(&storedCodec, &storedBitrate); err != nil {
+		t.Fatalf("read settings output fields: %v", err)
+	}
+	if storedCodec != "usac" || !storedBitrate.Valid || storedBitrate.Int64 != 64 {
+		t.Errorf("stored output settings = (%q, %+v), want (usac, 64)", storedCodec, storedBitrate)
+	}
+	if got := h.svc.Config.Config().Processing.OutputCodec; got != "usac" {
+		t.Errorf("live output_codec = %q, want usac", got)
+	}
+	if got := h.svc.Config.Config().Processing.OutputBitrateKbps; got == nil || *got != 64 {
+		t.Errorf("live output_bitrate_kbps = %v, want 64", got)
+	}
+
+	status, got = settingsRoundTrip(t, h, http.MethodGet, "/api/settings")
+	if status != http.StatusOK || got["output_codec"] != "usac" || got["output_bitrate_kbps"] != float64(64) {
+		t.Fatalf("GET after save = %v, status %d; want usac/64", got, status)
+	}
+
+	// An unrelated partial save keeps both values.
+	rec = doPutSettings(t, h, `{"region":"ca"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT unrelated setting: status = %d, want 200 (body %s)", rec.Code, rec.Body.String())
+	}
+	if err := h.svc.DB.QueryRow("SELECT output_codec, output_bitrate_kbps FROM settings WHERE id = 1").Scan(&storedCodec, &storedBitrate); err != nil {
+		t.Fatal(err)
+	}
+	if storedCodec != "usac" || !storedBitrate.Valid || storedBitrate.Int64 != 64 {
+		t.Errorf("unrelated save changed output settings to (%q, %+v)", storedCodec, storedBitrate)
+	}
+
+	// Explicit null clears the optional bitrate and preserves the codec.
+	rec = doPutSettings(t, h, `{"output_bitrate_kbps":null}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT null bitrate: status = %d, want 200 (body %s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"output_bitrate_kbps":null`) {
+		t.Errorf("PUT response %q does not clear output_bitrate_kbps", rec.Body.String())
+	}
+	if err := h.svc.DB.QueryRow("SELECT output_codec, output_bitrate_kbps FROM settings WHERE id = 1").Scan(&storedCodec, &storedBitrate); err != nil {
+		t.Fatal(err)
+	}
+	if storedCodec != "usac" || storedBitrate.Valid {
+		t.Errorf("cleared output settings = (%q, %+v), want (usac, NULL)", storedCodec, storedBitrate)
+	}
+	if got := h.svc.Config.Config().Processing.OutputBitrateKbps; got != nil {
+		t.Errorf("live output_bitrate_kbps = %v, want nil", got)
+	}
+
+	// Zero also means no explicit target; a positive target is written again.
+	rec = doPutSettings(t, h, `{"output_codec":"match","output_bitrate_kbps":0}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"output_codec":"match"`) || !strings.Contains(rec.Body.String(), `"output_bitrate_kbps":null`) {
+		t.Fatalf("PUT zero bitrate: status = %d, body %s; want match and null bitrate", rec.Code, rec.Body.String())
+	}
+	rec = doPutSettings(t, h, `{"output_bitrate_kbps":96}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"output_bitrate_kbps":96`) {
+		t.Fatalf("PUT bitrate 96: status = %d, body %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestUpdateSettingsOutputValidation(t *testing.T) {
+	t.Setenv("PROCESSING_OUTPUT_CODEC", "")
+	t.Setenv("PROCESSING_OUTPUT_BITRATE_KBPS", "")
+	h := newTestSettingsHandler(t)
+
+	rec := doPutSettings(t, h, `{"output_codec":"bogus"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("PUT invalid codec: status = %d, want 400 (body %s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "output codec must be") {
+		t.Errorf("PUT response %q lacks the codec diagnosis", rec.Body.String())
+	}
+
+	rec = doPutSettings(t, h, `{"output_bitrate_kbps":-1}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("PUT negative bitrate: status = %d, want 400 (body %s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "output bitrate must be") {
+		t.Errorf("PUT response %q lacks the bitrate diagnosis", rec.Body.String())
+	}
+}
+
+func TestUpdateSettingsDoesNotPersistOutputPins(t *testing.T) {
+	t.Setenv("PROCESSING_OUTPUT_CODEC", "usac")
+	t.Setenv("PROCESSING_OUTPUT_BITRATE_KBPS", "96")
+	h := newTestSettingsHandler(t)
+	if _, err := h.svc.DB.Exec("INSERT INTO settings (id, output_codec, output_bitrate_kbps) VALUES (1, 'match', 64)"); err != nil {
+		t.Fatalf("seed settings row: %v", err)
+	}
+	cfg := *h.svc.Config.Config()
+	cfg.Processing.OutputCodec = "usac"
+	pinnedBitrate := 96
+	cfg.Processing.OutputBitrateKbps = &pinnedBitrate
+	h.svc.Config.Store(&cfg)
+
+	status, settings := settingsRoundTrip(t, h, http.MethodGet, "/api/settings")
+	if status != http.StatusOK || settings["output_codec"] != "usac" || settings["output_bitrate_kbps"] != float64(96) ||
+		settings["output_codec_pinned"] != true || settings["output_bitrate_kbps_pinned"] != true {
+		t.Fatalf("GET output pins = %v, status %d; want usac/96 pinned", settings, status)
+	}
+
+	rec := doPutSettings(t, h, `{"region":"ca","output_codec":"usac","output_bitrate_kbps":96}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT unrelated setting: status = %d, want 200 (body %s)", rec.Code, rec.Body.String())
+	}
+	var storedCodec string
+	var storedBitrate sql.NullInt64
+	if err := h.svc.DB.QueryRow("SELECT output_codec, output_bitrate_kbps FROM settings WHERE id = 1").Scan(&storedCodec, &storedBitrate); err != nil {
+		t.Fatalf("read settings output fields: %v", err)
+	}
+	if storedCodec != "match" || !storedBitrate.Valid || storedBitrate.Int64 != 64 {
+		t.Errorf("stored output settings = (%q, %+v), want the saved (match, 64)", storedCodec, storedBitrate)
+	}
+	if got := h.svc.Config.Config().Processing.OutputCodec; got != "usac" {
+		t.Errorf("live output_codec = %q, want the environment override usac", got)
+	}
+	if got := h.svc.Config.Config().Processing.OutputBitrateKbps; got == nil || *got != 96 {
+		t.Errorf("live output_bitrate_kbps = %v, want the environment override 96", got)
+	}
+	data, err := os.ReadFile(h.svc.Config.ConfigPath())
+	if err != nil {
+		t.Fatalf("read saved config: %v", err)
+	}
+	if strings.Contains(string(data), "output_codec") || strings.Contains(string(data), "output_bitrate_kbps") {
+		t.Errorf("saved YAML contains environment-managed output settings: %s", data)
+	}
+
+	// An explicit clear under the pin must not overwrite the durable row.
+	rec = doPutSettings(t, h, `{"output_bitrate_kbps":null}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT null bitrate under pin: status = %d, want 200 (body %s)", rec.Code, rec.Body.String())
+	}
+	if err := h.svc.DB.QueryRow("SELECT output_bitrate_kbps FROM settings WHERE id = 1").Scan(&storedBitrate); err != nil {
+		t.Fatal(err)
+	}
+	if !storedBitrate.Valid || storedBitrate.Int64 != 64 {
+		t.Errorf("stored output_bitrate_kbps after pinned clear = %+v, want 64", storedBitrate)
 	}
 }
 

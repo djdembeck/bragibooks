@@ -122,6 +122,41 @@ type ProcessingConfig struct {
 	// embed the matching AudiobookDB derivative (1200/768/384/192px).
 	// The empty value is the documented default ("original").
 	CoverResolution string `mapstructure:"cover_resolution" yaml:"cover_resolution" json:"cover_resolution"`
+	// OutputCodec selects the output audio codec policy: "auto" (default)
+	// keeps the legacy copy/transcode and bitrate behavior, "match" keeps
+	// AAC or USAC and transcode as needed, and "usac" converts to USAC.
+	OutputCodec string `mapstructure:"output_codec" yaml:"output_codec" json:"output_codec"`
+	// OutputBitrateKbps is an optional fixed total audio-stream bitrate in
+	// kbit/s. Nil means no explicit target: match/usac preserve the input
+	// audio bitrate when transcoding, and auto keeps the legacy bitrate
+	// resolver. A positive value applies when re-encoding.
+	OutputBitrateKbps *int `mapstructure:"output_bitrate_kbps" yaml:"output_bitrate_kbps" json:"output_bitrate_kbps"`
+}
+
+const (
+	OutputCodecAuto  = "auto"
+	OutputCodecMatch = "match"
+	OutputCodecUsac  = "usac"
+)
+
+// NormalizeOutputCodec renders the effective output codec policy: an empty
+// value is the documented default ("auto").
+func NormalizeOutputCodec(codec string) string {
+	codec = strings.TrimSpace(codec)
+	if codec == "" {
+		return OutputCodecAuto
+	}
+	return codec
+}
+
+// IsValidOutputCodec reports whether codec names a supported output codec
+// policy (auto, match, or usac).
+func IsValidOutputCodec(codec string) bool {
+	switch NormalizeOutputCodec(codec) {
+	case OutputCodecAuto, OutputCodecMatch, OutputCodecUsac:
+		return true
+	}
+	return false
 }
 
 // ConfigManager manages thread-safe config updates and persistence.
@@ -467,6 +502,48 @@ func (cm *ConfigManager) OutputIndexingEnvManaged() bool {
 func ReassertCoverResolutionPin(cfg *Config) {
 	if v := os.Getenv("PROCESSING_COVER_RESOLUTION"); v != "" {
 		cfg.Processing.CoverResolution = strings.TrimSpace(v)
+	}
+}
+
+// OutputCodecEnvManaged reports whether PROCESSING_OUTPUT_CODEC sets the
+// live output codec.
+func (cm *ConfigManager) OutputCodecEnvManaged() bool {
+	return os.Getenv("PROCESSING_OUTPUT_CODEC") != ""
+}
+
+// ReassertOutputCodecPin keeps PROCESSING_OUTPUT_CODEC active after a
+// settings save, mirroring ReassertFileModePin.
+func ReassertOutputCodecPin(cfg *Config) {
+	if v := os.Getenv("PROCESSING_OUTPUT_CODEC"); v != "" {
+		cfg.Processing.OutputCodec = strings.TrimSpace(v)
+	}
+}
+
+// OutputBitrateEnvManaged reports whether PROCESSING_OUTPUT_BITRATE_KBPS
+// sets the live output bitrate target.
+func (cm *ConfigManager) OutputBitrateEnvManaged() bool {
+	return os.Getenv("PROCESSING_OUTPUT_BITRATE_KBPS") != ""
+}
+
+// parseOutputBitrateEnv parses a PROCESSING_OUTPUT_BITRATE_KBPS value. A
+// non-integer value is ignored (leaving the previous target unchanged) so a
+// typo does not fail the whole config decode; boot validation refuses any
+// stored non-positive target.
+func parseOutputBitrateEnv(v string) (*int, bool) {
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil {
+		return nil, false
+	}
+	return &n, true
+}
+
+// ReassertOutputBitratePin keeps PROCESSING_OUTPUT_BITRATE_KBPS active after a
+// settings save, mirroring ReassertFileModePin.
+func ReassertOutputBitratePin(cfg *Config) {
+	if v := os.Getenv("PROCESSING_OUTPUT_BITRATE_KBPS"); v != "" {
+		if n, ok := parseOutputBitrateEnv(v); ok {
+			cfg.Processing.OutputBitrateKbps = n
+		}
 	}
 }
 
@@ -966,6 +1043,16 @@ func applyEnvPriority(cfg *Config) {
 	if v := envVal("processing.cover_resolution"); v != "" {
 		cfg.Processing.CoverResolution = strings.TrimSpace(v)
 	}
+	if v := envVal("processing.output_codec"); v != "" {
+		cfg.Processing.OutputCodec = strings.TrimSpace(v)
+	}
+	if v := envVal("processing.output_bitrate_kbps"); v != "" {
+		if n, ok := parseOutputBitrateEnv(v); ok {
+			cfg.Processing.OutputBitrateKbps = n
+		} else {
+			log.Printf("Warning: PROCESSING_OUTPUT_BITRATE_KBPS holds %q (not an integer); ignoring the value", v)
+		}
+	}
 }
 
 // parseYAMLMap unmarshals raw YAML bytes into a generic map (nil on error).
@@ -1076,6 +1163,10 @@ func overrideKey(target, yamlOnly *Config, key string) {
 		target.Processing.FileMode = yamlOnly.Processing.FileMode
 	case "processing.cover_resolution":
 		target.Processing.CoverResolution = yamlOnly.Processing.CoverResolution
+	case "processing.output_codec":
+		target.Processing.OutputCodec = yamlOnly.Processing.OutputCodec
+	case "processing.output_bitrate_kbps":
+		target.Processing.OutputBitrateKbps = yamlOnly.Processing.OutputBitrateKbps
 	}
 }
 
@@ -1111,6 +1202,10 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("processing.region", "us")
 	v.SetDefault("processing.log_level", "info")
 	v.SetDefault("processing.file_mode", "copy")
+	// processing.output_bitrate_kbps is intentionally NOT defaulted: nil
+	// (absent) is the documented "no explicit target" state, distinct from a
+	// fixed bitrate.
+	v.SetDefault("processing.output_codec", OutputCodecAuto)
 	// processing.metadata_fields is intentionally NOT defaulted: nil (absent)
 	// is the documented all-supported-available behavior for existing installs,
 	// distinct from an explicit empty list (write nothing). Setting a default
@@ -1142,6 +1237,7 @@ func setDefaultsOnConfig(cfg *Config) {
 	cfg.Processing.Region = "us"
 	cfg.Processing.LogLevel = "info"
 	cfg.Processing.FileMode = "copy"
+	cfg.Processing.OutputCodec = OutputCodecAuto
 }
 
 // atomicWriteFile writes data to path atomically using a temp file + rename.

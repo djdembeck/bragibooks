@@ -215,10 +215,30 @@ func NewHandler(svc *Services) *Handler {
 		svc:          svc,
 		previewSlots: make(chan struct{}, enginePreviewConcurrency),
 	}
-	if svc != nil && svc.ProcessingSvc != nil && svc.OutputIndexSvc != nil {
-		svc.ProcessingSvc.setOutputIndexService(svc.OutputIndexSvc)
+	if svc != nil && svc.ProcessingSvc != nil {
+		svc.ProcessingSvc.setFFprobe(svc.FFprobe)
+		if svc.OutputIndexSvc != nil {
+			svc.ProcessingSvc.setOutputIndexService(svc.OutputIndexSvc)
+		}
+	}
+	// Publish the loaded output-codec settings before the first queue
+	// request. main creates the Processor without the audio-output fields
+	// (they are loaded from DB/YAML/env before NewHandler), so the live
+	// config is the startup source for the processor's queue snapshot.
+	if svc != nil && svc.Processor != nil && svc.Config != nil {
+		cfg := svc.Config.Config()
+		svc.Processor.ApplyAudioOutputSettings(cfg.Processing.OutputCodec, cfg.Processing.OutputBitrateKbps)
 	}
 	return h
+}
+
+// syncProcessingFFprobe refreshes the queue-time re-probe binary from the
+// handler's services: tests often build Handler literals without NewHandler,
+// and a settings/ffprobe path change must reach the queue path.
+func (h *Handler) syncProcessingFFprobe() {
+	if h != nil && h.svc != nil && h.svc.ProcessingSvc != nil {
+		h.svc.ProcessingSvc.setFFprobe(h.svc.FFprobe)
+	}
 }
 
 // getAudiobookDB returns the current audiobookdb.Client from the atomic value.

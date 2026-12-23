@@ -224,6 +224,13 @@ func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts J
 		// with the job already mutating media.
 		return nil, fmt.Errorf("pre-launch engine gate: %w", err)
 	}
+	// 3. Audio output contract: a job carrying output_codec or
+	// output_bitrate_kbps must reach an engine whose --capabilities
+	// advertises that mode and the required USAC/encoder support. A legacy
+	// job (neither field set) passes unchanged.
+	if err := ValidateJobAudioCapabilities(jf, launchCaps); err != nil {
+		return nil, fmt.Errorf("pre-launch engine gate: %w", err)
+	}
 
 	absRoot, err := filepath.Abs(opts.OutputRoot)
 	if err != nil {
@@ -278,8 +285,8 @@ func (p *Processor) RunJob(ctx context.Context, jobID string, jf JobFile, opts J
 		switch {
 		case len(jf.Inputs) != 1:
 			sourceWarning = fmt.Sprintf("applies only to a single .m4a/.m4b input; this run has %d inputs", len(jf.Inputs))
-		case !NativeCopySingleInput(jf.Inputs):
-			sourceWarning = fmt.Sprintf("input %s is not a native .m4a/.m4b (it transcodes)", jf.Inputs[0])
+		case !jf.NativeCopySingleInput():
+			sourceWarning = fmt.Sprintf("input %s is not a native copy candidate (it transcodes)", jf.Inputs[0])
 		default:
 			source, sourceWarning = captureFileModeSource(jf.Inputs, opts.SourceRoots, completedDirectory(jf))
 		}
@@ -1000,7 +1007,7 @@ func withProcessingStamps(jf JobFile, caps *Capabilities, fileMode string, sourc
 	jf.EngineStamp = false
 	jf.CustomStamps = nil
 	jf.ProcessingStamp = ""
-	if caps == nil || (fileMode != "" && fileMode != "copy" && sourceCaptured && NativeCopySingleInput(jf.Inputs)) {
+	if caps == nil || (fileMode != "" && fileMode != "copy" && sourceCaptured && jf.NativeCopySingleInput()) {
 		return jf
 	}
 	jf.EngineStamp = caps.EngineStamp

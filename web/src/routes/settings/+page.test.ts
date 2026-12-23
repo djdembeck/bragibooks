@@ -92,6 +92,8 @@ function settingsFixture(): Settings {
 		indexing_enabled: true,
 		output_indexing_enabled: false,
 		file_mode: 'copy',
+		output_codec: 'auto',
+		output_bitrate_kbps: null,
 		audiobookdb_api_key_set: false,
 		audiobookdb_api_key_env_managed: false,
 		audiobookdb_api_key_status: null
