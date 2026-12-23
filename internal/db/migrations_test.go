@@ -282,6 +282,52 @@ func TestRunMigrationsV35ToV36DefaultsExistingMappingsToNormalized(t *testing.T)
 	}
 }
 
+// TestRunMigrationsReplayBeforePendingV36AddsOutcomeOnce verifies the legacy
+// repair path where a database has v31/v32 recorded, v36 not yet applied, and
+// the asin_region table was lost: replay creates the table with outcome, and
+// the pending v36 ALTER must skip the existing column instead of failing.
+func TestRunMigrationsReplayBeforePendingV36AddsOutcomeOnce(t *testing.T) {
+	old := migrations
+	v36Index := -1
+	for i, m := range old {
+		if m.version == 36 {
+			v36Index = i
+			break
+		}
+	}
+	if v36Index < 0 {
+		t.Fatal("v36 migration not found")
+	}
+	migrations = append([]migration(nil), old[:v36Index]...)
+	defer func() { migrations = old }()
+
+	db := openTestDB(t)
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations to v35: %v", err)
+	}
+	if _, err := db.Exec(`DROP TABLE asin_region`); err != nil {
+		t.Fatalf("drop asin_region before replay: %v", err)
+	}
+
+	migrations = old
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations with v32 replay and pending v36: %v", err)
+	}
+	if !hasColumn(t, db, "asin_region", "outcome") {
+		t.Fatal("asin_region.outcome missing after replay and pending v36")
+	}
+	if _, err := db.Exec(`INSERT INTO asin_region (asin, region, us_asin) VALUES ('B0JP000001', 'jp', 'B0USKNOWN')`); err != nil {
+		t.Fatalf("insert repaired mapping: %v", err)
+	}
+	var outcome string
+	if err := db.QueryRow(`SELECT outcome FROM asin_region WHERE asin = 'B0JP000001'`).Scan(&outcome); err != nil {
+		t.Fatalf("read repaired mapping outcome: %v", err)
+	}
+	if outcome != "normalized" {
+		t.Errorf("repaired mapping outcome = %q; want normalized", outcome)
+	}
+}
+
 // TestRunMigrationsV5ToV6PinsTheOnUpgradePath pins the cutover from a
 // pre-external-API-key v5 DB (no legacy_token_migrated column) to v6: the
 // fresh column appears as unconsumed (0) on the EXISTING row, every
