@@ -623,7 +623,7 @@ func TestSourceFormatProjectionDisplaysUSACAndContainerSeparately(t *testing.T) 
 		format.Channels != 2 || format.ChannelLayout != "stereo" || format.SampleRate != 48000 {
 		t.Fatalf("USAC source format = %+v", format)
 	}
-	report := buildMatchEvidence(snap, nil, false, models.MatchEvidenceSelection{BookID: "b1"})
+	report := buildMatchEvidence(snap, nil, false, models.MatchEvidenceSelection{BookID: "b1"}, "")
 	if report.SourceFormat == nil || report.SourceFormat.Codec != "USAC" {
 		t.Fatalf("match evidence source format = %+v", report.SourceFormat)
 	}

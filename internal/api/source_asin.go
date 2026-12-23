@@ -1,6 +1,7 @@
 package api
 
 import (
+	"database/sql"
 	"regexp"
 	"strconv"
 	"strings"
@@ -538,4 +539,51 @@ func derivePresentSourceASIN(complete bool, field *audio.SourceField) *models.So
 		}
 	}
 	return &models.SourceASIN{Status: models.SourceASINAmbiguous, Count: len(normalized)}
+}
+
+// attachASINRegion batch-loads the asin_region registry for the given set
+// of ASINs and returns a map keyed by ASIN. A missing row is simply absent
+// from the map (the caller leaves the projection unchanged). It keeps
+// deriveSourceASIN pure: enrichment is a separate step so the pure
+// projection stays testable.
+func attachASINRegion(db *sql.DB, asins []string) map[string]asinRegionRow {
+	out := make(map[string]asinRegionRow, len(asins))
+	if len(asins) == 0 {
+		return out
+	}
+	placeholders := make([]string, len(asins))
+	args := make([]any, len(asins))
+	for i, a := range asins {
+		placeholders[i] = "?"
+		args[i] = a
+	}
+	rows, err := db.Query(
+		"SELECT asin, region, us_asin FROM asin_region WHERE asin IN ("+strings.Join(placeholders, ",")+")",
+		args...)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r asinRegionRow
+		if err := rows.Scan(&r.Asin, &r.Region, &r.UsAsin); err != nil {
+			continue
+		}
+		out[r.Asin] = r
+	}
+	return out
+}
+
+// enrichSourceASINRegion applies the stored asin_region mapping to a
+// source-ASIN projection: it sets USASIN and Region when a stored row
+// exists for the projection's Value. A projection with no Value (or no
+// stored row) is left unchanged.
+func enrichSourceASINRegion(regions map[string]asinRegionRow, proj *models.SourceASIN) {
+	if proj == nil || proj.Value == "" {
+		return
+	}
+	if r, ok := regions[proj.Value]; ok {
+		proj.USASIN = r.UsAsin
+		proj.Region = r.Region
+	}
 }

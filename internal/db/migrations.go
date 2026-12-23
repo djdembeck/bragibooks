@@ -591,12 +591,59 @@ ALTER TABLE book_snapshots DROP COLUMN series_position;
 `,
 	},
 	{
-		// v32: native USAC output selection. output_codec selects the output
+		// v32: ASIN region normalization settings. The two new columns
+		// follow the same YAML → DB → defaults precedence as
+		// indexing_enabled (no env pin): the bare ADD COLUMN statements
+		// are auto-skipped when the column exists (idempotent re-apply).
+		version: 32,
+		sql: `
+ALTER TABLE settings ADD COLUMN region_normalization_enabled BOOLEAN NOT NULL DEFAULT 0;
+ALTER TABLE settings ADD COLUMN audnexus_base_url TEXT NOT NULL DEFAULT 'https://api.audnex.us';
+`,
+	},
+	{
+		// v33: ASIN region registry. asin_region maps a library ASIN to
+		// its own region and its US counterpart; asin_region_state
+		// persists the normalization scan's progress. region is the
+		// ASIN's own region (us when the ASIN already resolves in the US
+		// region); us_asin is the US counterpart (empty when the ASIN is
+		// already US, or when no US counterpart was found).
+		version: 33,
+		sql: `
+CREATE TABLE IF NOT EXISTS asin_region (
+    asin TEXT PRIMARY KEY,
+    region TEXT NOT NULL DEFAULT '',
+    us_asin TEXT NOT NULL DEFAULT '',
+    normalized_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS asin_region_state (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    status TEXT NOT NULL DEFAULT 'never',
+    detail TEXT NOT NULL DEFAULT '',
+    generation INTEGER NOT NULL DEFAULT 0,
+    total INTEGER NOT NULL DEFAULT 0,
+    normalized INTEGER NOT NULL DEFAULT 0,
+    failed INTEGER NOT NULL DEFAULT 0,
+    last_run_at TEXT NOT NULL DEFAULT ''
+);
+`,
+	},
+	{
+		// v34: retain the exact registry URL whose complete revalidation
+		// most recently settled. An empty value forces the first pass to
+		// revalidate existing mappings after upgrading from v33.
+		version: 34,
+		sql: `
+ALTER TABLE asin_region_state ADD COLUMN applied_registry_url TEXT NOT NULL DEFAULT '';
+`,
+	},
+	{
+		// v35: native USAC output selection. output_codec selects the output
 		// codec policy (auto default, match, usac). output_bitrate_kbps is an
 		// optional fixed total audio-stream bitrate in kbit/s; NULL keeps the
 		// mode's preserved or legacy bitrate behavior. Existing rows keep the
 		// legacy "auto" policy and no explicit target.
-		version: 32,
+		version: 35,
 		sql: `
 ALTER TABLE settings ADD COLUMN output_codec TEXT NOT NULL DEFAULT 'auto';
 ALTER TABLE settings ADD COLUMN output_bitrate_kbps INTEGER;
@@ -634,20 +681,114 @@ func RunMigrations(db *sql.DB) error {
 		return migrations[i].version < migrations[j].version
 	})
 
+	if applied["v31"] || applied["v32"] {
+		for _, version := range []int{31, 32, 33} {
+			if err := replayRenumberedMigration(db, version); err != nil {
+				return err
+			}
+		}
+	}
+
 	for _, m := range migrations {
-		if applied[fmt.Sprintf("v%d", m.version)] {
+		name := fmt.Sprintf("v%d", m.version)
+		if applied[name] {
 			continue
 		}
 
-		log.Printf("Applying migration v%d", m.version)
+		log.Printf("Applying migration %s", name)
 
-		name := fmt.Sprintf("v%d", m.version)
 		if err := applyMigration(db, name, m.sql); err != nil {
 			return fmt.Errorf("migration v%d failed: %w", m.version, err)
 		}
 	}
 
 	return nil
+}
+
+// replayRenumberedMigration repairs databases that applied either side of
+// the v31 version collision before the ASIN migrations were renumbered. Each
+// object is checked independently so partial schemas can converge safely.
+func replayRenumberedMigration(db *sql.DB, version int) error {
+	var stmts string
+	switch version {
+	case 31:
+		stmts = strings.Join(missingRegionNormalizationSettingsStatements(db), ";\n")
+	case 32:
+		replayStmts := missingRegionNormalizationSettingsStatements(db)
+		if !tableExistsDB(db, "asin_region") {
+			replayStmts = append(replayStmts, `CREATE TABLE IF NOT EXISTS asin_region (
+    asin TEXT PRIMARY KEY,
+    region TEXT NOT NULL DEFAULT '',
+    us_asin TEXT NOT NULL DEFAULT '',
+    normalized_at TEXT NOT NULL DEFAULT (datetime('now'))
+)`)
+		}
+		if !tableExistsDB(db, "asin_region_state") {
+			replayStmts = append(replayStmts, `CREATE TABLE IF NOT EXISTS asin_region_state (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    status TEXT NOT NULL DEFAULT 'never',
+    detail TEXT NOT NULL DEFAULT '',
+    generation INTEGER NOT NULL DEFAULT 0,
+    total INTEGER NOT NULL DEFAULT 0,
+    normalized INTEGER NOT NULL DEFAULT 0,
+    failed INTEGER NOT NULL DEFAULT 0,
+    last_run_at TEXT NOT NULL DEFAULT '',
+    applied_registry_url TEXT NOT NULL DEFAULT ''
+)`)
+		}
+		stmts = strings.Join(replayStmts, ";\n")
+	case 33:
+		if columnExistsDB(db, "book_snapshots", "language") && columnExistsDB(db, "book_snapshots", "isbn") && columnExistsDB(db, "book_snapshots", "release_date") && columnExistsDB(db, "book_snapshots", "series") && !columnExistsDB(db, "book_snapshots", "series_name") && !columnExistsDB(db, "book_snapshots", "series_position") {
+			return nil
+		}
+		stmts = `
+ALTER TABLE book_snapshots ADD COLUMN language TEXT NOT NULL DEFAULT '';
+ALTER TABLE book_snapshots ADD COLUMN isbn TEXT NOT NULL DEFAULT '';
+ALTER TABLE book_snapshots ADD COLUMN release_date TEXT NOT NULL DEFAULT '';
+ALTER TABLE book_snapshots ADD COLUMN series TEXT NOT NULL DEFAULT '[]';
+-- MIGRATION-SKIP-UNLESS book_snapshots(series_name, series_position)
+UPDATE book_snapshots SET series = json_array(json_object('name', series_name, 'position', series_position)) WHERE series = '[]' AND series_name != '';
+ALTER TABLE book_snapshots DROP COLUMN series_name;
+ALTER TABLE book_snapshots DROP COLUMN series_position;
+`
+	default:
+		return nil
+	}
+
+	if strings.TrimSpace(stmts) == "" {
+		return nil
+	}
+	if err := applyMigration(db, fmt.Sprintf("replay-v%d", version), stmts); err != nil {
+		return fmt.Errorf("replay renumbered migration v%d: %w", version, err)
+	}
+	return nil
+}
+
+func missingRegionNormalizationSettingsStatements(db *sql.DB) []string {
+	var stmts []string
+	if !columnExistsDB(db, "settings", "region_normalization_enabled") {
+		stmts = append(stmts, "ALTER TABLE settings ADD COLUMN region_normalization_enabled BOOLEAN NOT NULL DEFAULT 0")
+	}
+	if !columnExistsDB(db, "settings", "audnexus_base_url") {
+		stmts = append(stmts, "ALTER TABLE settings ADD COLUMN audnexus_base_url TEXT NOT NULL DEFAULT 'https://api.audnex.us'")
+	}
+	return stmts
+}
+
+func columnExistsDB(db *sql.DB, table, column string) bool {
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?", table, column).Scan(&count); err != nil {
+		return false
+	}
+	return count > 0
+}
+
+func tableExistsDB(db *sql.DB, table string) bool {
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?", table).Scan(&count); err != nil {
+		return false
+	}
+	return count > 0
 }
 
 // applyMigration executes stmts in one transaction, ending with the

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { SourceASINEvidence } from '#lib/types.js';
 	import {
+		missingReleaseAsinNote,
 		missingReleaseBody,
 		missingReleaseInline,
 		missingReleaseLinkLabel,
@@ -24,6 +25,9 @@
 	const blockLinkText = 'Add this audiobook to AudiobookDB';
 	// The accessible name must start with the visible link text.
 	const linkLabel = $derived(missingReleaseLinkLabel(view, inline ? inline.linkText : blockLinkText));
+	// When both the source ASIN and its US counterpart are known, show both
+	// labeled ASINs; otherwise null (the handoff behaves exactly as today).
+	const asinNote = $derived(missingReleaseAsinNote(view));
 </script>
 
 {#if variant === 'block'}
@@ -31,11 +35,22 @@
 		<h3 class="nudge__heading">Missing from AudiobookDB?</h3>
 		<p class="nudge__body">{missingReleaseBody(view)}</p>
 		{#if view.state === 'present' && view.asin}
-			<p class="nudge__asin">
-				<span class="nudge__asin-label">ASIN</span>
-				<code>{view.asin}</code>
-				<span class="nudge__asin-source">· {missingReleaseProvenanceLabel(view.provenance)}</span>
-			</p>
+			{#if asinNote}
+				<p class="nudge__asin">
+					<span class="nudge__asin-label">Source ASIN</span>
+					<code>{view.sourceAsin}</code>
+					<span class="nudge__asin-sep">·</span>
+					<span class="nudge__asin-label">US ASIN</span>
+					<code>{view.usAsin}</code>
+					<span class="nudge__asin-source">· {missingReleaseProvenanceLabel(view.provenance)}</span>
+				</p>
+			{:else}
+				<p class="nudge__asin">
+					<span class="nudge__asin-label">ASIN</span>
+					<code>{view.asin}</code>
+					<span class="nudge__asin-source">· {missingReleaseProvenanceLabel(view.provenance)}</span>
+				</p>
+			{/if}
 		{/if}
 		<p class="nudge__action">
 			<a
@@ -102,6 +117,10 @@
 		color: var(--m-ink-2, var(--text-secondary));
 		font-size: 12px;
 		font-weight: 600;
+	}
+
+	.nudge__asin-sep {
+		color: var(--m-muted, var(--text-muted));
 	}
 
 	.nudge__asin code {
