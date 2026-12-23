@@ -233,6 +233,29 @@ describe('asinCheck', () => {
 		expect(runner.result().summary.exists).toBe(2);
 	});
 
+	it('reset invalidates an in-flight lookup so it cannot start a fallback', async () => {
+		const usLookup = Promise.withResolvers<{ exists: boolean; title?: string }>();
+		const lookup = vi.fn().mockImplementation((asin: string) =>
+			asin === 'B0US000001'
+				? usLookup.promise
+				: Promise.resolve({ exists: true, title: 'Source Book' })
+		);
+		const runner = makeRunner(lookup);
+
+		runner.start([makeRow('1', 'B0JP000001', 'B0US000001')]);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(lookup.mock.calls.map((c) => c[0])).toEqual(['B0US000001']);
+
+		runner.cancel();
+		runner.reset();
+		usLookup.resolve({ exists: false });
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(lookup.mock.calls.map((c) => c[0])).toEqual(['B0US000001']);
+		expect(runner.result().rows).toHaveLength(0);
+	});
+
 	it('a reject marks the row failed with the error message', async () => {
 		const lookup = vi.fn().mockRejectedValue(new Error('network down'));
 		const runner = makeRunner(lookup);

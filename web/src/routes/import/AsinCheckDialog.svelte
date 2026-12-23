@@ -134,15 +134,17 @@
 			Check {checkedCount} ASIN{checkedCount === 1 ? '' : 's'} against the AudiobookDB catalog.
 			{#if fallbackCount > 0}
 				This makes up to {maxRequestCount} API call{maxRequestCount === 1 ? '' : 's'} to
-				audiobookdb.org: {checkedCount} first-pass lookup{checkedCount === 1 ? '' : 's'} plus up to
-				{fallbackCount} fallback lookup{fallbackCount === 1 ? '' : 's'}.
+				audiobookdb.org, excluding rate-limit retries: {checkedCount} first-pass
+				lookup{checkedCount === 1 ? '' : 's'} plus up to {fallbackCount} fallback
+				lookup{fallbackCount === 1 ? '' : 's'}.
 			{:else}
-				This makes {checkedCount} API call{checkedCount === 1 ? '' : 's'} to audiobookdb.org.
+				This makes {checkedCount} API call{checkedCount === 1 ? '' : 's'} to audiobookdb.org,
+				excluding rate-limit retries.
 			{/if}
 		</p>
 		<p class="mt-2 text-xs text-[var(--text-muted)]">
-			Each ASIN costs one catalog request; a row with a stored US ASIN may cost one fallback request.
-			The daily quota is shown in Settings → AudiobookDB.
+			Each ASIN costs one catalog request, excluding rate-limit retries; a row with a stored US
+			ASIN may cost one fallback request. The daily quota is shown in Settings → AudiobookDB.
 		</p>
 		{#if summary.skipped > 0}
 			<p class="mt-2 text-sm text-[var(--text-muted)]">

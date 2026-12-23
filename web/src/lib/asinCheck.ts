@@ -186,9 +186,9 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 	let lastDelay: number | null = null;
 	/** Set when cancel() is called: no further state commits. */
 	let cancelled = false;
-	/** Per-run generation token: incremented on every start(). Old in-flight
-	 *  lookups from a previous run capture their token and refuse to commit
-	 *  state once a new run has begun. */
+	/** Per-run generation token: incremented on every start() and reset().
+	 *  Old in-flight lookups from a previous run capture their token and
+	 *  refuse to commit state once a new run has begun or the runner resets. */
 	let runId = 0;
 	/** Subscribers, notified synchronously on every state change. */
 	const subscribers = new Set<() => void>();
@@ -433,6 +433,9 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 			return lastDelay;
 		},
 		reset(): void {
+			// Invalidate any in-flight lookup from the previous run: clearing
+			// `cancelled` must not let it resume or restore candidate progress.
+			runId++;
 			cancelled = false;
 			states.clear();
 			waiting.length = 0;
