@@ -28,10 +28,11 @@ describe('asinCheck', () => {
 		});
 	}
 
-	function makeRow(id: string, asin: string | null): AsinCheckRow {
+	function makeRow(id: string, asin: string | null, usAsin: string | null = null): AsinCheckRow {
 		return {
 			id,
 			asin,
+			usAsin,
 			name: `entry-${id}`,
 			srcPath: `/in/${id}`,
 			srcPaths: [`/in/${id}`],
@@ -73,6 +74,186 @@ describe('asinCheck', () => {
 		const result = runner.result();
 		expect(result.summary.missing).toBe(1);
 		expect(result.rows[0].state).toBe('missing');
+	});
+
+	it('queries the stored US ASIN first and does not query the source ASIN when it resolves', async () => {
+		const lookup = vi.fn().mockImplementation(async (asin: string) =>
+			asin === 'B0US000001' ? { exists: true, title: 'US Book' } : { exists: false }
+		);
+		const runner = makeRunner(lookup);
+
+		runner.start([makeRow('1', 'B0JP000001', 'B0US000001')]);
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(lookup.mock.calls.map((c) => c[0])).toEqual(['B0US000001']);
+		expect(runner.result().rows[0].state).toBe('exists');
+		expect(runner.result().rows[0].catalogTitle).toBe('US Book');
+	});
+
+	it('falls back to the source ASIN when the US ASIN is not in the catalog', async () => {
+		const lookup = vi.fn().mockImplementation(async (asin: string) =>
+			asin === 'B0JP000001' ? { exists: true, title: 'Source Book' } : { exists: false }
+		);
+		const runner = makeRunner(lookup);
+
+		runner.start([makeRow('1', 'B0JP000001', 'B0US000001')]);
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(lookup.mock.calls.map((c) => c[0])).toEqual(['B0US000001', 'B0JP000001']);
+		expect(runner.result().rows[0].state).toBe('exists');
+		expect(runner.result().rows[0].catalogTitle).toBe('Source Book');
+	});
+
+	it('does not repeat the lookup when the stored US ASIN equals the source ASIN', async () => {
+		const lookup = vi.fn().mockResolvedValue({ exists: true, title: 'US Book' });
+		const runner = makeRunner(lookup);
+
+		runner.start([makeRow('1', 'B0US000001', 'B0US000001')]);
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(lookup.mock.calls.map((c) => c[0])).toEqual(['B0US000001']);
+		expect(runner.result().rows[0].state).toBe('exists');
+	});
+
+	it('fails the row on a non-404 US ASIN error without falling back to the source ASIN', async () => {
+		const lookup = vi.fn().mockRejectedValue(new Error('timeout'));
+		const runner = makeRunner(lookup);
+
+		runner.start([makeRow('1', 'B0JP000001', 'B0US000001')]);
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(lookup.mock.calls.map((c) => c[0])).toEqual(['B0US000001']);
+		expect(runner.result().rows[0].state).toBe('failed');
+		expect(runner.result().rows[0].error).toBe('timeout');
+	});
+
+	it('does not fall back or settle when cancelled while the US lookup is in flight', async () => {
+		const usLookup = Promise.withResolvers<{ exists: boolean; title?: string }>();
+		const lookup = vi.fn().mockImplementation((asin: string) =>
+			asin === 'B0US000001'
+				? usLookup.promise
+				: Promise.resolve({ exists: true, title: 'Source Book' })
+		);
+		const runner = makeRunner(lookup);
+
+		runner.start([makeRow('1', 'B0JP000001', 'B0US000001')]);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(lookup.mock.calls.map((c) => c[0])).toEqual(['B0US000001']);
+
+		runner.cancel();
+		usLookup.resolve({ exists: false });
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(lookup.mock.calls.map((c) => c[0])).toEqual(['B0US000001']);
+		const result = runner.result();
+		expect(result.summary.exists).toBe(0);
+		expect(result.summary.missing).toBe(0);
+		expect(result.summary.failed).toBe(0);
+	});
+
+	it('resumes at the source ASIN after a US miss when the source lookup is rate limited', async () => {
+		let sourceCalls = 0;
+		const lookup = vi.fn().mockImplementation(async (asin: string) => {
+			if (asin === 'B0US000001') return { exists: false };
+			sourceCalls++;
+			if (sourceCalls === 1) {
+				const err = new Error('rate limited') as Error & { status: number; retryAfterMs: number };
+				err.status = 429;
+				err.retryAfterMs = 100;
+				throw err;
+			}
+			return { exists: true, title: 'Source Book' };
+		});
+		const runner = makeRunner(lookup, 1);
+
+		runner.start([makeRow('1', 'B0JP000001', 'B0US000001')]);
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(lookup.mock.calls.map((c) => c[0])).toEqual(['B0US000001', 'B0JP000001']);
+		expect(runner.result().rows[0].state).toBe('pending');
+		expect(runner.lastDelayMs()).toBe(100);
+
+		await vi.advanceTimersByTimeAsync(100);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(lookup.mock.calls.map((c) => c[0])).toEqual([
+			'B0US000001',
+			'B0JP000001',
+			'B0JP000001'
+		]);
+		expect(runner.result().rows[0].state).toBe('exists');
+		expect(runner.result().rows[0].catalogTitle).toBe('Source Book');
+	});
+
+	it('holds a fallback lookup until the shared cooldown expires', async () => {
+		const usLookup = Promise.withResolvers<{ exists: boolean; title?: string }>();
+		let rowBCalls = 0;
+		const lookup = vi.fn().mockImplementation((asin: string) => {
+			if (asin === 'B0US000001') return usLookup.promise;
+			if (asin === 'B0SRC00001') return Promise.resolve({ exists: true, title: 'A' });
+			if (asin === 'B0SRC00002') {
+				rowBCalls++;
+				if (rowBCalls === 1) {
+					const err = new Error('rate limited') as Error & { status: number; retryAfterMs: number };
+					err.status = 429;
+					err.retryAfterMs = 1000;
+					return Promise.reject(err);
+				}
+				return Promise.resolve({ exists: true, title: 'B' });
+			}
+			return Promise.resolve({ exists: false });
+		});
+		const runner = makeRunner(lookup, 2);
+
+		runner.start([
+			makeRow('1', 'B0SRC00001', 'B0US000001'),
+			makeRow('2', 'B0SRC00002')
+		]);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(lookup.mock.calls.map((c) => c[0])).toEqual(['B0US000001', 'B0SRC00002']);
+
+		usLookup.resolve({ exists: false });
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(lookup.mock.calls.map((c) => c[0])).toEqual(['B0US000001', 'B0SRC00002']);
+		expect(runner.result().rows[0].state).toBe('pending');
+
+		await vi.advanceTimersByTimeAsync(1000);
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(lookup.mock.calls.map((c) => c[0]).filter((asin) => asin === 'B0SRC00001')).toHaveLength(1);
+		expect(runner.result().summary.exists).toBe(2);
+	});
+
+	it('reset invalidates an in-flight lookup so it cannot start a fallback', async () => {
+		const usLookup = Promise.withResolvers<{ exists: boolean; title?: string }>();
+		const lookup = vi.fn().mockImplementation((asin: string) =>
+			asin === 'B0US000001'
+				? usLookup.promise
+				: Promise.resolve({ exists: true, title: 'Source Book' })
+		);
+		const runner = makeRunner(lookup);
+
+		runner.start([makeRow('1', 'B0JP000001', 'B0US000001')]);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(lookup.mock.calls.map((c) => c[0])).toEqual(['B0US000001']);
+
+		runner.cancel();
+		runner.reset();
+		usLookup.resolve({ exists: false });
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(lookup.mock.calls.map((c) => c[0])).toEqual(['B0US000001']);
+		expect(runner.result().rows).toHaveLength(0);
 	});
 
 	it('a reject marks the row failed with the error message', async () => {

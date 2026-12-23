@@ -1537,6 +1537,147 @@ describe('import ASIN pre-import catalog check', () => {
 		expect(postCalls.length).toBe(1);
 		expect(postCalls[0][1]).toEqual({ books: [{ src_path: '/in/book-b' }] });
 	});
+
+	it('checks the stored US ASIN before the source ASIN', async () => {
+		const lookupPaths: string[] = [];
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), indexing_enabled: true };
+			if (path.startsWith('/directories')) {
+				return {
+					path: '/in',
+					entries: [
+						{
+							name: 'deck-of-destiny-1',
+							type: 'dir',
+							path: '/in/deck-of-destiny-1',
+							size: 0,
+							mod_time: '2026-01-02T03:04:05Z',
+							evidence: {
+								asin: {
+									status: 'present',
+									value: 'B0CH1MMNYG',
+									us_asin: 'B0CH1NNCVQ',
+									region: 'ca'
+								},
+								title: 'Deck of Destiny 1'
+							}
+						}
+					],
+					index: {
+						root: '/in',
+						entries: 1,
+						last_run_at: '2026-11-10T12:00:00Z',
+						status: 'done',
+						detail: '',
+						generation: 7
+					}
+				};
+			}
+			if (path.startsWith('/search/by-asin/')) {
+				lookupPaths.push(path);
+				if (path === '/search/by-asin/B0CH1NNCVQ') {
+					return { id: '1', title: 'Deck of Destiny 1', description: null, subtitle: null, disambiguation: null, images: [], people: [], releases: [], series: [], external: [], genres: [], tags: [] };
+				}
+				const err = new Error('not in catalog') as Error & { status: number };
+				err.status = 404;
+				throw err;
+			}
+			return {};
+		});
+		await mountPage();
+
+		const box = asinCheckbox();
+		box.checked = true;
+		box.dispatchEvent(new Event('change', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+
+		checkAsinsButton()!.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(dialogText()).toContain('up to 2 API calls');
+		expect(dialogText()).toContain('excluding rate-limit retries');
+		expect(dialogText()).toMatch(/1 first-pass\s+lookup\s+plus up to\s+1 fallback\s+lookup/);
+
+		const checkBtn = [...target.querySelectorAll('button')].find(
+			(b) => b.textContent?.trim() === 'Check 1'
+		);
+		checkBtn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(lookupPaths).toEqual(['/search/by-asin/B0CH1NNCVQ']);
+		expect(dialogText()).toContain('1 of 1 ASINs exist in the catalog.');
+	});
+
+	it('falls back to the source ASIN when the stored US ASIN is missing', async () => {
+		const lookupPaths: string[] = [];
+		getMock.mockImplementation(async (path: string) => {
+			if (path === '/settings') return { ...settingsFixture(), indexing_enabled: true };
+			if (path.startsWith('/directories')) {
+				return {
+					path: '/in',
+					entries: [
+						{
+							name: 'crux',
+							type: 'dir',
+							path: '/in/crux',
+							size: 0,
+							mod_time: '2026-01-02T03:04:05Z',
+							evidence: {
+								asin: {
+									status: 'present',
+									value: 'B00F8LE1RO',
+									us_asin: 'B07F9QZZW1',
+									region: 'gb'
+								},
+								title: 'Crux'
+							}
+						}
+					],
+					index: {
+						root: '/in',
+						entries: 1,
+						last_run_at: '2026-11-10T12:00:00Z',
+						status: 'done',
+						detail: '',
+						generation: 7
+					}
+				};
+			}
+			if (path.startsWith('/search/by-asin/')) {
+				lookupPaths.push(path);
+				if (path === '/search/by-asin/B00F8LE1RO') {
+					return { id: '1', title: 'Crux', description: null, subtitle: null, disambiguation: null, images: [], people: [], releases: [], series: [], external: [], genres: [], tags: [] };
+				}
+				const err = new Error('not in catalog') as Error & { status: number };
+				err.status = 404;
+				throw err;
+			}
+			return {};
+		});
+		await mountPage();
+
+		const box = asinCheckbox();
+		box.checked = true;
+		box.dispatchEvent(new Event('change', { bubbles: true }));
+		await vi.advanceTimersByTimeAsync(0);
+
+		checkAsinsButton()!.click();
+		await vi.advanceTimersByTimeAsync(0);
+
+		const checkBtn = [...target.querySelectorAll('button')].find(
+			(b) => b.textContent?.trim() === 'Check 1'
+		);
+		checkBtn!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(lookupPaths).toEqual([
+			'/search/by-asin/B07F9QZZW1',
+			'/search/by-asin/B00F8LE1RO'
+		]);
+		expect(dialogText()).toContain('1 of 1 ASINs exist in the catalog.');
+	});
 });
 
 describe('import in-queue exclusion', () => {

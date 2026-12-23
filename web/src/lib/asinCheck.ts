@@ -24,6 +24,10 @@ export interface AsinCheckRow {
 	id: string;
 	/** Uppercase Audible ASIN for status 'present'; null for every other status. */
 	asin: string | null;
+	/** The stored US-region counterpart of `asin`, when known. The runner
+	 *  queries it before `asin` and falls back to `asin` on a catalog miss
+	 *  (404), mirroring Match's ASIN fast path. */
+	usAsin?: string | null;
 	/** The entry name shown in the dialog lists. */
 	name: string;
 	/** The entry's source path, carried so the import action can POST it. */
@@ -133,6 +137,17 @@ function errorMessage(e: unknown): string {
 	return 'Lookup failed.';
 }
 
+/** The ASINs to query for one row, most preferred first: the stored US-region
+ *  counterpart when known and different, then the source ASIN. Skipped rows
+ *  (`asin` null) have no lookup order. */
+function lookupOrder(row: AsinCheckRow): string[] {
+	if (row.asin === null) return [];
+	const order: string[] = [];
+	if (row.usAsin && row.usAsin !== row.asin) order.push(row.usAsin);
+	order.push(row.asin);
+	return order;
+}
+
 /**
  * Creates the check runner. `concurrency` is fixed at construction; the
  * page passes 3 (matching Match's `LOOKUP_CONCURRENCY`). `sleep` runs the
@@ -156,19 +171,24 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 	const waiting: string[] = [];
 	/** Rows in flight (checking). */
 	const inFlight = new Set<string>();
-	/** Rows paused by a 429, waiting for the shared cooldown. */
+	/** Rows paused by a 429 or waiting out the shared cooldown between
+	 *  fallback candidates. */
 	const paused: string[] = [];
 	/** The 429 attempt count per row. */
 	const attempts = new Map<string, number>();
+	/** The next candidate index per row. Persists across a rate-limit pause
+	 *  so a retry resumes after an already-observed US miss instead of
+	 *  repeating that lookup. */
+	const candidateIndexes = new Map<string, number>();
 	/** The shared cooldown deadline, or null while admission is open. */
 	let cooldownUntil: number | null = null;
 	/** The delay the last 429 produced, for the UI. */
 	let lastDelay: number | null = null;
 	/** Set when cancel() is called: no further state commits. */
 	let cancelled = false;
-	/** Per-run generation token: incremented on every start(). Old in-flight
-	 *  lookups from a previous run capture their token and refuse to commit
-	 *  state once a new run has begun. */
+	/** Per-run generation token: incremented on every start() and reset().
+	 *  Old in-flight lookups from a previous run capture their token and
+	 *  refuse to commit state once a new run has begun or the runner resets. */
 	let runId = 0;
 	/** Subscribers, notified synchronously on every state change. */
 	const subscribers = new Set<() => void>();
@@ -213,16 +233,35 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 	/** Run the lookup for one admitted row and commit its outcome. */
 	async function runLookup(id: string): Promise<void> {
 		const row = states.get(id);
-		if (!row || row.asin === null) return;
+		if (!row) return;
+		const candidates = lookupOrder(row);
+		if (candidates.length === 0) return;
 		// Capture the current run token: a lookup from a previous run must
 		// not commit state once a new run has begun.
 		const myRunId = runId;
 		// The row is admitted: it is in flight.
 		row.state = 'checking';
 		notify();
-		let outcome: { exists: boolean; title?: string };
+		let outcome: { exists: boolean; title?: string } = { exists: false };
 		try {
-			outcome = await lookup(row.asin);
+			for (let index = candidateIndexes.get(id) ?? 0; index < candidates.length; index++) {
+				if (cooldownUntil !== null && now() < cooldownUntil) {
+					// Another row opened the shared cooldown while this row was
+					// between candidates: release the slot and wait instead of
+					// sending the fallback request during the pause.
+					candidateIndexes.set(id, index);
+					if (!paused.includes(id)) paused.push(id);
+					inFlight.delete(id);
+					row.state = 'pending';
+					notify();
+					drain();
+					return;
+				}
+				outcome = await lookup(candidates[index]);
+				if (cancelled || myRunId !== runId) return;
+				if (outcome.exists) break;
+				candidateIndexes.set(id, index + 1);
+			}
 		} catch (e) {
 			// A cancelled run or a superseded run must not commit any error
 			// or retry state: the fetch rejection from an aborted run is not
@@ -249,6 +288,7 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 						});
 					}
 					attempts.delete(id);
+					candidateIndexes.delete(id);
 					inFlight.delete(id);
 					row.state = 'failed';
 					row.error = 'Rate limited by the catalog; retry later.';
@@ -281,6 +321,7 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 			// Any other failure settles the row as failed.
 			row.state = 'failed';
 			row.error = errorMessage(e);
+			candidateIndexes.delete(id);
 			inFlight.delete(id);
 			notify();
 			drain();
@@ -295,6 +336,7 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 			row.state = 'missing';
 		}
 		attempts.delete(id);
+		candidateIndexes.delete(id);
 		inFlight.delete(id);
 		notify();
 		drain();
@@ -342,6 +384,7 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 			inFlight.clear();
 			paused.length = 0;
 			attempts.clear();
+			candidateIndexes.clear();
 			cooldownUntil = null;
 			lastDelay = null;
 			for (const row of rowsToCheck) {
@@ -353,7 +396,7 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 					error: undefined
 				};
 				states.set(copy.id, copy);
-				if (copy.asin !== null) waiting.push(copy.id);
+				if (lookupOrder(copy).length > 0) waiting.push(copy.id);
 			}
 			notify();
 			drain();
@@ -365,6 +408,7 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 			waiting.length = 0;
 			paused.length = 0;
 			inFlight.clear();
+			candidateIndexes.clear();
 			cooldownUntil = null;
 			notify();
 			return this.result();
@@ -389,12 +433,16 @@ export function createAsinCheck(options: AsinCheckRunnerOptions): AsinCheck {
 			return lastDelay;
 		},
 		reset(): void {
+			// Invalidate any in-flight lookup from the previous run: clearing
+			// `cancelled` must not let it resume or restore candidate progress.
+			runId++;
 			cancelled = false;
 			states.clear();
 			waiting.length = 0;
 			inFlight.clear();
 			paused.length = 0;
 			attempts.clear();
+			candidateIndexes.clear();
 			cooldownUntil = null;
 			lastDelay = null;
 		}

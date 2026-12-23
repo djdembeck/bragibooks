@@ -610,6 +610,11 @@
 			}
 			if (asinInfo.status !== 'present' || !asinInfo.value) continue;
 			const asin = asinInfo.value;
+			// Check the stored US-region counterpart first when normalization
+			// has settled one, mirroring Match's ASIN fast path. The runner
+			// falls back to the source ASIN when the US ASIN is not in the
+			// catalog.
+			const usAsin = asinInfo.us_asin?.trim().toUpperCase() || null;
 			const existing = asinToRows.get(asin);
 			if (existing) {
 				// Duplicate ASIN: append this path to the existing row.
@@ -619,6 +624,7 @@
 			const row: AsinCheckRow = {
 				id: entry.path,
 				asin,
+				usAsin,
 				name: entry.name,
 				srcPath: entry.path,
 				srcPaths: [entry.path],

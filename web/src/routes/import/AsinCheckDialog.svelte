@@ -51,6 +51,15 @@
 	// The lookup count: every row the check covers, excluding skipped rows
 	// (ambiguous rows are counted but never looked up).
 	const checkedCount = $derived(rows.length - summary.skipped);
+	// Rows whose stored US ASIN differs from the source ASIN can send a
+	// second fallback request when the US lookup misses, so the confirm copy
+	// must disclose the possible extra request.
+	const fallbackCount = $derived(
+		rows.filter(
+			(r) => r.asin !== null && typeof r.usAsin === 'string' && r.usAsin !== '' && r.usAsin !== r.asin
+		).length
+	);
+	const maxRequestCount = $derived(checkedCount + fallbackCount);
 	// The import count: the number of confirmed srcPaths the import action
 	// would POST. The page computes this from the check result and passes it
 	// here, so the button label matches what importExistingAsins() imports.
@@ -122,11 +131,20 @@
 >
 	{#if phase === 'confirm'}
 		<p class="text-sm text-[var(--text-secondary)]">
-			Check {checkedCount} ASIN{checkedCount === 1 ? '' : 's'} against the AudiobookDB catalog. This
-			makes {checkedCount} API call{checkedCount === 1 ? '' : 's'} to audiobookdb.org.
+			Check {checkedCount} ASIN{checkedCount === 1 ? '' : 's'} against the AudiobookDB catalog.
+			{#if fallbackCount > 0}
+				This makes up to {maxRequestCount} API call{maxRequestCount === 1 ? '' : 's'} to
+				audiobookdb.org, excluding rate-limit retries: {checkedCount} first-pass
+				lookup{checkedCount === 1 ? '' : 's'} plus up to {fallbackCount} fallback
+				lookup{fallbackCount === 1 ? '' : 's'}.
+			{:else}
+				This makes {checkedCount} API call{checkedCount === 1 ? '' : 's'} to audiobookdb.org,
+				excluding rate-limit retries.
+			{/if}
 		</p>
 		<p class="mt-2 text-xs text-[var(--text-muted)]">
-			Each ASIN costs one catalog request; the daily quota is shown in Settings → AudiobookDB.
+			Each ASIN costs one catalog request, excluding rate-limit retries; a row with a stored US
+			ASIN may cost one fallback request. The daily quota is shown in Settings → AudiobookDB.
 		</p>
 		{#if summary.skipped > 0}
 			<p class="mt-2 text-sm text-[var(--text-muted)]">
