@@ -1281,11 +1281,10 @@
 			!hints ||
 			!(hints.narrators?.length || hints.runtime_ms || hints.date || hints.publisher || hints.language || hints.volume)
 		) return null;
-		if (
-			candidate.sourceAuthors.length > 0 &&
-			hitHasKnownAuthors(book) &&
-			authorOverlap(candidate.sourceAuthors, book) === 0
-		) return null;
+		if (candidate.sourceAuthors.length > 0) {
+			const names = catalogAuthorNames(book);
+			if (names.size > 0 && authorOverlap(candidate.sourceAuthors, names) === 0) return null;
+		}
 		return {
 			sourceNarrators: hints.narrators ?? [],
 			sourceRuntimeMs: hints.runtime_ms ?? 0,
@@ -1361,7 +1360,8 @@
 		sourcePosition: number | null = null,
 		filteredAuthor?: string
 	): AudiobookDBBook | null {
-		const confirmedAuthors = filteredAuthor ? authorNameForms(filteredAuthor) : undefined;
+		const authorForms = filteredAuthor ? authorNameForms(filteredAuthor) : undefined;
+		const splitAuthors = filteredAuthor?.includes(',') ? splitCreditNames(filteredAuthor) : undefined;
 		let srcTokens = titleTokens(query);
 		// Strip an author credit only when it is PREFIXED to the title
 		// ("Micky Carre - Love the Bombshells 2"): the credit must appear at
@@ -1410,10 +1410,14 @@
 			const score = inter / smaller;
 			if (score < 0.9) continue;
 			const exactTitle = inter === srcTokens.size && inter === hitTokens.size;
-			if (confirmedAuthors && (
-				(!exactTitle && !sameTitleWithSubtitle(strippedSource, hit.title)) ||
-				authorOverlap(confirmedAuthors, hit) === 0
-			)) continue;
+			const names = sourceAuthors.length || authorForms ? catalogAuthorNames(hit) : undefined;
+			if (authorForms && names) {
+				if (!exactTitle && !sameTitleWithSubtitle(strippedSource, hit.title)) continue;
+				// A comma can separate authors or reverse one name. Match the
+				// full name in either order, or confirm every split credit.
+				if (!authorForms.some((name) => names.has(name)) &&
+					!(splitAuthors && splitAuthors.length > 1 && splitAuthors.every((name) => names.has(name)))) continue;
+			}
 			// A hit whose KNOWN authors disagree with the source's is not
 			// eligible at all ("Escaping Gravity" by Lori Garver vs a source
 			// crediting Bruce Sentar): zero overlap means the source names
@@ -1421,8 +1425,8 @@
 			// never an auto-select. A hit carrying NO author data stays
 			// eligible (the source cannot be checked against it), and among
 			// eligible hits more overlap still wins the tie.
-			const overlap = authorOverlap(sourceAuthors, hit);
-			if (sourceAuthors.length > 0 && overlap === 0 && hitHasKnownAuthors(hit)) continue;
+			const overlap = names ? authorOverlap(sourceAuthors, names) : 0;
+			if (sourceAuthors.length > 0 && overlap === 0 && names?.size) continue;
 			if (best && score < bestScore) continue;
 			if (best && score === bestScore) {
 				if (overlap < bestAuthorOverlap) continue;
@@ -1589,35 +1593,22 @@
 		return aliases.length ? [...authors, ...aliases] : authors;
 	}
 
-	/** How many of the source's author credits the hit's author credits
-	 *  name (0 when either side has none). A catalog author name may carry
-	 *  a MULTI-CREDIT tag ("Alice Smith, Bob Jones", "Alice & Bob") — the
-	 *  Go side splits credits on `,`/`;`/`&`/`and` (creditSeparator) — so
-	 *  each hit name is split the same way and its parts normalized before
-	 *  comparing (finding R7): a source credit "Alice Smith" then overlaps
-	 *  the combined hit name, while a hit with no overlapping part stays
-	 *  at zero overlap. */
-	function authorOverlap(sourceAuthors: string[], hit: AudiobookDBBook): number {
-		if (sourceAuthors.length === 0) return 0;
-		const hitAuthors = new Set<string>();
+	/** Catalog credits can arrive as full names, reversed names, or a list in one field. */
+	function catalogAuthorNames(hit: AudiobookDBBook): Set<string> {
+		const names = new Set<string>();
 		for (const person of rolePeople(hit, null, 'author')) {
-			for (const name of authorNameForms(person.name)) hitAuthors.add(name);
-			for (const part of splitCreditNames(person.name)) {
-				hitAuthors.add(part);
-			}
+			for (const name of authorNameForms(person.name)) names.add(name);
+			for (const part of splitCreditNames(person.name)) names.add(part);
 		}
-		let n = 0;
-		for (const author of sourceAuthors) {
-			if (hitAuthors.has(author.toLowerCase())) n++;
-		}
-		return n;
+		return names;
 	}
 
-	/** True when the hit carries at least one author credit: the hit HAS
-	 *  author data that can disagree with the source's, as opposed to no
-	 *  author data at all (which neither agrees nor conflicts). */
-	function hitHasKnownAuthors(hit: AudiobookDBBook): boolean {
-		return rolePeople(hit, null, 'author').length > 0;
+	function authorOverlap(sourceAuthors: string[], catalogNames: Set<string>): number {
+		let count = 0;
+		for (const author of sourceAuthors) {
+			if (catalogNames.has(author.toLowerCase())) count++;
+		}
+		return count;
 	}
 
 	/** Drops a leading volume ordinal ("01 ", "1 ") from a search query:

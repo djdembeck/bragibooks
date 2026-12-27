@@ -4828,15 +4828,19 @@ describe('match catalog search', () => {
 		expect(target.querySelector<HTMLButtonElement>('.match__save')?.disabled).toBe(true);
 	});
 
-	it.each(['Max Hastings', 'Troy Denning'])('finds Inferno by %s before title-only search', async (author) => {
+	it.each([
+		{ author: 'Max Hastings', credits: ['Max Hastings'] },
+		{ author: 'Troy Denning', credits: ['Troy Denning'] },
+		{ author: 'Jim Swanson, Raya Kane', credits: ['Jim Swanson', 'Raya Kane'] }
+	])('confirms a filtered title and author: $author', async ({ author, credits }) => {
 		const hit = {
 			id: 'inferno', title: 'Inferno',
-			people: [{ role: { name: 'Author' }, person: { name: author } }]
+			people: credits.map((name) => ({ role: { name: 'Author' }, person: { name } }))
 		};
 		wireApi(hit, {}, {
 			catalog_search_query: 'Inferno ' + author + ' A Narrator',
 			catalog_discovery: { title: 'Inferno', author },
-			source_authors: [author.toLowerCase()]
+			source_authors: credits.map((name) => name.toLowerCase())
 		});
 		const base = getMock.getMockImplementation()!;
 		getMock.mockImplementation(async (path: string) => {
@@ -4851,7 +4855,7 @@ describe('match catalog search', () => {
 			.toEqual([['Inferno', author]]);
 	});
 
-	it.each(['empty', 'related title', 'missing author', 'wrong author'])('falls back from %s to the title-only Hobbit search', async (miss) => {
+	it.each(['empty', 'related title', 'missing author', 'wrong author', 'surname only'])('falls back from %s to the title-only Hobbit search', async (miss) => {
 		const hobbit = {
 			id: 'hobbit', title: 'The Hobbit',
 			people: [{ role: { name: 'Author' }, person: { name: 'J.R.R. Tolkien' } }]
@@ -4859,7 +4863,9 @@ describe('match catalog search', () => {
 		const related = { ...hobbit, id: 'writing', title: 'JRR Tolkien on Writing and the Hobbit' };
 		const filtered = miss === 'empty' ? [] : [miss === 'related title' ? related : {
 			...hobbit, id: 'unconfirmed',
-			people: miss === 'missing author' ? [] : [{ role: { name: 'Author' }, person: { name: 'Another Author' } }]
+			people: miss === 'missing author' ? [] : [
+				{ role: { name: 'Author' }, person: { name: miss === 'surname only' ? 'Tolkien' : 'Another Author' } }
+			]
 		}];
 		wireApi(hobbit, {}, {
 			catalog_search_query: 'The Hobbit Tolkien, J.R.R. Rob Inglis',

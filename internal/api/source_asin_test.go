@@ -735,6 +735,16 @@ func TestDeriveCatalogDiscovery(t *testing.T) {
 		}
 	})
 
+	t.Run("one tag listing multiple authors does not become one person filter", func(t *testing.T) {
+		for _, author := range []string{"Jane Doe & John Doe", "Jane Doe; John Doe", "Jane Doe and John Doe"} {
+			snap := querySnap(present("The Hobbit"), present(author), missing())
+			got := deriveCatalogDiscovery(snap, "Book 1")
+			if got == nil || got.Title != "The Hobbit" || got.Author != "" {
+				t.Errorf("discovery for %q = %+v; want title without an author filter", author, got)
+			}
+		}
+	})
+
 	t.Run("case variants of one author collapse to the raw first spelling", func(t *testing.T) {
 		snap := querySnap(present("The Hobbit"), present("Tolkien, J.R.R.", "tolkien, j.r.r."), missing())
 		got := deriveCatalogDiscovery(snap, "Book 1")

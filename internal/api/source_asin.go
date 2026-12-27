@@ -172,6 +172,9 @@ func deriveCatalogSearchQuery(snap *audio.SourceMetadata, fallbackTitle string) 
 // author key verifies the value while an artist-only tag does not.
 var explicitAuthorTagKeys = []string{"album_artist", "author"}
 
+// Commas can reverse a single name. The other credit separators cannot.
+var multiAuthorSeparator = regexp.MustCompile(`(?i)[;&]|\band\b`)
+
 // stripAudioExtension removes a trailing audio container extension from a
 // filename-derived title, mirroring the frontend's filename fallback. A
 // period elsewhere in the name ("Dr.", "Vol. 2") is not an extension and
@@ -242,7 +245,7 @@ func deriveCatalogDiscoveryAuthor(snap *audio.SourceMetadata, title string) stri
 		return ""
 	}
 	author := values[0]
-	if author == "" || strings.EqualFold(author, title) {
+	if author == "" || strings.EqualFold(author, title) || multiAuthorSeparator.MatchString(author) {
 		return ""
 	}
 	if authorFromSharedArtistAlias(snap, author) {
