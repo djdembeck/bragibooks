@@ -364,13 +364,22 @@ func TestSearchAudiobookdbAuthorDiscoveryPinsUpstreamContract(t *testing.T) {
 	}
 
 	w = httptest.NewRecorder()
-	h.SearchAudiobookdb(w, searchHandlerRequest(t, "query=Inferno&author=Max+Hastings"))
+	h.SearchAudiobookdb(w, searchHandlerRequest(t, "query=Inferno&author=+Max+Hastings+"))
 	if w.Code != http.StatusOK || len(bodies) != 4 {
 		t.Fatalf("filtered search: status=%d, upstream requests=%d; want 200 and no retry", w.Code, len(bodies))
 	}
 	var result audiobookdb.SearchResponse
 	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || len(result.Results) != 1 || result.Results[0].ID != "book-1" {
 		t.Fatalf("filtered response = %s; want the upstream book, decode error: %v", w.Body, err)
+	}
+	if filters, ok := bodies[3]["filters"].(map[string]any); !ok || filters["person"] != "Max Hastings" {
+		t.Errorf("upstream filters = %#v; want the author without surrounding spaces", bodies[3]["filters"])
+	}
+
+	w = httptest.NewRecorder()
+	h.SearchAudiobookdb(w, searchHandlerRequest(t, "query=The+Martian&author=+%09+"))
+	if w.Code != http.StatusOK || len(bodies) != 5 || len(bodies[4]) != 1 || bodies[4]["q"] != "The Martian" {
+		t.Errorf("blank author: status=%d, requests=%#v; want 200 and one ordinary q-only request", w.Code, bodies[4:])
 	}
 }
 

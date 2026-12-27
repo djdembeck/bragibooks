@@ -23,7 +23,7 @@ The web frontend uses this HTTP API. Responses are JSON unless noted otherwise. 
 | `POST` | `/api/books/{id}/metadata/cover` | Upload local artwork as an immutable per-book cover asset (5 MiB max, the pinned engine's limit) |
 | `GET` | `/api/engine/capabilities` | Read engine capabilities |
 | `POST` | `/api/engine/preview` | Resolve effective values against the engine's output-name resolver without reading or writing files. The request body is capped at 1 MiB. A larger body is refused with 413. |
-| `GET` | `/api/search?query=...&types=books&skip=0&take=20` | Search AudiobookDB. For book discovery, pass the title as `query` and add `author` to filter by the Author role. |
+| `GET` | `/api/search?query=...&types=books&skip=0&take=20` | Search AudiobookDB. For book discovery, pass the title as `query` and add `author`. If typed search returns HTTP 500, the API searches for the title and author as free text without an Author-role filter. |
 | `GET` | `/api/search/books/{id}` | Fetch an AudiobookDB book |
 | `GET` | `/api/search/releases/{id}` | Fetch an AudiobookDB release |
 | `POST` | `/api/output-index/refresh` | Request an output index scan |

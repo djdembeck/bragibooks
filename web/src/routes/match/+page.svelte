@@ -1185,10 +1185,10 @@
 				}
 			}
 			const title = candidate.catalogDiscovery?.title.trim() || stripExtension(candidate.title);
-			const author = candidate.catalogDiscovery?.author;
+			const discoveryAuthor = candidate.catalogDiscovery?.author;
 			const coreTitle = coreSearchQuery(title);
 			const searches: { query: string; author?: string; position?: number | null }[] = [];
-			if (author) searches.push({ query: title, author });
+			if (discoveryAuthor) searches.push({ query: title, author: discoveryAuthor });
 			searches.push({ query: title });
 			// Drop a leading volume number from the retry query, but keep it in the gate.
 			if (coreTitle !== title) searches.push({ query: coreTitle, position: sourcePositionFromText(title) });
@@ -1211,7 +1211,9 @@
 				}
 				// Keep the manual options if the next search fails.
 				candidate.searchResults = [...options.values()];
-				best = bestContainedHit(query, hits, candidate.sourceAuthors, position, author);
+				best = bestContainedHit(query, hits, candidate.sourceAuthors, {
+					position, author, confirmTitle: Boolean(discoveryAuthor)
+				});
 				if (best) break;
 			}
 			if (options.size > 0) {
@@ -1351,14 +1353,17 @@
 	// exact record would never auto-select. Slicing the prefix off the STRING
 	// (not deleting its tokens from a set) keeps a repeated title word ("John
 	// Love - Love the Bombshells 2") in the score.
-	// The filtered pass needs both title and author confirmation before it
-	// can skip the title-only search. The latter keeps its containment gate.
+	// Confirm the work title on every author-assisted pass. The author
+	// itself must be confirmed only on the filtered pass.
 	function bestContainedHit(
 		query: string,
 		hits: AudiobookDBBook[],
 		sourceAuthors: string[],
-		sourcePosition: number | null = null,
-		filteredAuthor?: string
+		{ position: sourcePosition, author: filteredAuthor, confirmTitle }: {
+			position?: number | null;
+			author?: string;
+			confirmTitle: boolean;
+		}
 	): AudiobookDBBook | null {
 		const authorForms = filteredAuthor ? authorNameForms(filteredAuthor) : undefined;
 		const splitAuthors = filteredAuthor?.includes(',') ? splitCreditNames(filteredAuthor) : undefined;
@@ -1410,9 +1415,9 @@
 			const score = inter / smaller;
 			if (score < 0.9) continue;
 			const exactTitle = inter === srcTokens.size && inter === hitTokens.size;
+			if (confirmTitle && !exactTitle && !sameTitleWithSubtitle(strippedSource, hit.title)) continue;
 			const names = sourceAuthors.length || authorForms ? catalogAuthorNames(hit) : undefined;
 			if (authorForms && names) {
-				if (!exactTitle && !sameTitleWithSubtitle(strippedSource, hit.title)) continue;
 				// A comma can separate authors or reverse one name. Match the
 				// full name in either order, or confirm every split credit.
 				if (!authorForms.some((name) => names.has(name)) &&

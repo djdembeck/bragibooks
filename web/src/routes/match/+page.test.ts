@@ -1120,7 +1120,7 @@ describe('match ASIN fast path', () => {
 		expect([...target.querySelectorAll('.match__status')].some((e) => e.textContent === 'No close title match')).toBe(true);
 	});
 
-	it('scores retry hits against the core query, not the decorated title', async () => {
+	it.each([false, true])('scores ordinal retries against the core title (author filter: %s)', async (filtered) => {
 		// A longer correct hit ("Apex Shifter Omnibus: A Shifter Romance")
 		// shares only three of four tokens with the decorated title
 		// "01 Apex Shifter Omnibus" (the ordinal is noise). Scoring against
@@ -1130,6 +1130,7 @@ describe('match ASIN fast path', () => {
 		const pendingBook = {
 			id: 7,
 			title: '01 Apex Shifter Omnibus',
+			catalog_discovery: filtered ? { title: '01 Apex Shifter Omnibus', author: 'Dante King' } : undefined,
 			src_path: '/in/01.m4b',
 			status: 'pending',
 			cover_image_url: '',
@@ -4855,16 +4856,18 @@ describe('match catalog search', () => {
 			.toEqual([['Inferno', author]]);
 	});
 
-	it.each(['empty', 'related title', 'missing author', 'wrong author', 'surname only'])('falls back from %s to the title-only Hobbit search', async (miss) => {
+	it.each(['empty', 'related title', 'missing author', 'wrong author', 'surname only', 'related work only', 'confirmed reversed name'])('matches The Hobbit with %s in the search results', async (result) => {
 		const hobbit = {
 			id: 'hobbit', title: 'The Hobbit',
 			people: [{ role: { name: 'Author' }, person: { name: 'J.R.R. Tolkien' } }]
 		};
 		const related = { ...hobbit, id: 'writing', title: 'JRR Tolkien on Writing and the Hobbit' };
-		const filtered = miss === 'empty' ? [] : [miss === 'related title' ? related : {
+		const confirmed = result === 'confirmed reversed name';
+		const relatedOnly = result === 'related work only';
+		const filtered = result === 'empty' ? [] : [confirmed ? hobbit : result === 'related title' || relatedOnly ? related : {
 			...hobbit, id: 'unconfirmed',
-			people: miss === 'missing author' ? [] : [
-				{ role: { name: 'Author' }, person: { name: miss === 'surname only' ? 'Tolkien' : 'Another Author' } }
+			people: result === 'missing author' ? [] : [
+				{ role: { name: 'Author' }, person: { name: result === 'surname only' ? 'Tolkien' : 'Another Author' } }
 			]
 		}];
 		wireApi(hobbit, {}, {
@@ -4876,15 +4879,23 @@ describe('match catalog search', () => {
 		getMock.mockImplementation(async (path: string) => {
 			if (!path.startsWith('/search?')) return base(path);
 			const params = new URLSearchParams(path.split('?')[1]);
-			const hits = params.has('author') ? filtered : [related, hobbit];
+			const hits = params.has('author') ? filtered : relatedOnly ? [related] : [related, hobbit];
 			return { results: hits.map((data) => ({ type: 'books', data })) };
 		});
-		await mountAndSettle();
+		if (relatedOnly) {
+			mountTarget = target;
+			component = mount(MatchPage, { target });
+			await vi.waitFor(() => expect(target.querySelector('.match__status')?.textContent).toBe('No close title match'));
+		} else {
+			await mountAndSettle();
+		}
 		const row = component.getCandidates()[0];
-		expect(row.selectedBookId).toBe('hobbit');
-		expect(row.searchResults.map((book: { id: string }) => book.id)).toContain('writing');
+		expect(row.selectedBookId).toBe(relatedOnly ? null : 'hobbit');
+		if (!confirmed) {
+			expect(row.searchResults.map((book: { id: string }) => book.id)).toContain('writing');
+		}
 		expect(searchRequests().map((query) => [query.get('query'), query.get('author')]))
-			.toEqual([['The Hobbit', 'Tolkien, J.R.R.'], ['The Hobbit', null]]);
+			.toEqual(confirmed ? [['The Hobbit', 'Tolkien, J.R.R.']] : [['The Hobbit', 'Tolkien, J.R.R.'], ['The Hobbit', null]]);
 	});
 
 	it.each([

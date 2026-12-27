@@ -49,7 +49,7 @@ func (h *Handler) SearchAudiobookdb(w http.ResponseWriter, r *http.Request) {
 
 	skip := parseIntQueryParam(r, "skip", 0)
 	take := parseIntQueryParam(r, "take", 20)
-	author := r.URL.Query().Get("author")
+	author := strings.TrimSpace(r.URL.Query().Get("author"))
 
 	var resp *audiobookdb.SearchResponse
 	var err error
