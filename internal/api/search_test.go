@@ -302,3 +302,207 @@ func TestSearchAudiobookdbKeeps502ForOtherErrors(t *testing.T) {
 		t.Errorf("Retry-After = %q; want empty (no hint on a 502)", got)
 	}
 }
+
+// TestSearchAudiobookdbAuthorDiscoveryPinsUpstreamContract sends the typed
+// author-discovery request through the real HTTP handler and verifies the
+// exact POST payload, including the books-only restriction and legacy
+// author-assisted fallback after a typed 500.
+func TestSearchAudiobookdbAuthorDiscoveryPinsUpstreamContract(t *testing.T) {
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+
+	var bodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/search" {
+			t.Errorf("upstream request = %s %s; want POST /search", r.Method, r.URL.Path)
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode upstream body: %v", err)
+		}
+		bodies = append(bodies, body)
+		w.Header().Set("Content-Type", "application/json")
+		if body["q"] == "The Martian" && body["type"] == "books" {
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprint(w, `{"errors":[{"detail":"typed search unavailable"}]}`)
+			return
+		}
+		fmt.Fprint(w, `[{"id":"book-1","collection":"books","title":"The Martian"}]`)
+	}))
+	t.Cleanup(srv.Close)
+
+	h := newTestHandler(t)
+	av := &syncValue{}
+	av.Store(audiobookdb.NewClient("k", srv.URL))
+	h.svc.AudiobookDB = av
+
+	w := httptest.NewRecorder()
+	h.SearchAudiobookdb(w, searchHandlerRequest(t, "query=The+Martian&types=books&take=10&author=Andy+Weir"))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d; want 200: %s", w.Code, w.Body)
+	}
+	if len(bodies) != 2 {
+		t.Fatalf("upstream requests = %d; want typed request plus legacy retry", len(bodies))
+	}
+	if bodies[0]["q"] != "The Martian" || bodies[0]["type"] != "books" {
+		t.Errorf("typed q/type = %v/%v; want The Martian/books", bodies[0]["q"], bodies[0]["type"])
+	}
+	filters, ok := bodies[0]["filters"].(map[string]any)
+	if !ok || filters["person"] != "Andy Weir" || filters["role"] != "Author" {
+		t.Errorf("typed filters = %#v; want person Andy Weir and role Author", bodies[0]["filters"])
+	}
+	if len(bodies[1]) != 1 || bodies[1]["q"] != "The Martian Andy Weir" {
+		t.Errorf("legacy body = %#v; want only q=The Martian Andy Weir", bodies[1])
+	}
+
+	w = httptest.NewRecorder()
+	h.SearchAudiobookdb(w, searchHandlerRequest(t, "query=The+Martian&types=books,releases&take=10&author=Andy+Weir"))
+	if w.Code != http.StatusOK {
+		t.Fatalf("mixed-type status = %d; want 200: %s", w.Code, w.Body)
+	}
+	if len(bodies) != 3 || len(bodies[2]) != 1 || bodies[2]["q"] != "The Martian" {
+		t.Errorf("mixed-type request = %#v; want ordinary q-only request", bodies)
+	}
+
+	w = httptest.NewRecorder()
+	h.SearchAudiobookdb(w, searchHandlerRequest(t, "query=Inferno&author=Max+Hastings"))
+	if w.Code != http.StatusOK || len(bodies) != 4 {
+		t.Fatalf("filtered search: status=%d, upstream requests=%d; want 200 and no retry", w.Code, len(bodies))
+	}
+	var result audiobookdb.SearchResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || len(result.Results) != 1 || result.Results[0].ID != "book-1" {
+		t.Fatalf("filtered response = %s; want the upstream book, decode error: %v", w.Body, err)
+	}
+}
+
+// TestSearchAudiobookdbAuthorDiscoveryDoesNotRetryOtherFailures pins the
+// retry boundary: auth, quota, and transport failures must not trigger the
+// legacy request. A failed legacy request remains an error and retains its
+// Retry-After hint through the handler.
+func TestSearchAudiobookdbAuthorDiscoveryDoesNotRetryOtherFailures(t *testing.T) {
+	t.Setenv("BRAGIBOOKS_ALLOW_LOCAL_ADB", "1")
+
+	for _, tc := range []struct {
+		name       string
+		status     int
+		retryAfter string
+		body       string
+	}{
+		{name: "auth", status: http.StatusUnauthorized, body: `{"errors":[{"detail":"unauthorized"}]}`},
+		{name: "quota", status: http.StatusTooManyRequests, retryAfter: "23", body: `{"errors":[{"detail":"quota reached"}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hits := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits++
+				w.Header().Set("Content-Type", "application/json")
+				if tc.retryAfter != "" {
+					w.Header().Set("Retry-After", tc.retryAfter)
+				}
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			}))
+			t.Cleanup(srv.Close)
+
+			h := newTestHandler(t)
+			av := &syncValue{}
+			av.Store(audiobookdb.NewClient("k", srv.URL))
+			h.svc.AudiobookDB = av
+
+			w := httptest.NewRecorder()
+			h.SearchAudiobookdb(w, searchHandlerRequest(t, "query=The+Martian&types=books&author=Andy+Weir"))
+			if hits != 1 {
+				t.Errorf("upstream hits = %d; want 1", hits)
+			}
+			if tc.status == http.StatusTooManyRequests {
+				if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") != "23" {
+					t.Errorf("response = %d Retry-After %q; want 429/23", w.Code, w.Header().Get("Retry-After"))
+				}
+			} else if w.Code != http.StatusBadGateway {
+				t.Errorf("status = %d; want 502", w.Code)
+			}
+		})
+	}
+
+	t.Run("transport", func(t *testing.T) {
+		hits := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Errorf("hijack connection: %v", err)
+				return
+			}
+			_ = conn.Close()
+		}))
+		t.Cleanup(srv.Close)
+
+		h := newTestHandler(t)
+		av := &syncValue{}
+		av.Store(audiobookdb.NewClient("k", srv.URL))
+		h.svc.AudiobookDB = av
+
+		w := httptest.NewRecorder()
+		h.SearchAudiobookdb(w, searchHandlerRequest(t, "query=The+Martian&types=books&author=Andy+Weir"))
+		if w.Code != http.StatusBadGateway {
+			t.Errorf("status = %d; want 502", w.Code)
+		}
+		if hits != 1 {
+			t.Errorf("upstream hits = %d; want 1 (no legacy retry)", hits)
+		}
+	})
+
+	t.Run("decode", func(t *testing.T) {
+		hits := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `not-json`)
+		}))
+		t.Cleanup(srv.Close)
+
+		h := newTestHandler(t)
+		av := &syncValue{}
+		av.Store(audiobookdb.NewClient("k", srv.URL))
+		h.svc.AudiobookDB = av
+
+		w := httptest.NewRecorder()
+		h.SearchAudiobookdb(w, searchHandlerRequest(t, "query=The+Martian&types=books&author=Andy+Weir"))
+		if w.Code != http.StatusBadGateway {
+			t.Errorf("status = %d; want 502", w.Code)
+		}
+		if hits != 1 {
+			t.Errorf("upstream hits = %d; want 1 (no legacy retry)", hits)
+		}
+	})
+
+	t.Run("legacy retry failure", func(t *testing.T) {
+		hits := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			w.Header().Set("Content-Type", "application/json")
+			if hits == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				fmt.Fprint(w, `{"errors":[{"detail":"typed search unavailable"}]}`)
+				return
+			}
+			w.Header().Set("Retry-After", "31")
+			w.WriteHeader(http.StatusTooManyRequests)
+			fmt.Fprint(w, `{"errors":[{"detail":"rate limit reached"}]}`)
+		}))
+		t.Cleanup(srv.Close)
+
+		h := newTestHandler(t)
+		av := &syncValue{}
+		av.Store(audiobookdb.NewClient("k", srv.URL))
+		h.svc.AudiobookDB = av
+
+		w := httptest.NewRecorder()
+		h.SearchAudiobookdb(w, searchHandlerRequest(t, "query=The+Martian&types=books&author=Andy+Weir"))
+		if hits != 2 {
+			t.Errorf("upstream hits = %d; want 2", hits)
+		}
+		if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") != "31" {
+			t.Errorf("response = %d Retry-After %q; want 429/31", w.Code, w.Header().Get("Retry-After"))
+		}
+	})
+}

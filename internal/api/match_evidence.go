@@ -1126,11 +1126,12 @@ func joinValues(values []string) string {
 // books and sets each book's source-only projections: SourceASIN (the
 // narrow pending-queue prefill), SourceAuthors (the author credits the
 // Match selection uses), CatalogSearchQuery (the composed catalog-search
-// string the Match page seeds its searches from), and MatchEvidence (the
-// Match read-state banner). Best-effort: a missing row leaves the pointer
-// projections nil and CatalogSearchQuery empty, a malformed payload yields
-// an explicit failed read report, and a query failure logs and leaves
-// everything nil — it never fails the list.
+// string the Match page keeps for its manual seed), CatalogDiscovery (the
+// clean automatic title/author seed with no narrator), and MatchEvidence
+// (the Match read-state banner). Best-effort: a missing row leaves the
+// pointer projections nil and CatalogSearchQuery empty, a malformed payload
+// yields an explicit failed read report, and a query failure logs and
+// leaves everything nil — it never fails the list.
 //
 // Element addresses are stable for the caller's slice: `&books[i]` points
 // into the caller's backing array, so the writes below are visible to the
@@ -1189,6 +1190,7 @@ func (h *Handler) attachSourceProjections(books []models.BookWithPeople) {
 		}
 		book.SourceAuthors = deriveSourceAuthors(&snap)
 		book.CatalogSearchQuery = deriveCatalogSearchQuery(&snap, book.Title)
+		book.CatalogDiscovery = deriveCatalogDiscovery(&snap, book.Title)
 		book.SourceReleaseHints = deriveSourceReleaseHints(&snap, book.Title)
 		book.SourceFormat = deriveSourceFormat(&snap)
 		report := matchEvidenceBase(sourceReadForSnapshot(&snap))

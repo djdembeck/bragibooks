@@ -99,12 +99,9 @@
 		 *  with and keep author names out of the containment score. */
 		sourceAuthors: string[];
 		sourceReleaseHints?: SourceReleaseHints;
-		/** The composed catalog-search string from the source's embedded
-		 *  title, author, and narrator (title first). Empty when the source
-		 *  carries no title, so callers fall back to the filename-derived
-		 *  title. Drives the auto-match title fallback and the manual
-		 *  "Search catalog" seed. */
+		/** Seed for the editable manual search. */
 		catalogSearchQuery: string;
+		catalogDiscovery: BookWithPeople['catalog_discovery'];
 		searchResults: AudiobookDBBook[];
 		selectedBookId: string | null;
 		selectedReleaseId: string | null;
@@ -983,9 +980,10 @@
 					coverUrl: book.cover_image_url || '',
 					evidence: book.match_evidence,
 					sourceAsin: book.source_asin ?? null,
-					sourceAuthors: book.source_authors ?? [],
+					sourceAuthors: matchSourceAuthors(book),
 					sourceReleaseHints: book.source_release_hints,
 					catalogSearchQuery: book.catalog_search_query ?? '',
+					catalogDiscovery: book.catalog_discovery,
 					searchResults: [],
 					selectedBookId: null,
 					selectedReleaseId: null,
@@ -1186,88 +1184,37 @@
 					return { rateLimited: false, runSeq: seq };
 				}
 			}
-			// Title search fallback. A leading volume ordinal ("01 Apex …")
-			// drowns the term in upstream's many "01"-titled books, so when
-			// the full query yields no confident hit, retry with the ordinal
-			// stripped: the term alone searches properly. The retry scores
-			// against the CORE query, not the decorated title: the ordinal
-			// is search noise, not title content, so a longer correct hit
-			// ("Apex Shifter Omnibus: A Shifter Romance") must not lose the
-			// containment gate on the ordinal token. The stripped ordinal is
-			// carried into the retry's gate so the retry never auto-selects a
-			// different-numbered record: "03 Starship Tigress" keeps its
-			// position gate, and a leading number that is title content
-			// ("12 Rules for Life") also stays gated ("21 Rules for Life"
-			// must not win).
-			const fullQuery = catalogSeedQuery(candidate);
+			const title = candidate.catalogDiscovery?.title.trim() || stripExtension(candidate.title);
+			const author = candidate.catalogDiscovery?.author;
+			const coreTitle = coreSearchQuery(title);
+			const searches: { query: string; author?: string; position?: number | null }[] = [];
+			if (author) searches.push({ query: title, author });
+			searches.push({ query: title });
+			// Drop a leading volume number from the retry query, but keep it in the gate.
+			if (coreTitle !== title) searches.push({ query: coreTitle, position: sourcePositionFromText(title) });
+
 			stage = 'title-search';
-			stageQuery = fullQuery;
-			let hits = await searchBooks(fullQuery);
-			if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
-			recordAttempt(candidate, {
-				kind: 'title-search',
-				query: fullQuery,
-				results: hits.length,
-				outcome: hits.length > 0 ? 'matched' : 'none'
-			});
-			// Only auto-select a result that clearly IS the source: the
-			// shorter title's tokens must be fully contained in the other
-			// (containment >= 0.9). Blindly taking hits[0] attaches unrelated
-			// books (e.g. a "Ghost Stories" hit on a "Forbidden Grove" folder).
-			// The gate scores THE QUERY'S OWN string, not the filename title:
-			// the composed query embeds the source's title (author/narrator
-			// stripped below), so scoring the filename diverges in exactly the
-			// motivating case — filename "Book 7" with embedded title
-			// "Winter's Lament" — and leaves the row listed but unselected.
-			// authorPrefix strips the query's author credit from the scored
-			// string, and the position gate still reads the FULL title, so a
-			// different-numbered record never wins on the embedded title.
-			let best = bestContainedHit(fullQuery, hits, candidate.sourceAuthors);
-			if (!best) {
-				const coreQuery = coreSearchQuery(fullQuery);
-				if (coreQuery && coreQuery !== fullQuery) {
-					// The retry's discovery query is broader than the source's
-					// title, so its own ordinal read is meaningless: keep the
-					// FULL title's asserted position for the gate.
-					let retryHits: AudiobookDBBook[];
-					// The fallback search itself failed: record it as a failed
-					// attempt, not a zero-result search. A failure must not
-					// discard the first-pass hits: they stay as the picker's
-					// manual options. An HTTP 429 is NOT a failed search: it
-					// rethrows to the run's catch so the queue's bounded
-					// automatic retry (startLookup → pauseFor) owns the row —
-					// settling here as a no-match would swallow the rate limit
-					// and never arm the retry.
-					let fallbackFailed = false;
-					try {
-						retryHits = await searchBooks(coreQuery);
-					} catch (e) {
-						if (e instanceof ApiError && e.status === 429) throw e;
-						fallbackFailed = true;
-						retryHits = [];
-					}
-					if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
-					recordAttempt(candidate, {
-						kind: 'title-search',
-						query: coreQuery,
-						results: retryHits.length,
-						outcome: retryHits.length > 0 ? 'matched' : fallbackFailed ? 'failed' : 'none'
-					});
-					best = bestContainedHit(coreQuery, retryHits, candidate.sourceAuthors, coreQuery, sourcePositionFromText(candidate.title));
-					if (retryHits.length > 0) {
-						// Merge the retry results into the picker list (by ID,
-						// first pass first) instead of overwriting: the first
-						// pass's options stay available for manual selection
-						// even when no retry hit wins the gate.
-						const seenIds = new Set(hits.map((hit) => hit.id));
-						hits = hits.concat(retryHits.filter((hit) => !seenIds.has(hit.id)));
-					}
+			let best: AudiobookDBBook | null = null;
+			const options = new Map<string, AudiobookDBBook>();
+			for (const { query, author, position } of searches) {
+				stageQuery = author ? query + ' (author: ' + author + ')' : query;
+				const hits = await searchBooks(query, author);
+				if (supersededRun(candidate, seq, admission)) return { rateLimited: false, runSeq: seq };
+				recordAttempt(candidate, {
+					kind: 'title-search',
+					query: stageQuery,
+					results: hits.length,
+					outcome: hits.length > 0 ? 'matched' : 'none'
+				});
+				for (const hit of hits) {
+					if (!options.has(hit.id)) options.set(hit.id, hit);
 				}
+				// Keep the manual options if the next search fails.
+				candidate.searchResults = [...options.values()];
+				best = bestContainedHit(query, hits, candidate.sourceAuthors, position, author);
+				if (best) break;
 			}
-			candidate.searchResults = hits;
-			// The containment gate's outcome: a hit was accepted, or the
-			// searched records were all rejected as not close enough.
-			if (hits.length > 0) {
+			if (options.size > 0) {
 				recordAttempt(candidate, {
 					kind: 'gate',
 					outcome: best ? 'matched' : 'rejected'
@@ -1405,20 +1352,17 @@
 	// exact record would never auto-select. Slicing the prefix off the STRING
 	// (not deleting its tokens from a set) keeps a repeated title word ("John
 	// Love - Love the Bombshells 2") in the score.
-	// searchQuery, when supplied, is the query the hits were searched with
-	// (the retry's stripped core query): a hit's position is read against the
-	// query's vocabulary, not the decorated title. sourcePosition is the FULL
-	// title's asserted position ("01 Apex …" → 1) when it differs from what
-	// the search query itself yields.
+	// The filtered pass needs both title and author confirmation before it
+	// can skip the title-only search. The latter keeps its containment gate.
 	function bestContainedHit(
-		sourceTitle: string,
+		query: string,
 		hits: AudiobookDBBook[],
-		sourceAuthors: string[] = [],
-		searchQuery?: string,
-		sourcePosition: number | null = null
+		sourceAuthors: string[],
+		sourcePosition: number | null = null,
+		filteredAuthor?: string
 	): AudiobookDBBook | null {
-		const ordinalSource = searchQuery ?? sourceTitle;
-		let srcTokens = titleTokens(ordinalSource);
+		const confirmedAuthors = filteredAuthor ? authorNameForms(filteredAuthor) : undefined;
+		let srcTokens = titleTokens(query);
 		// Strip an author credit only when it is PREFIXED to the title
 		// ("Micky Carre - Love the Bombshells 2"): the credit must appear at
 		// the start of the source title, so a title word that merely happens
@@ -1427,11 +1371,11 @@
 		// credit is stripped BEFORE the ordinal read below: a decorated
 		// title ("Micky Carre : Starship Tigress 3") must not mask the
 		// trailing position number from the gate.
-		let strippedSource = ordinalSource;
+		let strippedSource = query;
 		if (sourceAuthors.length > 0) {
-			const prefix = authorPrefix(ordinalSource, sourceAuthors);
+			const prefix = authorPrefix(query, sourceAuthors);
 			if (prefix) {
-				strippedSource = ordinalSource.slice(prefix.length);
+				strippedSource = query.slice(prefix.length);
 				srcTokens = titleTokens(strippedSource);
 			}
 		}
@@ -1446,6 +1390,7 @@
 		let best: AudiobookDBBook | null = null;
 		let bestScore = 0;
 		let bestAuthorOverlap = 0;
+		let bestExactTitle = false;
 		for (const hit of hits) {
 			const hitTokens = titleTokens(hit.title);
 			if (hitTokens.size === 0) continue;
@@ -1464,6 +1409,11 @@
 			const smaller = Math.min(srcTokens.size, hitTokens.size);
 			const score = inter / smaller;
 			if (score < 0.9) continue;
+			const exactTitle = inter === srcTokens.size && inter === hitTokens.size;
+			if (confirmedAuthors && (
+				(!exactTitle && !sameTitleWithSubtitle(strippedSource, hit.title)) ||
+				authorOverlap(confirmedAuthors, hit) === 0
+			)) continue;
 			// A hit whose KNOWN authors disagree with the source's is not
 			// eligible at all ("Escaping Gravity" by Lori Garver vs a source
 			// crediting Bruce Sentar): zero overlap means the source names
@@ -1473,18 +1423,15 @@
 			// eligible hits more overlap still wins the tie.
 			const overlap = authorOverlap(sourceAuthors, hit);
 			if (sourceAuthors.length > 0 && overlap === 0 && hitHasKnownAuthors(hit)) continue;
-			if (best !== null && score < bestScore) continue;
-			if (best === null || score > bestScore) {
-				best = hit;
-				bestScore = score;
-				bestAuthorOverlap = overlap;
-				continue;
+			if (best && score < bestScore) continue;
+			if (best && score === bestScore) {
+				if (overlap < bestAuthorOverlap) continue;
+				if (overlap === bestAuthorOverlap && (!exactTitle || bestExactTitle)) continue;
 			}
-			// score === bestScore: the author tie-break. A hit with no
-			// overlap never beats one that overlaps.
-			if (overlap <= bestAuthorOverlap) continue;
 			best = hit;
+			bestScore = score;
 			bestAuthorOverlap = overlap;
+			bestExactTitle = exactTitle;
 		}
 		return best;
 	}
@@ -1617,6 +1564,31 @@
 		return n > 0 ? n : null;
 	}
 
+	function sameTitleWithSubtitle(source: string, catalog: string): boolean {
+		for (const [plain, full] of [[source, catalog], [catalog, source]]) {
+			const separator = full.search(/:\s/);
+			if (separator < 0) continue;
+			const main = titleTokens(full.slice(0, separator));
+			const wanted = titleTokens(plain);
+			if (main.size === wanted.size && setIntersection(main, wanted) === main.size) return true;
+		}
+		return false;
+	}
+
+	function authorNameForms(author: string): string[] {
+		const name = author.trim().toLowerCase();
+		const reversed = /^([^,]+),\s*([^,]+)$/.exec(name);
+		return reversed ? [name, reversed[2].trim() + ' ' + reversed[1].trim()] : [name];
+	}
+
+	function matchSourceAuthors(book: BookWithPeople): string[] {
+		const authors = book.source_authors ?? [];
+		const author = book.catalog_discovery?.author;
+		if (!author) return authors;
+		const aliases = authorNameForms(author).filter((name) => !authors.includes(name));
+		return aliases.length ? [...authors, ...aliases] : authors;
+	}
+
 	/** How many of the source's author credits the hit's author credits
 	 *  name (0 when either side has none). A catalog author name may carry
 	 *  a MULTI-CREDIT tag ("Alice Smith, Bob Jones", "Alice & Bob") — the
@@ -1629,6 +1601,7 @@
 		if (sourceAuthors.length === 0) return 0;
 		const hitAuthors = new Set<string>();
 		for (const person of rolePeople(hit, null, 'author')) {
+			for (const name of authorNameForms(person.name)) hitAuthors.add(name);
 			for (const part of splitCreditNames(person.name)) {
 				hitAuthors.add(part);
 			}
@@ -1736,14 +1709,16 @@
 		}
 	}
 
-	async function searchBooks(query: string): Promise<AudiobookDBBook[]> {
+	async function searchBooks(query: string, author?: string): Promise<AudiobookDBBook[]> {
 		if (!query.trim()) return [];
+		const filter = author ? `&author=${encodeURIComponent(author)}` : '';
 		const response = await getCatalog<SearchResponse>(
-			`/search?query=${encodeURIComponent(query.trim())}&types=books&take=10`
+			`/search?query=${encodeURIComponent(query.trim())}&types=books&take=10${filter}`
 		);
 		return (response.results || [])
 			.filter((hit: SearchHit) => hit.type === 'books' || hit.type === 'book')
-			.map((hit: SearchHit) => hit.data as AudiobookDBBook);
+			.map((hit: SearchHit) => hit.data as AudiobookDBBook)
+			.filter((book) => book?.id && book.title);
 	}
 
 	// ── Detail loading + per-page caches ───────────────────────
@@ -2762,11 +2737,7 @@
 		return name.replace(AUDIO_FILE_EXTS, '');
 	}
 
-	/** The catalog-search string a candidate seeds its searches with: the
-	 *  server-composed embedded-title/author/narrator query when the source
-	 *  carries one, else the filename-derived title with its audio
-	 *  extension stripped. The auto-match GATE scores this same string (see
-	 *  autoMatch), so the gate and the query never use different titles. */
+	/** Seed the editable manual search with the original free-text query. */
 	function catalogSeedQuery(candidate: MatchCandidate): string {
 		return candidate.catalogSearchQuery.trim() || stripExtension(candidate.title);
 	}

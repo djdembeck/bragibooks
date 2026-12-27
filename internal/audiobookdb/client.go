@@ -489,6 +489,29 @@ const searchTakeCap = 500
 // skip/take are honored client-side after the type filter: negative values
 // are treated as zero and take is clamped to searchTakeCap.
 func (c *Client) Search(ctx context.Context, query string, types []string, skip, take int) (*SearchResponse, error) {
+	return c.search(ctx, types, skip, take, map[string]any{"q": query}, "")
+}
+
+// SearchBooksByAuthor calls POST /search with the typed book/author discovery
+// payload. If the catalog rejects that payload with HTTP 500, it retries the
+// legacy q-only shape with the title and author combined. Other failures are
+// returned unchanged; in particular, a failed fallback is not converted to an
+// empty result.
+func (c *Client) SearchBooksByAuthor(ctx context.Context, query, author string, skip, take int) (*SearchResponse, error) {
+	return c.search(ctx, []string{"books"}, skip, take, map[string]any{
+		"q":    query,
+		"type": "books",
+		"filters": map[string]any{
+			"person": author,
+			"role":   "Author",
+		},
+	}, query+" "+author)
+}
+
+// search executes a search payload and applies the existing client-side type
+// filter and skip/take window. legacyQuery is non-empty only for typed author
+// discovery; it is the q-only fallback used after a typed HTTP 500.
+func (c *Client) search(ctx context.Context, types []string, skip, take int, payload map[string]any, legacyQuery string) (*SearchResponse, error) {
 	if skip < 0 {
 		skip = 0
 	}
@@ -500,19 +523,17 @@ func (c *Client) Search(ctx context.Context, query string, types []string, skip,
 	if take == 0 || take > searchTakeCap {
 		take = searchTakeCap
 	}
-	body, _ := json.Marshal(map[string]any{
-		"q": query,
-	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/search", bytes.NewReader(body))
-	if err != nil {
-		return nil, fmt.Errorf("build search request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
 
-	// API returns a bare array of search documents
-	var docs []map[string]json.RawMessage
-	if err := c.do(ctx, req, &docs); err != nil {
-		return nil, err
+	docs, err := c.searchDocuments(ctx, payload)
+	if err != nil {
+		var statusErr *StatusError
+		if legacyQuery == "" || !errors.As(err, &statusErr) || statusErr.Code != http.StatusInternalServerError {
+			return nil, err
+		}
+		docs, err = c.searchDocuments(ctx, map[string]any{"q": legacyQuery})
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// Wrap into SearchHit{ID, Type, Data}
@@ -549,6 +570,23 @@ func (c *Client) Search(ctx context.Context, query string, types []string, skip,
 		}
 	}
 	return &SearchResponse{Results: hits}, nil
+}
+
+// searchDocuments sends one POST /search payload and decodes the bare array
+// of search documents returned by the catalog.
+func (c *Client) searchDocuments(ctx context.Context, payload map[string]any) ([]map[string]json.RawMessage, error) {
+	body, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/search", bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("build search request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	var docs []map[string]json.RawMessage
+	if err := c.do(ctx, req, &docs); err != nil {
+		return nil, err
+	}
+	return docs, nil
 }
 
 // GetBook calls GET /books/{id} and returns the book. The include parameter
