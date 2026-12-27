@@ -66,6 +66,16 @@ type BookWithPeople struct {
 	// fallback and its manual "Search catalog" seed; it never writes to
 	// the books table.
 	CatalogSearchQuery string `json:"catalog_search_query,omitempty"`
+	// CatalogDiscovery is a read-only projection of the source's clean
+	// automatic catalog-search seed: the embedded title (or the
+	// filename-derived book title when the source carries no embedded
+	// title), plus one reliable author credit when the source carries it.
+	// Narrators are deliberately absent from this seed (they pollute
+	// automatic discovery); the manual CatalogSearchQuery keeps its full
+	// title/author/narrator composition. It is populated only in the
+	// pending list view, is nil when no usable title is available, and
+	// never writes to the books table.
+	CatalogDiscovery *CatalogDiscovery `json:"catalog_discovery,omitempty"`
 	// SourceReleaseHints is a read-only projection of the source metadata's
 	// release-distinguishing attributes (narrators, runtime, date, publisher,
 	// language, volume). It is populated only in the pending list view and
@@ -126,6 +136,15 @@ type SourceASIN struct {
 	// asin_region registry when a normalization scan has settled this ASIN.
 	// Empty when no mapping is stored.
 	Region string `json:"region,omitempty"`
+}
+
+// CatalogDiscovery is the clean automatic catalog-search seed projected
+// from the source metadata: the embedded title (or the filename-derived
+// fallback title) and, when reliable, one author credit in its raw
+// spelling. Narrators are not part of this seed.
+type CatalogDiscovery struct {
+	Title  string `json:"title"`
+	Author string `json:"author,omitempty"`
 }
 
 // SourceReleaseHints is the read-only projection of the source metadata's

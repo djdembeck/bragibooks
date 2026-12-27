@@ -28,7 +28,9 @@ func writeUpstreamRateLimit(w http.ResponseWriter, context string, err error) bo
 
 // SearchAudiobookdb handles GET /api/search.
 // Proxies to audiobookdb POST /search with query parameters.
-// Query params: ?query=...&types=books&skip=0&take=20
+// Query params: ?query=...&types=books&skip=0&take=20&author=...
+// The author option is used only when books is the sole requested type;
+// other type selections retain the ordinary q-only search.
 func (h *Handler) SearchAudiobookdb(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query().Get("query")
 	if query == "" {
@@ -47,8 +49,15 @@ func (h *Handler) SearchAudiobookdb(w http.ResponseWriter, r *http.Request) {
 
 	skip := parseIntQueryParam(r, "skip", 0)
 	take := parseIntQueryParam(r, "take", 20)
+	author := strings.TrimSpace(r.URL.Query().Get("author"))
 
-	resp, err := h.getAudiobookDB().Search(r.Context(), query, types, skip, take)
+	var resp *audiobookdb.SearchResponse
+	var err error
+	if author != "" && len(types) == 1 && types[0] == "books" {
+		resp, err = h.getAudiobookDB().SearchBooksByAuthor(r.Context(), query, author, skip, take)
+	} else {
+		resp, err = h.getAudiobookDB().Search(r.Context(), query, types, skip, take)
+	}
 	if err != nil {
 		if writeUpstreamRateLimit(w, "audiobookdb search", err) {
 			return

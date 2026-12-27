@@ -80,6 +80,15 @@ export interface SourceASINEvidence {
 	region?: string;
 }
 
+/** Clean automatic catalog-search seed from the pending-books list
+ *  projection: the embedded title or filename-derived fallback title, plus
+ *  one reliable author credit in its raw spelling when available.
+ *  Narrators are absent from this seed. */
+export interface CatalogDiscovery {
+	title: string;
+	author?: string;
+}
+
 /** Read-only edition evidence from the source, not from the selected catalog record. */
 export interface SourceReleaseHints {
 	narrators?: string[];
@@ -125,6 +134,13 @@ export interface BookWithPeople {
 	 *  own title, so a metadata row with no source title still carries
 	 *  that title). Never the matched catalog title. */
 	catalog_search_query?: string;
+	/** Populated only by the pending-books list response: the clean
+	 *  automatic search seed (embedded title or the filename-derived title
+	 *  without its audio extension, plus reliable author when available,
+	 *  never narrator). Absent when no usable title exists; the client
+	 *  then falls back to the filename-derived title. Never the matched
+	 *  catalog title. */
+	catalog_discovery?: CatalogDiscovery;
 	id: number;
 	title: string;
 	asin: NullString;

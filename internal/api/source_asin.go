@@ -2,6 +2,7 @@ package api
 
 import (
 	"database/sql"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -162,6 +163,120 @@ func deriveCatalogSearchQuery(snap *audio.SourceMetadata, fallbackTitle string) 
 		add(narrator)
 	}
 	return strings.Join(parts, " ")
+}
+
+// explicitAuthorTagKeys are the raw tag keys that name an author without the
+// shared "artist" alias. FieldAuthor accepts "artist" too (many files carry
+// only that tag), but "artist" is shared with FieldNarrator and may name the
+// narrator. Raw tags retain which key supplied a credit, so an explicit
+// author key verifies the value while an artist-only tag does not.
+var explicitAuthorTagKeys = []string{"album_artist", "author"}
+
+// Commas can reverse a single name. The other credit separators cannot.
+var multiAuthorSeparator = regexp.MustCompile(`(?i)[;&]|\band\b`)
+
+// stripAudioExtension removes a trailing audio container extension from a
+// filename-derived title, mirroring the frontend's filename fallback. A
+// period elsewhere in the name ("Dr.", "Vol. 2") is not an extension and
+// stays.
+func stripAudioExtension(name string) string {
+	trimmed := strings.TrimSpace(name)
+	ext := filepath.Ext(trimmed)
+	if ext == "" || !audioExtensions[strings.ToLower(ext)] {
+		return trimmed
+	}
+	return strings.TrimSpace(strings.TrimSuffix(trimmed, ext))
+}
+
+// deriveCatalogDiscovery projects the clean automatic catalog-search seed:
+// the embedded title with at most one reliable author credit, and never a
+// narrator. It is a pure projection and never writes to the books table.
+//
+// The title is the first non-empty embedded title on a complete pass. A
+// conflicting or truncated title field still keeps that first title, but
+// its author is omitted because the title evidence is uncertain. When the
+// source carries no embedded title, the basename-derived book title
+// (fallbackTitle, with its audio extension stripped like the client's
+// filename fallback) stands in so the seed matches the client. Nil means
+// no complete seed (no row, incomplete pass, or no usable title).
+func deriveCatalogDiscovery(snap *audio.SourceMetadata, fallbackTitle string) *models.CatalogDiscovery {
+	if snap == nil || !sourceTagMetadataComplete(snap) {
+		return nil
+	}
+
+	field, hasField := snap.Fields[audio.FieldTitle]
+	title, hasEmbedded := firstPartValue(snap, audio.FieldTitle)
+	titleUncertain := false
+	if hasField && field.Status == audio.StatusPresent {
+		if field.Truncated || len(distinctValues(field.Values)) > 1 {
+			titleUncertain = true
+		}
+	}
+	if !hasEmbedded {
+		title = stripAudioExtension(fallbackTitle)
+		if title == "" {
+			return nil
+		}
+	}
+
+	discovery := &models.CatalogDiscovery{Title: title}
+	if titleUncertain {
+		return discovery
+	}
+	if author := deriveCatalogDiscoveryAuthor(snap, title); author != "" {
+		discovery.Author = author
+	}
+	return discovery
+}
+
+// deriveCatalogDiscoveryAuthor returns the source's author credit when the
+// complete snapshot carries exactly one distinct non-empty untruncated
+// author value, it does not repeat the title, and it is not merely the
+// shared "artist" narrator alias. The raw spelling is preserved ("Tolkien,
+// J.R.R." stays one reversed credit; source_authors keeps its separate
+// comma-splitting contract). Empty means no reliable author.
+func deriveCatalogDiscoveryAuthor(snap *audio.SourceMetadata, title string) string {
+	field, ok := snap.Fields[audio.FieldAuthor]
+	if !ok || field.Status != audio.StatusPresent || field.Truncated {
+		return ""
+	}
+	values := distinctValues(field.Values)
+	if len(values) != 1 {
+		return ""
+	}
+	author := values[0]
+	if author == "" || strings.EqualFold(author, title) || multiAuthorSeparator.MatchString(author) {
+		return ""
+	}
+	if authorFromSharedArtistAlias(snap, author) {
+		return ""
+	}
+	return author
+}
+
+// authorFromSharedArtistAlias reports whether the candidate author is known
+// only from the shared "artist" tag and no raw tag verifies it with an
+// explicit author key (album_artist/author). A snapshot without raw tags
+// carries no contradicting provenance and keeps its author field. An
+// explicit author key keeps the credit even when the same person also
+// narrates.
+func authorFromSharedArtistAlias(snap *audio.SourceMetadata, author string) bool {
+	if len(snap.RawTags) == 0 {
+		return false
+	}
+	explicitAuthor := false
+	artistAlias := false
+	for _, raw := range snap.RawTags {
+		for _, key := range explicitAuthorTagKeys {
+			if value, ok := raw.Tags[key]; ok && strings.EqualFold(strings.TrimSpace(value), author) {
+				explicitAuthor = true
+			}
+		}
+		if value, ok := raw.Tags["artist"]; ok && strings.EqualFold(strings.TrimSpace(value), author) {
+			artistAlias = true
+		}
+	}
+	return artistAlias && !explicitAuthor
 }
 
 // splitCreditNames splits multi-credit tag values ("A, B", "A & B") into

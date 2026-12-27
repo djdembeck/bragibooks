@@ -557,7 +557,10 @@ describe('match ASIN fast path', () => {
 	});
 
 	it('resolves a present source ASIN via the by-asin endpoint (no title search)', async () => {
-		wireApi({}, {}, { source_asin: { status: 'present', value: 'B00B5HZGUG' } });
+		wireApi({}, {}, {
+			source_asin: { status: 'present', value: 'B00B5HZGUG' },
+			catalog_discovery: { title: 'The Hunger Games', author: 'Suzanne Collins' }
+		});
 		await mountAndSettle();
 		expect(callsWith('/search/by-asin/')).toEqual(['/search/by-asin/B00B5HZGUG']);
 		expect(callsWith('/search?')).toEqual([]);
@@ -1117,7 +1120,7 @@ describe('match ASIN fast path', () => {
 		expect([...target.querySelectorAll('.match__status')].some((e) => e.textContent === 'No close title match')).toBe(true);
 	});
 
-	it('scores retry hits against the core query, not the decorated title', async () => {
+	it.each([false, true])('scores ordinal retries against the core title (author filter: %s)', async (filtered) => {
 		// A longer correct hit ("Apex Shifter Omnibus: A Shifter Romance")
 		// shares only three of four tokens with the decorated title
 		// "01 Apex Shifter Omnibus" (the ordinal is noise). Scoring against
@@ -1127,6 +1130,7 @@ describe('match ASIN fast path', () => {
 		const pendingBook = {
 			id: 7,
 			title: '01 Apex Shifter Omnibus',
+			catalog_discovery: filtered ? { title: '01 Apex Shifter Omnibus', author: 'Dante King' } : undefined,
 			src_path: '/in/01.m4b',
 			status: 'pending',
 			cover_image_url: '',
@@ -2301,19 +2305,13 @@ describe('match ASIN fast path', () => {
 		mountTarget = target;
 		component = mount(MatchPage, { target });
 		flushSync();
-		await new Promise<void>((r) => setTimeout(r, 0));
-		// The retry chain (search, throwing retry, detail-free stop) is a
-		// long microtask chain under the load of a full-file run; the 4s
-		// waitUntil window alone proved insufficient under that load, so
-		// the settle also rides a macrotask boundary.
-		await new Promise<void>((r) => setTimeout(r, 300));
-		// The retry ran once (the first threw), the row is NOT auto-
-		// selected, and the first-pass hit stays a manual option: the row
-		// shows "No close title match" (the options exist), not "No
-		// catalog match" (they were discarded).
+		await vi.waitFor(() => expect(target.querySelector('.batch__error')?.textContent).toContain('upstream unavailable'));
 		expect(searchCalls).toBe(2);
 		expect(callsWith('/search/books/')).toEqual([]);
-		expect([...target.querySelectorAll('.match__status')].some((e) => e.textContent === 'No close title match')).toBe(true);
+		await enterFocused();
+		const picker = target.querySelector<HTMLButtonElement>('.match-picker__trigger');
+		picker!.click();
+		await vi.waitFor(() => expect(target.querySelector('[role="option"]')?.textContent).toContain(firstHit.title));
 	});
 
 	it('saves the resolved ASIN and series even though the by-asin payload lacks them', async () => {
@@ -4420,11 +4418,15 @@ describe('match catalog search', () => {
 		);
 	}
 
-	function queries(): string[] {
+	function searchRequests() {
 		return getMock.mock.calls
-			.map((c) => c[0] as string)
-			.filter((p) => p.startsWith('/search?'))
-			.map((p) => decodeURIComponent((p.split('query=')[1] ?? '').split('&')[0]));
+			.map(([path]) => path as string)
+			.filter((path) => path.startsWith('/search?'))
+			.map((path) => new URLSearchParams(path.slice('/search?'.length)));
+	}
+
+	function queries(): string[] {
+		return searchRequests().map((params) => params.get('query')!);
 	}
 
 	// Inclusion is opt-in now (a row starts excluded), so every save test
@@ -4532,10 +4534,12 @@ describe('match catalog search', () => {
 			.find((button) => button.textContent?.includes('Suzanne Collins'));
 	}
 
-	it('auto-matches only the supported edition of the book that passes the title and author gates', async () => {
-		wireHungerGames();
+	it('keeps narrator and runtime for edition selection after author-filtered discovery', async () => {
+		wireHungerGames({ pending: { catalog_discovery: { title: 'The Hunger Games', author: 'Suzanne Collins' } } });
 		await mountAndSettle();
 		await vi.waitFor(() => expect(component.getCandidates()[0].details.release?.id).toBe('maslany'));
+		expect(searchRequests().map((query) => [query.get('query'), query.get('author')]))
+			.toEqual([['The Hunger Games', 'Suzanne Collins']]);
 		expect(releaseCalls()).toEqual(['mccormick', 'maslany', 'cast']);
 		expect(getMock.mock.calls.some(([path]) => path.startsWith('/search/books/other-author?'))).toBe(false);
 		// Opt the row in: inclusion is opt-in now (a row starts excluded), so
@@ -4825,20 +4829,105 @@ describe('match catalog search', () => {
 		expect(target.querySelector<HTMLButtonElement>('.match__save')?.disabled).toBe(true);
 	});
 
-	it('seeds the auto-match and manual search from the composed catalog query', async () => {
-		wireApi({}, {}, { catalog_search_query: "Winter's Lament Jane Doe" });
+	it.each([
+		{ author: 'Max Hastings', credits: ['Max Hastings'] },
+		{ author: 'Troy Denning', credits: ['Troy Denning'] },
+		{ author: 'Jim Swanson, Raya Kane', credits: ['Jim Swanson', 'Raya Kane'] }
+	])('confirms a filtered title and author: $author', async ({ author, credits }) => {
+		const hit = {
+			id: 'inferno', title: 'Inferno',
+			people: credits.map((name) => ({ role: { name: 'Author' }, person: { name } }))
+		};
+		wireApi(hit, {}, {
+			catalog_search_query: 'Inferno ' + author + ' A Narrator',
+			catalog_discovery: { title: 'Inferno', author },
+			source_authors: credits.map((name) => name.toLowerCase())
+		});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?') && new URLSearchParams(path.split('?')[1]).get('author') !== author) {
+				return { results: [] }; // The target work is absent from the title-only page.
+			}
+			return base(path);
+		});
 		await mountAndSettle();
-		// The auto-match title fallback queries the composed string.
-		expect(queries()[0]).toBe("Winter's Lament Jane Doe");
+		expect(component.getCandidates()[0].selectedBookId).toBe('inferno');
+		expect(searchRequests().map((query) => [query.get('query'), query.get('author')]))
+			.toEqual([['Inferno', author]]);
+	});
 
+	it.each(['empty', 'related title', 'missing author', 'wrong author', 'surname only', 'related work only', 'confirmed reversed name'])('matches The Hobbit with %s in the search results', async (result) => {
+		const hobbit = {
+			id: 'hobbit', title: 'The Hobbit',
+			people: [{ role: { name: 'Author' }, person: { name: 'J.R.R. Tolkien' } }]
+		};
+		const related = { ...hobbit, id: 'writing', title: 'JRR Tolkien on Writing and the Hobbit' };
+		const confirmed = result === 'confirmed reversed name';
+		const relatedOnly = result === 'related work only';
+		const filtered = result === 'empty' ? [] : [confirmed ? hobbit : result === 'related title' || relatedOnly ? related : {
+			...hobbit, id: 'unconfirmed',
+			people: result === 'missing author' ? [] : [
+				{ role: { name: 'Author' }, person: { name: result === 'surname only' ? 'Tolkien' : 'Another Author' } }
+			]
+		}];
+		wireApi(hobbit, {}, {
+			catalog_search_query: 'The Hobbit Tolkien, J.R.R. Rob Inglis',
+			catalog_discovery: { title: 'The Hobbit', author: 'Tolkien, J.R.R.' },
+			source_authors: ['tolkien', 'j.r.r.']
+		});
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (!path.startsWith('/search?')) return base(path);
+			const params = new URLSearchParams(path.split('?')[1]);
+			const hits = params.has('author') ? filtered : relatedOnly ? [related] : [related, hobbit];
+			return { results: hits.map((data) => ({ type: 'books', data })) };
+		});
+		if (relatedOnly) {
+			mountTarget = target;
+			component = mount(MatchPage, { target });
+			await vi.waitFor(() => expect(target.querySelector('.match__status')?.textContent).toBe('No close title match'));
+		} else {
+			await mountAndSettle();
+		}
+		const row = component.getCandidates()[0];
+		expect(row.selectedBookId).toBe(relatedOnly ? null : 'hobbit');
+		if (!confirmed) {
+			expect(row.searchResults.map((book: { id: string }) => book.id)).toContain('writing');
+		}
+		expect(searchRequests().map((query) => [query.get('query'), query.get('author')]))
+			.toEqual(confirmed ? [['The Hobbit', 'Tolkien, J.R.R.']] : [['The Hobbit', 'Tolkien, J.R.R.'], ['The Hobbit', null]]);
+	});
+
+	it.each([
+		new ApiError(502, 'audiobookdb 401: invalid key'),
+		new ApiError(429, 'daily quota exceeded', 60_000),
+		new TypeError('Network error')
+	])('reports filtered search failure without a title-only lookup: %s', async (error) => {
+		wireApi({}, {}, { catalog_discovery: { title: 'Inferno', author: 'Max Hastings' } });
+		const base = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (path: string) => {
+			if (path.startsWith('/search?')) throw error;
+			return base(path);
+		});
+		mountTarget = target;
+		component = mount(MatchPage, { target });
+		flushSync();
+		await vi.waitFor(() => expect(component.getCandidates()[0]?.error?.message).toContain(error.message));
+		expect(searchRequests().map((query) => query.get('author'))).toEqual(['Max Hastings']);
+		expect(component.getCandidates()[0].selectedBookId).toBeNull();
+	});
+
+	it('keeps the manual catalog seed and submits it as a raw query', async () => {
+		const raw = "Winter's Lament Jane Doe A Narrator";
+		wireApi({}, {}, { catalog_search_query: raw, catalog_discovery: { title: "Winter's Lament" } });
+		await mountAndSettle();
+		expect(queries()).toEqual(["Winter's Lament"]);
 		await enterFocused();
 		const input = openSearchPanel();
-		expect(input.value).toBe("Winter's Lament Jane Doe");
-		// A manual search queries the composed string, not the filename title.
+		expect(input.value).toBe(raw);
 		input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-		flushSync();
-		await vi.waitUntil(() => queries().length > 1, { timeout: 4000, interval: 5 });
-		expect(queries()[queries().length - 1]).toBe("Winter's Lament Jane Doe");
+		await vi.waitFor(() => expect(queries()).toEqual(["Winter's Lament", raw]));
+		expect(searchRequests()[1].has('author')).toBe(false);
 	});
 
 	it('falls back to the filename title when the source carries no composed query', async () => {
@@ -4851,8 +4940,11 @@ describe('match catalog search', () => {
 		expect(input.value).toBe('Winter’s Lament');
 	});
 
-	it('does not overwrite a query the operator already typed', async () => {
-		wireApi({}, {}, { catalog_search_query: "Winter's Lament Jane Doe" });
+	it('sends a user-edited query without injecting the source author', async () => {
+		wireApi({}, {}, {
+			catalog_search_query: "Winter's Lament Jane Doe",
+			catalog_discovery: { title: "Winter's Lament", author: 'Jane Doe' }
+		});
 		await mountAndSettle();
 		await enterFocused();
 		const input = openSearchPanel();
@@ -4864,17 +4956,13 @@ describe('match catalog search', () => {
 		// untracked and must not wipe the typed query.
 		input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
 		flushSync();
-		await vi.waitUntil(() => queries().length > 1, { timeout: 4000, interval: 5 });
+		await vi.waitFor(() => expect(searchRequests().at(-1)?.get('query')).toBe('my own query'));
 		expect(input.value).toBe('my own query');
-		expect(queries()[queries().length - 1]).toBe('my own query');
+		expect(searchRequests().at(-1)?.has('author')).toBe(false);
 	});
 
 	it('auto-selects a book whose embedded title differs from its filename', async () => {
-		// The gate-scoring fix: filename "Book 7" with embedded title
-		// "Winter's Lament" searches the composed query, and the gate scores
-		// THAT string — the old filename scoring read {book, 7} against
-		// {winter's, lament}, containment 0, and left the row listed but
-		// unselected.
+		// Score the embedded work title, not the filename's volume number.
 		const hit = {
 			id: 'wl1',
 			title: "Winter's Lament",
@@ -4901,7 +4989,7 @@ describe('match catalog search', () => {
 			status_message: '',
 			created_at: '',
 			updated_at: '',
-			catalog_search_query: "Winter's Lament Jane Doe"
+			catalog_discovery: { title: "Winter's Lament", author: 'Jane Doe' }
 		};
 		wireApi({}, {}, {});
 		getMock.mockImplementation(async (path: string) => {
@@ -4919,9 +5007,7 @@ describe('match catalog search', () => {
 			return {};
 		});
 		await mountAndSettle();
-		// The composed query drives the search, and the exact record was
-		// auto-selected (its detail fetched), not left unselected.
-		expect(queries()[0]).toBe("Winter's Lament Jane Doe");
+		expect(queries()).toEqual(["Winter's Lament"]);
 		const detailCalls = getMock.mock.calls.map((c) => c[0] as string).filter((path) => path.startsWith('/search/books/'));
 		expect(detailCalls).toContain('/search/books/wl1?include=releases,people,series,images,external,genres');
 	});
@@ -7723,11 +7809,8 @@ describe('match retry controls', () => {
 		flushSync();
 		await settleRows();
 		const row = rowFor('01 Apex Shifter.mp3');
-		// The attempt trail names the failed title search (distinct from a
-		// zero-result search, which would read "title search …" with no failure).
-		const note = row.querySelector<HTMLElement>('.batch__nomatch-note');
-		expect(note).not.toBeNull();
-		expect(note!.textContent).toContain('failed');
+		expect(row.querySelector('.batch__error-stage')?.textContent).toContain('Title search “Apex Shifter” failed');
+		expect(row.querySelector('.batch__nomatch-note')).toBeNull();
 	}, 15000);
 
 	it('a queued retry row is not counted failed while it waits for a slot', async () => {

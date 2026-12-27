@@ -668,6 +668,290 @@ func TestListBooksPendingIncludesCatalogSearchQuery(t *testing.T) {
 	}
 }
 
+// TestDeriveCatalogDiscovery pins the clean automatic seed: the embedded
+// title plus at most one reliable author in raw spelling, never a narrator.
+// Conflicting or truncated title evidence keeps the first embedded title
+// but omits the author. The manual catalog_search_query, source_authors and
+// release narrator evidence keep their existing separate behavior.
+func TestDeriveCatalogDiscovery(t *testing.T) {
+	present := func(values ...string) audio.SourceField {
+		return audio.SourceField{Values: values, Source: audio.SourceEmbedded, Status: audio.StatusPresent}
+	}
+	missing := func(values ...string) audio.SourceField {
+		return audio.SourceField{Values: values, Source: audio.SourceEmbedded, Status: audio.StatusMissing}
+	}
+	empty := audio.SourceField{Values: []string{}, Source: audio.SourceEmbedded, Status: audio.StatusPresent}
+
+	t.Run("reversed author spelling and narrator excluded", func(t *testing.T) {
+		snap := querySnap(present("The Hobbit"), present("Tolkien, J.R.R."), present("Rob Inglis"))
+		got := deriveCatalogDiscovery(snap, "The Hobbit.m4b")
+		if got == nil {
+			t.Fatal("deriveCatalogDiscovery returned nil")
+		}
+		if got.Title != "The Hobbit" || got.Author != "Tolkien, J.R.R." {
+			t.Errorf("discovery = %+v; want title The Hobbit author Tolkien, J.R.R.", got)
+		}
+		// The manual seed and source_authors keep their existing contracts.
+		if q := deriveCatalogSearchQuery(snap, "The Hobbit.m4b"); q != "The Hobbit Tolkien, J.R.R. Rob Inglis" {
+			t.Errorf("manual query = %q; want narrator retained", q)
+		}
+		hints := deriveSourceReleaseHints(snap, "The Hobbit.m4b")
+		if hints == nil || len(hints.Narrators) != 1 || hints.Narrators[0] != "rob inglis" {
+			t.Errorf("release hints narrators = %+v; want [rob inglis]", hints)
+		}
+		authors := deriveSourceAuthors(snap)
+		wantAuthors := []string{"tolkien", "j.r.r."}
+		if len(authors) != len(wantAuthors) {
+			t.Fatalf("source_authors = %v; want %v", authors, wantAuthors)
+		}
+		for i := range wantAuthors {
+			if authors[i] != wantAuthors[i] {
+				t.Errorf("source_authors[%d] = %q; want %q", i, authors[i], wantAuthors[i])
+			}
+		}
+	})
+
+	t.Run("title only when author is absent", func(t *testing.T) {
+		snap := querySnap(present("The Hobbit"), missing(), missing())
+		got := deriveCatalogDiscovery(snap, "Book 1")
+		if got == nil || got.Title != "The Hobbit" || got.Author != "" {
+			t.Errorf("discovery = %+v; want title The Hobbit without author", got)
+		}
+	})
+
+	t.Run("title-equal author is omitted", func(t *testing.T) {
+		snap := querySnap(present("The Hobbit"), present("the hobbit"), missing())
+		got := deriveCatalogDiscovery(snap, "Book 1")
+		if got == nil || got.Title != "The Hobbit" || got.Author != "" {
+			t.Errorf("discovery = %+v; want title The Hobbit without title-equal author", got)
+		}
+	})
+
+	t.Run("ambiguous multi-value author is omitted", func(t *testing.T) {
+		snap := querySnap(present("The Hobbit"), present("Jane Doe", "John Doe"), missing())
+		got := deriveCatalogDiscovery(snap, "Book 1")
+		if got == nil || got.Title != "The Hobbit" || got.Author != "" {
+			t.Errorf("discovery = %+v; want title only for ambiguous author evidence", got)
+		}
+	})
+
+	t.Run("one tag listing multiple authors does not become one person filter", func(t *testing.T) {
+		for _, author := range []string{"Jane Doe & John Doe", "Jane Doe; John Doe", "Jane Doe and John Doe"} {
+			snap := querySnap(present("The Hobbit"), present(author), missing())
+			got := deriveCatalogDiscovery(snap, "Book 1")
+			if got == nil || got.Title != "The Hobbit" || got.Author != "" {
+				t.Errorf("discovery for %q = %+v; want title without an author filter", author, got)
+			}
+		}
+	})
+
+	t.Run("case variants of one author collapse to the raw first spelling", func(t *testing.T) {
+		snap := querySnap(present("The Hobbit"), present("Tolkien, J.R.R.", "tolkien, j.r.r."), missing())
+		got := deriveCatalogDiscovery(snap, "Book 1")
+		if got == nil || got.Author != "Tolkien, J.R.R." {
+			t.Errorf("discovery = %+v; want raw author spelling Tolkien, J.R.R.", got)
+		}
+	})
+
+	t.Run("truncated author is omitted", func(t *testing.T) {
+		snap := querySnap(present("The Hobbit"), present("Jane Doe"), missing())
+		author := snap.Fields[audio.FieldAuthor]
+		author.Truncated = true
+		snap.Fields[audio.FieldAuthor] = author
+		got := deriveCatalogDiscovery(snap, "Book 1")
+		if got == nil || got.Title != "The Hobbit" || got.Author != "" {
+			t.Errorf("discovery = %+v; want truncated author omitted", got)
+		}
+	})
+
+	t.Run("conflicting title keeps the first title and omits author", func(t *testing.T) {
+		snap := querySnap(present("First Title", "Second Title"), present("Jane Doe"), missing())
+		got := deriveCatalogDiscovery(snap, "Book 1")
+		if got == nil || got.Title != "First Title" || got.Author != "" {
+			t.Errorf("discovery = %+v; want first title only on conflicting title evidence", got)
+		}
+	})
+
+	t.Run("truncated title keeps the first title and omits author", func(t *testing.T) {
+		snap := querySnap(present("First Title"), present("Jane Doe"), missing())
+		title := snap.Fields[audio.FieldTitle]
+		title.Truncated = true
+		snap.Fields[audio.FieldTitle] = title
+		got := deriveCatalogDiscovery(snap, "Book 1")
+		if got == nil || got.Title != "First Title" || got.Author != "" {
+			t.Errorf("discovery = %+v; want first title only on truncated title evidence", got)
+		}
+	})
+
+	t.Run("no embedded title falls back to the filename title without audio extension", func(t *testing.T) {
+		snap := querySnap(missing(), present("Jane Doe"), missing())
+		got := deriveCatalogDiscovery(snap, "Winter's Lament.m4b")
+		if got == nil || got.Title != "Winter's Lament" || got.Author != "Jane Doe" {
+			t.Errorf("discovery = %+v; want title Winter's Lament author Jane Doe", got)
+		}
+		// A present-but-empty title field takes the same fallback path.
+		snap = querySnap(empty, present("Jane Doe"), missing())
+		got = deriveCatalogDiscovery(snap, "Dr. No.mp3")
+		if got == nil || got.Title != "Dr. No" || got.Author != "Jane Doe" {
+			t.Errorf("present-but-empty title discovery = %+v; want title Dr. No author Jane Doe", got)
+		}
+	})
+
+	t.Run("filename fallback title equal to author omits author", func(t *testing.T) {
+		snap := querySnap(missing(), present("Winter's Lament"), missing())
+		got := deriveCatalogDiscovery(snap, "Winter's Lament.m4b")
+		if got == nil || got.Title != "Winter's Lament" || got.Author != "" {
+			t.Errorf("discovery = %+v; want title only when author repeats fallback title", got)
+		}
+	})
+
+	t.Run("artist-only shared narrator alias is not promoted", func(t *testing.T) {
+		snap := querySnap(present("The Hobbit"), present("Tatiana Maslany"), present("Tatiana Maslany"))
+		snap.RawTags = []audio.SourceFileTags{{
+			File: "01.m4b",
+			Tags: map[string]string{"artist": "Tatiana Maslany"},
+		}}
+		got := deriveCatalogDiscovery(snap, "The Hobbit.m4b")
+		if got == nil || got.Title != "The Hobbit" || got.Author != "" {
+			t.Errorf("discovery = %+v; want artist-only alias omitted", got)
+		}
+	})
+
+	t.Run("explicit author who also narrates is kept", func(t *testing.T) {
+		snap := querySnap(present("The Hobbit"), present("Jane Doe"), present("Jane Doe"))
+		snap.RawTags = []audio.SourceFileTags{{
+			File: "01.m4b",
+			Tags: map[string]string{
+				"album_artist": "Jane Doe",
+				"artist":       "Jane Doe",
+				"narratedby":   "Jane Doe",
+			},
+		}}
+		got := deriveCatalogDiscovery(snap, "The Hobbit.m4b")
+		if got == nil || got.Title != "The Hobbit" || got.Author != "Jane Doe" {
+			t.Errorf("discovery = %+v; want explicitly verified author Jane Doe kept", got)
+		}
+	})
+
+	t.Run("explicit raw author key disambiguates the artist alias", func(t *testing.T) {
+		snap := querySnap(present("The Hobbit"), present("Jane Doe"), present("Jane Doe"))
+		snap.RawTags = []audio.SourceFileTags{{
+			File: "01.m4b",
+			Tags: map[string]string{
+				"artist": "Jane Doe",
+				"author": "Jane Doe",
+			},
+		}}
+		got := deriveCatalogDiscovery(snap, "The Hobbit.m4b")
+		if got == nil || got.Author != "Jane Doe" {
+			t.Errorf("discovery = %+v; want explicit raw author key to keep Jane Doe", got)
+		}
+	})
+
+	t.Run("incomplete snapshot produces no discovery seed", func(t *testing.T) {
+		snap := querySnap(present("The Hobbit"), present("Jane Doe"), missing())
+		snap.FilesProbed = 0
+		if got := deriveCatalogDiscovery(snap, "The Hobbit.m4b"); got != nil {
+			t.Errorf("incomplete discovery = %+v; want nil", got)
+		}
+	})
+
+	t.Run("no usable title produces no discovery seed", func(t *testing.T) {
+		snap := querySnap(missing(), present("Jane Doe"), missing())
+		if got := deriveCatalogDiscovery(snap, ""); got != nil {
+			t.Errorf("no-title discovery = %+v; want nil", got)
+		}
+		if got := deriveCatalogDiscovery(nil, "Book 1"); got != nil {
+			t.Errorf("nil snapshot discovery = %+v; want nil", got)
+		}
+	})
+}
+
+// TestListBooksPendingIncludesCatalogDiscovery pins the pending-list wire
+// projection: catalog_discovery carries the embedded title and raw author
+// spelling without the narrator, while catalog_search_query, source_authors
+// and source_release_hints keep narrator and split-credit evidence. A book
+// without an embedded title gets the basename-derived title with the audio
+// extension stripped, and ambiguous author/title evidence omits the author.
+func TestListBooksPendingIncludesCatalogDiscovery(t *testing.T) {
+	h := newTestHandler(t)
+	present := func(values ...string) audio.SourceField {
+		return audio.SourceField{Values: values, Source: audio.SourceEmbedded, Status: audio.StatusPresent}
+	}
+	missing := func(values ...string) audio.SourceField {
+		return audio.SourceField{Values: values, Source: audio.SourceEmbedded, Status: audio.StatusMissing}
+	}
+
+	seedBookWithASINMetadata(t, h, 1, "pending", "",
+		querySnap(present("The Hobbit"), present("Tolkien, J.R.R."), present("Rob Inglis")))
+	seedBookWithASINMetadata(t, h, 2, "pending", "",
+		querySnap(missing(), present("Jane Doe"), missing()))
+	if _, err := h.svc.DB.Exec("UPDATE books SET title = ? WHERE id = ?", "Winter's Lament.m4b", 2); err != nil {
+		t.Fatalf("update book 2 title: %v", err)
+	}
+	seedBookWithASINMetadata(t, h, 3, "pending", "",
+		querySnap(present("First Title", "Second Title"), present("First Author", "Second Author"), present("Rob Inglis")))
+
+	w := httptest.NewRecorder()
+	h.ListBooks(w, httptest.NewRequest("GET", "/api/books?status=pending", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("list status = %d; want 200 — body: %s", w.Code, w.Body.String())
+	}
+	var resp ListBooksResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Books) != 3 {
+		t.Fatalf("books = %d; want 3", len(resp.Books))
+	}
+	byID := map[int64]models.BookWithPeople{}
+	for _, book := range resp.Books {
+		byID[book.ID] = book
+	}
+
+	book1 := byID[1]
+	if book1.CatalogDiscovery == nil {
+		t.Fatalf("book 1 missing catalog_discovery; book: %+v", book1)
+	}
+	if book1.CatalogDiscovery.Title != "The Hobbit" || book1.CatalogDiscovery.Author != "Tolkien, J.R.R." {
+		t.Errorf("book 1 catalog_discovery = %+v; want title The Hobbit author Tolkien, J.R.R.", *book1.CatalogDiscovery)
+	}
+	if book1.CatalogSearchQuery != "The Hobbit Tolkien, J.R.R. Rob Inglis" {
+		t.Errorf("book 1 catalog_search_query = %q; want narrator retained", book1.CatalogSearchQuery)
+	}
+	if len(book1.SourceAuthors) != 2 || book1.SourceAuthors[0] != "tolkien" || book1.SourceAuthors[1] != "j.r.r." {
+		t.Errorf("book 1 source_authors = %v; want [tolkien j.r.r.]", book1.SourceAuthors)
+	}
+	if book1.SourceReleaseHints == nil || len(book1.SourceReleaseHints.Narrators) != 1 || book1.SourceReleaseHints.Narrators[0] != "rob inglis" {
+		t.Errorf("book 1 source_release_hints = %+v; want narrator [rob inglis]", book1.SourceReleaseHints)
+	}
+
+	book2 := byID[2]
+	if book2.CatalogDiscovery == nil {
+		t.Fatalf("book 2 missing catalog_discovery; book: %+v", book2)
+	}
+	if book2.CatalogDiscovery.Title != "Winter's Lament" || book2.CatalogDiscovery.Author != "Jane Doe" {
+		t.Errorf("book 2 catalog_discovery = %+v; want title Winter's Lament author Jane Doe", *book2.CatalogDiscovery)
+	}
+	if book2.CatalogSearchQuery != "Winter's Lament.m4b Jane Doe" {
+		t.Errorf("book 2 catalog_search_query = %q; want old fallback-title behavior", book2.CatalogSearchQuery)
+	}
+
+	book3 := byID[3]
+	if book3.CatalogDiscovery == nil {
+		t.Fatalf("book 3 missing catalog_discovery; book: %+v", book3)
+	}
+	if book3.CatalogDiscovery.Title != "First Title" || book3.CatalogDiscovery.Author != "" {
+		t.Errorf("book 3 catalog_discovery = %+v; want first title only for ambiguous title/author evidence", *book3.CatalogDiscovery)
+	}
+	if book3.CatalogSearchQuery != "First Title First Author Rob Inglis" {
+		t.Errorf("book 3 catalog_search_query = %q; want old first-value behavior", book3.CatalogSearchQuery)
+	}
+	if book3.SourceReleaseHints == nil || len(book3.SourceReleaseHints.Narrators) != 1 || book3.SourceReleaseHints.Narrators[0] != "rob inglis" {
+		t.Errorf("book 3 source_release_hints = %+v; want narrator retained", book3.SourceReleaseHints)
+	}
+}
+
 func TestListBooksDoneOmitsSourceASIN(t *testing.T) {
 	h := newTestHandler(t)
 	seedBookWithASINMetadata(t, h, 1, "done", "",
