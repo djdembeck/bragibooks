@@ -1494,6 +1494,7 @@ describe('settings ASIN-region normalization', () => {
 			normalized: number;
 			total: number;
 			failed: number;
+			outstanding_failed: number;
 			detail: string;
 		};
 	};
@@ -1505,7 +1506,7 @@ describe('settings ASIN-region normalization', () => {
 	): RegionStatusResponse {
 		return {
 			enabled: true,
-			state: { status, generation: 4, normalized, total, failed: 0, detail: '' }
+			state: { status, generation: 4, normalized, total, failed: 0, outstanding_failed: 0, detail: '' }
 		};
 	}
 
@@ -1574,6 +1575,13 @@ describe('settings ASIN-region normalization', () => {
 		expect(postMock).toHaveBeenCalledWith('/asin-region/refresh', {});
 		expect(statusLabel().textContent).toContain(label);
 		expect(normalizeButton().disabled).toBe(refreshing);
+	});
+
+	it('shows durable outstanding failures after a later pass reports none', async () => {
+		const status = regionStatus('done', 0);
+		status.state.outstanding_failed = 3;
+		await mountPage(enabledSettings('https://api.audnex.us'), () => status);
+		expect(statusLabel().textContent).toContain('3 failed ASINs remain. Use Normalize now to retry.');
 	});
 
 	it('re-fetches the status after saving a changed Audnexus URL', async () => {

@@ -481,9 +481,14 @@
 		if (st.status === 'done') {
 			const ago = st.last_run_at ? relativeAgo(st.last_run_at) : '';
 			const failed = st.failed > 0 ? `, ${st.failed} failed` : '';
-			return ago
+			const summary = ago
 				? `${st.normalized} ASINs normalized${failed}. Last run ${ago}.`
 				: `${st.normalized} ASINs normalized${failed}.`;
+			const outstanding = st.outstanding_failed ?? 0;
+			if (outstanding > 0 && outstanding !== st.failed) {
+				return `${summary} ${outstanding} failed ASINs remain. Use Normalize now to retry.`;
+			}
+			return summary;
 		}
 		return 'No normalization has run yet. Use Normalize now.';
 	}

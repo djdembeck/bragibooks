@@ -649,6 +649,16 @@ ALTER TABLE settings ADD COLUMN output_codec TEXT NOT NULL DEFAULT 'auto';
 ALTER TABLE settings ADD COLUMN output_bitrate_kbps INTEGER;
 `,
 	},
+	{
+		// v36: per-ASIN normalization outcome. A completed pass can settle an
+		// ASIN as normalized or failed; failed rows preserve any existing
+		// mapping, and automatic scans skip both outcomes so only unprocessed
+		// ASINs are probed. Existing rows default to normalized.
+		version: 36,
+		sql: `
+ALTER TABLE asin_region ADD COLUMN outcome TEXT NOT NULL DEFAULT 'normalized';
+`,
+	},
 }
 
 // RunMigrations applies all pending schema migrations in order.
@@ -720,7 +730,8 @@ func replayRenumberedMigration(db *sql.DB, version int) error {
     asin TEXT PRIMARY KEY,
     region TEXT NOT NULL DEFAULT '',
     us_asin TEXT NOT NULL DEFAULT '',
-    normalized_at TEXT NOT NULL DEFAULT (datetime('now'))
+    normalized_at TEXT NOT NULL DEFAULT (datetime('now')),
+    outcome TEXT NOT NULL DEFAULT 'normalized'
 )`)
 		}
 		if !tableExistsDB(db, "asin_region_state") {

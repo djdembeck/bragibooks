@@ -413,6 +413,9 @@ func TestAsinRegionScanInconclusiveRegionPreservesRow(t *testing.T) {
 	if st.Failed != 1 {
 		t.Errorf("failed = %d; want 1 (inconclusive region is a failure)", st.Failed)
 	}
+	if outcome := readASINRegionOutcome(t, db, "B0JP000001"); outcome != "failed" {
+		t.Errorf("outcome = %q; want failed (durable failed outcome)", outcome)
+	}
 }
 
 // TestAsinRegionScanAutomaticSkipsSettled verifies an automatic pass skips

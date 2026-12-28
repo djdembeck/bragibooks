@@ -237,6 +237,97 @@ func TestRunMigrationsV33ToV34PreservesSettledMappings(t *testing.T) {
 	}
 }
 
+// TestRunMigrationsV35ToV36DefaultsExistingMappingsToNormalized verifies the
+// v36 per-ASIN outcome upgrade: existing mappings keep their values and gain
+// outcome normalized, so automatic scans treat them as settled.
+func TestRunMigrationsV35ToV36DefaultsExistingMappingsToNormalized(t *testing.T) {
+	old := migrations
+	v35Index := -1
+	for i, m := range old {
+		if m.version == 35 {
+			v35Index = i
+			break
+		}
+	}
+	if v35Index < 0 {
+		t.Fatal("v35 migration not found")
+	}
+	migrations = append([]migration(nil), old[:v35Index+1]...)
+	defer func() { migrations = old }()
+
+	db := openTestDB(t)
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations to v35: %v", err)
+	}
+	if hasColumn(t, db, "asin_region", "outcome") {
+		t.Fatal("v35 fixture already has asin_region.outcome")
+	}
+	if _, err := db.Exec(`INSERT INTO asin_region (asin, region, us_asin) VALUES ('B0JP000001', 'jp', 'B0USKNOWN')`); err != nil {
+		t.Fatalf("seed v35 mapping: %v", err)
+	}
+
+	migrations = old
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations v35->v36: %v", err)
+	}
+	if !hasColumn(t, db, "asin_region", "outcome") {
+		t.Fatal("asin_region.outcome missing after v36")
+	}
+	var gotRegion, gotUSAsin, gotOutcome string
+	if err := db.QueryRow(`SELECT region, us_asin, outcome FROM asin_region WHERE asin = 'B0JP000001'`).Scan(&gotRegion, &gotUSAsin, &gotOutcome); err != nil {
+		t.Fatalf("read upgraded mapping: %v", err)
+	}
+	if gotRegion != "jp" || gotUSAsin != "B0USKNOWN" || gotOutcome != "normalized" {
+		t.Errorf("upgraded mapping = (%q, %q, %q); want ('jp', 'B0USKNOWN', 'normalized')", gotRegion, gotUSAsin, gotOutcome)
+	}
+}
+
+// TestRunMigrationsReplayBeforePendingV36AddsOutcomeOnce verifies the legacy
+// repair path where a database has v31/v32 recorded, v36 not yet applied, and
+// the asin_region table was lost: replay creates the table with outcome, and
+// the pending v36 ALTER must skip the existing column instead of failing.
+func TestRunMigrationsReplayBeforePendingV36AddsOutcomeOnce(t *testing.T) {
+	old := migrations
+	v36Index := -1
+	for i, m := range old {
+		if m.version == 36 {
+			v36Index = i
+			break
+		}
+	}
+	if v36Index < 0 {
+		t.Fatal("v36 migration not found")
+	}
+	migrations = append([]migration(nil), old[:v36Index]...)
+	defer func() { migrations = old }()
+
+	db := openTestDB(t)
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations to v35: %v", err)
+	}
+	if _, err := db.Exec(`DROP TABLE asin_region`); err != nil {
+		t.Fatalf("drop asin_region before replay: %v", err)
+	}
+
+	migrations = old
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations with v32 replay and pending v36: %v", err)
+	}
+	if !hasColumn(t, db, "asin_region", "outcome") {
+		t.Fatal("asin_region.outcome missing after replay and pending v36")
+	}
+	if _, err := db.Exec(`INSERT INTO asin_region (asin, region, us_asin) VALUES ('B0JP000001', 'jp', 'B0USKNOWN')`); err != nil {
+		t.Fatalf("insert repaired mapping: %v", err)
+	}
+	var outcome string
+	if err := db.QueryRow(`SELECT outcome FROM asin_region WHERE asin = 'B0JP000001'`).Scan(&outcome); err != nil {
+		t.Fatalf("read repaired mapping outcome: %v", err)
+	}
+	if outcome != "normalized" {
+		t.Errorf("repaired mapping outcome = %q; want normalized", outcome)
+	}
+}
+
 // TestRunMigrationsV5ToV6PinsTheOnUpgradePath pins the cutover from a
 // pre-external-API-key v5 DB (no legacy_token_migrated column) to v6: the
 // fresh column appears as unconsumed (0) on the EXISTING row, every
@@ -1473,10 +1564,14 @@ func TestRunMigrationsRegionNormalizationIdempotent(t *testing.T) {
 		t.Fatalf("replay partial v31: %v", err)
 	}
 
-	// Mixed v32 state: both settings columns exist, but one registry table is
-	// missing. Replay must create the table without re-adding either column.
+	// Mixed v32 state: both settings columns exist, but the registry tables
+	// are missing. Replay must create them with the latest columns without
+	// re-adding either settings column.
 	if _, err := db.Exec("DROP TABLE asin_region_state"); err != nil {
 		t.Fatalf("drop registry state table for partial v32 replay: %v", err)
+	}
+	if _, err := db.Exec("DROP TABLE asin_region"); err != nil {
+		t.Fatalf("drop registry table for partial v32 replay: %v", err)
 	}
 	if err := RunMigrations(db); err != nil {
 		t.Fatalf("repair mixed partial schema: %v", err)
@@ -1492,6 +1587,7 @@ func TestRunMigrationsRegionNormalizationIdempotent(t *testing.T) {
 	}{
 		{"SELECT COUNT(*) FROM pragma_table_info('settings') WHERE name='region_normalization_enabled'", 1},
 		{"SELECT COUNT(*) FROM pragma_table_info('settings') WHERE name='audnexus_base_url'", 1},
+		{"SELECT COUNT(*) FROM pragma_table_info('asin_region') WHERE name='outcome'", 1},
 		{"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='asin_region'", 1},
 		{"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='asin_region_state'", 1},
 	} {

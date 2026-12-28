@@ -404,6 +404,7 @@ export interface AsinRegionState {
 	total: number;
 	normalized: number;
 	failed: number;
+	outstanding_failed: number;
 	last_run_at: string; // "" if never
 }
 
